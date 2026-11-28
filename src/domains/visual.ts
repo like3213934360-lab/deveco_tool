@@ -118,12 +118,12 @@ export function annotate(img: Gray, regions: Region[]) {
 const WIDTH = 360;
 
 /** A small PNG shot decoded to gray (snapshot_display scales on the device). */
-export async function grayShot(target: string, size: { w: number; h: number } | undefined, signal?: AbortSignal): Promise<Gray> {
+export async function grayShot(target: string, size: { w: number; h: number } | undefined, signal?: AbortSignal, display?: number): Promise<Gray> {
   const remote = `/data/local/tmp/deveco-vis-${crypto.randomBytes(4).toString("hex")}.png`;
   const local = path.join(artifactDir(), `vis-${crypto.randomBytes(4).toString("hex")}.png`);
   try {
     const h = size ? Math.round((size.h * WIDTH) / size.w) : 800;
-    const shot = await shell(target, ["snapshot_display", "-f", remote, "-t", "png", "-w", String(WIDTH), "-h", String(h)], signal, 20000);
+    const shot = await shell(target, ["snapshot_display", "-f", remote, "-t", "png", "-w", String(WIDTH), "-h", String(h), ...(display === undefined ? [] : ["-i", String(display)])], signal, 20000);
     if (!/success/i.test(shot.stdout)) await assertConnected(target, signal);
     invariant(/success/i.test(shot.stdout), "SCREENSHOT_FAILED", `snapshot_display failed: ${shot.stdout.trim().slice(0, 200)}`, undefined, "Wake and unlock the device");
     await hdc(["-t", target, "file", "recv", remote, local], signal, 20000, true);
@@ -199,27 +199,27 @@ export async function visualFiles(reference: string, candidate: string, options:
 }
 
 /** Compare an explicitly selected design PNG against a fresh device screenshot. */
-export async function visualReference(target: string, file: string, size: { w: number; h: number } | undefined, options: VisualOptions, signal: AbortSignal) {
+export async function visualReference(target: string, file: string, size: { w: number; h: number } | undefined, options: VisualOptions, signal: AbortSignal, display?: number) {
   const reference = visualInput(file, "reference_image");
-  return compareReference(reference, await grayShot(target, size, signal), options);
+  return { ...await compareReference(reference, await grayShot(target, size, signal, display), options), ...(display === undefined ? {} : { display }) };
 }
 
 /**
  * Compare the screen with a stored baseline (or store it). mode: "compare" (default; stores the baseline
  * when none exists yet), "update" (overwrite the baseline with the current screen).
  */
-export async function visualCheck(target: string, input: { project: string; name: string; update?: boolean; require_baseline?: boolean; threshold?: number; context?: string }, device: { model: string; size?: { w: number; h: number }; os?: string; api?: number }, signal?: AbortSignal) {
-  const file = baselinePath(input.project, input.name, device.model);
+export async function visualCheck(target: string, input: { project: string; name: string; update?: boolean; require_baseline?: boolean; threshold?: number; context?: string }, device: { model: string; size?: { w: number; h: number }; os?: string; api?: number; display?: number }, signal?: AbortSignal) {
+  const file = baselinePath(input.project, input.name, device.display ? `${device.model}-display-${device.display}` : device.model);
   invariant(!input.require_baseline || fs.existsSync(file), "BASELINE_MISSING", `Missing visual baseline ${file}`);
   const { inspectProject } = await import("./project.js");
   const p = inspectProject(input.project);
-  const context = { model: device.model, size: device.size, os: device.os, api: device.api, compile_sdk: p.compileSdk, product: p.product, scenario: input.context, method: "gray-block-v1", threshold: input.threshold ?? 8 };
+  const context = { model: device.model, size: device.size, os: device.os, api: device.api, ...(device.display ? { display: device.display } : {}), compile_sdk: p.compileSdk, product: p.product, scenario: input.context, method: "gray-block-v1", threshold: input.threshold ?? 8 };
   const metadata = `${file}.json`, identity = sha256(JSON.stringify(context));
   if (input.require_baseline) {
     invariant(fs.existsSync(metadata), "BASELINE_INCOMPATIBLE", "Visual baseline lacks environment metadata; record and review a new baseline");
     invariant(JSON.parse(fs.readFileSync(metadata, "utf8")).identity === identity && JSON.parse(fs.readFileSync(metadata, "utf8")).image_sha256 === sha256(fs.readFileSync(file)), "BASELINE_INCOMPATIBLE", "Visual baseline device/SDK/method/scenario differs", { file });
   }
-  const current = await grayShot(target, device.size, signal);
+  const current = await grayShot(target, device.size, signal, device.display);
   if (input.update || !fs.existsSync(file)) {
     atomicWrite(file, encodePng(current.width, current.height, current.gray));
     atomicWrite(metadata, JSON.stringify({ schema: 1, identity, context, image_sha256: sha256(fs.readFileSync(file)) }, null, 2));

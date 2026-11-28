@@ -4,7 +4,7 @@ import path from "node:path";
 import { saveArtifact } from "../core/artifacts.js";
 import { database } from "../core/db.js";
 import { errorResult, invariant, ToolError } from "../core/errors.js";
-import { forceStop, launch, launchDeepLink, pidOf, shell } from "./device.js";
+import { forceStop, installStamp, launch, launchDeepLink, pidOf, shell } from "./device.js";
 import { automaticResult, act, compact, dumpTree, invalidate, screenshot, waitFor, type Action, type AutomaticAction, type AutomaticResult, type Selector } from "./ui.js";
 
 /*
@@ -36,6 +36,8 @@ export interface TestSession {
   id: string;
   target: string;
   bundle?: string;
+  installation?: string;
+  installation_changed?: boolean;
   plan: string;
   checklist: string[];
   status: "running" | "passed" | "failed" | "inconclusive";
@@ -62,6 +64,16 @@ async function save(s: TestSession) {
 }
 
 export async function testTarget(id: string) { return (await load(id)).target; }
+
+async function checkInstallation(session: TestSession, signal: AbortSignal) {
+  if (!session.bundle) return;
+  const current = await installStamp(session.target, session.bundle, signal);
+  signal.throwIfAborted();
+  if (session.installation && current === session.installation && !session.installation_changed) return;
+  session.installation_changed = true;
+  await save(session);
+  throw new ToolError("EVIDENCE_MISSING", "The UI test's installed app identity changed or cannot be verified; start a new test");
+}
 function checklistItem(s: TestSession, item?: number) {
   const selected = item ?? (s.checklist.length === 1 ? 1 : undefined);
   invariant(selected && selected >= 1 && selected <= s.checklist.length, "INVALID_INPUT", "Pass checklist_item (1-based) from test_start for this assertion/review");
@@ -105,7 +117,9 @@ async function logWindow(target: string, bundle: string | undefined, since: numb
   return lines.join("\n");
 }
 
-export async function startTest(target: string, input: { plan: string; bundle?: string; ability?: string; module?: string; fresh_start?: boolean }, signal: AbortSignal) {
+export async function startTest(target: string, input: { plan: string; bundle?: string; ability?: string; module?: string; fresh_start?: boolean; scope?: { window?: number; display?: number; bundle?: string } }, signal: AbortSignal) {
+  const installation = input.bundle ? await installStamp(target, input.bundle, signal) : undefined;
+  invariant(!input.bundle || installation, "EVIDENCE_MISSING", "Cannot identify the installed test app");
   if (input.fresh_start && input.bundle) {
     invariant(input.ability, "INVALID_INPUT", "fresh_start needs the app ability (pass project or ability)");
     await forceStop(target, input.bundle, signal);
@@ -114,15 +128,16 @@ export async function startTest(target: string, input: { plan: string; bundle?: 
   }
   const s: TestSession = {
     id: `t_${Date.now().toString(36)}${crypto.randomBytes(2).toString("hex")}`,
-    target, bundle: input.bundle, plan: input.plan, checklist: checklist(input.plan),
+    target, bundle: input.bundle, installation, plan: input.plan, checklist: checklist(input.plan),
     status: "running", started: Date.now(), steps: [], reviews: [], logs: [],
   };
-  const baseline = await shot(target, signal);
-  const nodes = await dumpTree(target, signal);
+  const baseline = await shot(target, signal, input.scope?.display);
+  const nodes = await dumpTree(target, signal, 0, input.scope);
+  invariant(!input.bundle || await installStamp(target, input.bundle, signal) === installation, "EVIDENCE_MISSING", "Installed app changed during the UI baseline");
   s.steps.push({ n: 0, kind: "observe", description: "baseline", after: baseline, elements: compact(nodes, { interactive: true, limit: 120, bundle: input.bundle }), at: Date.now() });
   await save(s);
   return {
-    test_id: s.id, checklist: s.checklist, baseline_screenshot: baseline, elements: s.steps[0]!.elements,
+    test_id: s.id, installation, checklist: s.checklist, baseline_screenshot: baseline, elements: s.steps[0]!.elements,
     next: "Execute each checklist item with ui action=test_step (op/selector or top-level visible/hidden), use action=review for visual checks, then action=test_finish",
   };
 }
@@ -144,6 +159,7 @@ export async function testStep(testId: string, step: { checklist_item?: number; 
     validateDeepLink(step.uri);
   }
   const item = step.assert ? checklistItem(s, step.checklist_item) : step.checklist_item;
+  await checkInstallation(s, signal);
   const started = Date.now();
   const record: StepRecord = { n: s.steps.length, checklist_item: item, asserted: !!step.assert, kind: step.uri ? "deeplink" : step.action ? "act" : "assert", description: step.description, action: step.action, selector: step.selector, at: started, ...automaticResult(step.automatic) };
   try {
@@ -164,7 +180,7 @@ export async function testStep(testId: string, step: { checklist_item?: number; 
     }
     if (step.assert) {
       const selector = (step.assert.visible ?? step.assert.hidden)!;
-      const verdict = await waitFor(s.target, selector, step.assert.visible ? "visible" : "hidden", step.assert.timeout_ms ?? 5000, signal, !step.scope?.window,
+      const verdict = await waitFor(s.target, selector, step.assert.visible ? "visible" : "hidden", step.assert.timeout_ms ?? 5000, signal, step.scope?.window === undefined,
         step.uri ? { bundle: s.bundle } : step.scope);
       record.passed = verdict.passed;
       record.detail = verdict;
@@ -183,6 +199,7 @@ export async function testStep(testId: string, step: { checklist_item?: number; 
     record.log = artifact.artifact_id;
     s.logs.push(artifact.artifact_id);
   }
+  await checkInstallation(s, signal);
   s.steps.push(record);
   await save(s);
   const errors = log.split("\n").filter((l) => /\s[EF]\s/.test(l)).slice(-5);
@@ -194,7 +211,7 @@ export async function testStep(testId: string, step: { checklist_item?: number; 
 }
 
 /** Start a visual review: returns the screenshot for the host to judge; submit with outcome. */
-export async function review(testId: string, input: { checklist_item?: number; requirement?: string; outcome?: "passed" | "failed" | "insufficient"; reason?: string; review_id?: number }, signal: AbortSignal) {
+export async function review(testId: string, input: { checklist_item?: number; requirement?: string; outcome?: "passed" | "failed" | "insufficient"; reason?: string; review_id?: number; display?: number }, signal: AbortSignal) {
   const s = await load(testId);
   if (input.outcome !== undefined) {
     const index = input.review_id ?? s.reviews.findIndex((r) => r.outcome === undefined);
@@ -208,7 +225,9 @@ export async function review(testId: string, input: { checklist_item?: number; r
   }
   invariant(input.requirement, "INVALID_INPUT", "requirement is required to start a review (what the screen must look like)");
   const item = checklistItem(s, input.checklist_item);
-  const shotResult = await screenshot(s.target, { width: 1080 }, signal);
+  await checkInstallation(s, signal);
+  const shotResult = await screenshot(s.target, { width: 1080, display: input.display }, signal);
+  await checkInstallation(s, signal);
   s.reviews.push({ checklist_item: item, step: s.steps.length, screenshot: shotResult.artifact_id, requirement: input.requirement });
   await save(s);
   return {
@@ -225,10 +244,12 @@ export async function finishTest(testId: string) {
   const unresolved = s.reviews.filter((r) => r.outcome === undefined || r.outcome === "insufficient");
   const assertions = s.steps.filter((st) => st.kind === "assert" || st.asserted).length;
   const missing = missingChecklist(s);
-  s.status = failedControl.length || failedReview.length ? "failed" : missing.length || unresolved.length || (assertions === 0 && s.reviews.length === 0) ? "inconclusive" : "passed";
+  const missingInstallation = s.installation_changed || s.status === "running" && s.bundle && !s.installation;
+  s.status = failedControl.length || failedReview.length ? "failed" : missingInstallation || missing.length || unresolved.length || (assertions === 0 && s.reviews.length === 0) ? "inconclusive" : "passed";
   s.finished = Date.now();
   const md = [
     `# UI test ${s.id}: ${s.status.toUpperCase()}`, "", `Device: ${s.target}${s.bundle ? `  App: ${s.bundle}` : ""}`, `Duration: ${Math.round((s.finished - s.started) / 1000)}s`, "",
+    ...(s.installation ? [`Installation: ${s.installation}`, ""] : []),
     "## Plan", s.plan, "", "## Steps",
     ...s.steps.map((st) => `- #${st.n} [${st.kind}] ${st.passed === undefined ? "" : st.passed ? "PASS" : "FAIL"} ${st.description ?? ""} ${st.action ? JSON.stringify(st.action) : ""} ${st.detail ? JSON.stringify(st.detail).slice(0, 300) : ""}`.trim()),
     "", "## Visual reviews",
@@ -238,10 +259,10 @@ export async function finishTest(testId: string) {
   s.report = artifact.artifact_id;
   await save(s);
   return {
-    test_id: s.id, status: s.status, steps: s.steps.length, failed_steps: failedControl.map((st) => st.n), failed_reviews: failedReview.length,
+    test_id: s.id, status: s.status, installation: s.installation, steps: s.steps.length, failed_steps: failedControl.map((st) => st.n), failed_reviews: failedReview.length,
     checklist_coverage: { total: s.checklist.length, completed: s.checklist.length - missing.length, missing },
     unresolved_reviews: unresolved.length, report_artifact: artifact.artifact_id,
-    ...(s.status === "inconclusive" ? { hint: assertions === 0 && !s.reviews.length ? "No assertion or review was recorded: a test needs evidence" : "Complete missing checklist assertions and pending/insufficient reviews" } : {}),
+    ...(s.status === "inconclusive" ? { hint: missingInstallation ? "Start a new test against a verified installation" : assertions === 0 && !s.reviews.length ? "No assertion or review was recorded: a test needs evidence" : "Complete missing checklist assertions and pending/insufficient reviews" } : {}),
   };
 }
 

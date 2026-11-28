@@ -61,6 +61,7 @@
   "ui.assert",
   "ui.windows",
   "ui.displays",
+  "ui.diagnose",
   "ui.perf",
   "ui.visual",
   "ui.layout",

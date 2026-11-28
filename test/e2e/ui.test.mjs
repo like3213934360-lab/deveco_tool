@@ -38,34 +38,159 @@ test("UI extended display keeps input in the selected application window", async
 @Component
 struct Index {
   @State count: number = 0;
+  @State doubles: number = 0;
+  @State holds: number = 0;
+  @State pinches: number = 0;
+  @State rotations: number = 0;
+  @State text: string = '';
+  @Builder TestKeyboard() {
+    Row() { Text('Probe keyboard') }
+  }
   build() {
-    Column() {
+    Column({ space: 8 }) {
       Button('Open second screen').id('OpenSecond').onClick(() => {
         const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
         ctx.startAbility({ bundleName: ${JSON.stringify(bundle)}, abilityName: ${JSON.stringify(ability)} }, { displayId: ${secondary} })
           .catch((err: Error) => { console.error(err.message); });
       })
       Button('Count ' + this.count).id('ScreenCounter').onClick(() => { this.count++; })
+      Text('Double ' + this.doubles).id('ScreenDouble').width('90%').height(48)
+        .gesture(TapGesture({ count: 2 }).onAction(() => { this.doubles++; }))
+      Text('Hold ' + this.holds).id('ScreenHold').width('90%').height(48)
+        .gesture(LongPressGesture({ duration: 500 }).onAction(() => { this.holds++; }))
+      Text('Pinch ' + this.pinches).id('ScreenPinch').width('90%').height(94)
+        .gesture(PinchGesture({ fingers: 2, distance: 5 }).onActionStart(() => { this.pinches++; }))
+      Text('Rotate ' + this.rotations).id('ScreenRotate').width('90%').height(94)
+        .gesture(RotationGesture({ fingers: 2, angle: 5 }).onActionStart(() => { this.rotations++; }))
+      TextInput({ text: this.text }).id('ScreenInput').width('90%').customKeyboard(this.TestKeyboard)
+        .onChange((text: string) => { this.text = text; })
+      Text(this.text ? 'Echo ' + this.text : 'Echo').id('ScreenEcho')
     }.width('100%').height('100%').justifyContent(FlexAlign.Center)
   }
 }`);
   await deploy();
-  const assertCount = async (display, count) => assert.equal((await ui({ action: "assert", display, bundle, visible: { text: "Count " + count, exact: true }, timeout_ms: 5000 })).passed, true, "screen " + display);
-  await assertCount(0, 0);
+  const assertText = async (display, text) => assert.equal((await ui({ action: "assert", display, bundle, visible: { text, exact: true }, timeout_ms: 5000 })).passed, true, `${text} on screen ${display}`);
+  await assertText(0, "Count 0");
   const primary = (await ui({ action: "windows" })).windows.find(w => w.display === 0 && w.focused && w.type === 1);
   assert.ok(primary);
   await ui({ action: "act", op: "click", window: primary.id, display: 0, selector: { key: "OpenSecond" } });
-  await assertCount(secondary, 0);
+  await assertText(secondary, "Count 0");
   const other = (await ui({ action: "windows" })).windows.find(w => w.display === secondary && w.pid === primary.pid && w.type === 1 && w.visible);
   assert.ok(other && other.id !== primary.id);
+  const seen = await ui({ action: "observe", window: other.id, bundle });
+  assert.equal(seen.display, secondary);
+  assert.match(seen.elements, /Count 0/);
+  const diagnostic = await ui({ action: "diagnose", window: other.id, bundle });
+  assert.equal(diagnostic.display, secondary);
+  assert.equal(diagnostic.status, "complete");
+  assert.deepEqual(diagnostic.captures.map(c => c.name), ["screenshot", "layout", "windows", "installed_bundle", "app_log"]);
+  const layout = await ui({ action: "layout", window: other.id, bundle });
+  assert.equal(layout.display, secondary);
+  assert.ok(layout.checked > 0);
   const tap = { action: "act", op: "click", window: other.id, selector: { key: "ScreenCounter" } };
   assert.equal((await raw("ui", { ...tap, target, display: 0 })).data.error.code, "CONFLICT");
   await ui({ ...tap, display: secondary });
-  await assertCount(secondary, 1);
-  await assertCount(0, 0);
+  await assertText(secondary, "Count 1");
+  await assertText(0, "Count 0");
   await ui({ ...tap, window: primary.id, display: 0 });
-  await assertCount(0, 1);
-  await assertCount(secondary, 1);
+  await assertText(0, "Count 1");
+  await assertText(secondary, "Count 1");
+  for (const [op, key, label, options] of [
+    ["double_click", "ScreenDouble", "Double", {}],
+    ["long_click", "ScreenHold", "Hold", {}],
+    ["pinch", "ScreenPinch", "Pinch", { touch: { scale: 2 } }],
+    ["rotate", "ScreenRotate", "Rotate", { touch: { degrees: 45 } }],
+  ]) {
+    await ui({ action: "act", op, window: other.id, selector: { key }, ...options });
+    await assertText(secondary, `${label} 1`);
+    await assertText(0, `${label} 0`);
+  }
+  const field = { window: other.id, selector: { key: "ScreenInput" } };
+  for (const text of ["副屏输入", "中文替换"]) {
+    await ui({ action: "act", op: "input", ...field, text });
+    await assertText(secondary, `Echo ${text}`);
+    await assertText(0, "Echo");
+  }
+  await ui({ action: "act", op: "clear_text", ...field });
+  await assertText(secondary, "Echo");
+  await ui({ action: "act", op: "type", window: other.id, text: "typed" });
+  await assertText(secondary, "Echo typed");
+  await assertText(0, "Echo");
+});
+
+test("UI window input and installation-bound evidence on an explicitly selected app", async (t) => {
+  const { call, raw, job, ui, project, target, bundle, file, directory, defer } = await app(t);
+  const list = async () => {
+    for (let offset = 0; offset !== null;) {
+      const page = await call("device", { action: "app", operation: "list", target, offset, limit: 200 });
+      if (page.bundles.includes(bundle)) return true;
+      offset = page.next_offset;
+    }
+    return false;
+  };
+  assert.equal(await list(), false, "Use a dedicated signed project whose app is not installed");
+  const index = path.join(project, file), original = fs.readFileSync(index);
+  defer(async () => {
+    fs.writeFileSync(index, original);
+    if (await list()) await call("device", { action: "app", operation: "uninstall", target, bundle, allow_data_reset: true });
+    assert.equal(await list(), false, "The owned test app was removed");
+  });
+  fs.writeFileSync(index, `@Entry
+@Component
+struct Index {
+  @State doubles: number = 0;
+  @State presses: number = 0;
+  @State input: string = '';
+  build() {
+    Column({ space: 12 }) {
+      Text('Double ' + this.doubles).id('DoubleProbe').height(60).width('90%')
+        .gesture(TapGesture({ count: 2 }).onAction(() => { this.doubles++; }))
+      Text('Hold ' + this.presses).id('HoldProbe').height(60).width('90%')
+        .gesture(LongPressGesture({ duration: 500 }).onAction(() => { this.presses++; }))
+      TextInput({ text: this.input }).id('FieldProbe').width('90%').onChange((value: string) => { this.input = value; })
+      Text('Echo ' + this.input).id('EchoProbe')
+    }.width('100%').height('100%').padding({ top: 144 })
+  }
+}`);
+  await job("run", { action: "build_run", project, target, run_mode: "full", wait: 0 });
+  const window = (await ui({ action: "windows" })).windows.find(w => w.focused && w.visible && w.type === 1);
+  assert.ok(window, "The app should have a focused main window");
+  const scope = { window: window.id };
+  const visible = async (text) => assert.equal((await ui({ action: "assert", ...scope, bundle, visible: { text, exact: true }, timeout_ms: 5000 })).passed, true, text);
+  await visible("Double 0");
+  assert.equal((await ui({ action: "observe", ...scope, bundle })).display, window.display);
+  const layout = await ui({ action: "layout", ...scope, bundle });
+  assert.equal(layout.display, window.display);
+  assert.ok(layout.checked > 0);
+  await ui({ action: "act", op: "double_click", ...scope, selector: { key: "DoubleProbe" } });
+  await visible("Double 1");
+  await ui({ action: "act", op: "long_click", ...scope, selector: { key: "HoldProbe" } });
+  await visible("Hold 1");
+  await ui({ action: "act", op: "input", ...scope, selector: { key: "FieldProbe" }, text: "窗口测试" });
+  await visible("Echo 窗口测试");
+  const diagnostic = await ui({ action: "diagnose", ...scope, bundle });
+  assert.equal(diagnostic.window, window.id);
+  assert.equal(diagnostic.display, window.display);
+  assert.equal(diagnostic.status, "complete", JSON.stringify(diagnostic.captures));
+  assert.deepEqual(diagnostic.captures.map(c => c.name), ["screenshot", "layout", "windows", "installed_bundle", "app_log"]);
+  const start = await ui({ action: "test_start", ...scope, bundle, plan: "1. Verify the submitted text" });
+  assert.ok(start.installation);
+  const assertion = { action: "test_step", test_id: start.test_id, ...scope, checklist_item: 1, visible: { text: "Echo 窗口测试", exact: true } };
+  assert.equal((await ui(assertion)).passed, true);
+  const plan = path.join(directory, "install-evidence.json"), output = path.join(directory, "verification");
+  fs.writeFileSync(plan, JSON.stringify({ schema: 1, checks: [
+    { id: "deployment", type: "deploy" },
+    { id: "rendered", type: "assert", options: { visible: { key: "DoubleProbe" } } },
+  ] }));
+  const verified = await job("project", { action: "verify", project, target, plan, output, wait: 0 });
+  const report = JSON.parse(fs.readFileSync(path.join(output, "report.json"), "utf8"));
+  assert.equal(verified.result.verdict, "passed", JSON.stringify(report.results));
+  assert.equal(report.results.find(r => r.id === "rendered").detail.samples[0].installation,
+    report.results.find(r => r.id === "deployment").detail.samples[0].installed.stamp);
+  const stale = await raw("ui", { ...assertion, window: undefined, target });
+  assert.equal(stale.isError, true);
+  assert.equal(stale.data.error.code, "EVIDENCE_MISSING");
+  assert.equal((await ui({ action: "test_finish", test_id: start.test_id })).status, "inconclusive");
 });
 
 test("UI query selectors on an explicitly selected app", async (t) => {

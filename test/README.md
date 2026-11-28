@@ -17,7 +17,7 @@
 | `npm run test:fonts` | 真实字体读取/安装/卸载；E2E_DIR、E2E_TARGET、E2E_FONT_FILE、E2E_FONT_NAME，必须是独占可卸载字体；缺少系统服务明确失败 |
 | `npm run test:ui-selectors` | 指定应用上的 XPath/正则查找、断言和批量等待；E2E_DIR、E2E_TARGET、E2E_BUNDLE、E2E_ABILITY，可选 E2E_MODULE |
 | `npm run test:ui-displays` | 指定设备显示器的基础及扩展清单，对照设备的主屏尺寸；E2E_DIR、E2E_TARGET |
-| `npm run test:ui-multidisplay` | 在同一模拟器的两个屏幕启动测试应用，核对按窗口点击后的独立计数。需 E2E_DIR、E2E_TARGET、专用 E2E_PROJECT 和已启用的副屏 ID E2E_DISPLAY。 |
+| `npm run test:ui-multidisplay` | 在同一模拟器的两个屏幕启动测试应用，核对点击、手势、文本和取证的屏幕归属。输入框使用测试应用自带的键盘，以独立检查文本路由。需 E2E_DIR、E2E_TARGET、专用 E2E_PROJECT 和已启用的副屏 ID E2E_DISPLAY。 |
 | `npm run test:debug` | E2E_DIR、E2E_TARGET（临时模拟器）、E2E_PROJECT（专用工程）、E2E_HDC（所选 SDK 的绝对路径）；调试启动、附加、主线程和 Worker、断点和日志点、变量修改、单步和退出后的转发回收 |
 | `npm run test:build-signing` | 真实 SDK 单次签名选择、签名包校验、失败恢复；E2E_DIR、E2E_PROJECT（专用单入口工程）、E2E_SIGNING_CONFIG、E2E_BUNDLE，可选 E2E_BUILD_MODE |
 | `npm run test:release-signing` | 云端 Release 自动签名及独立 Profile 检查；E2E_DIR、E2E_PROJECT（专用工程，无已有 product_release）、E2E_TEAM、E2E_BUNDLE、E2E_ALLOW_SIGN_AUTO=1，可选 E2E_PRODUCT；需要空闲配额和发行权限，只清理本轮对象 |
@@ -100,6 +100,8 @@ node --test --test-concurrency=1 test/e2e/hotreload.test.mjs
 | 同文件 `device read-only command contracts` | 仅 E2E_DIR 和 E2E_TARGET；只读 shell、内存 SQLite 与参数拒绝，不安装/卸载应用或改变设备配置 |
 | `e2e/hotreload.test.mjs` | 完整夹具；热补丁、显式覆盖基线 reset、独立数据标记、多轮时限、依赖改变后部署；恢复源文件 |
 | `e2e/ui.test.mjs` | 完整夹具已安装；批量负例、超时、视觉稳定性/损坏基线、滚动性能和失效流程；只删除本轮命名的基线/流程 |
+| 同文件 `UI window input and installation-bound evidence` | E2E_DIR、E2E_TARGET、专用 E2E_PROJECT；真机需有效 Debug 签名，测试前专用包未安装。验证窗口操作、截图/布局/日志取证和更换安装后的失效判定，结束后清理本轮应用 |
+| `e2e/verification.test.mjs` 的 `verification runs real Code Linter` | E2E_DIR、带 Code Linter 和 API 扫描器的真实 SDK；验证同份计划的原始诊断、扫描制品及验收判定 |
 | `e2e/soak.test.mjs` | 完整夹具、POSIX ps/lsof；100 次操作及 20 次部署，原 RSS/进程/句柄/临时文件/输出预算。采样包含宿主临时目录，同机其他测试也必须暂停，不能并行运行离线套件 |
 | `e2e/process.test.mjs` | POSIX、真实 SDK；仅 SIGKILL 本轮 MCP/检查器/LSP 子进程，验证任务恢复与无遗留子进程 |
 | `e2e/services.test.mjs` | 原登录、知识库、SDK 和 USB；只读服务清单、检索和账号团队查询 |

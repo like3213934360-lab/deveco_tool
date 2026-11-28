@@ -91,11 +91,19 @@ function startChecker(signal: AbortSignal): Promise<CheckerProcess> {
   });
 }
 
-export async function arktsCheck(projectRoot: string, files: string[] | undefined, signal: AbortSignal, fix = false) {
+interface CheckerRequest {
+  project: string;
+  files?: string[];
+  fix: boolean;
+  product?: string;
+  targets?: Record<string, string>;
+}
+
+export async function arktsCheck(projectRoot: string, files: string[] | undefined, signal: AbortSignal, fix = false, selection: Pick<CheckerRequest, "product" | "targets"> = {}) {
   const tc = toolchain();
   invariant(tc.components.etsLoader, "CAPABILITY_UNAVAILABLE", "SDK ets-loader not found; ArkTS check needs a full SDK");
   const root = path.resolve(projectRoot);
-  const request = { project: root, files: files?.map((f) => path.resolve(root, f)), fix };
+  const request = { project: root, files: files?.map((f) => path.resolve(root, f)), fix, ...selection };
   let result = await checkOnce(tc.root, request, signal);
   // The warm daemon died (killed along with a cancelled job, OOM): one retry on a fresh daemon.
   if (result?.error === "ArkTS checker exited") result = await checkOnce(tc.root, request, signal);
@@ -103,7 +111,7 @@ export async function arktsCheck(projectRoot: string, files: string[] | undefine
   return formatCheck(result, root, fix, files !== undefined);
 }
 
-function checkOnce(key: string, request: { project: string; files?: string[]; fix: boolean }, signal: AbortSignal): Promise<any> {
+function checkOnce(key: string, request: CheckerRequest, signal: AbortSignal): Promise<any> {
   signal.throwIfAborted();
   return checkers.use(key, () => startChecker(signal), (proc) => new Promise<any>((resolve, reject) => {
     signal.throwIfAborted();
@@ -697,7 +705,8 @@ export async function apiScan(project: string, options: { from?: string; to?: st
     const rows = content.split(/\r?\n/).filter(Boolean);
     const artifact = await saveArtifact(content, "text/plain");
     const saved = options.output_path ? exportReport(content, options.output_path) : undefined;
-    return { from, to, ...(saved ? { saved } : {}), findings: Math.max(0, rows.length - 1), preview: rows.slice(0, 31).join("\n"), report_artifact: artifact.artifact_id, log_artifact: id };
+    return { from, to, ...(saved ? { saved } : {}), findings: Math.max(0, rows.length - 1), exit_code: result.code,
+      preview: rows.slice(0, 31).join("\n"), report_artifact: artifact.artifact_id, log_artifact: id };
   } finally {
     fs.rmSync(out, { recursive: true, force: true });
   }

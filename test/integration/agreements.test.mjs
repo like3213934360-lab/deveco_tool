@@ -19,8 +19,8 @@ const bundle = path.join(work, "deveco-consent-integration.mjs");
 await build({ stdin: { contents: `export {uiTool} from ${JSON.stringify(path.join(root, "src/tools/core.ts"))};export * from ${JSON.stringify(path.join(root, "src/domains/ui.ts"))};export {runBatch} from ${JSON.stringify(path.join(root, "src/domains/uibatch.ts"))};export {replayFlow,writeFlow} from ${JSON.stringify(path.join(root, "src/domains/flows.ts"))};export {resetConfig} from ${JSON.stringify(path.join(root, "src/core/config.ts"))};export {closeDatabase} from ${JSON.stringify(path.join(root, "src/core/db.ts"))};`, resolveDir: root }, outfile: bundle, bundle: true, format: "esm", platform: "node", packages: "external", logLevel: "error", plugins: [{ name: "transport", setup(b) {
   b.onResolve({ filter: /device\.js$/ }, (a) => /(?:domains\/(?:ui|flows)\.ts|tools\/core\.ts)$/.test(a.importer.replaceAll("\\", "/")) ? { path: "device", namespace: "fixture" } : undefined);
   b.onLoad({ filter: /.*/, namespace: "fixture" }, () => ({ contents: `import fs from 'node:fs';const f=()=>globalThis.__devecoConsent;export async function resolveTarget(){return 'test'};export async function assertConnected(){};export async function forceStop(){};export async function launch(){};export async function deviceInfo(){return {screen:{width:400,height:800}}};
-    export async function hdc(args){fs.writeFileSync(args.at(-1),JSON.stringify(f().frames[0]));return {stdout:'',stderr:'',code:0}};
-    export async function shell(_target,args,signal){signal?.throwIfAborted();const command=args.join(' ');if(command.includes('WindowManagerService')){f().contextReads++;return f().windowReply??{code:0,stderr:'',stdout:'WindowName DisplayId Pid WinId Type\\nFixture 0 7 123 1\\nFocus window: 123'}};if(command.includes('dumpLayout')){if(f().dumpFailure)throw new Error('fixture observation unavailable');(f().dumps??=[]).push(command);return {stdout:'DumpLayout saved',stderr:'',code:0}};if(args[0]==='rm')return {stdout:'',stderr:'',code:0};if(command.includes('uiInput swipe')){f().swipes??=[];f().swipes.push(command);if(f().frames.length>1)f().frames.shift();return {stdout:'No Error',stderr:'',code:0}};const hit=/uiInput click (\\d+) (\\d+)/.exec(command);if(!hit)throw new Error('unexpected command '+command);f().clicks.push(Number(hit[2]));if(Number(hit[2])===220)f().frames.shift();else if(Number(hit[2])===420){f().taps++;f().onTap?.()};return {stdout:'No Error',stderr:'',code:0}};` }));
+    export async function hdc(args){const local=args.at(-1);fs.writeFileSync(local,local.endsWith('.png')?f().png:JSON.stringify(f().frames[0]));return {stdout:'',stderr:'',code:0}};
+    export async function shell(_target,args,signal){signal?.throwIfAborted();const command=args.join(' ');if(command.includes('WindowManagerService')){f().contextReads++;return f().windowReply??{code:0,stderr:'',stdout:'WindowName DisplayId Pid WinId Type\\nFixture 0 7 123 1\\nFocus window: 123'}};if(command.includes('dumpLayout')){if(f().dumpFailure)throw new Error('fixture observation unavailable');(f().dumps??=[]).push(command);return {stdout:'DumpLayout saved',stderr:'',code:0}};if(args[0]==='rm')return {stdout:'',stderr:'',code:0};if(f().scopedCommands&&/(snapshot_display|uiInput)/.test(command)){f().scopedCommands.push(command);f().onScopedCommand?.(command);return {stdout:'success',stderr:'',code:0}};if(command.includes('uiInput swipe')){f().swipes??=[];f().swipes.push(command);if(f().frames.length>1)f().frames.shift();return {stdout:'No Error',stderr:'',code:0}};const hit=/uiInput click (\\d+) (\\d+)/.exec(command);if(!hit)throw new Error('unexpected command '+command);f().clicks.push(Number(hit[2]));if(Number(hit[2])===220)f().frames.shift();else if(Number(hit[2])===420){f().taps++;f().onTap?.()};return {stdout:'No Error',stderr:'',code:0}};` }));
 } }] });
 const m = await import(pathToFileURL(bundle).href);
 const ctx = { signal: new AbortController().signal };
@@ -63,6 +63,36 @@ test("tree tool reports filtering counts without promoting descendants to roots"
   assert.match(result.hint,/interactive=false/);
   const rootOnly=await m.uiTool.handler({action:'tree',target:'test',depth:1,interactive:false},ctx);
   assert.equal(rootOnly.shown_nodes,1); assert.doesNotMatch(rootOnly.tree,/Ready/);
+});
+
+test("window-scoped observations and input use the selected display on the wire", async () => {
+  reset([app()]);
+  f.windowReply = { code: 0, stderr: "", stdout: "WindowName DisplayId Pid WinId Type\nFixture 2 7 123 1 [0 0 400 800]\nFocus window: 123" };
+  f.scopedCommands = [];
+  f.png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl5UWQAAAAASUVORK5CYII=", "base64");
+  const call = args => m.uiTool.handler({ target: "test", window: 123, ...args }, ctx);
+  try {
+    const observed = await call({ action: "observe", format: "png" });
+    assert.equal(observed.display, 2);
+    assert.match(f.dumps[0], /-w 123 -d 2$/);
+    assert.match(f.scopedCommands[0], /^snapshot_display .* -i 2$/);
+    await call({ action: "act", op: "fling", x: 60, y: 400, x2: 60, y2: 100, diff: false });
+    await call({ action: "act", op: "double_click", x: 60, y: 400, diff: false });
+    await call({ action: "act", op: "long_click", x: 60, y: 400, diff: false });
+    assert.deepEqual(f.scopedCommands.slice(1), [
+      "uitest uiInput fling 60 400 60 100 600 6 2",
+      "uitest uiInput doubleClick 60 400 2",
+      "uitest uiInput longClick 60 400 2",
+    ]);
+    await assert.rejects(call({ action: "observe", display: 0 }), { code: "CONFLICT" });
+    await assert.rejects(call({ action: "act", op: "long_click", x: 60, y: 400, duration_ms: 1200, diff: false }), { code: "CAPABILITY_UNAVAILABLE" });
+    assert.equal(f.scopedCommands.length, 4);
+    f.onScopedCommand = command => {
+      if (command === "uitest uiInput click 60 400 2") f.windowReply.stdout = f.windowReply.stdout.replace("Focus window: 123", "Focus window: 456");
+    };
+    await assert.rejects(call({ action: "act", op: "input", x: 60, y: 400, text: "blocked", append: true, diff: false }), { code: "CONFLICT" });
+    assert.deepEqual(f.scopedCommands.slice(4), ["uitest uiInput click 60 400 2"]);
+  } finally { delete f.scopedCommands; delete f.onScopedCommand; delete f.png; }
 });
 
 test("find and assert preserve window scope, wait for changing content and cancel polling", async () => {

@@ -465,7 +465,8 @@ export async function screenshot(target: string, options: { format?: "jpeg" | "p
     // Downscale on-device: bytes drive token cost; ~1080px wide keeps text legible.
     // The native size is cached per device so a single capture is usually enough.
     const width = options.width ?? 1080;
-    const known = nativeSizes.get(target);
+    const screenKey = options.display ? `${target}/${options.display}` : target;
+    const known = nativeSizes.get(screenKey);
     if (known && known.w > width) args.push("-w", String(width), "-h", String(Math.round((known.h * width) / known.w)));
     const probe = await shell(target, args, signal, 30000);
     if (!/success/i.test(probe.stdout)) await assertConnected(target, signal);
@@ -474,7 +475,7 @@ export async function screenshot(target: string, options: { format?: "jpeg" | "p
     const native = /process:[^\n]*?width:\s*(\d+)[^\n]*?height:\s*(\d+)/i.exec(probe.stdout) ?? /width:\s*(\d+)[^\n]*?height:\s*(\d+)/i.exec(probe.stdout);
     if (native) {
       const size = { w: Number(native[1]), h: Number(native[2]) };
-      nativeSizes.set(target, size);
+      nativeSizes.set(screenKey, size);
       if (!known && size.w > width)
         await shell(target, [...args, "-w", String(width), "-h", String(Math.round((size.h * width) / size.w))], signal, 30000);
     }
@@ -493,22 +494,24 @@ export async function screenshot(target: string, options: { format?: "jpeg" | "p
 
 /* -------------------------------- actions -------------------------------- */
 
-export type Action =
-  | { action: "click" | "double_click"; x: number; y: number; window?: number }
+export type Action = { window?: number; display?: number } & (
+  | { action: "click" | "double_click"; x: number; y: number }
   | { action: "long_click"; x: number; y: number; durationMs?: number }
-  | { action: "swipe" | "drag" | "fling"; x: number; y: number; x2: number; y2: number; speed?: number; to?: Selector; window?: number }
+  | { action: "swipe" | "drag" | "fling"; x: number; y: number; x2: number; y2: number; speed?: number; to?: Selector }
   | { action: "scroll"; direction: "up" | "down" | "left" | "right"; speed?: number; selector?: Selector }
   | { action: "scroll_start" | "scroll_end" | "scroll_find"; selector: Selector; to?: Selector; direction?: "up" | "down" | "left" | "right"; speed?: number; scrollOffset?: number; timeoutMs?: number }
   | { action: "key"; key: string }
   | { action: "input"; x: number; y: number; text: string; append?: boolean }
-  | { action: "clear_text"; x?: number; y?: number; window?: number; selector?: Selector }
+  | { action: "clear_text"; x?: number; y?: number; selector?: Selector }
   | { action: "type"; text: string }
   | { action: "keys"; keys: string[] }
   | { action: "mouse_click" | "mouse_double_click" | "mouse_long_click"; x: number; y: number; button?: "left" | "right" | "middle"; keys?: string[] }
   | { action: "mouse_move"; x: number; y: number }
   | { action: "mouse_scroll"; x: number; y: number; direction: "up" | "down"; ticks?: number; keys?: string[] }
   | { action: "mouse_drag"; x: number; y: number; x2: number; y2: number; speed?: number }
-  | { action: "pinch" | "rotate"; x?: number; y?: number; selector?: Selector; scale?: number; degrees?: number; radius?: number; speed?: number };
+  | { action: "pinch" | "rotate"; x?: number; y?: number; selector?: Selector; scale?: number; degrees?: number; radius?: number; speed?: number });
+
+export const windowActions = new Set(["click", "double_click", "long_click", "input", "type", "clear_text", "swipe", "drag", "fling", "scroll", "pinch", "rotate"]);
 
 const keyAliases: Record<string, string> = { back: "Back", home: "Home", power: "Power", enter: "2054", delete: "2055", backspace: "2055", tab: "2049", menu: "2067", volume_up: "16", volume_down: "17" };
 /** Keys usable in chords (OpenHarmony KeyCode values). */
@@ -576,11 +579,46 @@ function mouseRequest(a: Extract<Action, { action: `mouse_${string}` }>): { api:
 
 const uiInputOk = (out: string, code: number | null) => code === 0 && (!out || /No Error|success/i.test(out));
 
-export async function requireActionWindow(target: string, id: number, signal?: AbortSignal, options: { allowUnfocused?: boolean; display?: number } = {}) {
+export async function visibleWindow(target: string, id: number, display?: number, signal?: AbortSignal) {
   const windows = await listWindows(target, true, signal);
   const match = windows.find(w => w.id === id);
   invariant(match?.visible, "UI_NOT_FOUND", `Window ${id} is unavailable`);
-  invariant(options.display === undefined || match.display === options.display, "CONFLICT", "The window belongs to another display", { window: id, display: match.display });
+  invariant(display === undefined || match.display === display, "CONFLICT", "The window belongs to another display", { window: id, display: match.display });
+  return match;
+}
+
+export async function diagnoseScreen(target: string, bundle: string, scope: { window?: number; display?: number }, signal: AbortSignal) {
+  invariant(/^[A-Za-z0-9_.]+$/.test(bundle), "INVALID_INPUT", "diagnose requires a bundle name");
+  const { hilog, pidOf } = await import("./device.js");
+  const captureSignal = AbortSignal.any([signal, AbortSignal.timeout(20000)]);
+  const [windows, pid] = await Promise.all([listWindows(target, true, captureSignal), pidOf(target, bundle, captureSignal)]);
+  const owned = windows.filter(w => w.visible && w.pid === pid && (scope.display === undefined || scope.display === w.display));
+  const matches = scope.window === undefined ? owned : owned.filter(w => w.id === scope.window);
+  const focused = matches.filter(w => w.focused);
+  const window = matches.length === 1 ? matches[0] : focused.length === 1 ? focused[0] : undefined;
+  invariant(window, matches.length ? "UI_AMBIGUOUS" : "UI_NOT_FOUND", "Select a visible window of the requested bundle", { windows: matches.map(w => w.id) });
+  const { appControl } = await import("./device-controls.js");
+  const layoutScope = { window: window.id, display: window.display };
+  const capture = async (name: string, read: () => Promise<string>) => {
+    const started_at = new Date().toISOString();
+    try { return { name, started_at, artifact_id: await read(), completed_at: new Date().toISOString() }; }
+    catch (error) { return { name, started_at, error: errorResult(error), completed_at: new Date().toISOString() }; }
+  };
+  const json = async (data: unknown) => (await saveArtifact(JSON.stringify(data), "application/json")).artifact_id;
+  const captures = await Promise.all([
+    capture("screenshot", async () => (await screenshot(target, { display: window.display, format: "png" }, captureSignal)).artifact_id),
+    capture("layout", async () => json(await dumpTree(target, captureSignal, 0, layoutScope))),
+    capture("windows", () => json(windows)),
+    capture("installed_bundle", async () => json(await appControl(target, { operation: "info", bundle }, captureSignal))),
+    capture("app_log", async () => json(await hilog(target, { bundle, lines: 200 }, captureSignal))),
+  ]);
+  signal.throwIfAborted();
+  const result = { target, bundle, ...layoutScope, captures, status: captures.every(c => c.artifact_id) ? "complete" : "partial" };
+  return { ...result, manifest_artifact: await json(result) };
+}
+
+export async function requireActionWindow(target: string, id: number, signal?: AbortSignal, options: { allowUnfocused?: boolean; display?: number } = {}) {
+  const match = await visibleWindow(target, id, options.display, signal);
   invariant(match.bounds && match.bounds[2]! > 0 && match.bounds[3]! > 0, "EVIDENCE_MISSING", `Window ${id} has no input bounds`);
   invariant(match.focused || options.allowUnfocused, "CONFLICT", `Window ${id} must have focus before sending keyboard input`);
   return { display: match.display, bounds: match.bounds, focused: match.focused };
@@ -687,33 +725,40 @@ export function scrollGesture(rect: Rect, direction: "up" | "down" | "left" | "r
 }
 
 export async function act(target: string, a: Action, signal?: AbortSignal) {
-  const scoped = (a.action === "click" || a.action === "clear_text" || a.action === "swipe" || a.action === "drag") && a.window !== undefined ? a : undefined;
-  const inputWindow = scoped && await requireActionWindow(target, scoped.window!, signal, { allowUnfocused: true });
+  invariant(a.window === undefined || windowActions.has(a.action), "INVALID_INPUT", `${a.action} cannot be scoped to a window`);
+  invariant(a.display === undefined || a.window !== undefined, "INVALID_INPUT", "A display-scoped action requires a window");
+  const scoped = a.window;
+  const gesture = a.action === "pinch" || a.action === "rotate";
+  invariant(!gesture || scoped === undefined || "selector" in a && a.selector, "INVALID_INPUT", "Window-scoped pinch and rotate require a selector");
+  const inputWindow = scoped === undefined ? undefined : await requireActionWindow(target, scoped, signal,
+    { allowUnfocused: gesture || ("x" in a && a.x !== undefined), display: a.display });
   const displayScope = inputWindow ? inputWindow.display : undefined;
-  const consent = await acceptAgreements(target, signal, undefined, 0, displayScope);
-  if (scoped && inputWindow) {
-    const [left, top, width, height] = inputWindow.bounds;
-    const points = scoped.action === "swipe" || scoped.action === "drag" ? [[scoped.x, scoped.y], [scoped.x2, scoped.y2]]
-      : scoped.x === undefined ? [] : [[scoped.x, scoped.y!]];
-    invariant(points.every(([x, y]) => x! >= left! && x! < left! + width! && y! >= top! && y! < top! + height!),
-      "UI_NO_BOUNDS", `Gesture points must be inside window ${scoped.window}`, { bounds: inputWindow.bounds });
-    if (!inputWindow.focused) checkExposedGesture(await dumpTree(target, signal, 0, { display: inputWindow.display }), scoped.window!, points);
-  }
+  invariant(!inputWindow?.display || a.action !== "long_click" || a.durationMs === undefined, "CAPABILITY_UNAVAILABLE",
+    "Custom press duration is unavailable on a secondary display; omit duration_ms to use its default");
   const scroll = a.action === "scroll" && a.selector ? a : undefined;
   let before: string | undefined;
   if (scroll) {
-    const nodes = await dumpTree(target, signal), matches = select(nodes, scroll.selector!);
+    const nodes = await dumpTree(target, signal, 0, { window: scoped, display: displayScope }), matches = select(nodes, scroll.selector!);
     invariant(matches.length === 1, matches.length ? "UI_AMBIGUOUS" : "UI_NOT_FOUND", "Scroll requires exactly one visible target", { selector: scroll.selector, matches: matches.length });
     const node = matches[0]!;
     before = treeSignature(subtree(nodes, node.i));
-    a = scrollGesture(node.rect!, scroll.direction, scroll.speed);
+    a = { ...scrollGesture(node.rect!, scroll.direction, scroll.speed), window: scoped, display: displayScope };
   }
+  if (scoped !== undefined && inputWindow && !gesture) {
+    const [left, top, width, height] = inputWindow.bounds;
+    const points = "x" in a && a.x !== undefined ? [[a.x, a.y!]] : [];
+    if ("x2" in a) points.push([a.x2, a.y2]);
+    invariant(points.every(([x, y]) => x! >= left! && x! < left! + width! && y! >= top! && y! < top! + height!),
+      "UI_NO_BOUNDS", `Gesture points must be inside window ${scoped}`, { bounds: inputWindow.bounds });
+    if (!inputWindow.focused) checkExposedGesture(await dumpTree(target, signal, 0, { display: inputWindow.display }), scoped, points);
+  }
+  const consent = await acceptAgreements(target, signal, undefined, 0, displayScope);
   const completed = async (result: { performed: string; method?: string }) => {
     try {
       consent.accepted.push(...(await acceptAgreements(target, signal, undefined, 1000, displayScope)).accepted);
       let motion;
       if (scroll) {
-        const nodes = await dumpTree(target, signal), matches = select(nodes, scroll.selector!), node = matches.length === 1 ? matches[0] : undefined;
+        const nodes = await dumpTree(target, signal, 0, { window: scoped, display: displayScope }), matches = select(nodes, scroll.selector!), node = matches.length === 1 ? matches[0] : undefined;
         motion = { selector: scroll.selector, status: !node ? "target_unresolved" : treeSignature(subtree(nodes, node.i)) !== before ? "changed" : "unchanged",
           scope: "selected-subtree", note: "Visible subtree change is evidence of motion, not proof of business correctness" };
       }
@@ -725,31 +770,34 @@ export async function act(target: string, a: Action, signal?: AbortSignal) {
     }
   };
   invalidate(target);
-  if (a.action === "clear_text" || (a.action === "input" && !a.append)) {
+  if (a.action === "clear_text" || a.action === "input" && (!a.append || inputWindow)) {
+    const clear = a.action === "clear_text" || !a.append;
     invariant((a.x === undefined) === (a.y === undefined), "INVALID_INPUT", "Clearing needs both x,y or neither");
     const focus = a.x !== undefined ? [["click", String(a.x), String(a.y), ...(inputWindow ? [String(inputWindow.display)] : [])]] : [];
-    for (const args of [...focus, ...(inputWindow && inputWindow.display !== 0 ? [] : [["keyEvent", "2072", "2017"], ["keyEvent", "2055"]])]) {
+    const secondary = inputWindow && inputWindow.display !== 0;
+    const clearKeys = clear && !secondary ? [["keyEvent", "2072", "2017"], ["keyEvent", "2055"]] : [];
+    for (const args of [...focus, ...clearKeys]) {
       const r = await shell(target, ["uitest", "uiInput", ...args], signal, 15000);
-      invariant(uiInputOk((r.stdout + r.stderr).trim(), r.code), "UI_ACTION_FAILED", `Clearing the field failed: ${r.stdout.trim()}`);
+      invariant(uiInputOk((r.stdout + r.stderr).trim(), r.code), "UI_ACTION_FAILED", `Preparing the input field failed: ${r.stdout.trim()}`);
       await new Promise((resolve) => setTimeout(resolve, 250));
       if (args[0] === "click") {
         const setup = await acceptAgreements(target, signal, undefined, 1000, displayScope);
         consent.accepted.push(...setup.accepted);
-        if (scoped) await requireActionWindow(target, scoped.window!, signal);
-        if (setup.accepted.length && scoped?.action === "clear_text") {
-          invariant(scoped.selector, "UI_OBSERVATION_FAILED", "Input setup changed the UI. Select the field again before clearing it");
-          const nodes = await dumpTree(target, signal, 0, { window: scoped.window, display: inputWindow!.display });
-          const field = requireMatch(select(nodes, scoped.selector), scoped.selector);
+        if (scoped !== undefined) await requireActionWindow(target, scoped, signal, { display: displayScope });
+        if (setup.accepted.length && scoped !== undefined) {
+          invariant(a.action === "clear_text" && a.selector, "UI_OBSERVATION_FAILED", "Input setup changed the UI. Select the field again");
+          const nodes = await dumpTree(target, signal, 0, { window: scoped, display: displayScope });
+          const field = requireMatch(select(nodes, a.selector), a.selector);
           if (!field.focused) {
             const point = center(field);
             const click = await shell(target, ["uitest", "uiInput", "click", String(point.x), String(point.y), String(inputWindow!.display)], signal, 15000);
             invariant(uiInputOk((click.stdout + click.stderr).trim(), click.code), "UI_ACTION_FAILED", "Cannot return focus to the requested field");
-            await requireActionWindow(target, scoped.window!, signal);
+            await requireActionWindow(target, scoped, signal, { display: displayScope });
           }
         }
       }
     }
-    if (inputWindow && inputWindow.display !== 0) await withAgent(target, signal, async (call, driver) => {
+    if (clear && secondary) await withAgent(target, signal, async (call, driver) => {
       await call("Driver.triggerCombineKeys", driver, [2072, 2017, 0, inputWindow.display]);
       await call("Driver.triggerKey", driver, [2055, inputWindow.display]);
     });
@@ -760,7 +808,7 @@ export async function act(target: string, a: Action, signal?: AbortSignal) {
     return { ...await completed({ performed: a.action, method: "uinput" }), duration_ms: a.durationMs };
   }
   if (a.action === "pinch" || a.action === "rotate") {
-    await twoFingerGesture(target, a, signal);
+    await twoFingerGesture(target, a, inputWindow, signal);
     return completed({ performed: a.action, method: "uitest-agent" });
   }
   if (a.action === "scroll_start" || a.action === "scroll_end" || a.action === "scroll_find") {
@@ -775,7 +823,7 @@ export async function act(target: string, a: Action, signal?: AbortSignal) {
   if (a.action === "input" && /[^\x20-\x7e]|['"`]/.test(a.text)) {
     // uitest inputText drops non-ASCII (Chinese) text, and typed quotes go through the IME's smart
     // punctuation (' -> ‘’); the hypium agent pastes the exact text instead.
-    const text = a.text, point = { x: a.x, y: a.y };
+    const text = a.text, point = { x: a.x, y: a.y, ...(displayScope !== undefined ? { displayId: displayScope } : {}) };
     await withAgent(target, signal, async (call, driver) => { await call("Driver.inputText", driver, [point, text, { paste: true }]); });
     return completed({ performed: a.action, method: "uitest-agent-paste" });
   }
@@ -785,8 +833,20 @@ export async function act(target: string, a: Action, signal?: AbortSignal) {
     return completed({ performed: a.action, method: "uitest-agent" });
   }
   // One command string: hdc passes it to the device shell as-is, so deviceText()'s $(...) expands there.
-  const display = inputWindow ? [String(inputWindow.display)] : [];
-  const result = await shell(target, [["uitest", "uiInput", ...uiInput(a), ...display].join(" ")], signal, 30000);
+  const args = uiInput(a);
+  if (displayScope !== undefined && displayScope !== 0) {
+    // For non-primary displays UiTest needs the step length before the display ID.
+    if (a.action === "fling") args.push(String(Math.max(1, Math.floor(Math.hypot(a.x2 - a.x, a.y2 - a.y) / 50))));
+    if (a.action === "scroll") {
+      const { listDisplays } = await import("./displays.js");
+      const display = (await listDisplays(target, true, signal)).displays.find(d => d.id === displayScope);
+      invariant(display, "EVIDENCE_MISSING", "Cannot determine target display bounds");
+      const size = a.direction === "left" || a.direction === "right" ? display.width : display.height;
+      args.push(String(Math.max(1, Math.floor(size / 200))));
+    }
+    args.push(String(displayScope));
+  }
+  const result = await shell(target, [["uitest", "uiInput", ...args].join(" ")], signal, 30000);
   const out = (result.stdout + result.stderr).trim();
   invariant(uiInputOk(out, result.code), "UI_ACTION_FAILED", `uiInput ${a.action} failed: ${out.slice(0, 300)}`);
   return completed({ performed: a.action });
@@ -973,11 +1033,21 @@ async function withGestureAgent(target: string, action: string, perform: (call: 
   }
 }
 
-async function twoFingerGesture(target: string, action: Extract<Action, { action: "pinch" | "rotate" }>, signal?: AbortSignal) {
-  const node = action.selector ? await resolveOne(target, action.selector, signal) : undefined;
-  const screen = (await deviceInfo(target, signal)).screen;
+async function twoFingerGesture(target: string, action: Extract<Action, { action: "pinch" | "rotate" }>,
+  window: Awaited<ReturnType<typeof requireActionWindow>> | undefined, signal?: AbortSignal) {
+  const display = window?.display;
+  const node = action.selector && (window
+    ? requireMatch(select(await dumpTree(target, signal, 0, { window: action.window, display }), action.selector), action.selector)
+    : await resolveOne(target, action.selector, signal));
+  const screen = display === undefined ? (await deviceInfo(target, signal)).screen
+    : (await (await import("./displays.js")).listDisplays(target, true, signal)).displays.find(d => d.id === display);
   invariant(screen && screen.width > 0 && screen.height > 0, "EVIDENCE_MISSING", "Gesture screen bounds are unavailable");
-  const bounds = node?.rect ?? { x1: 0, y1: 0, x2: screen.width, y2: screen.height };
+  const bounds = node && node.rect ? { ...node.rect } : { x1: 0, y1: 0, x2: screen.width, y2: screen.height };
+  if (window) {
+    const [left, top, width, height] = window.bounds;
+    bounds.x1 = Math.max(bounds.x1, left!); bounds.y1 = Math.max(bounds.y1, top!);
+    bounds.x2 = Math.min(bounds.x2, left! + width!); bounds.y2 = Math.min(bounds.y2, top! + height!);
+  }
   const x = action.x ?? Math.round((bounds.x1 + bounds.x2) / 2), y = action.y ?? Math.round((bounds.y1 + bounds.y2) / 2);
   const available = Math.min(x - Math.max(0, bounds.x1), Math.min(screen.width, bounds.x2) - x - 1,
     y - Math.max(0, bounds.y1), Math.min(screen.height, bounds.y2) - y - 1);
@@ -989,15 +1059,19 @@ async function twoFingerGesture(target: string, action: Extract<Action, { action
   const speed = action.speed ?? 600;
   invariant(distance <= speed * 10, "INVALID_INPUT", "Gesture exceeds the input time budget; increase speed or reduce radius");
   const steps = Math.max(3, Math.ceil(distance / 45) + 1);
+  const points = [0, 1].map(finger => Array.from({ length: steps }, (_, step) => {
+    const progress = step / (steps - 1);
+    const theta = finger * Math.PI + progress * radians, distance = start + (end - start) * progress;
+    return { x: Math.round(x + distance * Math.cos(theta)), y: Math.round(y + distance * Math.sin(theta)),
+      ...(display === undefined ? {} : { displayId: display }) };
+  }));
+  if (window && !window.focused) checkExposedGesture(await dumpTree(target, signal, 0, { display }), action.window!, points.flat().map(({ x, y }) => [x, y]));
   await withGestureAgent(target, action.action, async (call, driver, refs, mark) => {
     const matrix = await call("PointerMatrix.create", "PointerMatrix#seed", [2, steps]);
     invariant(typeof matrix === "string", "UI_AGENT_FAILED", "Invalid pointer matrix reference");
     refs.unshift(matrix);
     for (const finger of [0, 1]) for (let step = 0; step < steps; step++) {
-      const progress = step / (steps - 1);
-      const theta = finger * Math.PI + progress * radians, distance = start + (end - start) * progress;
-      await call("PointerMatrix.setPoint", matrix, [finger, step,
-        { x: Math.round(x + distance * Math.cos(theta)), y: Math.round(y + distance * Math.sin(theta)) }]);
+      await call("PointerMatrix.setPoint", matrix, [finger, step, points[finger]![step]]);
     }
     invariant(await call("Driver.injectMultiPointerAction", driver, [matrix, speed]) === true,
       "UI_ACTION_FAILED", "UITest did not confirm multi-pointer injection");

@@ -52,11 +52,14 @@ export function matchBracket(text, open) {
 }
 const strings = (s) => [...s.matchAll(/['"`]([^'"`]+)['"`]/g)].map((m) => m[1]);
 /** Resolve literal arrays and sets in the same file. */
-const constArray = (text, name) => {
+const constArray = (text, name, seen = new Set()) => {
+  if (seen.has(name)) return [];
   const m = new RegExp(`(?:const|let)\\s+${name}\\s*(?::[^=]+)?=\\s*(?:new Set\\(\\s*)?\\[`).exec(text);
   if (!m) return [];
   const start = m.index + m[0].length - 1;
-  return strings(text.slice(start, matchBracket(text, start) + 1));
+  const body = text.slice(start, matchBracket(text, start) + 1);
+  const spread = [...body.matchAll(/\.\.\.(\w+)/g)].flatMap(([, key]) => constArray(text, key, new Set([...seen, name])));
+  return [...new Set([...strings(body), ...spread])];
 };
 
 /* ------------------------------ deveco-code ------------------------------ */
@@ -179,7 +182,7 @@ function codeContent(root) {
  * Parse commander definitions. Each variable bound to a Command gets a node; chains of
  * `.command('x')` create children; `.addCommand(v)` / `.addCommand(new Command(...)...)` attach.
  */
-export function cliCommands(cmdFiles, entryFile) {
+export function cliCommands(cmdFiles, entryFile, sharedChoices = new Map()) {
   const nodes = new Map(); // id -> { name, opts:Set, args:Set, choices:Set, children:[] }
   const vars = new Map(); // `${file}:${var}` or exported name -> node id
   const exportsByFile = new Map();
@@ -235,7 +238,10 @@ export function cliCommands(cmdFiles, entryFile) {
         if (long) {
           cur.opts.add(long);
           const cm = /\.choices\(\s*(\[[^\]]*\]|[A-Za-z_]\w*)/.exec(choiceText);
-          if (cm) for (const v of cm[1].startsWith("[") ? strings(cm[1]) : constArray(read(file), cm[1])) cur.choices.add(`${long}=${v}`);
+          if (cm) {
+            const local = cm[1].startsWith("[") ? strings(cm[1]) : constArray(read(file), cm[1]);
+            for (const v of local.length ? local : sharedChoices.get(cm[1]) ?? []) cur.choices.add(`${long}=${v}`);
+          }
         }
       } else if (kind === "argument" || kind === "arguments") {
         for (const a of (strings(inner)[0] ?? "").split(/\s+/).filter(Boolean)) cur.args.add(a.replace(/[<>[\]]|\.\.\./g, ""));
@@ -539,10 +545,21 @@ export function extract({ code, cli }) {
   // Every source file that defines a commander Command (commands/, arktscheck/, codelinter/, ...).
   const cmdFiles = walk(path.join(cli, "packages/cli/src"), (p) => isSrc(p) && /new Command\(/.test(read(p)));
   const manifest = path.join(cli, "packages/cli/skills.manifest.json");
+  const engine = path.join(cli, "packages/design2arkts-engine/src");
+  const sharedChoices = new Map();
+  for (const relative of ["design-source.ts", "run/workflow-variant.ts", "project/types.ts"]) {
+    const file = path.join(engine, relative);
+    if (!fs.existsSync(file)) continue;
+    const source = read(file);
+    for (const [, name] of source.matchAll(/\bexport const (\w+)\s*=\s*\[/g)) sharedChoices.set(name, constArray(source, name));
+  }
+  const workflows = path.join(cli, "packages/cli/src/resources/workflows");
+  const presets = fs.existsSync(workflows) ? fs.readdirSync(workflows).filter(name => fs.existsSync(path.join(workflows, name, "workflow.yaml"))) : [];
   const items = [
     ...codeTools(code),
     ...codeContent(code),
-    ...cliCommands(cmdFiles, path.join(cli, "packages/cli/src/cli.ts")),
+    ...cliCommands(cmdFiles, path.join(cli, "packages/cli/src/cli.ts"), sharedChoices),
+    ...presets.map(name => `cli:workflow:${name}`),
     ...cliMcp(cli),
     ...(fs.existsSync(manifest) ? JSON.parse(read(manifest)).skills.map(({ name }) => `cli:skill:${name}`) : []),
   ];

@@ -119,8 +119,10 @@ test('cleanup failure and source contamination cannot pass', async () => {
   fs.unlinkSync(path.join(project, 'unexpected.ets'));
 });
 test('all tool options validate before prepare can mutate anything', async () => {
-  const { result } = await verify({ schema: 1, prepare: cmd('require("fs").writeFileSync("should-not-exist","bad")'), cleanup: cmd('console.log(JSON.stringify({verdict:"passed"}))'), checks: [{ id: 'bad', type: 'entries', options: { nonexistent: true } }] });
-  assert.equal(result.status, 'failed'); assert.equal(fs.existsSync(path.join(project, 'should-not-exist')), false);
+  for (const [type, options] of [['entries', { nonexistent: true }], ['lint', { fix: true }], ['api_scan', { files: ['A.ets'], modules: ['entry'] }]]) {
+    const { result } = await verify({ schema: 1, prepare: cmd('require("fs").writeFileSync("should-not-exist","bad")'), cleanup: cmd('console.log(JSON.stringify({verdict:"passed"}))'), checks: [{ id: 'bad', type, options }] });
+    assert.equal(result.status, 'failed'); assert.equal(fs.existsSync(path.join(project, 'should-not-exist')), false);
+  }
 });
 test('changed-only reports unmapped files and does not execute checks', async () => {
   for (const args of [['init'], ['add', '.'], ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'fixture']]) assert.equal(spawnSync('git', args, { cwd: project }).status, 0);

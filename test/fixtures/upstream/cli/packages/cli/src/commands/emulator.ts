@@ -1,4 +1,5 @@
 import { Argument, Command, Option } from 'commander';
+import { DESIGN_SOURCES } from '../../../design2arkts-engine/src/design-source.js';
 
 const MODES = ['fast', 'slow'] as const;
 const DEVICE_FLAG = ['--device <serial>', 'Target device'] as const;
@@ -32,6 +33,7 @@ const teamCommand = emulatorCommand
 
 teamCommand
   .command('list')
-  .option('--all', 'All');
+  .option('--all', 'All')
+  .addOption(new Option('--source <name>').choices(DESIGN_SOURCES));
 
 export default emulatorCommand;

@@ -19,7 +19,7 @@ export const planSchema = z.object({
   prepare: commandSchema.optional(), cleanup: commandSchema.optional(),
   checks: z.array(z.object({
     id: z.string().regex(/^[\w.-]{1,80}$/),
-    type: z.enum(["build", "deploy", "test", "flow", "assert", "visual", "perf", "layout", "crash", "diagnostics", "launch", "command", "entries", "form", "appanalyzer", "deeplink"]),
+    type: z.enum(["build", "deploy", "test", "flow", "assert", "visual", "perf", "layout", "crash", "diagnostics", "lint", "api_scan", "launch", "command", "entries", "form", "appanalyzer", "deeplink"]),
     required: z.boolean().default(true), options: z.record(z.string(), z.unknown()).default({}),
     affects: z.array(z.string().min(1)).default([]),
     baseline: z.string().regex(/^[\w.-]{1,80}$/).optional(),
@@ -39,8 +39,9 @@ export const planSchema = z.object({
 type Plan = z.infer<typeof planSchema>;
 type Check = Plan["checks"][number];
 export interface VerifyInput { project: string; product?: string; plan: string; output: string; target?: string; changed_only?: boolean; base?: string; baseline_mode?: "compare" | "record"; allow_commands?: boolean }
-const destinations: Record<string, [string, string]> = { build: ["project", "build"], deploy: ["run", "deploy"], test: ["project", "test"], flow: ["ui_flow", "replay"], assert: ["ui", "assert"], visual: ["ui", "visual"], perf: ["ui", "perf"], layout: ["ui", "layout"], crash: ["diagnose", "crash"], diagnostics: ["code", "check"], launch: ["run", "launch"], entries: ["project", "entries"], form: ["ui", "form"] };
+const destinations: Record<string, [string, string]> = { build: ["project", "build"], deploy: ["run", "deploy"], test: ["project", "test"], flow: ["ui_flow", "replay"], assert: ["ui", "assert"], visual: ["ui", "visual"], perf: ["ui", "perf"], layout: ["ui", "layout"], crash: ["diagnose", "crash"], diagnostics: ["code", "check"], lint: ["code", "lint"], api_scan: ["code", "api_scan"], launch: ["run", "launch"], entries: ["project", "entries"], form: ["ui", "form"] };
 const deviceTypes = new Set(["deploy", "flow", "assert", "visual", "perf", "layout", "crash", "launch", "form", "appanalyzer", "deeplink"]);
+const installationEvidence = new Set(["flow", "assert", "visual", "perf", "layout", "crash", "form", "appanalyzer"]);
 export function readPlan(input: VerifyInput) {
   const file = path.resolve(input.project, input.plan);
   const raw = fs.readFileSync(file, "utf8");
@@ -65,9 +66,14 @@ async function changedFiles(input: VerifyInput, signal: AbortSignal) {
 function callInput(check: Check, input: VerifyInput, bundle: string | undefined) {
   const [tool, action] = destinations[check.type]!;
   invariant(!["project", "target", "product", "action", "request_key", "wait"].some((k) => k in check.options), "INVALID_INPUT", "Plan options cannot override execution identity", { check: check.id });
+  if (check.type === "lint" || check.type === "api_scan") {
+    invariant(check.options.fix !== true && check.options.output_path === undefined, "INVALID_INPUT", "Verification collects lint and API evidence without source fixes or external report paths", { check: check.id });
+    if (check.type === "api_scan") invariant(!(Array.isArray(check.options.files) && check.options.files.length && Array.isArray(check.options.modules) && check.options.modules.length),
+      "INVALID_INPUT", "Pass API scan files or modules, not both", { check: check.id });
+  }
   const args: Record<string, unknown> = { ...check.options, action };
   if (["project", "run", "code", "ui_flow", "diagnose"].includes(tool) || ["visual", "layout", "form"].includes(check.type)) args.project = input.project;
-  if ((["project", "run"].includes(tool) || check.type === "form") && input.product) args.product = input.product;
+  if ((["project", "run"].includes(tool) || ["diagnostics", "lint", "form"].includes(check.type)) && input.product) args.product = input.product;
   if (checkNeedsDevice(check)) args.target = input.target;
   if (["perf", "layout", "crash"].includes(check.type)) args.bundle ??= bundle;
   if (check.type === "visual" && args.reference_image === undefined) { args.require_baseline = input.baseline_mode !== "record"; args.update = input.baseline_mode === "record"; }
@@ -133,6 +139,11 @@ export function judge(type: string, result: any): Verdict {
   if (type === "form") return result.attachment_verified !== true || result.cleanup?.removed !== true || result.cleanup?.preexisting_preserved !== true || result.project_assertions?.passed === false ? "failed"
     : result.project_assertions?.passed === true ? "passed" : "inconclusive";
   if (type === "diagnostics") return result.errors ? "failed" : "passed";
+  if (type === "lint" || type === "api_scan") {
+    if (result.exit_code !== 0) return "failed";
+    if (!result.report_artifact || !Number.isSafeInteger(type === "lint" ? result.total : result.findings)) return "inconclusive";
+    return (type === "lint" ? result.counts?.error : result.findings) ? "failed" : "passed";
+  }
   if (type === "visual") return ["created", "updated"].includes(result.baseline) ? "recorded" : result.same === true && !result.global_shift ? "passed" : "failed";
   if (type === "perf") return result.source !== "composer" || result.verdict === "inconclusive" || result.sampling?.status !== "overlapping" || result.excluded_intervals?.length || result.activity_verified !== true ? "inconclusive" : "passed";
   if (type === "crash") return result.reports?.length ? "failed" : "passed";
@@ -145,6 +156,8 @@ function measurements(type: string, result: any, elapsed: number): Measurement {
   if (type === "launch") return { metrics: { launch_check_ms: lower(elapsed) } };
   if (type === "perf" && result.frame_ms) return { metrics: { p95_ms: lower(result.frame_ms.p95), jank_rate: lower(result.jank_rate), fps: { value: result.avg_fps, direction: "higher" } } };
   if (type === "diagnostics") return { metrics: { warnings: lower(result.warnings), errors: lower(result.errors) }, diagnostics: diagnosticKeys(result.issues ?? []) };
+  if (type === "lint") return { metrics: { warnings: lower((result.counts?.warning ?? 0) + (result.counts?.warn ?? 0)), errors: lower(result.counts?.error ?? 0), findings: lower(result.total) } };
+  if (type === "api_scan") return { metrics: { findings: lower(result.findings) } };
   if (type === "command" && result.metrics) return { metrics: Object.fromEntries(Object.entries(result.metrics).map(([k, v]) => { invariant(typeof v === "number" && Number.isFinite(v), "EVIDENCE_MISSING", "Command metrics must be finite numbers"); return [k, lower(v)]; })) };
   return { metrics: {} };
 }
@@ -164,6 +177,12 @@ export async function runVerification(input: VerifyInput, signal: AbortSignal, j
   const outputRelative = path.relative(project.root, input.output);
   invariant(outputRelative.startsWith("..") || path.isAbsolute(outputRelative) || outputRelative.startsWith(`.arkpilot${path.sep}`), "INVALID_INPUT", "Evidence must be outside source files or under .arkpilot");
   const device = input.target ? await (await import("./device.js")).deviceInfo(input.target, signal) : undefined;
+  let installation: string | undefined, deployed = false;
+  const verifyInstallation = async () => {
+    const { installStamp } = await import("./device.js");
+    invariant(installation && await installStamp(input.target!, project.bundleName!, signal) === installation,
+      "EVIDENCE_MISSING", "The deployed app installation changed or cannot be verified", { bundle: project.bundleName });
+  };
   const results: CheckResult[] = [];
   let checks = plan.checks, changed: string[] | undefined;
   if (input.changed_only) {
@@ -188,6 +207,9 @@ export async function runVerification(input: VerifyInput, signal: AbortSignal, j
         const samples: any[] = [], metrics: Measurement[] = [], verdicts: Verdict[] = [];
         for (let i = 0; i < c.repeats; i++) {
           const at = Date.now();
+          const bindInstallation = deployed && checkNeedsDevice(c) && installationEvidence.has(c.type);
+          if (c.type === "deploy" && project.bundleName) { deployed = true; installation = undefined; }
+          if (bindInstallation) await verifyInstallation();
           if (c.type === "launch") await dispatch("run", { action: "stop", project: input.project, target: input.target }, signal);
           let result;
           if (c.command) result = await command(c.command, project.root, signal);
@@ -205,6 +227,14 @@ export async function runVerification(input: VerifyInput, signal: AbortSignal, j
           else {
             const call = callInput(c, input, project.bundleName);
             result = await dispatch(call.tool, call.args, signal);
+          }
+          if (c.type === "deploy") {
+            installation = result.installed?.stamp;
+            if (project.bundleName && !installation) verdicts.push("inconclusive");
+          }
+          if (bindInstallation) {
+            await verifyInstallation();
+            result = { ...result, installation };
           }
           // Static check summaries truncate issues; baselines must consume the full report.
           if (c.type === "diagnostics" && result.report_artifact) {

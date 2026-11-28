@@ -56,6 +56,38 @@ test("checker file scope and complete report", async (t) => {
   assert.ok(all.files > 1, "Omitting files still checks the project");
 });
 
+test("checker resolves generated profiles by importing module and product", async (t) => {
+  const { call, directory } = await session(t);
+  const project = path.join(directory, "profiles");
+  await call("project", { action: "create", project, app_name: "Profiles", bundle_name: "com.devecomcp.profiles" });
+  const write = (name, text) => {
+    const file = path.join(project, name);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, text);
+  };
+  const profile = JSON.parse(fs.readFileSync(path.join(project, "build-profile.json5"), "utf8"));
+  profile.app.products.push({ ...profile.app.products[0], name: "selected" });
+  profile.modules[0].targets[0].applyToProducts.push("selected");
+  profile.modules.push({ name: "widget", srcPath: "./features/widget", targets: [{ name: "test", applyToProducts: ["selected"] }] });
+  write("build-profile.json5", JSON.stringify(profile));
+  const entry = "entry/src/main/ets/EntryProbe.ets";
+  const widget = "features/widget/src/main/ets/WidgetProbe.ets";
+  const widgetProfile = "features/widget/build/selected/generated/profile/test/BuildProfile.ets";
+  write("entry/build/selected/generated/profile/default/BuildProfile.ets", "export const CHANNEL: string = 'entry';\n");
+  write(widgetProfile, "export const CHANNEL: number = 2;\n");
+  write(entry, "import { CHANNEL } from 'BuildProfile';\nimport { widget } from '../../../../features/widget/src/main/ets/WidgetProbe';\nexport const entry: string = CHANNEL + widget.toString();\n");
+  write(widget, "import { CHANNEL } from 'BuildProfile';\nexport const widget: number = CHANNEL;\n");
+  const inspect = (files) => call("code", { action: "check", project, product: "selected", files });
+  const checked = await inspect([entry, widget]);
+  assert.equal(checked.errors, 0, JSON.stringify(checked.issues));
+  write(widgetProfile, "export const CHANNEL: string = 'wrong';\n");
+  const changed = await inspect([entry]);
+  assert.ok(changed.issues.some((issue) => issue.file === path.normalize(widget) && /assignable/i.test(issue.message)), JSON.stringify(changed.issues));
+  fs.unlinkSync(path.join(project, widgetProfile));
+  const missing = await inspect([entry]);
+  assert.ok(missing.issues.some((issue) => issue.file === path.normalize(widget) && /BuildProfile/.test(issue.message)), JSON.stringify(missing.issues));
+});
+
 test("checker fix retains one current project diagnostic", async (t) => {
   const { call, directory } = await session(t);
   const project = path.join(directory, "fix"), source = "entry/src/main/ets/pages/Index.ets";

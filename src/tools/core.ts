@@ -365,7 +365,7 @@ export const codeTool = tool({
   }),
   params: {
     origin: ["project", "key", "text", "file", "line"],
-    check: ["project", "files", "fix"],
+    check: ["project", "files", "fix", "product"],
     lint: ["project", "file", "fix", "product", "config_path", "incremental", "output_path"],
     api_scan: ["project", "from", "to", "files", "modules", "output_path"],
     api_versions: ["project"],
@@ -414,11 +414,11 @@ export const codeTool = tool({
           invariant(cpp.length <= 20, "INVALID_INPUT", "Check accepts at most 20 native files per call");
           if (cpp.length === input.files!.length) return code.cppCheck(project, cpp, ctx.signal);
           const native = new Set(cpp);
-          const arkts = await code.arktsCheck(project, input.files!.filter((file) => !native.has(file)), ctx.signal);
+          const arkts = await code.arktsCheck(project, input.files!.filter((file) => !native.has(file)), ctx.signal, false, { product: input.product });
           const c_cpp = await code.cppCheck(project, cpp, ctx.signal);
           return { errors: arkts.errors + c_cpp.errors, warnings: arkts.warnings + c_cpp.warnings, arkts, c_cpp };
         }
-        return code.arktsCheck(project, input.files, ctx.signal, input.fix ?? false);
+        return code.arktsCheck(project, input.files, ctx.signal, input.fix ?? false, { product: input.product });
       }
       case "lint":
         return code.codeLinter(project, { path: input.file, fix: input.fix, product: input.product, config_path: input.config_path, incremental: input.incremental, output_path: input.output_path }, ctx.signal);
@@ -587,19 +587,19 @@ export const uiTool = tool({
   name: "ui",
   title: "Device UI",
   description: [
-    "observe: screenshot+elements; tree/find/windows; displays: screenshot IDs.",
+    "observe: screenshot+elements; tree/find/windows; displays: IDs; diagnose: bundle/window/display.",
     "selector/visible/hidden: objects, e.g. {\"text\":\"Hi\"}. XPath/regex intersect filters.",
     "act: swipe/drag to=end; scroll_find to=selector; pinch touch.scale; rotate touch.degrees; keys=chord; long_click duration_ms.",
     "act after={changed,kind,added,removed}: app's on-screen elements; no extra observe.",
     "act steps=[...]: waits for each element, stops at first failure. Resume at stopped_at.",
     "assert: visible OR hidden, not screenshots alone.",
     "Accept consent (agreements_accepted) and setup preserving defaults (onboarding_completed) by window text/control state, never app names/fixed IDs. If still blocked, observe; never blindly repeat.",
-    "visual: reference_image vs candidate_image offline. wait/request_key: layout forms and form. perf: scroll smoothness/jank.",
-    "MP4: record_start/record_stop/record_status. record_receipts/record_archive/record_restore offline.",
-    "test_start(plan) -> test_step(test_id, op/selector or visible/hidden) -> review(test_id+requirement) captures an image; inspect it before review(test_id+review_id+outcome+reason) -> test_finish -> test_log/test_export. Omit outcome/review_id on capture. checklist_item links coverage; missing coverage=inconclusive.",
+    "visual: local PNGs or baseline. wait/request_key: layout forms and form. perf: scroll smoothness/jank.",
+    "MP4: record_start/record_stop/record_status. Offline: record_receipts/record_archive/record_restore.",
+    "test_start(plan) -> test_step(test_id, op/selector or visible/hidden) -> review(test_id+requirement) captures an image; inspect it before review(test_id+review_id+outcome+reason) -> test_finish -> test_log/test_export. Omit outcome/review_id on capture. checklist_item tracks coverage; gaps=inconclusive.",
   ].join(" "),
   schema: z.object({
-    action: z.enum(["observe", "screenshot", "tree", "find", "act", "assert", "windows", "displays", "perf", "visual", "layout", "record_start", "record_stop", "record_status", "record_receipts", "record_archive", "record_restore",
+    action: z.enum(["observe", "screenshot", "tree", "find", "act", "assert", "windows", "displays", "diagnose", "perf", "visual", "layout", "record_start", "record_stop", "record_status", "record_receipts", "record_archive", "record_restore",
       "test_start", "test_step", "review", "test_finish", "test_log", "test_export", "form"]),
     form_action: z.enum(["inventory", "catalog", "exercise", "matrix"]).optional().describe("exercise: owned instance; matrix: form_cases"),
     form_index: z.number().int().min(0).max(99).optional(),
@@ -610,7 +610,7 @@ export const uiTool = tool({
     }).strict().refine((v) => !!v.target !== !!v.emulator, "Each case requires exactly one target or emulator")).min(1).max(20).optional(),
     target: fields.target,
     product: fields.product,
-    window: z.number().int().optional().describe("Window ID; act: click/clear_text/swipe/drag"),
+    window: z.number().int().optional().describe("Window ID; touch/text or evidence"),
     all_windows: z.boolean().optional().describe("All displays; excludes window"),
     node: z.string().optional().describe("Tree subtree id/key"),
     display: z.number().int().optional().describe("UI display ID"),
@@ -692,20 +692,21 @@ export const uiTool = tool({
       act: [...act, "diff", "steps", "assert", "save_flow", "timeout_ms", "wait", "request_key"],
       observe: ["target", "window", "display", "depth", "interactive", "limit", "bundle", "format", "width"],
       form: ["target", "project", "product", "bundle", "form_action", "form_index", "max_pages", "form_cases", "then_flow", "wait", "request_key"],
-      screenshot: ["target", "display", "save_path", "format", "width"],
+      screenshot: ["target", "window", "display", "save_path", "format", "width"],
       tree: ["target", "window", "display", "all_windows", "node", "depth", "interactive", "limit", "bundle"],
       find: ["target", "selector", "limit", "offset", "timeout_ms", "window", "display", "bundle"],
       assert: ["target", "visible", "hidden", "timeout_ms", "window", "display", "bundle"],
       windows: ["target", "all"],
       displays: ["target", "all"],
+      diagnose: ["target", "bundle", "window", "display"],
       perf: ["target", "steps", "repeat", "bundle"],
-      visual: ["target", "project", "name", "update", "threshold", "require_baseline", "context", "reference_image", "candidate_image", "score_script"],
-      layout: ["target", "project", "bundle", "forms", "then_flow", "keep_running", "min_target_vp", "strict_targets", "request_key", "wait"],
+      visual: ["target", "window", "display", "project", "name", "update", "threshold", "require_baseline", "context", "reference_image", "candidate_image", "score_script"],
+      layout: ["target", "window", "display", "project", "bundle", "forms", "then_flow", "keep_running", "min_target_vp", "strict_targets", "request_key", "wait"],
       record_start: ["target"], record_status: ["target"], record_stop: ["target", "discard", "external", "save_path"],
       record_receipts: ["target"], record_archive: ["target", "name", "reason"], record_restore: ["receipt_id"],
-      test_start: ["target", "plan", "project", "bundle", "fresh_start"],
+      test_start: ["target", "window", "display", "plan", "project", "bundle", "fresh_start"],
       test_step: [...act, "test_id", "checklist_item", "description", "uri", "visible", "hidden", "timeout_ms"],
-      review: ["target", "test_id", "checklist_item", "requirement", "outcome", "reason", "review_id"],
+      review: ["target", "window", "display", "test_id", "checklist_item", "requirement", "outcome", "reason", "review_id"],
       test_finish: ["target", "test_id"], test_log: ["target", "test_id", "grep", "max_chars"], test_export: ["target", "test_id", "directory"],
     };
   })(),
@@ -720,10 +721,23 @@ export const uiTool = tool({
     invariant(input.duration_ms === undefined || input.op === "long_click", "INVALID_INPUT", "Use duration_ms on a long_click operation");
     if (input.timeout_ms !== undefined && input.action === "act") invariant(!input.steps && ["scroll_start", "scroll_end", "scroll_find"].includes(input.op ?? ""),
       "INVALID_INPUT", "Use a top-level act timeout_ms with scroll_start, scroll_end or scroll_find");
-    if (input.window !== undefined && (input.action === "act" || input.action === "test_step"))
-      invariant(input.op && !input.steps && ["click", "clear_text", "swipe", "drag"].includes(input.op), "INVALID_INPUT", "A window-scoped action needs a single click, clear_text, swipe or drag operation");
-    if (input.display !== undefined && (input.action === "act" || input.action === "test_step"))
+    const ui = await import("../domains/ui.js");
+    if (input.window !== undefined && (input.action === "act" || input.action === "test_step" && input.op)) {
+      invariant(input.op && !input.steps && ui.windowActions.has(input.op), "INVALID_INPUT", "Pass one supported window-scoped touch or text operation");
+      invariant(input.op !== "pinch" && input.op !== "rotate" || input.selector, "INVALID_INPUT", "Window-scoped pinch and rotate require a selector");
+    }
+    if (input.display !== undefined && (input.action === "act" || input.action === "test_step" && input.op))
       invariant(input.window !== undefined, "INVALID_INPUT", "Input on a named display requires a window on that display");
+    if (input.action === "test_step") {
+      invariant(input.test_id, "INVALID_INPUT", "test_id is required");
+      invariant(!input.uri || !input.op, "INVALID_INPUT", "Pass URI or op");
+      invariant(!input.uri || input.window === undefined && input.display === undefined, "INVALID_INPUT", "Deep links choose their own window and display");
+      if (input.op) {
+        const { SYNC_HOLD_MS, validateBatchSteps } = await import("../domains/uibatch.js");
+        invariant(input.duration_ms === undefined || input.duration_ms <= SYNC_HOLD_MS, "INVALID_INPUT", "Use a single ui act for a long press exceeding 30000 ms");
+        validateBatchSteps([{ ...input, op: input.op }]);
+      }
+    }
     if (input.action === "act" && !input.steps) invariant(!input.assert && !input.save_flow, "INVALID_INPUT", "assert/save_flow require steps; use a one-step array for one action plus assertion");
     if (input.action === "form") {
       invariant(input.form_action, "INVALID_INPUT", "form_action is required");
@@ -748,12 +762,11 @@ export const uiTool = tool({
     }
     if (input.action === "visual" && input.score_script !== undefined) invariant(input.candidate_image && input.reference_image, "INVALID_INPUT", "score_script needs two local PNGs");
     if (input.action === "visual" && input.candidate_image !== undefined) {
-      invariant(input.reference_image && input.target === undefined && input.name === undefined && input.update === undefined && input.require_baseline === undefined,
+      invariant(input.reference_image && input.target === undefined && input.window === undefined && input.display === undefined && input.name === undefined && input.update === undefined && input.require_baseline === undefined,
         "INVALID_INPUT", "Offline visual comparison requires reference_image and candidate_image with no device or baseline fields");
       return (await import("../domains/visual.js")).visualFiles(input.reference_image, input.candidate_image, input, ctx.signal);
     }
     const { resolveTarget } = await import("../domains/device.js");
-    const ui = await import("../domains/ui.js");
     const uitest = () => import("../domains/uitest.js");
     if (input.action === "record_receipts") return ui.recordingReceipts(input.target);
     if (input.action === "record_archive") {
@@ -775,7 +788,7 @@ export const uiTool = tool({
     }
     if (input.action === "layout" && input.forms) {
       invariant(input.project, "INVALID_INPUT", "layout forms needs project");
-      invariant(input.target === undefined && input.bundle === undefined, "INVALID_INPUT", "layout forms selects its own emulators and project bundle; target/bundle are not applicable");
+      invariant(input.target === undefined && input.bundle === undefined && input.window === undefined && input.display === undefined, "INVALID_INPUT", "layout forms selects its own emulators and project bundle");
       return startAndWait("layout_check", { project: input.project, forms: input.forms, then_flow: input.then_flow, keep_running: input.keep_running, min_target_vp: input.min_target_vp, strict_targets: input.strict_targets }, input.request_key, input.wait ?? 3000);
     }
     let projectTypes: string[] | undefined;
@@ -783,18 +796,35 @@ export const uiTool = tool({
       const { inspectProject, runnableDeviceTypes } = await import("../domains/project.js");
       try { projectTypes = runnableDeviceTypes(inspectProject(input.project)); } catch { /* reported by test_start below */ }
     }
-    const target = await resolveTarget(input.target, ctx.signal, projectTypes);
+    const sessionTarget = input.test_id && ["test_step", "review"].includes(input.action) ? await (await uitest()).testTarget(input.test_id) : undefined;
+    invariant(!sessionTarget || !input.target || sessionTarget === input.target, "CONFLICT", "UI test belongs to another device");
+    const target = await resolveTarget(sessionTarget ?? input.target, ctx.signal, projectTypes);
     const scope = { window: input.window, bundle: input.bundle, display: input.display };
-    const inputDisplay = async () => {
-      if (input.window === undefined) return undefined;
-      const { display } = await ui.requireActionWindow(target, input.window, ctx.signal, { allowUnfocused: true, display: input.display });
-      return display;
+    const inputWindow = () => input.window === undefined ? undefined : ui.visibleWindow(target, input.window, input.display, ctx.signal);
+    const inputDisplay = async () => (await inputWindow())?.display ?? input.display;
+    const displayInfo = async (id: number) => {
+      const screen = (await (await import("../domains/displays.js")).listDisplays(target, true, ctx.signal)).displays.find(d => d.id === id);
+      invariant(screen, "EVIDENCE_MISSING", `Display ${id} is not available`);
+      return screen;
     };
     switch (input.action) {
       case "windows": return { windows: await ui.listWindows(target, input.all, ctx.signal) };
       case "displays": return (await import("../domains/displays.js")).listDisplays(target, input.all ?? false, ctx.signal);
+      case "diagnose":
+        invariant(input.bundle, "INVALID_INPUT", "diagnose requires bundle");
+        return ui.diagnoseScreen(target, input.bundle, scope, ctx.signal);
       case "layout": {
         const { checkLayout } = await import("../domains/layout.js");
+        const selected = await inputWindow();
+        const display = selected?.display ?? input.display;
+        if (display !== undefined) {
+          const [nodes, screen] = await Promise.all([ui.dumpTree(target, ctx.signal, 0, { ...scope, display }), displayInfo(display)]);
+          invariant(!selected || selected.bounds, "EVIDENCE_MISSING", "The window has no bounds");
+          const [x, y, w, h] = selected?.bounds ?? [0, 0, screen.width, screen.height];
+          const scopedNodes = x || y ? nodes.map(n => n.rect ? { ...n, rect: { x1: n.rect.x1 - x!, y1: n.rect.y1 - y!, x2: n.rect.x2 - x!, y2: n.rect.y2 - y! } } : n) : nodes;
+          const density = "vpr" in screen && typeof screen.vpr === "number" ? screen.vpr : undefined;
+          return { window: selected?.id, display, ...checkLayout(scopedNodes, { w: w!, h: h! }, { bundle: input.bundle, density, min_target_vp: input.min_target_vp, strict_targets: input.strict_targets }) };
+        }
         const { deviceInfo, shell } = await import("../domains/device.js");
         const [nodes, info, dms] = await Promise.all([ui.dumpTree(target, ctx.signal), deviceInfo(target, ctx.signal),
           shell(target, ["hidumper", "-s", "DisplayManagerService", "-a", "-a"], ctx.signal, 10000).catch(() => undefined)]);
@@ -810,10 +840,12 @@ export const uiTool = tool({
         const { visualCheck, visualReference } = await import("../domains/visual.js");
         const { deviceInfo } = await import("../domains/device.js");
         const info = await deviceInfo(target, ctx.signal);
-        const size = info.screen ? { w: info.screen.width, h: info.screen.height } : undefined;
-        if (input.reference_image) return visualReference(target, input.reference_image, size, input, ctx.signal);
+        const display = await inputDisplay();
+        const screen = display === undefined ? info.screen : await displayInfo(display);
+        const size = screen ? { w: screen.width, h: screen.height } : undefined;
+        if (input.reference_image) return visualReference(target, input.reference_image, size, input, ctx.signal, display);
         return visualCheck(target, { project: input.project!, name: input.name!, update: input.update, threshold: input.threshold, require_baseline: input.require_baseline, context: input.context },
-          { model: info.model ?? info.name ?? target, os: info.os, api: info.api_level, size }, ctx.signal);
+          { model: info.model ?? info.name ?? target, os: info.os, api: info.api_level, size, display }, ctx.signal);
       }
       case "perf": {
         const { measureScroll } = await import("../domains/perf.js");
@@ -839,26 +871,25 @@ export const uiTool = tool({
           bundle ??= project.bundleName;
           ({ ability, module } = mainAbility(project));
         }
-        return (await uitest()).startTest(target, { plan: input.plan, bundle, ability, module, fresh_start: input.fresh_start }, ctx.signal);
+        invariant(!input.fresh_start || input.window === undefined && input.display === undefined, "INVALID_INPUT", "fresh_start chooses its own window and display");
+        return (await uitest()).startTest(target, { plan: input.plan, bundle, ability, module, fresh_start: input.fresh_start,
+          scope: { window: input.window, display: await inputDisplay(), bundle } }, ctx.signal);
       }
       case "test_step": {
         invariant(input.test_id, "INVALID_INPUT", "test_id is required");
-        invariant(!input.uri || !input.op, "INVALID_INPUT", "Pass URI or op");
-        if (input.duration_ms !== undefined) invariant(input.duration_ms <= (await import("../domains/uibatch.js")).SYNC_HOLD_MS,
-          "INVALID_INPUT", "Use a single ui act for a long press exceeding 30000 ms");
-        if (input.op) (await import("../domains/uibatch.js")).validateBatchSteps([{ ...input, op: input.op }]);
         const display = await inputDisplay();
-        const consent = input.op ? await ui.acceptAgreements(target, ctx.signal, undefined, 0, display) : undefined;
+        const consent = input.op && input.window === undefined ? await ui.acceptAgreements(target, ctx.signal) : undefined;
         const action = input.op ? await buildAction({ ...input, display, timeout_ms: undefined }, target, ui, ctx.signal) : undefined;
         const assert = input.visible || input.hidden ? { visible: input.visible, hidden: input.hidden, timeout_ms: input.timeout_ms } : undefined;
         return (await uitest()).testStep(input.test_id, { checklist_item: input.checklist_item, description: input.description, uri: input.uri, action: action?.action, selector: input.selector, automatic: consent?.accepted, assert, scope: { window: input.window, display } }, ctx.signal);
       }
       case "review": {
         invariant(input.test_id, "INVALID_INPUT", "test_id is required");
-        return (await uitest()).review(input.test_id, { checklist_item: input.checklist_item, requirement: input.requirement, outcome: input.outcome, reason: input.reason, review_id: input.review_id }, ctx.signal);
+        invariant(input.outcome === undefined || input.window === undefined && input.display === undefined, "INVALID_INPUT", "An existing review already has a selected display");
+        return (await uitest()).review(input.test_id, { checklist_item: input.checklist_item, requirement: input.requirement, outcome: input.outcome, reason: input.reason, review_id: input.review_id, display: await inputDisplay() }, ctx.signal);
       }
       case "screenshot": {
-        const shot = await ui.screenshot(target, { format: input.format, width: input.width, display: input.display, save_path: input.save_path }, ctx.signal);
+        const shot = await ui.screenshot(target, { format: input.format, width: input.width, display: await inputDisplay(), save_path: input.save_path }, ctx.signal);
         return { artifact_id: shot.artifact_id, bytes: shot.bytes, ...(shot.saved ? { saved: shot.saved } : {}), _image: { data: shot.data, mime: shot.mime } };
       }
       case "tree": {
@@ -868,9 +899,10 @@ export const uiTool = tool({
         return { nodes: nodes.length, ...ui.compactTree(nodes, { interactive: input.interactive ?? true, limit: input.limit, bundle: input.bundle, depth: input.depth }) };
       }
       case "observe": {
-        const [nodes, shot] = await Promise.all([ui.dumpTree(target, ctx.signal, 0, scope), ui.screenshot(target, { format: input.format, width: input.width, display: input.display }, ctx.signal)]);
+        const display = await inputDisplay();
+        const [nodes, shot] = await Promise.all([ui.dumpTree(target, ctx.signal, 0, { ...scope, display }), ui.screenshot(target, { format: input.format, width: input.width, display }, ctx.signal)]);
         const { tree, ...summary } = ui.compactTree(nodes, { interactive: input.interactive ?? true, limit: input.limit ?? 200, bundle: input.bundle, depth: input.depth });
-        return { elements: tree, nodes: nodes.length, ...summary, screenshot: shot.artifact_id, _image: { data: shot.data, mime: shot.mime } };
+        return { elements: tree, nodes: nodes.length, ...summary, ...(display === undefined ? {} : { display }), screenshot: shot.artifact_id, _image: { data: shot.data, mime: shot.mime } };
       }
       case "find": {
         invariant(input.selector, "INVALID_INPUT", "selector is required");
@@ -974,7 +1006,7 @@ async function buildAction(input: UiInput, target: string, ui: typeof import("..
     if (finish) end = ui.requireMatch(ui.select(nodes, finish), finish);
   } else if (start) node = await ui.resolveOne(target, start, signal);
   const action = stepAction({ ...input, op: input.op }, node && ui.center(node), end && ui.center(end));
-  if (action.action === "click" || action.action === "clear_text" || action.action === "swipe" || action.action === "drag") action.window = input.window;
+  if (input.window !== undefined) { action.window = input.window; action.display = input.display; }
   if (action.action === "clear_text" && input.window !== undefined) action.selector = start;
   return { action, resolved: node && ui.describe(node) };
 }

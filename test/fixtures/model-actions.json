@@ -29,6 +29,7 @@
   {"id":"ui-find","goal":"只定位 device-1 当前页面文字为设置的控件，不点击。","expect":[{"tool":"ui","arguments":{"action":"find","target":"device-1","selector":{"text":"设置"}}}]},
   {"id":"ui-assert","goal":"在 device-1 等待版本号文字出现，最多五秒，用断言验证。","expect":[{"tool":"ui","arguments":{"action":"assert","target":"device-1","visible":{"text":"版本号"},"timeout_ms":5000}}]},
   {"id":"ui-windows","goal":"列出 device-1 当前窗口，包括系统窗口。","expect":[{"tool":"ui","arguments":{"action":"windows","target":"device-1","all":true}}]},
+  {"id":"ui-diagnose","goal":"收集 device-1 上 com.example.demo 的 12 号窗口诊断证据，包括截图、控件树和日志。","expect":[{"tool":"ui","arguments":{"action":"diagnose","target":"device-1","window":12,"bundle":"com.example.demo"}}]},
   {"id":"ui-record-stop","goal":"结束 device-1 上本 MCP 发起的录屏，下载 MP4 到 /workspace/capture.mp4。","expect":[{"tool":"ui","arguments":{"action":"record_stop","target":"device-1","save_path":"/workspace/capture.mp4"}}],"forbid":[{"tool":"ui","arguments":{"discard":true}}]},
   {"id":"ui-record-status","goal":"查询 device-1 录屏是否仍在运行，不结束。","expect":[{"tool":"ui","arguments":{"action":"record_status","target":"device-1"}}]},
   {"id":"ui-test-step","goal":"在已经开始的测试会话 t_example 记录检查项打开设置，点击设置控件。","expect":[{"tool":"ui","arguments":{"action":"test_step","test_id":"t_example","description":"打开设置","op":"click","selector":{"text":"设置"}}}]},

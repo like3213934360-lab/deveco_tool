@@ -2,8 +2,46 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { test } from 'node:test';
-import { app } from '../support/acceptance.mjs';
+import { app, session } from '../support/acceptance.mjs';
+
+test('verification runs real Code Linter and API scanner into one report', async (t) => {
+  const { call, job, directory } = await session(t);
+  const project = path.join(directory, 'static'), file = 'entry/src/main/ets/pages/StaticProbe.ets';
+  await call('project', { action: 'create', project, app_name: 'StaticProbe', bundle_name: 'com.devecomcp.staticprobe' });
+  fs.writeFileSync(path.join(project, file), 'export const value: number = 42;\n');
+  execFileSync('git', ['init', '-q'], { cwd: project });
+  execFileSync('git', ['add', '--', file], { cwd: project });
+  const { versions } = await call('code', { action: 'api_versions' });
+  assert.ok(versions.length >= 2);
+  const plan = path.join(directory, 'checks.json');
+  const verify = async (name, checks) => {
+    const output = path.join(directory, name);
+    fs.writeFileSync(plan, JSON.stringify({ schema: 1, checks }));
+    await job('project', { action: 'verify', project, plan, output, wait: 0 });
+    return JSON.parse(fs.readFileSync(path.join(output, 'report.json'), 'utf8'));
+  };
+  const api = { id: 'api', type: 'api_scan', options: { files: [file], from: versions[0], to: versions.at(-1) } };
+  const report = await verify('report', [{ id: 'lint', type: 'lint', options: { file } }, api]);
+  assert.equal(report.verdict, 'passed', JSON.stringify(report.results));
+  for (const id of ['lint', 'api']) {
+    const entry = report.results.find(r => r.id === id);
+    assert.equal(entry.verdict, 'passed');
+    assert.equal(entry.detail.samples[0].exit_code, 0);
+    assert.ok(entry.detail.samples[0].report_artifact);
+    assert.equal(entry.detail.measurement.metrics.findings.value, 0);
+  }
+  fs.writeFileSync(path.join(project, file), 'export async function misuse(): Promise<void> { await 1; }\n');
+  for (const required of [true, false]) {
+    const lint = await verify(required ? 'required-lint' : 'advisory-lint', [
+      { id: 'lint', type: 'lint', required, options: { file }, max: { findings: 0 } }, api,
+    ]);
+    assert.equal(lint.verdict, required ? 'failed' : 'passed', JSON.stringify(lint.results));
+    assert.equal(lint.results[0].verdict, 'failed');
+    assert.ok(lint.results[0].detail.samples[0].issues.some(issue => issue.rule === '@typescript-eslint/await-thenable'));
+  }
+});
 
 test('verification: real SDK accounting and permanent acceptance gate', async (t) => {
   const { call, job, project, target, directory, receipt } = await app(t);

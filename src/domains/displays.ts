@@ -44,7 +44,7 @@ export function parseDisplays(raw: string) {
   });
 }
 
-export async function listDisplays(target: string, all: boolean, signal: AbortSignal) {
+export async function listDisplays(target: string, all: boolean, signal?: AbortSignal) {
   const result = await shell(target, ["hidumper", "-s", "DisplayManagerService", "-a", "-a"], signal, 10000);
   invariant(result.code === 0 && !result.truncated, "DEVICE_OUTPUT_INVALID", "DisplayManagerService query failed or was truncated", { output: clip(result.stderr || result.stdout, 300) });
   const displays = parseDisplays(result.stdout);

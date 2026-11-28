@@ -176,7 +176,9 @@ const preflightStep = {
       const scope = await changedSources(ctx.input.project);
       const source_identity = sourceIdentity(scope.snapshot);
       if (scope.files && !scope.files.length) return { errors: 0, warnings: 0, scope: "unchanged", files: 0, source_identity };
-      const result = await arktsCheck(ctx.input.project, scope.files, ctx.signal);
+      const { parseModuleSpecs } = await import("./domains/project.js");
+      const result = await arktsCheck(ctx.input.project, scope.files, ctx.signal, false,
+        { product: ctx.input.product, targets: parseModuleSpecs(ctx.input.modules).targets });
       // Issues are capped at 50: when errors were cut off, some failing files are unknown, so keep the old baseline.
       const failing = result.issues.filter((i) => i.severity === "error").map((i) => i.file);
       if (failing.length >= result.errors) await rememberSources(ctx.input.project, scope.snapshot, failing);
@@ -498,7 +500,7 @@ const baseRunSteps = (build: boolean): Step<RunInput>[] => [
       const package_files = ctx.input.hot_reload || ctx.input.debug_line || autoMode(ctx.input) ? await Promise.all(paths.map(async (path) => ({ path,
         module: [...haps, ...hsp].find((p) => p.path === path)?.module, sha256: await fileSha256(path) }))) : undefined;
       const installed = await install(ctx.outputs.target.target, paths, ctx.signal);
-      const stamp = package_files && project.bundleName ? await installStamp(ctx.outputs.target.target, project.bundleName, ctx.signal) : undefined;
+      const stamp = project.bundleName ? await installStamp(ctx.outputs.target.target, project.bundleName, ctx.signal) : undefined;
       return { ...installed, packages: paths.map((p) => p.split(/[\\/]/).pop()), package_files, stamp, ...(unsigned.length ? { unsigned: unsigned.length } : {}) };
     },
 

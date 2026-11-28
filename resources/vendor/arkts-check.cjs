@@ -3,6 +3,7 @@
 
 const path = require('path');
 const fs = require('fs');
+const { createRequire } = require('node:module');
 
 // --- Argument parsing ---
 
@@ -13,6 +14,8 @@ function parseArgs(argv) {
   while (i < argv.length) {
     if (argv[i] === '--project' && argv[i + 1]) {
       args.project = path.resolve(argv[++i]);
+    } else if (argv[i] === '--product' && argv[i + 1]) {
+      args.product = argv[++i];
     } else if (argv[i] === '--serve') {
       args.serve = true;
     } else if (argv[i] === '--no-fix') {
@@ -1387,7 +1390,7 @@ function readSdkApiLevel(devecoHome) {
   return undefined;
 }
 
-function readProjectSdkConfig(projectPath, devecoHome) {
+function readProjectSdkConfig(projectPath, devecoHome, productName, targets = {}) {
   const profilePath = path.join(projectPath, 'build-profile.json5');
   let parsed = null;
   try {
@@ -1399,7 +1402,20 @@ function readProjectSdkConfig(projectPath, devecoHome) {
   const products = parsed && parsed.app && Array.isArray(parsed.app.products) ? parsed.app.products : [];
   // `default` is the product hvigor builds unless told otherwise, and it is the
   // one whose SDK the check should match; fall back to the first declared.
-  const product = products.find((p) => p && p.name === 'default') || products[0] || null;
+  const product = productName ? products.find((p) => p?.name === productName)
+    : products.find((p) => p?.name === 'default') || products[0];
+  if (productName && !product) throw new Error(`Unknown ArkTS check product ${productName}`);
+  const modules = (parsed?.modules ?? []).flatMap((module) => {
+    if (typeof module?.srcPath !== 'string' || !module.srcPath) return [];
+    const applicable = (module.targets ?? [{ name: 'default' }]).filter((t) => !t.applyToProducts || t.applyToProducts.includes(product?.name ?? 'default'));
+    const selected = Object.hasOwn(targets, module.name) ? targets[module.name] : undefined;
+    const target = selected ? applicable.find((t) => t.name === selected)
+      : applicable.find((t) => t.name === 'default') ?? applicable[0];
+    if (selected && !target) throw new Error(`Unknown ArkTS check target ${module.name}@${selected}`);
+    if (!target) return [];
+    const root = path.resolve(projectPath, module.srcPath);
+    return [{ root, profile: path.join(root, 'build', product?.name ?? 'default', 'generated', 'profile', target.name, 'BuildProfile') }];
+  }).sort((a, b) => b.root.length - a.root.length);
 
   const { apiLevel, sdkInfo } = parseCompatibleSdkVersion(product ? product.compatibleSdkVersion : undefined);
   const runtimeOS = product && typeof product.runtimeOS === 'string' && product.runtimeOS
@@ -1419,6 +1435,7 @@ function readProjectSdkConfig(projectPath, devecoHome) {
     sdkInfo: sdkInfo || DEFAULT_SDK_INFO,
     compatibleSdkVersion: resolvedApiLevel,
     runtimeOS,
+    modules,
   };
 }
 
@@ -2815,6 +2832,30 @@ function cleanupCheckerCache(projectPath) {
   } catch { /* best-effort */ }
 }
 
+// Keep the SDK's compiler hooks intact and resolve generated imports in the owning module.
+// The checker holds onto the resolver across requests, so its selection is supplied per run.
+let compilerModules = [];
+function loadSdkChecker(etsLoaderPath) {
+  const checkerPath = path.join(etsLoaderPath, 'lib', 'ets_checker.js');
+  if (require.cache[checkerPath]) return require(checkerPath);
+  const sdkRequire = createRequire(checkerPath);
+  const compilerPath = sdkRequire.resolve('typescript');
+  const compiler = sdkRequire(compilerPath);
+  const resolve = compiler.resolveModuleName;
+  const descriptors = Object.getOwnPropertyDescriptors(compiler);
+  descriptors.resolveModuleName = { enumerable: true, value(name, importer, options, host, ...rest) {
+    const owner = name === 'BuildProfile' && compilerModules.find(({ root }) => {
+      const relative = path.relative(root, importer);
+      return !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`);
+    });
+    if (owner && fs.existsSync(`${owner.profile}.ets`)) name = owner.profile;
+    return resolve(name, importer, options, host, ...rest);
+  } };
+  require.cache[compilerPath].exports = Object.create(Object.getPrototypeOf(compiler), descriptors);
+  try { return require(checkerPath); }
+  finally { require.cache[compilerPath].exports = compiler; }
+}
+
 function runChecker(files, env) {
   const { devecoHome, etsLoaderPath, projectPath, aceModuleJsonPath } = env;
   // Carried on env when runCheck computed it (one profile read per request);
@@ -2841,7 +2882,8 @@ function runChecker(files, env) {
   }
 
   try {
-    const etsChecker = require(path.join(etsLoaderPath, 'lib', 'ets_checker.js'));
+    compilerModules = sdkConfig.modules;
+    const etsChecker = loadSdkChecker(etsLoaderPath);
     const mainModule = require(path.join(etsLoaderPath, 'main.js'));
 
     Object.assign(mainModule.partialUpdateConfig, {
@@ -2919,6 +2961,7 @@ function runChecker(files, env) {
     // message on stderr, which runOneShot raises. Both are loud.
     checkerFailure = e;
   } finally {
+    compilerModules = [];
     console.log = origLog;
     console.error = origError;
     console.warn = origWarn;
@@ -3371,7 +3414,7 @@ function runCheck(args) {
 
   // Read once per request rather than per runChecker call: auto-fix never edits
   // build-profile.json5, so its SDK values cannot change mid-request.
-  const sdkConfig = readProjectSdkConfig(args.project, devecoHome);
+  const sdkConfig = readProjectSdkConfig(args.project, devecoHome, args.product, args.targets);
 
   const env = { devecoHome, etsLoaderPath, projectPath: args.project, aceModuleJsonPath, files, sdkConfig, hasExplicitFiles };
 
@@ -3477,6 +3520,8 @@ function handleRequest(line) {
         project: req.project ? path.resolve(req.project) : '',
         files: req.files,
         fix: req.fix === true,
+        product: req.product,
+        targets: req.targets,
       });
     } catch (e) {
       return { success: false, error: `Internal error: ${e && e.message}`, errors: [], summary: { errorCount: 0, warnCount: 0 } };

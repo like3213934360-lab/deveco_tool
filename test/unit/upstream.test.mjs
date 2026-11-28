@@ -21,6 +21,8 @@ test("extracts every commander / zod / effect-schema construct from upstream-sha
     "cli:cmd:emulator start:arg:names", "cli:cmd:emulator start:opt:--device", "cli:cmd:emulator start:choice:--mode=slow",
     // `const x = parent.command('y')` alias, then `x.command('z')`
     "cli:cmd:emulator team list", "cli:cmd:emulator team list:opt:--all",
+    "cli:cmd:emulator team list:choice:--source=others-html", "cli:cmd:emulator team list:choice:--source=figma",
+    "cli:workflow:quick-verify",
     // exported command added by name + inline addCommand(new Command(...))
     "cli:cmd:ui tap:opt:--id", "cli:cmd:ui tap:arg:x", "cli:cmd:ui shot:opt:--display",
     "cli:cmd:ui wake", "cli:cmd:ui wake:opt:--device", "cli:cmd:ui timezone:arg:timezone",
