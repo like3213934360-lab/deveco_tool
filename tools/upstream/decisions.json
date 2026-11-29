@@ -7,7 +7,7 @@
     "  '<tool> [param] [param=value] ...'  checked against the live tools/list JSON Schema (value must be in the enum when one exists)",
     "  'cli:<text>'  src/cli.ts must contain the text;  'prompt:<name>' / 'skill:<name>'  must be served by the MCP server"
   ],
-  "upstream_rev": {"deveco-code":"402de8bf4531df9768090a6b696da24dc07e7289","deveco-cli":"73f2c6fb34819508b4c8613fd88ea6c4e3a9b57c"},
+  "upstream_rev": {"deveco-code":"85f3c5f93ec3b4b636e15ff96034ddfdc3550a20","deveco-cli":"83b0d7940f26790c1ce32b3d64640f732da1aa45"},
   "items": {
     "cli:cmd:build:opt:--frontend-test": { "status":"skip","reason":"The upstream design run records the build in its own directory. MCP verification exports build and source identities." },
     "cli:cmd:design2arkts configure:choice:--source=lanhu": { "status":"skip","reason":"Upstream design run metadata. MCP takes an explicit source or reviewed import manifest in its plan." },
@@ -148,7 +148,7 @@
     "cli:cmd:design2arkts:opt:--output": {"status": "skip", "reason": "Terminal text/JSON presentation switch; MCP responses use structured data."},
     "cli:cmd:design2arkts:opt:--project": {"status": "full", "to": "project project"},
     "cli:cmd:testing": { "status": "full", "to": "project action=testing operation=install service", "also": "project action=testing operation=update service", "reason": "project.testing exposes the service catalog, standalone install/update with a capable vendor CLI, and Console task start/status/stop/report. Client sign-in and sign-out belong to DevEco Testing." },
-    "cli:cmd:verify appanalyzer": { "status": "full", "to": "project action=verify project target plan", "also": "doctor project", "reason": "The appanalyzer check accepts ux, auto and power modes in the verification plan. doctor locates the CLT. Power requires a physical target and a vendor binary advertising the selected command or scene." },
+    "cli:cmd:verify appanalyzer": { "status": "full", "to": "project action=verify project target plan", "also": "doctor project", "reason": "The appanalyzer check accepts ux, auto and power modes in the verification plan. doctor locates the CLT. On Windows, the MCP invokes the Java entry point from the vendor launcher. Power requires a physical target and a vendor binary advertising the selected command or scene." },
     "cli:cmd:verify appanalyzer:arg:args": {"status": "skip", "reason": "The MCP models analyzer options in a typed verify plan. Raw vendor argument passthrough is outside its interface."},
     "code:skill:hmos-design-to-arkts:capability:hmos-d2a-html-to-arkui": {"status": "host", "reason": "The Skill guides semantic migration or visual review by the host. The MCP separately provides static HTML/JSX conversion and offline PNG scoring."},
     "code:skill:hmos-design-to-arkts:capability:hmos-d2a-react-to-arkui": {"status": "host", "reason": "The Skill guides semantic migration or visual review by the host. The MCP separately provides static HTML/JSX conversion and offline PNG scoring."},

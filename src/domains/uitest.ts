@@ -285,25 +285,24 @@ export async function testLog(testId: string, options: { grep?: string; max_char
 export async function exportTest(testId: string, directory: string) {
   invariant(path.isAbsolute(directory), "INVALID_INPUT", "directory must be an absolute path");
   const s = await load(testId);
+  if (!s.report) throw new ToolError("CONFLICT", "Finish the test first (ui action=test_finish)");
   const db = await database();
-  fs.mkdirSync(directory, { recursive: true });
+  const { writeExport } = await import("../core/artifacts.js");
   const files: string[] = [];
-  const copy = (id: string | undefined, name: string) => {
+  const copy = async (id: string | undefined, name: string) => {
     if (!id) return;
     const row = db.prepare("SELECT file FROM artifacts WHERE id=?").get(id) as { file: string } | undefined;
     if (!row || !fs.existsSync(row.file)) return;
     const out = path.join(directory, `${name}${path.extname(row.file)}`);
-    fs.copyFileSync(row.file, out);
-    files.push(out);
+    files.push(await writeExport(out, (temporary) => fs.promises.copyFile(row.file, temporary, fs.constants.COPYFILE_EXCL)));
   };
-  for (const st of s.steps) { copy(st.before, `step${String(st.n).padStart(2, "0")}-before`); copy(st.after, `step${String(st.n).padStart(2, "0")}-after`); }
-  s.reviews.forEach((r, i) => copy(r.screenshot, `review${i}`));
-  if (!s.report) throw new ToolError("CONFLICT", "Finish the test first (ui action=test_finish)");
-  copy(s.report, "report");
-  fs.writeFileSync(path.join(directory, "test.json"), JSON.stringify(s, null, 2));
-  files.push(path.join(directory, "test.json"));
-  // Track the files we wrote (not the directory, which may hold the user's own files).
-  const { trackExport } = await import("../core/artifacts.js");
-  for (const f of files) await trackExport(f);
+  for (const st of s.steps) {
+    const prefix = `step${String(st.n).padStart(2, "0")}`;
+    await copy(st.before, `${prefix}-before`);
+    await copy(st.after, `${prefix}-after`);
+  }
+  for (const [i, review] of s.reviews.entries()) await copy(review.screenshot, `review${i}`);
+  await copy(s.report, "report");
+  files.push(await writeExport(path.join(directory, "test.json"), (temporary) => fs.promises.writeFile(temporary, JSON.stringify(s, null, 2), { flag: "wx" })));
   return { exported: files.length, directory, files: files.map((f) => path.basename(f)) };
 }

@@ -168,17 +168,19 @@ const preflightStep = {
   async run(ctx: { input: BuildInput; signal: AbortSignal; log(m: string): void }) {
     const { arktsCheck } = await import("./domains/code.js");
     const { changedSources, rememberSources, sourceIdentity } = await import("./domains/preflight.js");
+    const { parseModuleSpecs } = await import("./domains/project.js");
+    const { toolchain } = await import("./core/toolchain.js");
+    const selection = { product: ctx.input.product, modules: ctx.input.modules, targets: parseModuleSpecs(ctx.input.modules).targets };
     // Advisory only: the static checker is a fast approximation and can be wrong on real projects
     // (unknown HDS containers, unusual formatting). hvigor is the compiler of record, so findings are
     // reported alongside the build instead of blocking it.
     try {
       // Only the .ets/.ts files edited since the last preflight (LingDong: 0.4 s vs 4-22 s for all 1,659).
-      const scope = await changedSources(ctx.input.project);
+      const scope = await changedSources(ctx.input.project, 200, selection, toolchain());
       const source_identity = sourceIdentity(scope.snapshot);
       if (scope.files && !scope.files.length) return { errors: 0, warnings: 0, scope: "unchanged", files: 0, source_identity };
-      const { parseModuleSpecs } = await import("./domains/project.js");
       const result = await arktsCheck(ctx.input.project, scope.files, ctx.signal, false,
-        { product: ctx.input.product, targets: parseModuleSpecs(ctx.input.modules).targets });
+        { product: selection.product, targets: selection.targets }, false);
       // Issues are capped at 50: when errors were cut off, some failing files are unknown, so keep the old baseline.
       const failing = result.issues.filter((i) => i.severity === "error").map((i) => i.file);
       if (failing.length >= result.errors) await rememberSources(ctx.input.project, scope.snapshot, failing);
@@ -198,15 +200,21 @@ const preflightStep = {
 /** A resumed build must not reuse findings from code the caller has since repaired. */
 async function buildWithPreflight<T extends object>(ctx: StepContext<BuildInput>, compile: () => Promise<T>) {
   if (ctx.input.preflight === false || !ctx.outputs.preflight || ctx.outputs.preflight.skipped) return compile();
-  const { snapshotSources, sourceIdentity } = await import("./domains/preflight.js");
-  const before = sourceIdentity(snapshotSources(ctx.input.project));
+  const { analysisInputs, sourceIdentity } = await import("./domains/preflight.js");
+  const { parseModuleSpecs } = await import("./domains/project.js");
+  const { toolchain } = await import("./core/toolchain.js");
+  const selection = { product: ctx.input.product, modules: ctx.input.modules, targets: parseModuleSpecs(ctx.input.modules).targets };
+  const sdk = toolchain();
+  const identity = () => sourceIdentity(analysisInputs(ctx.input.project, selection, sdk));
+  let before = identity();
   if (ctx.outputs.preflight.source_identity !== before) {
     ctx.log(`preflight source changed or unverified; refreshing findings${ctx.outputs.preflight.report_artifact ? ` from ${ctx.outputs.preflight.report_artifact}` : ""}`);
     ctx.outputs.preflight = await preflightStep.run(ctx);
+    before = identity();
   }
   const built = await compile();
   // Edits during the compiler run also prevent a same-source comparison.
-  return { ...built, source_identity: before === sourceIdentity(snapshotSources(ctx.input.project)) ? before : null };
+  return { ...built, source_identity: before === identity() ? before : null };
 }
 
 const buildStep = {

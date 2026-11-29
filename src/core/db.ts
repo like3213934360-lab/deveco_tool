@@ -62,7 +62,12 @@ CREATE TABLE IF NOT EXISTS exports (
   path TEXT PRIMARY KEY,
   created INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS exports_created ON exports(created,path);
+CREATE TABLE IF NOT EXISTS exported_files (
+  path TEXT PRIMARY KEY,
+  created INTEGER NOT NULL,
+  identity TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS exported_files_created ON exported_files(created,path);
 CREATE TABLE IF NOT EXISTS retention_failures (
   path TEXT PRIMARY KEY,
   code TEXT NOT NULL,
@@ -95,11 +100,14 @@ function open(DatabaseSync: typeof import("node:sqlite").DatabaseSync, file: str
     // the first protocol requests behind many fsyncs when retention opens a fresh database.
     handle.exec("BEGIN IMMEDIATE");
     try {
+      const migrated = handle.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='exported_files'").get();
       handle.exec(schema);
+      // Older builds share this database and only know path-based exports.
+      if (!migrated) handle.exec("DELETE FROM exports");
       handle.exec("COMMIT");
     } catch (error) { handle.exec("ROLLBACK"); throw error; }
     // A truncated file can open and still be unreadable: touch every table once.
-    for (const t of ["jobs", "effects", "events", "artifacts", "audit_events", "credentials", "exports", "retention_failures", "retention_pins", "kv"]) handle.prepare(`SELECT 1 FROM ${t} LIMIT 1`).get();
+    for (const t of ["jobs", "effects", "events", "artifacts", "audit_events", "credentials", "exports", "exported_files", "retention_failures", "retention_pins", "kv"]) handle.prepare(`SELECT 1 FROM ${t} LIMIT 1`).get();
     return handle;
   } catch (error) {
     handle.close();

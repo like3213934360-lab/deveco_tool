@@ -9,8 +9,9 @@ import { isFile, sha256, walk } from "../core/files.js";
 import { LspClient } from "../core/lsp-client.js";
 import { killTree, run, spawnManaged } from "../core/proc.js";
 import { pool } from "../core/sessions.js";
-import { component, toolCommand, toolchain } from "../core/toolchain.js";
+import { component, toolCommand, toolchain, type Toolchain } from "../core/toolchain.js";
 import { buildFailureHints } from "./diagnose.js";
+import { analysisInputs, sourceIdentity } from "./preflight.js";
 
 /* ------------------------------ ArkTS static check ------------------------------ */
 
@@ -99,15 +100,30 @@ interface CheckerRequest {
   targets?: Record<string, string>;
 }
 
-export async function arktsCheck(projectRoot: string, files: string[] | undefined, signal: AbortSignal, fix = false, selection: Pick<CheckerRequest, "product" | "targets"> = {}) {
+let lastCheck: { key: string; result: any } | undefined;
+
+function checkKey(request: CheckerRequest, sdk: Toolchain) {
+  try {
+    const snapshot = analysisInputs(request.project, request, sdk, true);
+    if (request.files?.some((file) => !Object.hasOwn(snapshot, path.relative(request.project, file).replaceAll("\\", "/")))) return;
+    return JSON.stringify([request.project, request.files ?? null, sourceIdentity(snapshot)]);
+  } catch { /* Only a complete bounded snapshot may reuse a result. */ }
+}
+
+export async function arktsCheck(projectRoot: string, files: string[] | undefined, signal: AbortSignal, fix = false, selection: Pick<CheckerRequest, "product" | "targets"> = {}, reuse = true) {
+  signal.throwIfAborted();
   const tc = toolchain();
   invariant(tc.components.etsLoader, "CAPABILITY_UNAVAILABLE", "SDK ets-loader not found; ArkTS check needs a full SDK");
   const root = path.resolve(projectRoot);
   const request = { project: root, files: files?.map((f) => path.resolve(root, f)), fix, ...selection };
+  if (fix) lastCheck = undefined;
+  const key = !fix && reuse ? checkKey(request, tc) : undefined;
+  if (key !== undefined && key === lastCheck?.key) return formatCheck(lastCheck.result, root, false, files !== undefined);
   let result = await checkOnce(tc.root, request, signal);
   // The warm daemon died (killed along with a cancelled job, OOM): one retry on a fresh daemon.
   if (result?.error === "ArkTS checker exited") result = await checkOnce(tc.root, request, signal);
   invariant(!result?.error, result?.errorCode ?? "CHECK_FAILED", `ArkTS check could not run: ${result?.error}`, result?.details);
+  if (key !== undefined && Buffer.byteLength(JSON.stringify(result)) <= 256 * 1024 && key === checkKey(request, tc)) lastCheck = { key, result };
   return formatCheck(result, root, fix, files !== undefined);
 }
 

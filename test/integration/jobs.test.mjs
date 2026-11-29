@@ -7,6 +7,7 @@ import { pathToFileURL } from "node:url";
 import { once } from "node:events";
 import { Worker } from "node:worker_threads";
 import { spawn } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
 import { build } from "esbuild";
 import { connect } from "../support/mcp.mjs";
 
@@ -15,13 +16,14 @@ const out = temporaryDirectory("deveco-jobs-");
 // Native resolution expands Windows runner short names (e.g. RUNNER~1); JS realpath does not.
 const canonicalPath = (file) => { const p = fs.realpathSync.native(file); return process.platform === "win32" ? p.toLowerCase() : p; };
 process.env.DEVECO_STATE_DIR = out;
+process.env.DEVECO_COORDINATION_DIR = path.join(out, "coordination");
 const harness = path.join(out, "harness.ts");
 fs.writeFileSync(harness, `
 export * from ${JSON.stringify(path.resolve("src/core/jobs.ts"))};
 export * from ${JSON.stringify(path.resolve("src/core/artifacts.ts"))};
 export * from ${JSON.stringify(path.resolve("src/core/db.ts"))};
 export * from ${JSON.stringify(path.resolve("src/core/storage.ts"))};
-export { closeCoordination } from ${JSON.stringify(path.resolve("src/core/operations.ts"))};
+export { closeCoordination, resourceStatus } from ${JSON.stringify(path.resolve("src/core/operations.ts"))};
 export { ToolError } from ${JSON.stringify(path.resolve("src/core/errors.ts"))};
 export { formatCheck } from ${JSON.stringify(path.resolve("src/domains/code.ts"))};
 export { testLog } from ${JSON.stringify(path.resolve("src/domains/uitest.ts"))};
@@ -90,6 +92,22 @@ test("database startup waits for an existing writer before changing journal mode
     await exited;
     m.closeDatabase();
   }
+});
+
+test("a locked coordinator yields to other work and can reopen after its first timeout", { timeout: 12000 }, async () => {
+  const dir = process.env.DEVECO_COORDINATION_DIR;
+  fs.mkdirSync(dir, { recursive: true });
+  const holder = new DatabaseSync(path.join(dir, "resources.db"));
+  holder.exec("PRAGMA journal_mode=WAL; CREATE TABLE probe(value TEXT); BEGIN IMMEDIATE");
+  try {
+    let settled = false;
+    const startup = m.resourceStatus().finally(() => { settled = true; });
+    const expected = assert.rejects(startup, (error) => (error.errcode & 255) === 5);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(settled, false, "a short timer can run while coordinator startup waits for a writer");
+    await expected;
+  } finally { holder.close(); }
+  assert.deepEqual(await m.resourceStatus(), []);
 });
 
 test("runs steps in order, skips when=false, summarizes", async () => {
@@ -372,19 +390,41 @@ test("cleanup removes expired job-less artifacts, stray files and old UI tests; 
 
 test("exported copies expire with the artifacts; untracked user files are never touched", async () => {
   const db = await m.database();
-  const fs = await import("node:fs");
-  const path = await import("node:path");
   const dir = path.join(out, "exports");
   fs.mkdirSync(dir, { recursive: true });
-  const oldCopy = path.join(dir, "shot.jpg"), newCopy = path.join(dir, "new.jpg"), mine = path.join(dir, "user-notes.txt");
-  for (const f of [oldCopy, newCopy, mine]) fs.writeFileSync(f, "x");
-  await m.trackExport(oldCopy);
-  await m.trackExport(newCopy);
-  db.prepare("UPDATE exports SET created=0 WHERE path=?").run(oldCopy);
+  const files = Object.fromEntries(["expired", "fresh", "untracked", "replaced", "edited"].map((name) => [name, path.join(dir, name)]));
+  const write = (name, body) => m.writeExport(files[name], (stage) => fs.promises.writeFile(stage, body));
+  for (const name of ["expired", "fresh", "replaced", "edited"]) await write(name, "original");
+  fs.writeFileSync(files.untracked, "mine");
+  const due = ["expired", "replaced", "edited"].map((name) => fs.realpathSync.native(files[name]));
+  const age = db.prepare("UPDATE exported_files SET created=0 WHERE path=?");
+  for (const file of due) age.run(file);
+  const replacement = path.join(dir, "replacement");
+  fs.writeFileSync(replacement, "user replacement");
+  fs.renameSync(replacement, files.replaced);
+  fs.appendFileSync(files.edited, " with user's edits");
   await m.cleanup();
-  assert.equal(fs.existsSync(oldCopy), false);
-  assert.equal(fs.existsSync(newCopy), true);
-  assert.equal(fs.existsSync(mine), true, "files this server did not write are left alone");
+  assert.equal(fs.existsSync(files.expired), false);
+  assert.equal(fs.readFileSync(files.fresh, "utf8"), "original");
+  assert.equal(fs.readFileSync(files.untracked, "utf8"), "mine");
+  assert.equal(fs.readFileSync(files.replaced, "utf8"), "user replacement");
+  assert.equal(fs.readFileSync(files.edited, "utf8"), "original with user's edits");
+  for (const file of due) assert.equal(db.prepare("SELECT 1 FROM exported_files WHERE path=?").get(file), undefined);
+});
+
+test("a failed export write preserves the prior file and receipt without leaking a partial copy", async () => {
+  const dir = path.join(out, "export-failure"), destination = path.join(dir, "shot.jpg");
+  await m.writeExport(destination, (stage) => fs.promises.writeFile(stage, "original"));
+  const receipt = (await m.database()).prepare("SELECT created,identity FROM exported_files WHERE path=?");
+  const original = receipt.get(fs.realpathSync.native(destination));
+  assert.ok(original);
+  await assert.rejects(m.writeExport(destination, async (stage) => {
+    await fs.promises.writeFile(stage, "partial");
+    throw new Error("copy failed");
+  }), /copy failed/);
+  assert.equal(fs.readFileSync(destination, "utf8"), "original");
+  assert.deepEqual(fs.readdirSync(dir), ["shot.jpg"]);
+  assert.deepEqual(receipt.get(fs.realpathSync.native(destination)), original);
 });
 
 test("24-hour expiry applies to active jobs and reads immediately reject expired artifacts", async () => {
@@ -407,14 +447,14 @@ test("failed deletion is recorded once, skips later sweeps and never recursively
   fs.writeFileSync(other, "delete");
   await m.trackExport(directory);
   await m.trackExport(other);
-  db.prepare("UPDATE exports SET created=0 WHERE path IN (?,?)").run(directory, other);
-  const unlink = fs.promises.unlink;
-  const attempts = t.mock.method(fs.promises, "unlink", (file) => unlink(file));
+  db.prepare("UPDATE exported_files SET created=0 WHERE path IN (?,?)").run(directory, other);
+  const unlink = fs.unlinkSync;
+  const attempts = t.mock.method(fs, "unlinkSync", (file) => unlink(file));
   assert.equal((await m.cleanup()).failed, 1);
   assert.equal(fs.existsSync(path.join(directory, "user-file")), true);
-  assert.ok(db.prepare("SELECT 1 FROM exports WHERE path=?").get(directory));
+  assert.ok(db.prepare("SELECT 1 FROM exported_files WHERE path=?").get(directory));
   assert.equal(fs.existsSync(other), false);
-  assert.equal(db.prepare("SELECT 1 FROM exports WHERE path=?").get(other), undefined);
+  assert.equal(db.prepare("SELECT 1 FROM exported_files WHERE path=?").get(other), undefined);
   assert.ok(db.prepare("SELECT code,failed_at FROM retention_failures WHERE path=?").get(directory));
   fs.rmSync(directory, { recursive: true }); // Fix the obstruction; this must not re-enable deletion.
   fs.writeFileSync(directory, "retained for manual cleanup");
@@ -425,9 +465,9 @@ test("failed deletion is recorded once, skips later sweeps and never recursively
   await m.trackExport(directory);
   assert.equal(db.prepare("SELECT 1 FROM retention_failures WHERE path=?").get(directory), undefined);
   assert.ok(fs.existsSync(directory));
-  db.prepare("UPDATE exports SET created=0 WHERE path=?").run(directory);
+  db.prepare("UPDATE exported_files SET created=0 WHERE path=?").run(directory);
   assert.equal((await m.cleanup()).failed, 0);
-  assert.equal(db.prepare("SELECT 1 FROM exports WHERE path=?").get(directory), undefined);
+  assert.equal(db.prepare("SELECT 1 FROM exported_files WHERE path=?").get(directory), undefined);
   assert.equal(fs.existsSync(directory), false);
 });
 
@@ -489,21 +529,22 @@ test("capture notifications coalesce and do not repeatedly scan the artifact dir
 
 test("an export refreshed during a cleanup batch keeps its new file and retention record", async (t) => {
   const db = await m.database();
-  const first = path.join(out, "refresh-a.mp4"), refreshed = path.join(out, "refresh-b.mp4");
-  for (const file of [first, refreshed]) { fs.writeFileSync(file, "old"); await m.trackExport(file); }
-  db.prepare("UPDATE exports SET created=0 WHERE path IN (?,?)").run(first, refreshed);
-  const unlink = fs.promises.unlink;
-  t.mock.method(fs.promises, "unlink", async (file) => {
-    await unlink(file);
+  const dir = fs.realpathSync.native(out), exports = Array.from({ length: 65 }, (_, i) => path.join(dir, `refresh-${String(i).padStart(2, "0")}.mp4`));
+  for (const file of exports) { fs.writeFileSync(file, "old"); await m.trackExport(file); }
+  db.prepare("UPDATE exported_files SET created=0 WHERE path LIKE ?").run(path.join(dir, "refresh-%.mp4"));
+  const first = exports[0], refreshed = exports.at(-1), unlink = fs.unlinkSync;
+  let refresh;
+  t.mock.method(fs, "unlinkSync", (file) => {
+    unlink(file);
     if (file === first) {
-      fs.writeFileSync(refreshed, "new capture");
-      await m.trackExport(refreshed);
+      refresh = m.writeExport(refreshed, (stage) => fs.writeFileSync(stage, "new capture"));
     }
   });
   await m.cleanup();
+  await refresh;
   assert.equal(fs.existsSync(first), false);
   assert.equal(fs.readFileSync(refreshed, "utf8"), "new capture");
-  assert.ok(db.prepare("SELECT created FROM exports WHERE path=?").get(refreshed).created > Date.now() - 5000);
+  assert.ok(db.prepare("SELECT created FROM exported_files WHERE path=?").get(refreshed).created > Date.now() - 5000);
 });
 
 test("managed storage retains current, rollback and live work; expires repair copies without following links", async () => {

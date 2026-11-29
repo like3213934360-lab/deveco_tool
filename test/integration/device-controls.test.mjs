@@ -8,9 +8,10 @@ import { pathToFileURL } from "node:url";
 import { build } from "esbuild";
 const root = path.resolve(import.meta.dirname, "../.."), work = temporaryDirectory("deveco-controls-");
 process.env.DEVECO_STATE_DIR = path.join(work, "state");
+process.env.DEVECO_COORDINATION_DIR = path.join(work, "coordination");
 const bundle = path.join(work, "device-controls-test.mjs");
 const f = globalThis.__controls = { calls: [], respond: () => ({ code: 0, stdout: "success", stderr: "" }) };
-await build({ stdin: { contents: `export * from './src/domains/device-controls.ts'; export { playback, locationMock } from './src/domains/device-media-location.ts'; export { networkSimulation } from './src/domains/network-simulation.ts'; export { install, validatePackages } from './src/domains/device.ts'; export { closeDatabase } from './src/core/db.ts';`, resolveDir: root }, outfile: bundle,
+await build({ stdin: { contents: `export * from './src/domains/device-controls.ts'; export { playback, locationMock } from './src/domains/device-media-location.ts'; export { networkSimulation } from './src/domains/network-simulation.ts'; export { install, validatePackages, resolveTarget, shell } from './src/domains/device.ts'; export { closeDatabase } from './src/core/db.ts'; export { withOperation, closeCoordination } from './src/core/operations.ts';`, resolveDir: root }, outfile: bundle,
   bundle: true, platform: "node", format: "esm", packages: "external", logLevel: "error", plugins: [{ name: "transport", setup(b) {
     b.onResolve({ filter: /(?:proc|toolchain|ui)\.js$/ }, (a) => /domains\/(?:device|device-controls)\.ts$/.test(a.importer.replaceAll("\\", "/")) ? { path: path.basename(a.path, ".js"), namespace: "transport" } : undefined);
     b.onLoad({ filter: /.*/, namespace: "transport" }, (a) => ({ contents: {
@@ -20,12 +21,40 @@ await build({ stdin: { contents: `export * from './src/domains/device-controls.t
     }[a.path] }));
   } }] });
 const m = await import(pathToFileURL(bundle).href), signal = new AbortController().signal;
-after(() => {
+after(async () => {
+  await m.closeCoordination();
   m.closeDatabase();
   delete globalThis.__controls;
   fs.rmSync(work, { recursive: true, force: true });
 });
 function reply(stdout, code = 0, stderr = "") { return { code, stdout, stderr }; }
+
+test("HDC resolves a device alias once per operation and still reports loss after resolution", async () => {
+  f.calls = [];
+  let connected = true;
+  f.respond = (args) => {
+    if (args[0] === "list") return reply("usb-serial\n");
+    assert.deepEqual(args.slice(0, 3), ["-t", "usb-serial", "shell"]);
+    if (args[3] === "param") return reply(args.at(-1) === "const.product.model" ? "fixture phone\n" : "\n");
+    return connected ? reply("window evidence") : reply("[Fail]Not match target founded, check connect-key please");
+  };
+  const read = (requestedTarget) => {
+    const input = { action: "windows", target: requestedTarget };
+    return m.withOperation("ui", input, signal, async () => {
+      const target = await m.resolveTarget(input.target, signal);
+      assert.equal(target, "usb-serial");
+      assert.equal(await m.resolveTarget(input.target, signal), target);
+      return m.shell(target, ["hidumper", "-s", "WindowManagerService"], signal);
+    });
+  };
+  const enumerations = () => f.calls.filter((args) => args.join(" ") === "list targets").length;
+  assert.equal((await read("fixture phone")).stdout, "window evidence");
+  assert.equal(enumerations(), 1);
+  connected = false;
+  await assert.rejects(read("usb-serial"), { code: "DEVICE_UNAVAILABLE" });
+  assert.equal(enumerations(), 2);
+});
+
 test("failed simulation rolls back its active scenario and custom record, without suppressing the device failure", async () => {
   f.calls = [];
   let enabled = false, added = false, active = false;
@@ -46,14 +75,33 @@ test("failed simulation rolls back its active scenario and custom record, withou
   assert.deepEqual(f.calls.map((args) => args[3]).filter((command) => / -[cds] /.test(`${command} `)), ["netcopilot -s 1000", "netcopilot -c", "netcopilot -d 1000"]);
 });
 
-test("media session matching refuses ambiguity and seek uses bounded milliseconds", async () => {
+test("media commands address the selected session and keep runtime evidence separate", async () => {
   f.calls = [];
   f.respond = (args) => reply(JSON.stringify({ status: "success", ...(args[3].endsWith("list-sessions") ? { data: { sessions: ["one", "two"].map((sessionId) => ({ sessionId, elementName: { bundleName: "com.test.media" } })) } } : {}) }));
+  assert.deepEqual((await m.playback("target", { operation: "list" }, signal)).sessions, [
+    { id: "one", bundle: "com.test.media" }, { id: "two", bundle: "com.test.media" },
+  ]);
+  f.calls = [];
   await assert.rejects(m.playback("target", { operation: "play", bundle: "com.test.media" }, signal), { code: "INVALID_INPUT" });
   assert.equal(f.calls.length, 1);
-  const result = await m.playback("target", { operation: "seek", bundle: "com.test.media", session_id: "two", position_seconds: 1.2 }, signal);
-  assert.equal(result.command_confirmed, true);
-  assert.match(f.calls.at(-1)[3], /--session-id 'two' --command seek --time 1200$/);
+  for (const [operation, command] of [
+    ["play", "play"], ["pause", "pause"], ["next", "play_next"], ["previous", "play_previous"],
+    ["forward", "fast_forward"], ["rewind", "rewind"], ["seek", "seek --time 1200"],
+  ]) {
+    f.calls = [];
+    const result = await m.playback("target", { operation, bundle: "com.test.media", session_id: "two",
+      ...(operation === "seek" ? { position_seconds: 1.2 } : {}) }, signal);
+    assert.equal(result.command_confirmed, true);
+    assert.equal(result.runtime_verified, false);
+    assert.deepEqual(f.calls.map(args => args[3]), [
+      "/system/bin/cli_tool/executable/ohos-avsession-manager list-sessions",
+      `/system/bin/cli_tool/executable/ohos-avsession-manager send-control-command-to-session --session-id 'two' --command ${command}`,
+    ]);
+  }
+  f.calls = [];
+  f.respond = () => reply("", 126, "ohos-avsession-manager: Permission denied");
+  await assert.rejects(m.playback("target", { operation: "play", session_id: "two" }, signal), { code: "CAPABILITY_UNAVAILABLE" });
+  assert.equal(f.calls.length, 1, "No playback command is sent when the session list is unavailable");
 });
 
 test("a failed location enable still removes the owned uploaded GPX", async () => {

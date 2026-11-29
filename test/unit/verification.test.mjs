@@ -13,7 +13,7 @@ process.env.DEVECO_STATE_DIR = path.join(work, 'state');
 process.env.DEVECO_COORDINATION_DIR = path.join(work, 'coordination');
 fs.symlinkSync(path.join(root, 'node_modules'), path.join(work, 'node_modules'), 'junction');
 const entry = path.join(work, 'entry.ts'), bundle = path.join(work, 'entry.mjs');
-fs.writeFileSync(entry, ['domains/project-test', 'domains/evidence', 'domains/quality', 'domains/verify', 'core/operations', 'core/artifacts', 'core/audit', 'core/db', 'domains/device', 'domains/entries', 'domains/uitest', 'domains/hotreload', 'domains/appanalyzer', 'domains/testing-runtime', 'domains/testing-console'].map((p) => `export * from ${JSON.stringify(path.join(root, 'src', p + '.ts'))}`).join('\n'));
+fs.writeFileSync(entry, ['domains/project-test', 'domains/evidence', 'domains/quality', 'domains/verify', 'core/operations', 'core/artifacts', 'core/audit', 'core/db', 'core/toolchain', 'domains/device', 'domains/entries', 'domains/uitest', 'domains/hotreload', 'domains/appanalyzer', 'domains/testing-runtime', 'domains/testing-console'].map((p) => `export * from ${JSON.stringify(path.join(root, 'src', p + '.ts'))}`).join('\n'));
 await build({ entryPoints: [entry], outfile: bundle, bundle: true, format: 'esm', platform: 'node', packages: 'external', logLevel: 'error' });
 const m = await import(pathToFileURL(bundle));
 after(async () => { await m.stopCleanup(); await m.closeCoordination(); m.closeDatabase(); fs.rmSync(work, { recursive: true, force: true }); });
@@ -65,6 +65,27 @@ test('AppAnalyzer success requires a report for the requested bundle and every r
   assert.equal(m.analyzerOptions.safeParse({ mode: 'ux', scenes: ['S14', 'S18'], packages: ['entry.hap'] }).success, true);
   assert.equal(m.analyzerOptions.safeParse({ mode: 'ux', scenes: ['S14'], packages: ['entry.hap'] }).success, false);
   assert.equal(m.analyzerOptions.safeParse({ mode: 'auto', scope: 'power', scenes: ['S14'] }).success, false);
+});
+
+test('Windows AppAnalyzer keeps CLT and project paths in Java arguments', () => {
+  const clt = path.join(work, 'CLT path'), lib = path.join(clt, 'appanalyzer/lib');
+  const java = path.join(clt, 'tool/jre/bin/java.exe');
+  const configured = path.join(work, 'configured/bin/java.exe'), cwd = path.join(work, '工程 % & QA');
+  const args = ['autoAnalyze', '-p', cwd, '-s', 'D04', '-o', path.join(cwd, 'evidence')];
+  const launcher = { file: path.join(clt, 'bin/appanalyzer.bat'), args, cwd, env: { Path: 'system', DEVECO_SDK_HOME: path.join(clt, 'sdk') } };
+  fs.mkdirSync(lib, { recursive: true });
+  assert.throws(() => m.appAnalyzerJavaCommand(launcher), { code: 'CAPABILITY_UNAVAILABLE' });
+  fs.mkdirSync(path.dirname(configured), { recursive: true });
+  fs.writeFileSync(configured, 'configured Java executable marker');
+  assert.equal(m.appAnalyzerJavaCommand(launcher, configured).file, configured);
+  fs.mkdirSync(path.dirname(java), { recursive: true });
+  fs.writeFileSync(java, 'bundled Java executable marker');
+  const command = m.appAnalyzerJavaCommand(launcher, configured);
+  assert.equal(command.file, java);
+  assert.equal(command.cwd, cwd);
+  assert.equal(command.env.DEVECO_SDK_HOME, launcher.env.DEVECO_SDK_HOME);
+  assert.equal(command.env.PATH, [path.join(clt, 'tool/node'), 'system'].join(path.delimiter));
+  assert.deepEqual(command.args.slice(-(args.length + 3)), ['-classpath', path.join(lib, '*'), 'com.huawei.deveco.appanalyzer.Main', ...args]);
 });
 
 test('DevEco Testing discovery requires the bundled Java and reports manifest integrity', () => {
@@ -176,7 +197,7 @@ test('direct hot apply and reset reserve their project and recorded device', asy
   const p = hotProject(), signal = new AbortController().signal;
   for (const action of ['apply', 'reset']) {
     const input = { action, project: p.dir, module: 'entry' };
-    assert.deepEqual((await m.operationResources('hot_reload', input, signal)).sort(), [m.projectResource(p.dir), 'device:baseline-device'].sort());
+    assert.deepEqual((await m.operationResources('hot_reload', input, signal)).keys.sort(), [m.projectResource(p.dir), 'device:baseline-device'].sort());
     assert.equal(input.target, 'baseline-device');
   }
 });

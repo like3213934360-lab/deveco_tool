@@ -5,7 +5,7 @@ import { setImmediate as yieldTurn } from "node:timers/promises";
 import { config, stateDir } from "./config.js";
 import { database } from "./db.js";
 import { invariant } from "./errors.js";
-import { collectStorage, storageDeadline, reportCleanup, type CleanupResult } from "./storage.js";
+import { collectStorage, storageDeadline, storageTransaction, reportCleanup, type CleanupResult } from "./storage.js";
 import { cleanupAudit, auditDeadline } from "./audit.js";
 
 const extensions: Record<string, string> = {
@@ -114,13 +114,10 @@ async function sweep(maintenance: boolean, discover: boolean) {
       return false;
     }
   };
-  const prune = async (table: "artifacts" | "exports", where: string, params: number[] = [], bytesToFree = Infinity) => {
-    const key = table === "artifacts" ? "id" : "path";
-    const fileColumn = table === "artifacts" ? "file" : "path";
-    const fields = table === "artifacts" ? "file,bytes" : "path AS file,0 AS bytes";
-    const select = db.prepare(`SELECT ${key} AS key,${fields},created FROM ${table} WHERE (${where}) AND NOT EXISTS (SELECT 1 FROM retention_failures WHERE path=${table}.${fileColumn}) AND (created,${key})>(?,?) ORDER BY created,${key} LIMIT ${BATCH}`);
-    const forget = db.prepare(`DELETE FROM ${table} WHERE ${key}=? AND created=?`);
-    const unchanged = db.prepare(`SELECT 1 FROM ${table} WHERE ${key}=? AND created=?`);
+  const prune = async (where: string, params: number[] = [], bytesToFree = Infinity) => {
+    const select = db.prepare(`SELECT id AS key,file,bytes,created FROM artifacts WHERE (${where}) AND NOT EXISTS (SELECT 1 FROM retention_failures WHERE path=artifacts.file) AND (created,id)>(?,?) ORDER BY created,id LIMIT ${BATCH}`);
+    const forget = db.prepare("DELETE FROM artifacts WHERE id=? AND created=?");
+    const unchanged = db.prepare("SELECT 1 FROM artifacts WHERE id=? AND created=?");
     let created = -1, last = "";
     while (bytesToFree > 0) {
       const rows = select.all(...params, created, last) as { key: string; file: string; bytes: number; created: number }[];
@@ -144,10 +141,44 @@ async function sweep(maintenance: boolean, discover: boolean) {
     }
   };
   // Active or paused jobs must not exempt their media from the 24-hour limit.
-  await prune("artifacts", "created<=?", [cutoff]);
-  await prune("exports", "created<=?", [cutoff]);
+  await prune("created<=?", [cutoff]);
+  // Publication and expiry share a short write transaction across MCP processes.
+  const exportsDue = db.prepare(`SELECT path,identity,created FROM exported_files
+    WHERE created<=? AND (created,path)>(?,?) AND NOT EXISTS
+    (SELECT 1 FROM retention_failures WHERE path=exported_files.path) ORDER BY created,path LIMIT ${BATCH}`);
+  const sameExport = db.prepare("SELECT 1 FROM exported_files WHERE path=? AND identity=? AND created=?");
+  const forgetExport = db.prepare("DELETE FROM exported_files WHERE path=? AND identity=? AND created=?");
+  let exportedAt = -1, exportedPath = "";
+  for (;;) {
+    const rows = exportsDue.all(cutoff, exportedAt, exportedPath) as { path: string; identity: string; created: number }[];
+    if (!rows.length) break;
+    storageTransaction(db, () => {
+      for (const row of rows) {
+        const fields = [row.path, row.identity, row.created] as const;
+        if (!sameExport.get(...fields) || blocked.get(row.path)) continue;
+        try {
+          if (exportIdentity(row.path) === row.identity) { fs.unlinkSync(row.path); result.removed++; }
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (code !== "ENOENT") {
+            if (mark.run(row.path, (code ?? "UNKNOWN").slice(0, 64), Date.now()).changes) {
+              result.failed++;
+              result.first_failure ??= { path: row.path, code: (code ?? "UNKNOWN").slice(0, 64) };
+            }
+            continue;
+          }
+        }
+        forgetExport.run(...fields);
+      }
+    });
+    const end = rows[rows.length - 1]!;
+    exportedAt = end.created;
+    exportedPath = end.path;
+    await yieldTurn();
+  }
   if (maintenance || Date.now() >= auditDeadline()) await cleanupAudit(cutoff);
   if (maintenance) {
+    db.prepare("DELETE FROM exports WHERE created<=?").run(cutoff);
     const active = "('queued','running','needs_input')";
     const old = db.prepare(`SELECT id FROM jobs WHERE status NOT IN ${active} AND (updated<=? OR id IN (SELECT id FROM jobs WHERE status NOT IN ${active} ORDER BY updated DESC LIMIT -1 OFFSET ?)) LIMIT ${BATCH}`);
     while (true) {
@@ -164,11 +195,11 @@ async function sweep(maintenance: boolean, discover: boolean) {
       } catch (error) { db.exec("ROLLBACK"); throw error; }
       await yieldTurn();
     }
-    await prune("artifacts", "job_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM jobs WHERE jobs.id=artifacts.job_id)");
+    await prune("job_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM jobs WHERE jobs.id=artifacts.job_id)");
     const budget = cfg.max_artifact_mb * 1024 * 1024;
     // Unreclaimable files cannot be made smaller by repeatedly evicting healthy new output.
     const { used } = db.prepare("SELECT COALESCE(SUM(bytes),0) AS used FROM artifacts WHERE NOT EXISTS (SELECT 1 FROM retention_failures WHERE path=artifacts.file)").get() as { used: number };
-    if (used > budget) await prune("artifacts", "1", [], used - budget);
+    if (used > budget) await prune("1", [], used - budget);
     if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ui_tests'").get()) {
       db.prepare("DELETE FROM ui_tests WHERE updated<=?").run(cutoff);
     }
@@ -219,15 +250,37 @@ export async function cleanup(maintenance = true, discover = true): Promise<Clea
   return cleaning;
 }
 
-/**
- * Copies written outside the state directory (screenshot/record save_path, test_export directories)
- * are tracked too, so the same retention removes them: nothing this server produces accumulates.
- */
-export async function trackExport(file: string) {
-  const db = await database(), resolved = path.resolve(file);
-  db.prepare("INSERT OR REPLACE INTO exports(path,created) VALUES(?,?)").run(resolved, Date.now());
-  db.prepare("DELETE FROM retention_failures WHERE path=?").run(resolved);
+export function exportIdentity(file: string) {
+  const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  return stat && [stat.dev, stat.ino, stat.birthtimeNs, stat.ctimeNs, stat.mtimeNs, stat.size].join(":");
+}
+
+export async function trackExport(file: string, publish?: () => void) {
+  const resolved = path.resolve(file);
+  const existing = publish ? undefined : exportIdentity(resolved);
+  const db = await database();
+  storageTransaction(db, () => {
+    publish?.();
+    const identity = publish ? exportIdentity(resolved) : existing;
+    invariant(identity, "EVIDENCE_MISSING", "Exported file is missing", { file: resolved });
+    db.prepare("INSERT OR REPLACE INTO exported_files(path,created,identity) VALUES(?,?,?)").run(resolved, Date.now(), identity);
+    db.prepare("DELETE FROM exports WHERE path=?").run(resolved);
+    db.prepare("DELETE FROM retention_failures WHERE path=?").run(resolved);
+  });
   scheduleCleanup(1000);
+}
+
+/** Stage large writes off the state database lock, then publish a complete file and its identity. */
+export async function writeExport(file: string, write: (temporary: string) => Promise<void>) {
+  const parent = path.dirname(file);
+  await fs.promises.mkdir(parent, { recursive: true });
+  const resolved = fs.existsSync(file) ? fs.realpathSync.native(file) : path.join(fs.realpathSync.native(parent), path.basename(file));
+  const temporary = path.join(path.dirname(resolved), `.deveco-export-${crypto.randomUUID()}.tmp`);
+  try {
+    await write(temporary);
+    await trackExport(resolved, () => fs.renameSync(temporary, resolved));
+  } finally { await fs.promises.rm(temporary, { force: true }); }
+  return file;
 }
 
 function arm(at: number) {
@@ -249,7 +302,7 @@ async function tick() {
     if (stopped) return;
     const db = await database();
     const artifact = db.prepare("SELECT created FROM artifacts WHERE NOT EXISTS (SELECT 1 FROM retention_failures WHERE path=artifacts.file) ORDER BY created LIMIT 1").get() as { created: number } | undefined;
-    const exported = db.prepare("SELECT created FROM exports WHERE NOT EXISTS (SELECT 1 FROM retention_failures WHERE path=exports.path) ORDER BY created LIMIT 1").get() as { created: number } | undefined;
+    const exported = db.prepare("SELECT created FROM exported_files WHERE NOT EXISTS (SELECT 1 FROM retention_failures WHERE path=exported_files.path) ORDER BY created LIMIT 1").get() as { created: number } | undefined;
     // Cheap reconciliation catches another writer, wall-clock changes and wake from sleep.
     arm(Math.min(Date.now() + RECHECK, maintenanceAt, discoveryAt, orphanAt, storageDeadline(), auditDeadline(), (artifact?.created ?? Infinity) + DAY, (exported?.created ?? Infinity) + DAY));
   } catch (error) {

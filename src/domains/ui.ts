@@ -6,7 +6,7 @@ import { pathToFileURL } from "node:url";
 import zlib from "node:zlib";
 import { StringDecoder } from "node:string_decoder";
 import { setTimeout as delay } from "node:timers/promises";
-import { artifactDir, commitArtifact, saveArtifact, trackExport } from "../core/artifacts.js";
+import { artifactDir, commitArtifact, saveArtifact, writeExport } from "../core/artifacts.js";
 import { config, assetRoot } from "../core/config.js";
 import { errorResult, invariant, ToolError } from "../core/errors.js";
 import { clip } from "../core/files.js";
@@ -298,12 +298,10 @@ export async function blankScreen(target: string, signal?: AbortSignal) {
 }
 
 /** Copy a produced file to a user-chosen absolute path (file, or directory => keep the name). */
-export function saveCopy(file: string, target: string) {
+function saveCopy(file: string, target: string) {
   invariant(path.isAbsolute(target), "INVALID_INPUT", "save_path must be an absolute path");
   const dest = fs.existsSync(target) && fs.statSync(target).isDirectory() ? path.join(target, path.basename(file)) : target;
-  fs.mkdirSync(path.dirname(dest), { recursive: true });
-  fs.copyFileSync(file, dest);
-  return dest;
+  return writeExport(dest, (temporary) => fs.promises.copyFile(file, temporary, fs.constants.COPYFILE_EXCL));
 }
 
 /* -------------------------------- windows -------------------------------- */
@@ -483,8 +481,7 @@ export async function screenshot(target: string, options: { format?: "jpeg" | "p
     if (!(fs.existsSync(local) && fs.statSync(local).size > 0)) await assertConnected(target, signal);
     invariant(fs.existsSync(local) && fs.statSync(local).size > 0, "SCREENSHOT_FAILED", "Screenshot transfer failed");
     const data = fs.readFileSync(local);
-    const saved = options.save_path ? saveCopy(local, options.save_path) : undefined;
-    if (saved) await trackExport(saved);
+    const saved = options.save_path ? await saveCopy(local, options.save_path) : undefined;
     const artifact = await commitArtifact(id, local, mime);
     return { artifact_id: artifact.artifact_id, bytes: artifact.bytes, mime, data: data.toString("base64"), ...(saved ? { saved } : {}) };
   } finally {
@@ -1500,8 +1497,7 @@ export async function stopRecording(target: string, options: { discard?: boolean
     failure = failure ? new ToolError("UI_RECORD_FAILED", "Recording export and staging cleanup both failed; session retained", { export: errorResult(failure), cleanup: errorResult(error), staging }) : error;
   }
   if (failure) { fs.rmSync(local, { force: true }); throw failure; }
-  const copy = options.save_path ? saveCopy(local, options.save_path) : undefined;
-  if (copy) await trackExport(copy);
+  const copy = options.save_path ? await saveCopy(local, options.save_path) : undefined;
   const artifact = await commitArtifact(id, local, "video/mp4");
   await setSession(target, undefined, current.name);
   return { saved: copy ?? local, bytes: artifact.bytes, seconds: Math.round((Date.now() - current.started) / 1000), artifact_id: artifact.artifact_id };

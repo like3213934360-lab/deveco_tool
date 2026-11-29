@@ -64,7 +64,7 @@ node bin/deveco-mcp.mjs init --host codex --project .      # 项目级配置（.
 | `appanalyzer_clt` | 单独提供 AppAnalyzer 的 Command Line Tools 根目录 |
 | `java_home` | 使用的 JDK |
 | `state_dir` | 状态目录，默认 `~/.deveco-mcp` |
-| `retention_days` | 固定为 1：电脑端截图、录屏、日志及 `save_path` / `test_export` 副本满 24 小时自动删除；不接受更长保留期 |
+| `retention_days` | 固定为 1。电脑端截图、录屏、日志及未被改写的 `save_path` / `test_export` 副本满 24 小时自动删除 |
 | `max_jobs` | 最多保留的任务数，默认 200 |
 | `max_artifact_mb` | 制品总大小上限，默认 512 |
 | `session_idle_minutes` | 语言服务等会话的空闲关闭时间，默认 10 |
@@ -354,7 +354,7 @@ Other config keys:
 | `appanalyzer_clt` | Separate Command Line Tools root for AppAnalyzer |
 | `java_home` | JDK to use |
 | `state_dir` | State location; default `~/.deveco-mcp` |
-| `retention_days` | Fixed at 1: local screenshots, recordings, logs and `save_path` / `test_export` copies are deleted automatically after 24 hours; longer retention is rejected |
+| `retention_days` | Fixed at 1. Local screenshots, recordings, logs and unmodified `save_path` / `test_export` copies expire after 24 hours |
 | `max_jobs` | Default 200 |
 | `max_artifact_mb` | Default 512 |
 | `session_idle_minutes` | Default 10 |

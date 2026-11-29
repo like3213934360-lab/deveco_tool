@@ -21,10 +21,10 @@ test("Testing service maintenance uses the advertised CLI and verifies the resul
   const directory = path.join(work, "testing cli"), bin = path.join(directory, "bin");
   fs.mkdirSync(bin, { recursive: true });
   const win = process.platform === "win32", ext = win ? ".bat" : ".sh";
-  const manifest = path.join(directory, "capabilities.json"), version = path.join(bin, "version");
+  const manifest = path.join(directory, "capabilities.json"), version = path.join(bin, "version"), script = path.join(bin, "DevEcoTestingCli" + ext);
   fs.writeFileSync(path.join(bin, win ? "java.exe" : "java"), "");
   fs.writeFileSync(path.join(bin, "DevEcoTestingConsole" + ext), win ? "@exit /b 89\r\n" : "#!/bin/sh\nexit 89\n", { mode: 0o755 });
-  fs.writeFileSync(path.join(bin, "DevEcoTestingCli" + ext), win
+  fs.writeFileSync(script, win
     ? '@"%TESTING_FIXTURE_NODE%" fixture.cjs %*\r\n' : '#!/bin/sh\nexec "$TESTING_FIXTURE_NODE" fixture.cjs "$@"\n', { mode: 0o755 });
   fs.writeFileSync(path.join(bin, "fixture.cjs"), `
     const fs = require("node:fs");
@@ -65,6 +65,11 @@ test("Testing service maintenance uses the advertised CLI and verifies the resul
   fs.unlinkSync(path.join(bin, "ignore"));
   assert.equal((await maintain("update")).result.after.version, "2.0");
   assert.equal((await maintain("update")).result.changed, false);
+  fs.unlinkSync(script);
+  const unavailable = (await maintain("update")).error;
+  assert.equal(unavailable.code, "CAPABILITY_UNAVAILABLE");
+  assert.match(unavailable.message, /requires DevEcoTestingCli/);
+  assert.equal(fs.readFileSync(version, "utf8"), "2.0");
 });
 const cmd = (script) => ({ file: process.execPath, args: ['-e', script] });
 const check = (id, verdict) => ({ id, type: 'command', command: cmd(`console.log(JSON.stringify({verdict:${JSON.stringify(verdict)}}))`) });

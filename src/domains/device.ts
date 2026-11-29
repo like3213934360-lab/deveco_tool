@@ -5,6 +5,7 @@ import { artifactDir, saveArtifact } from "../core/artifacts.js";
 import { invariant, ToolError } from "../core/errors.js";
 import { clip } from "../core/files.js";
 import { grepMatcher } from "../core/grep.js";
+import { isOperationTarget } from "../core/operations.js";
 import { run, type RunResult } from "../core/proc.js";
 import { toolCommand } from "../core/toolchain.js";
 
@@ -59,6 +60,8 @@ export async function deviceSummary(target: string, signal?: AbortSignal) {
  * lists every device (and whether it matches the project's deviceTypes when a project is given).
  */
 export async function resolveTarget(target: string | undefined, signal?: AbortSignal, projectDeviceTypes?: string[]): Promise<string> {
+  signal?.throwIfAborted();
+  if (target && isOperationTarget(target)) return target;
   const targets = await listTargets(signal);
   if (target) {
     if (targets.includes(target)) return target;

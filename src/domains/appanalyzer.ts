@@ -46,7 +46,6 @@ export function analyzerReport(raw: string, bundle: string, scope: "ux" | "power
 export async function analyzeApp(project: { root: string; bundleName: string }, target: string, options: unknown, signal: AbortSignal, jobId?: string) {
   const selected = analyzerOptions.parse(options), toolchainInfo = toolchain();
   invariant(toolchainInfo.components.appanalyzer, "CAPABILITY_UNAVAILABLE", "The selected CLT does not contain AppAnalyzer", undefined, "Use doctor to check the CLT installation");
-  invariant(process.platform !== "win32", "CAPABILITY_UNAVAILABLE", "AppAnalyzer batch launcher needs Windows execution support");
   const scope = selected.mode === "auto" ? selected.scope : selected.mode;
   const scenes = selected.mode === "power" ? undefined : selected.scenes;
   const packages = selected.mode === "power" ? undefined : selected.packages?.map((entry) => {
@@ -58,8 +57,9 @@ export async function analyzeApp(project: { root: string; bundleName: string }, 
   });
   if (scope !== "ux") {
     const help = await run(toolCommand("appanalyzer", selected.mode === "power" ? ["-h"] : ["autoAnalyze", "-h"], project.root), { signal, timeoutMs: 10000 });
-    const capability = selected.mode === "power" ? /\bpowerAnalyze\b/ : /\bD04\b/;
-    invariant(capability.test(help.stdout + help.stderr), "CAPABILITY_UNAVAILABLE", "The selected AppAnalyzer does not advertise the requested power check");
+    const capability = selected.mode === "power" ? "powerAnalyze" : "D04";
+    invariant(new RegExp(`\\b${capability}\\b`).test(help.stdout + help.stderr), "CAPABILITY_UNAVAILABLE",
+      `The selected AppAnalyzer does not advertise ${capability}`, { mode: selected.mode });
   }
   if (scope !== "ux") invariant(!(await deviceSummary(target, signal)).emulator, "CAPABILITY_UNAVAILABLE", "AppAnalyzer power checks require a physical device");
   const foreground = parseForeground(await checkedCommand(target, ["aa", "dump", "-l"], signal));

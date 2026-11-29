@@ -8,7 +8,15 @@ import { build } from "esbuild";
 import { temporaryDirectory } from "../support/workspace.mjs";
 
 const work = temporaryDirectory("deveco-checker-process-"), bundle = path.join(work, "checker.mjs");
-const mode = path.join(work, "mode"), started = path.join(work, "started");
+const mode = path.join(work, "mode"), started = path.join(work, "started"), requests = path.join(work, "requests");
+fs.writeFileSync(requests, "");
+const project = path.join(work, "project"), sdk = path.join(work, "sdk");
+fs.mkdirSync(project);
+const loader = path.join(sdk, "default/openharmony/ets/build-tools/ets-loader/lib/ets_checker.js");
+fs.mkdirSync(path.dirname(loader), { recursive: true });
+fs.writeFileSync(loader, "const main = require('../main');");
+const source = path.join(project, "Index.ets");
+fs.writeFileSync(source, "export const value = 1");
 process.env.DEVECO_STATE_DIR = path.join(work, "state");
 fs.mkdirSync(path.join(work, "resources/vendor"), { recursive: true });
 fs.writeFileSync(path.join(work, "resources/vendor/arkts-check.cjs"), `
@@ -17,7 +25,10 @@ fs.appendFileSync(${JSON.stringify(started)},process.pid+'\\n');
 if(fs.readFileSync(${JSON.stringify(mode)},'utf8')==='ready')console.log(JSON.stringify({ready:true}));
 readline.createInterface({input:process.stdin}).on('line',line=>{
  const request=JSON.parse(line);if(request.shutdown)process.exit(0);
- console.log(JSON.stringify({id:request.id,result:{checkedFiles:[],errors:[],summary:{errorCount:0,warnCount:0,fileCount:0}}}));
+ fs.appendFileSync(${JSON.stringify(requests)},JSON.stringify(request)+'\\n');
+ const checkedFiles=request.files??[];
+ const errors=checkedFiles.filter(file=>fs.readFileSync(file,'utf8').includes('invalid')).map(file=>({file,severity:'error',message:'fixture diagnostic'}));
+ console.log(JSON.stringify({id:request.id,result:{checkedFiles,errors,summary:{errorCount:errors.length,warnCount:0,fileCount:checkedFiles.length}}}));
 });`);
 await build({ stdin: { contents: `export {arktsCheck} from './src/domains/code.ts';export {closeAllSessions} from './src/core/sessions.ts';export {stopCleanup} from './src/core/artifacts.ts';export {closeDatabase} from './src/core/db.ts';`, resolveDir: process.cwd() },
   outfile: bundle, bundle: true, format: "esm", platform: "node", packages: "external", logLevel: "error",
@@ -26,7 +37,7 @@ await build({ stdin: { contents: `export {arktsCheck} from './src/domains/code.t
     b.onResolve({ filter: /core\/config\.js$/ }, (a) => a.importer.replaceAll("\\", "/").endsWith("/domains/code.ts") ? { path: "config", namespace: "fixture" } : undefined);
     b.onLoad({ filter: /.*/, namespace: "fixture" }, (a) => ({ contents: a.path === "config"
       ? `export const assetRoot=${JSON.stringify(work)};export const stateDir=()=>${JSON.stringify(path.join(work, "state"))};`
-      : `export const toolchain=()=>({root:${JSON.stringify(work)},content:${JSON.stringify(work)},components:{etsLoader:'fixture'}});export const component=()=>${JSON.stringify(process.execPath)};export const toolCommand=()=>{throw new Error('unexpected SDK call')};export const sdkInfo=()=>({});` }));
+      : `export const toolchain=()=>({root:${JSON.stringify(work)},content:${JSON.stringify(work)},sdk:${JSON.stringify(sdk)},components:{etsLoader:${JSON.stringify(loader)}}});export const component=()=>${JSON.stringify(process.execPath)};export const toolCommand=()=>{throw new Error('unexpected SDK call')};export const sdkInfo=()=>({});` }));
   } }] });
 const m = await import(pathToFileURL(bundle).href);
 after(async () => { await m.closeAllSessions(); await m.stopCleanup(); m.closeDatabase(); fs.rmSync(work, { recursive: true, force: true }); });
@@ -35,16 +46,17 @@ test("warm checker requests release abort listeners after every result", async (
   fs.writeFileSync(mode, "ready");
   const controller = new AbortController();
   for (let i = 0; i < 15; i++) {
-    assert.equal((await m.arktsCheck(work, [], controller.signal)).passed, true);
+    assert.equal((await m.arktsCheck(project, [], controller.signal, false, {}, false)).passed, true);
     assert.equal(getEventListeners(controller.signal, "abort").length, 0);
   }
   assert.equal(fs.readFileSync(started, "utf8").trim().split("\n").length, 1);
+  assert.equal(fs.readFileSync(requests, "utf8").trim().split("\n").length, 15);
   await m.closeAllSessions();
 });
 
 test("cancellation during checker startup rejects promptly and kills its owned process", async () => {
   fs.writeFileSync(mode, "silent");
-  const controller = new AbortController(), pending = m.arktsCheck(work, [], controller.signal);
+  const controller = new AbortController(), pending = m.arktsCheck(project, [], controller.signal);
   const before = performance.now();
   const timer = setTimeout(() => controller.abort(), 200);
   try { await assert.rejects(pending, { code: "CANCELLED" }); }
@@ -57,4 +69,48 @@ test("cancellation during checker startup rejects promptly and kills its owned p
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   assert.fail("cancelled checker still running");
+});
+
+test("read-only ArkTS checks reuse only unchanged inputs and give each call its own report", async () => {
+  fs.writeFileSync(mode, "ready");
+  const signal = new AbortController().signal, dependency = path.join(project, "Value.ets");
+  const profile = path.join(project, "build-profile.json5");
+  fs.writeFileSync(profile, "{app:{products:[{name:'default'},{name:'phone'}]}}");
+  fs.writeFileSync(dependency, "export const value = 1");
+  fs.writeFileSync(source, "import {value} from './Value'; export const status = 'correct';");
+  const check = (selection = {}, fix = false) => m.arktsCheck(project, ["Index.ets"], signal, fix, selection);
+  const calls = () => fs.readFileSync(requests, "utf8").split("\n").length - 1;
+  const offset = calls();
+  const first = await check(), second = await check();
+  assert.equal(first.passed, true);
+  assert.equal(second.passed, true);
+  assert.notEqual(first.report_artifact, second.report_artifact);
+  assert.equal(calls(), offset + 1);
+
+  const { atime, mtime } = fs.statSync(source);
+  fs.writeFileSync(source, fs.readFileSync(source, "utf8").replace("correct", "invalid"));
+  fs.utimesSync(source, atime, mtime);
+  const invalid = await check();
+  assert.equal(invalid.passed, false);
+  assert.equal(invalid.issues[0].message, "fixture diagnostic");
+  assert.equal(calls(), offset + 2);
+  assert.equal((await check()).passed, false);
+  assert.equal(calls(), offset + 2);
+
+  fs.writeFileSync(dependency, "export const value = 2");
+  await check();
+  fs.unlinkSync(dependency);
+  await check();
+  fs.appendFileSync(profile, "\n// Config changed\n");
+  await check();
+  await check({ product: "phone" });
+  await check({ product: "phone" }, true);
+  assert.equal(calls(), offset + 7);
+
+  const media = path.join(project, "entry/src/main/resources/base/media");
+  await check({ product: "phone" });
+  fs.mkdirSync(media, { recursive: true });
+  fs.writeFileSync(path.join(media, "badge.png"), "new media resource name");
+  await check({ product: "phone" });
+  assert.equal(calls(), offset + 9);
 });

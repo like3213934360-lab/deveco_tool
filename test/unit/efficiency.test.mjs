@@ -17,7 +17,7 @@ const src = (f) => JSON.stringify(path.join(root, "src", f));
 const entry = path.join(out, "entry.ts");
 fs.writeFileSync(entry, [
   `export { screenDiff, stepAction, visibleLabels } from ${src("domains/uibatch.ts")};`,
-  `export { snapshotSources, diffSources, importersOf, sourceIdentity, changedSources, rememberSources } from ${src("domains/preflight.ts")};`,
+  `export { snapshotSources, diffSources, importersOf, sourceIdentity, analysisInputs, changedSources, rememberSources } from ${src("domains/preflight.ts")};`,
   `export { closeDatabase } from ${src("core/db.ts")};`,
   `export { saveExecutedFlow, readFlow } from ${src("domains/flows.ts")};`,
   `export { parseSourceRefs, resolveRef, locate, snippet, mapPosition } from ${src("domains/sourcemap.ts")};`,
@@ -471,11 +471,31 @@ test("preflight detects a changed source with identical legacy timestamps and si
   const { mtimeMs, ctimeMs, size } = fs.statSync(file);
   t.after(() => m.closeDatabase());
   // Persist the old bytes' digest with precisely the metadata of the new bytes.
-  await m.rememberSources(project, { "Index.ets": `${mtimeMs},${ctimeMs}:${size}:c00dbbc9dadfbe1e` });
+  await m.rememberSources(project, { ...m.analysisInputs(project), "Index.ets": `${mtimeMs},${ctimeMs}:${size}:c00dbbc9dadfbe1e` });
   const changed = await m.changedSources(project);
   assert.deepEqual(changed.files, ["Index.ets"]);
   await m.rememberSources(project, changed.snapshot);
   assert.deepEqual((await m.changedSources(project)).files, []);
+});
+
+test("preflight rechecks after config edits, target changes and deletion of a previously failing file", async () => {
+  const project = fs.mkdtempSync(path.join(out, "preflight-inputs-"));
+  const manifest = path.join(project, "oh-package.json5"), file = path.join(project, "Broken.ets");
+  const select = { product: "phone", targets: { entry: "phone" } };
+  fs.writeFileSync(manifest, "{name:'original'}");
+  fs.writeFileSync(file, "export const bad: number = 'wrong'");
+  let previous = await m.changedSources(project, 200, select);
+  assert.equal(previous.files, undefined);
+  await m.rememberSources(project, previous.snapshot, ["Broken.ets"]);
+  assert.deepEqual((await m.changedSources(project, 200, select)).files, ["Broken.ets"]);
+  fs.unlinkSync(file);
+  previous = await m.changedSources(project, 200, select);
+  assert.equal(previous.files, undefined);
+  await m.rememberSources(project, previous.snapshot);
+  assert.deepEqual((await m.changedSources(project, 200, select)).files, []);
+  assert.equal((await m.changedSources(project, 200, { ...select, targets: { entry: "tablet" } })).files, undefined);
+  fs.writeFileSync(manifest, "{name:'modified'}");
+  assert.equal((await m.changedSources(project, 200, select)).files, undefined);
 });
 
 test("artifact read hints: every artifact id in any response shape gets a job read line", () => {

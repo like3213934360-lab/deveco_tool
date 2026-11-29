@@ -53,7 +53,8 @@ async function serviceCatalog(runtime: NonNullable<ReturnType<typeof testingRunt
 export async function maintainTestingService(operation: "install" | "update", key: string, signal: AbortSignal) {
   invariant(/^[A-Za-z][A-Za-z0-9_-]{0,79}$/.test(key), "INVALID_INPUT", "Select a Testing service key");
   const runtime = testingRuntime(undefined, true);
-  invariant(runtime && runtime.commands?.includes("list") && runtime.commands.includes(operation), "CAPABILITY_UNAVAILABLE",
+  invariant(runtime, "CAPABILITY_UNAVAILABLE", "Standalone service maintenance requires DevEcoTestingCli and its bundled Java", { operation });
+  invariant(runtime.commands?.includes("list") && runtime.commands.includes(operation), "CAPABILITY_UNAVAILABLE",
     "The selected Testing CLI must declare list and the requested service operation", { operation });
   const before = (await serviceCatalog(runtime, signal)).find((row) => row.key === key);
   invariant(before, "NOT_FOUND", "Testing service key is absent from the vendor catalog", { key });

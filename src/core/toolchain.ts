@@ -106,6 +106,24 @@ export function component(name: Component, tc = toolchain()): string {
   return file;
 }
 
+// Use the vendor batch launcher's Java entry point so Windows paths stay ordinary argv values.
+export function appAnalyzerJavaCommand(launcher: Command, configuredJava?: string): Command {
+  const root = path.dirname(path.dirname(launcher.file)), home = path.join(root, "appanalyzer"), lib = path.join(home, "lib");
+  const java = [path.join(root, "tool/jre/bin/java.exe"), configuredJava].find(file => file && isFile(file));
+  invariant(java && fs.statSync(lib, { throwIfNoEntry: false })?.isDirectory(), "CAPABILITY_UNAVAILABLE",
+    "Windows AppAnalyzer needs a complete CLT installation with its Java runtime and appanalyzer/lib");
+  const env = launcher.env ?? {}, node = env.DEVECO_NODE_HOME || path.join(root, "tool", "node");
+  return {
+    file: java,
+    cwd: launcher.cwd,
+    env: { ...env, JAVA_HOME: path.dirname(path.dirname(java)), DEVECO_NODE_HOME: node,
+      PATH: [node, env.PATH ?? env.Path].filter(Boolean).join(path.delimiter) },
+    args: ["-XX:+IgnoreUnrecognizedVMOptions", "--sun-misc-unsafe-memory-access=allow", "-Dappanalyzer.platform=cli", "-Djava.awt.headless=true",
+      "-Dstdout.encoding=UTF-8", "-Dstderr.encoding=UTF-8", `-Dlog.dir=${path.join(home, "log")}`,
+      "-classpath", path.join(lib, "*"), "com.huawei.deveco.appanalyzer.Main", ...launcher.args],
+  };
+}
+
 /** Build a spawnable command for a toolchain component (js via bundled node, jar via java). */
 export function toolCommand(name: Component, args: string[], cwd?: string, extraEnv?: Record<string, string>): Command {
   const tc = toolchain();
@@ -116,6 +134,7 @@ export function toolCommand(name: Component, args: string[], cwd?: string, extra
     ...(tc.components.java ? { JAVA_HOME: path.dirname(path.dirname(tc.components.java)) } : {}),
     ...extraEnv,
   };
+  if (name === "appanalyzer" && file.endsWith(".bat")) return appAnalyzerJavaCommand({ file, args, cwd, env }, tc.components.java);
   if (file.endsWith(".js")) return { file: component("node", tc), args: [file, ...args], cwd, env };
   if (file.endsWith(".jar")) return { file: component("java", tc), args: ["-jar", file, ...args], cwd, env };
   return { file, args, cwd, env };

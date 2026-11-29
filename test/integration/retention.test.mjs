@@ -2,11 +2,24 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { connect } from "../support/mcp.mjs";
 import { once } from "node:events";
 import { spawn } from "node:child_process";
+import { pathToFileURL } from "node:url";
+import { build } from "esbuild";
 import { workspace, temporaryDirectory } from "../support/workspace.mjs";
+
+const fixture = temporaryDirectory("deveco-export-identity-");
+const bundle = path.join(fixture, "identity.mjs");
+after(() => fs.rmSync(fixture, { recursive: true, force: true }));
+await build({ stdin: { contents: "export { exportIdentity } from './src/core/artifacts.ts';", resolveDir: path.resolve(import.meta.dirname, "../..") },
+  outfile: bundle, bundle: true, format: "esm", platform: "node", packages: "external", logLevel: "error" });
+const { exportIdentity } = await import(pathToFileURL(bundle).href);
+const exportSchema = "CREATE TABLE exported_files(path TEXT PRIMARY KEY,created INTEGER NOT NULL,identity TEXT NOT NULL)";
+function seedExport(db, file, created) {
+  db.prepare("INSERT INTO exported_files VALUES(?,?,?)").run(file, created, exportIdentity(file));
+}
 
 test("startup removes expired invalid hot states, preserving valid, fresh and pinned state", async (t) => {
   const state = temporaryDirectory("deveco-retention-hot-"), dir = path.join(state, "hotpath");
@@ -81,14 +94,34 @@ test("owned test workspaces expire only after 24 hours and all parent/child user
   } finally { await child.close(); await collector?.close(); for (const area of [old, held, fresh, external]) area.remove(); fs.rmSync(unowned, { recursive: true, force: true }); fs.rmSync(state, { recursive: true, force: true }); }
 });
 
+test("startup drops path-only legacy receipts while preserving the files at those paths", async () => {
+  const area = workspace("retention-legacy-export");
+  const state = area.directory, replaced = path.join(state, "reused.png");
+  const db = new DatabaseSync(path.join(state, "state.db"));
+  db.exec("CREATE TABLE exports(path TEXT PRIMARY KEY,created INTEGER NOT NULL)");
+  db.prepare("INSERT INTO exports VALUES(?,0)").run(replaced);
+  db.close();
+  fs.writeFileSync(replaced, "contents from a different writer");
+  const client = connect({ DEVECO_STATE_DIR: state, DEVECO_CONFIG: path.join(state, "none.json") });
+  try {
+    await client.initialize();
+    assert.equal((await client.call("job", { action: "list" })).isError, false);
+    const check = new DatabaseSync(path.join(state, "state.db"), { readOnly: true });
+    try {
+      assert.equal(check.prepare("SELECT COUNT(*) AS n FROM exports").get().n, 0);
+      assert.equal(check.prepare("SELECT COUNT(*) AS n FROM exported_files").get().n, 0);
+      assert.equal(fs.readFileSync(replaced, "utf8"), "contents from a different writer");
+    } finally { check.close(); }
+  } finally { await client.close(); area.remove(); }
+});
+
 test("MCP expires media and exports at their deadline without jobs, and remains responsive during cleanup", async (t) => {
   const state = temporaryDirectory("deveco-retention-");
   const dir = path.join(state, "artifacts");
   fs.mkdirSync(dir);
   const db = new DatabaseSync(path.join(state, "state.db"));
   // Persistent output from an earlier session; startup supplies the remaining real schema.
-  db.exec(`CREATE TABLE artifacts(id TEXT PRIMARY KEY,job_id TEXT,file TEXT NOT NULL,mime TEXT NOT NULL,bytes INTEGER NOT NULL,created INTEGER NOT NULL);
-    CREATE TABLE exports(path TEXT PRIMARY KEY,created INTEGER NOT NULL);`);
+  db.exec(`CREATE TABLE artifacts(id TEXT PRIMARY KEY,job_id TEXT,file TEXT NOT NULL,mime TEXT NOT NULL,bytes INTEGER NOT NULL,created INTEGER NOT NULL); ${exportSchema}`);
   const put = db.prepare("INSERT INTO artifacts VALUES(?,NULL,?,'video/mp4',1,?)");
   const expired = [];
   db.exec("BEGIN");
@@ -109,7 +142,7 @@ test("MCP expires media and exports at their deadline without jobs, and remains 
   for (const file of [media, copy, orphan, fresh, user]) fs.writeFileSync(file, "x");
   put.run("due", media, deadline - 86400000);
   put.run("fresh", fresh, Date.now());
-  db.prepare("INSERT INTO exports VALUES(?,?)").run(copy, deadline - 86400000);
+  seedExport(db, copy, deadline - 86400000);
   fs.utimesSync(orphan, (deadline - 86400000) / 1000, (deadline - 86400000) / 1000);
   db.close();
   const client = connect({ DEVECO_STATE_DIR: state, DEVECO_CONFIG: path.join(state, "none.json") });
@@ -150,17 +183,17 @@ test("MCP logs a bounded failure summary, never retries the file and preserves t
   const state = temporaryDirectory("deveco-retention-failure-");
   const blocked = path.join(state, "export-0.mp4");
   const db = new DatabaseSync(path.join(state, "state.db"));
-  db.exec("CREATE TABLE exports(path TEXT PRIMARY KEY,created INTEGER NOT NULL)");
+  db.exec(exportSchema);
   db.exec("BEGIN");
   for (let i = 0; i < 70; i++) {
     const file = path.join(state, `export-${i}.mp4`);
     fs.mkdirSync(file);
     fs.writeFileSync(path.join(file, "keep"), "user content");
-    db.prepare("INSERT INTO exports VALUES(?,0)").run(file);
+    seedExport(db, file, 0);
   }
   const healthy = path.join(state, "healthy.mp4");
   fs.writeFileSync(healthy, "expiring normally");
-  db.prepare("INSERT INTO exports VALUES(?,?)").run(healthy, Date.now() - 86400000 + 1500);
+  seedExport(db, healthy, Date.now() - 86400000 + 1500);
   db.exec("COMMIT");
   db.close();
   const env = { DEVECO_STATE_DIR: state, DEVECO_CONFIG: path.join(state, "none.json") };
@@ -206,9 +239,9 @@ test("an inaccessible cleanup directory stops the cleaner once until a repaired 
   fs.writeFileSync(dir, "directory obstruction");
   fs.writeFileSync(copy, "await manual repair");
   const db = new DatabaseSync(path.join(state, "state.db"));
-  db.exec("CREATE TABLE exports(path TEXT PRIMARY KEY,created INTEGER NOT NULL)");
+  db.exec(exportSchema);
   const deadline = Date.now() + 1500;
-  db.prepare("INSERT INTO exports VALUES(?,?)").run(copy, deadline - 86400000);
+  seedExport(db, copy, deadline - 86400000);
   db.close();
   const env = { DEVECO_STATE_DIR: state, DEVECO_CONFIG: path.join(state, "none.json") };
   let client = connect(env);

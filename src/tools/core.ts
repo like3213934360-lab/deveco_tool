@@ -614,7 +614,7 @@ export const uiTool = tool({
     all_windows: z.boolean().optional().describe("All displays; excludes window"),
     node: z.string().optional().describe("Tree subtree id/key"),
     display: z.number().int().optional().describe("UI display ID"),
-    save_path: z.string().optional().describe("screenshot/record_stop: absolute copy; automatically deleted after 24h"),
+    save_path: z.string().optional().describe("screenshot/record_stop: absolute copy; expires after 24h if unchanged"),
     depth: z.number().int().min(0).max(100).optional().describe("0 all, 1 root"),
     all: z.boolean().optional().describe("windows: system windows; displays: screen id, Hz, VPR, rotation"),
     discard: z.boolean().optional().describe("record_stop: skip download"),
