@@ -89,7 +89,7 @@
   {"id":"project-verify","goal":"按验收计划验证 Demo 并导出证据","expect":[{"tool":"project","arguments":{"action":"verify","project":"/workspace/Demo","plan":"verify.json","output":"/workspace/evidence/new"}}]},
   {"id":"project-entries","goal":"列出工程 Ability Extension 卡片入口配置","expect":[{"tool":"project","arguments":{"action":"entries","project":"/workspace/Demo"}}]},
   {"id":"project-import-page","goal":"预览 /workspace/Demo 中 staged/import.json 的页面导入计划，不写项目文件。","expect":[{"tool":"project","arguments":{"action":"import_page","project":"/workspace/Demo","plan":"staged/import.json"}}]},
-  {"id":"project-export-page","goal":"按 /workspace/Demo 的 design.json 生成 ArkUI 和媒体，产物写到 /workspace/staged。","expect":[{"tool":"project","arguments":{"action":"export_page","project":"/workspace/Demo","plan":"design.json","output":"/workspace/staged"}}]},
+  {"id":"project-export-page","goal":"按 /workspace/Demo 的 design.json 采集 HTML 深浅色布局和参考图，产物写到 /workspace/staged。","expect":[{"tool":"project","arguments":{"action":"export_page","project":"/workspace/Demo","plan":"design.json","output":"/workspace/staged"}}]},
   {"id":"job-resources","goal":"只查询本机 MCP 资源占用","expect":[{"tool":"job","arguments":{"action":"resources"}}]},
   {"id":"job-release-resource","goal":"已核验死进程 12345 的副作用，释放它的明确工程锁","expect":[{"tool":"job","arguments":{"action":"release_resource","resource":"project:/workspace/Demo","owner_pid":12345}}]},
   {"id":"code-origin","goal":"查找 HelloWorld 节点标识的静态源码候选","expect":[{"tool":"code","arguments":{"action":"origin","project":"/workspace/Demo","key":"HelloWorld"}}]},

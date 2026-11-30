@@ -86,5 +86,14 @@ export async function app(t, device = true, kind = process.env.E2E_DEVICE_KIND ?
   const launch = () => call("run", { action: "launch", project, target });
   const file = "entry/src/main/ets/pages/Index.ets";
   const lsp = (op, args = {}) => call("code", { action: "lsp", project, file, op, ...args });
-  return { ...context, target, project, bundle, ui, visible, launch, file, lsp, info };
+  const installed = async () => {
+    for (let offset = 0; offset !== null;) {
+      const page = await call("device", { action: "app", operation: "list", target, offset, limit: 200 });
+      if (page.bundles.includes(bundle)) return true;
+      assert.ok(page.next_offset === null || page.next_offset > offset);
+      offset = page.next_offset;
+    }
+    return false;
+  };
+  return { ...context, target, project, bundle, ui, visible, launch, file, lsp, info, installed };
 }

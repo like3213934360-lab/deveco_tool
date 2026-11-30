@@ -30,8 +30,8 @@ fs.writeFileSync(entry, [
   `export { parseDuration } from ${JSON.stringify(path.join(root, "src/domains/device.ts"))};`,
   `export { projectRoots, findProjectRoot, selectRunModules, BuildOutputParser, cleanArguments, buildOutputs } from ${JSON.stringify(path.join(root, "src/domains/project.ts"))};`,
   `export { readonlySqlAllowed, readonlyShellArgs, appDatabasePath } from ${JSON.stringify(path.join(root, "src/domains/device.ts"))};`,
-  `export { readHtml } from ${JSON.stringify(path.join(root, "src/domains/design-markup.ts"))};`,
-  `export { arkuiPage } from ${JSON.stringify(path.join(root, "src/domains/design-arkui.ts"))};`,
+  `export { exportDesign } from ${JSON.stringify(path.join(root, "src/domains/design-export.ts"))};`,
+  `export { checkStaticHtml } from ${JSON.stringify(path.join(root, "src/domains/design-browser.ts"))};`,
   `export { profilerRuntime, extractLaunchMetrics, parseHiperfReport } from ${JSON.stringify(path.join(root, "src/domains/profiler.ts"))};`,
 ].join("\n"));
 await build({ entryPoints: [entry], outfile: path.join(out, "entry.mjs"), bundle: true, format: "esm", platform: "node", packages: "external", logLevel: "error", nodePaths: [path.join(root, "node_modules")] });
@@ -765,63 +765,30 @@ test('checker recomputes project diagnostics after fixes and reverts without dup
   assert.deepEqual(Array.from(sorted, d => d.message), ['a', 'c', 'b']);
 });
 
-test("html-to-arkui compiles CSS cascade, vars, inheritance, grid, scroll, gradients, controls, inline svg, and rejects unsupported CSS", () => {
-  const html = `
-    <style>
-      :root { --accent: #0a59f7; --space: 4px 8px 12px 16px; }
-      body { color: rgba(16, 24, 40, 0.9); font-size: 1rem; }
-      #shell { overflow-y: auto; padding: var(--space); background: linear-gradient(90deg, #fff 0%, #f5f7fa 100%); }
-      .grid-box > .tile { border: 1px solid #d0d7de; border-radius: 8px 4px; box-shadow: 0 2px 6px rgba(0, 0, 0, 0.12); }
-      .grid-box { display: grid; grid-template-columns: 1fr 2fr; gap: 10px; }
-      .row { display: flex; flex-wrap: wrap; gap: 8px; }
-      .grow { flex: 1; }
-      .cta { background-color: var(--accent); color: #fff; }
-      .hidden { display: none; }
-    </style>
-    <div id="shell">
-      <p><span>Hello</span> <strong>ArkUI</strong></p>
-      <div class="row">
-        <input type="search" placeholder="Find" class="grow"/>
-        <input type="checkbox" checked/>
-        <button class="cta">Go</button>
-      </div>
-      <div class="grid-box"><div class="tile"><p>A</p></div><div class="tile"><p>B</p></div></div>
-      <textarea placeholder="Notes"></textarea>
-      <hr/>
-      <progress value="40" max="100"></progress>
-      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M0 0h10v10H0z"/></svg>
-      <p class="hidden">Skip me</p>
-    </div>
-  `;
-  const tree = m.readHtml(html);
-  const assets = [];
-  const code = m.arkuiPage(tree, "DemoPage", (src, inlineSvg) => {
-    assets.push({ src, inlineSvg });
-    return inlineSvg ? "inline_svg_0" : "img_0";
-  });
-  assert.match(code, /struct DemoPage/);
-  assert.match(code, /Scroll\(\)/);
-  assert.match(code, /linearGradient\(/);
-  assert.match(code, /padding\(\{ top: 4, right: 8, bottom: 12, left: 16 \}\)/);
-  assert.match(code, /Search\(\{ placeholder: "Find" \}\)/);
-  assert.match(code, /Checkbox\(\)\.select\(true\)/);
-  assert.match(code, /layoutWeight\(1\)/);
-  assert.match(code, /Grid\(\)/);
-  assert.match(code, /GridItem\(\)/);
-  assert.match(code, /TextArea\(\{ placeholder: "Notes" \}\)/);
-  assert.match(code, /Divider\(\)/);
-  assert.match(code, /Progress\(\{ value: 40, total: 100 \}\)/);
-  assert.match(code, /Span\("ArkUI"\)/);
-  assert.match(code, /\.fontColor\("#e6101828"\)/); // inherited body rgba color normalized to #AARRGGBB
-  assert.doesNotMatch(code, /Skip me/);
-  assert.equal(assets.length, 1);
-  assert.match(assets[0].inlineSvg, /viewBox="0 0 24 24"/);
-  assert.match(code, /Image\(\$r\('app\.media\.inline_svg_0'\)\)\.width\(24\)\.height\(24\)/);
+test("HTML capture accepts static CSS and rejects active markup before starting Chrome", () => {
+  m.checkStaticHtml('<style>@media (prefers-color-scheme:dark) { :root { color:white } }</style><p>Hello</p>');
+  for (const html of ['<script>1</script>', '<svg onload="x()"></svg>', '<meta http-equiv="refresh" content="0">',
+    '<iframe src="local.html"></iframe>', '<link rel="preload" href="other.html">']) {
+    assert.throws(() => m.checkStaticHtml(html), { code: "CAPABILITY_UNAVAILABLE" });
+  }
+  assert.throws(() => m.checkStaticHtml("<div>".repeat(70)), { code: "INVALID_INPUT" });
+});
 
-  assert.throws(() => m.readHtml("<style>@media (max-width:600px){.a{color:#000}}</style><p>x</p>"), { code: "CAPABILITY_UNAVAILABLE" });
-  assert.throws(() => m.readHtml("<style>.a:hover{color:#000}</style><p class='a'>x</p>"), { code: "CAPABILITY_UNAVAILABLE" });
-  assert.throws(() => m.arkuiPage(m.readHtml("<div style='position: fixed; top: 0'>x</div>"), "FixedPage", () => "x"), { code: "CAPABILITY_UNAVAILABLE" });
-  assert.throws(() => m.arkuiPage(m.readHtml("<p style='transform: scale(1.2)'>x</p>"), "TransformPage", () => "x"), { code: "CAPABILITY_UNAVAILABLE" });
+test("HTML export without its selected browser fails without staging a candidate", async t => {
+  const directory = fs.mkdtempSync(path.join(out, "design-"));
+  const project = { root: directory, modules: [{ name: "entry", type: "entry" }] };
+  const plan = { module: "entry", page: "Design", source: { format: "html", file: "design.html", viewport: { width: 360, height: 480 } } };
+  fs.writeFileSync(path.join(directory, "plan.json"), JSON.stringify(plan));
+  fs.writeFileSync(path.join(directory, "design.html"), "<p>Design</p>");
+  const original = process.env.DEVECO_CHROME;
+  t.after(() => {
+    if (original === undefined) delete process.env.DEVECO_CHROME;
+    else process.env.DEVECO_CHROME = original;
+  });
+  process.env.DEVECO_CHROME = path.join(directory, "absent-browser");
+  const target = path.join(directory, "export");
+  await assert.rejects(m.exportDesign(project, "plan.json", target, new AbortController().signal), { code: "TOOLCHAIN_MISSING" });
+  assert.equal(fs.existsSync(target), false);
 });
 
 test("profilerRuntime detects official CLT jar and extractLaunchMetrics computes real anchors and blockers", async () => {

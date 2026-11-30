@@ -41,7 +41,7 @@ export const projectTool = tool({
   description: [
     "info/templates/clean/sync/create(app_name,bundle_name). build restores signing_config. Build already checks edited files: no code check first.",
     "test: instrument erases data, requires allow_data_reset. testing: vendor operation. verify: JSON plan. entries: static graph.",
-    "export_page feeds import_page; apply review_sha256. request_key/wait: sync/build/clean/test/verify/export_page/testing start/install/update only.",
+    "export_page: HTML needs source.viewport; read light/dark facts, write candidate_page, export arkts_plan. import_page previews the returned plan; apply with review_sha256. request_key/wait: sync/build/clean/test/verify/export_page/testing start/install/update only.",
   ].join(" "),
   schema: z.object({
     action: z.enum(["info", "templates", "create", "sync", "build", "clean", "test", "testing", "verify", "entries", "export_page", "import_page"]),

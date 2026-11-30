@@ -93,90 +93,99 @@ test("design exports compile through reviewed ArkUI import", async (t) => {
     fs.writeFileSync(plan, JSON.stringify({ module: "entry", page, source, ...more }));
     return { action: "export_page", project, plan, output: path.join(directory, page), wait: 0 };
   };
-  const exportAndImport = async (page, source, more, expected, reused = false, assetBytes = image) => {
+  const stageAndImport = async (args, expected) => {
     const before = pages();
-    const argsForExport = exportArgs(page, source, more);
-    const { output, ...inspectArgs } = argsForExport;
+    const { output, ...inspectArgs } = args;
     const inspected = (await job("project", inspectArgs)).result;
     assert.equal(inspected.inspected, true);
     assert.equal(inspected.semantic_reviewed, false);
-    assert.equal(inspected.source_sha256, sha(fs.readFileSync(path.join(materials, source.file))));
     assert.equal(fs.existsSync(output), false);
-    const { result } = await job("project", argsForExport);
+    const { result } = await job("project", args);
     assert.deepEqual(inspected.image_ids, result.image_ids);
-    if (source.format === "arkts") assert.deepEqual(inspected.image_ids, { host_badge: "host_badge.png" });
-    assert.ok(Object.values(result.image_ids).includes(result.media[0].name));
     assert.equal(inspected.sha256, result.sha256);
-    if (source.format !== "arkts") assert.ok(Object.keys(inspected.layout).length > 0);
-    assert.equal(inspected.reference_scale, 2);
-    assert.deepEqual(fs.readFileSync(result.component_reference_image), image);
-    if (source.format === "html") {
-      fs.writeFileSync(plan, JSON.stringify({ module: "entry", page, source, ...more, section: "assets" }));
-      const selected = (await job("project", inspectArgs)).result;
-      assert.deepEqual(selected.report.media, inspected.media);
-      assert.equal(selected.section, "assets");
-    }
-    assert.equal(result.producer, source.format === "arkts" ? "provided" : "native");
-    assert.deepEqual(fs.readFileSync(result.reference_image), image);
+    assert.equal(result.producer, "provided");
     const code = fs.readFileSync(result.page, "utf8");
     assert.match(code, expected);
     assert.equal(sha(code), result.sha256);
-    assert.equal(result.media.length, 1);
-    assert.equal(result.media[0].sha256, sha(assetBytes));
     assert.deepEqual(pages(), before);
-    const args = { action: "import_page", project, plan: result.plan };
-    const preview = await call("project", args);
+    const input = { action: "import_page", project, plan: result.plan };
+    const preview = await call("project", input);
     assert.equal(preview.applied, false);
-    assert.equal(preview.files.some(({ reuse }) => reuse), reused);
-    assert.equal((await call("project", { ...args, review_sha256: preview.review_sha256 })).applied, true);
-    assert.deepEqual(pages(), [...before, "pages/" + page]);
-    return result.media[0].name;
+    assert.equal((await call("project", { ...input, review_sha256: preview.review_sha256 })).applied, true);
+    return result;
   };
-
   const reference = { reference: "badge.png", reference_scale: 2, component_reference: "badge.png" };
-  fs.writeFileSync(path.join(materials, "mockup.html"), `<!doctype html><html><body><main style="padding: 12px; background-color: #fff">
-    <h1 style="color: #246">收件箱 &amp; 草稿</h1><div style="display: flex; gap: 8px; align-items: center; justify-content: space-between">
-      <img src="badge.png" width="24" height="24" alt="未读"/><p>待查看</p>
-    </div></main></body></html>`);
-  const bitmap = await exportAndImport("HtmlPage", { format: "html", file: "mockup.html" }, reference, /Text\("收件箱 & 草稿"\)/);
-  assert.match(fs.readFileSync(path.join(project, "entry/src/main/ets/pages/HtmlPage.ets"), "utf8"),
-    /\.alignItems\(VerticalAlign\.Center\)\.justifyContent\(FlexAlign\.SpaceBetween\)/);
-
-  fs.writeFileSync(path.join(materials, "rich.html"), `<!doctype html><html><head><style>
-    :root { --brand: #1f4e78; --pad: 12px 16px; }
-    body { color: #222222; font-size: 14px; }
-    .screen { overflow-y: auto; padding: var(--pad); background: linear-gradient(135deg, #ffffff 0%, #f1f5f9 100%); }
-    .card { border: 1px solid #d0d7de; border-radius: 12px 12px 8px 8px; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.08); padding: 12px; gap: 10px; }
-    .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-    .grow { flex: 1; }
-    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-    .badge { width: 24px; height: 24px; }
-    .cta { background-color: var(--brand); color: #ffffff; border-radius: 8px; padding: 8px 14px; }
-  </style></head><body><main class="screen">
-    <section class="card">
-      <h1><span>概览</span> <strong style="color: #1f4e78">看板</strong></h1>
-      <div class="row"><img class="badge" src="badge.png" alt="徽标"/><input type="text" placeholder="搜索任务" class="grow"/><button class="cta">提交</button></div>
-      <div class="grid"><div><span>指标 A</span></div><div><span>指标 B</span></div></div>
-    </section>
-  </main></body></html>`);
-  assert.equal(await exportAndImport("RichHtmlPage", { format: "html", file: "rich.html" }, reference,
-    /Scroll\(\)/, true), bitmap);
-  const richCode = fs.readFileSync(path.join(project, "entry/src/main/ets/pages/RichHtmlPage.ets"), "utf8");
-  assert.match(richCode, /Grid\(\)/);
-  assert.match(richCode, /GridItem\(\)/);
-  assert.match(richCode, /Flex\(\{ wrap: FlexWrap\.Wrap/);
-  assert.match(richCode, /\.layoutWeight\(1\)/);
-  assert.match(richCode, /TextInput\(\{ placeholder: "搜索任务" \}\)/);
-  assert.match(richCode, /Button\("提交"\)/);
-  assert.match(richCode, /linearGradient\(/);
-  assert.match(richCode, /shadow\(/);
-  assert.match(richCode, /Span\("看板"\)/);
-
-  const inlineSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M0 0h10v10H0z" fill="#246"/></svg>';
-  fs.writeFileSync(path.join(materials, "vector.html"), `<!doctype html><html><body><section style="padding: 12px"><p>矢量图标</p>${inlineSvg}</section></body></html>`);
-  const vector = await exportAndImport("VectorHtmlPage", { format: "html", file: "vector.html" }, reference,
-    /Image\(\$r\('app\.media\./, false, inlineSvg);
-  assert.ok(vector.endsWith(".svg"));
+  const html = { format: "html", file: "mockup.html", viewport: { width: 320, height: 100 }, scale: 2 };
+  fs.writeFileSync(path.join(materials, "card.css"), `
+    :root { --brand: #123456; } body { margin:0; color:var(--brand); }
+    @media (max-width:350px) { main { display:grid; grid-template-columns:1fr 2fr; } }
+    @media (prefers-color-scheme:dark) { :root { --brand: #abcdef; } }
+    p { margin:0; padding:2px; } main > p:first-child { margin-top:4px; padding-left:6px; }
+    p::after { content:"!"; } .row {display:flex;flex-wrap:wrap} .tile { border-radius:8px 4px; box-shadow:0 2px 6px #1234; }
+    section { background:linear-gradient(90deg,white,silver); } .hidden {display:none}
+  `);
+  const design = `\uFEFF<!doctype html><link rel="stylesheet" href="card.css"><main><p>任务 <strong>清单</strong></p>
+    <img alt="未读" src="badge.png" width="24" height="24"></main>
+    <section class="row"><input type="search" placeholder="Find"><input type="checkbox" checked><button>Go</button>
+    <textarea placeholder="Notes"></textarea><hr><progress value="40" max="100"></progress></section>
+    <div class="tile" style="height:130px"></div><p class="hidden">Hidden</p>
+    <svg viewBox="0 0 24 24" width="24" height="24"><path fill="currentColor" d="M0 0h10v10H0z"/></svg>`;
+  fs.writeFileSync(path.join(materials, html.file), design);
+  const captureArgs = exportArgs("HtmlPage", html, { component_reference: "badge.png" });
+  const { result: capture } = await job("project", captureArgs);
+  assert.equal(capture.producer, "chromium");
+  assert.equal(capture.source_sha256, sha(design));
+  assert.equal(capture.plan, undefined);
+  assert.equal(fs.existsSync(capture.candidate_page), false);
+  assert.deepEqual(fs.readFileSync(capture.component_reference_image), image);
+  const bitmap = capture.image_ids["badge.png"];
+  const vectors = [];
+  for (const theme of capture.layout) {
+    const facts = JSON.parse(fs.readFileSync(path.join(capture.output, theme.facts)));
+    assert.equal(facts.source_sha256, sha(design));
+    assert.equal(facts.scheme, theme.scheme);
+    assert.ok(facts.frames.length >= 2);
+    for (const frame of facts.frames) {
+      const png = fs.readFileSync(path.join(capture.output, frame.file));
+      assert.equal(sha(png), frame.sha256);
+      assert.equal(png.readUInt32BE(16), 640);
+      assert.equal(png.readUInt32BE(20), 200);
+    }
+    const node = tag => facts.nodes.find(n => n.tag === tag);
+    assert.equal(node("main").style.display, "grid");
+    assert.equal(node("img").image, bitmap);
+    assert.equal(facts.resource_sha256["badge.png"], sha(image));
+    assert.ok(fs.existsSync(path.join(capture.output, facts.overview)));
+    assert.equal(node("p").style.color, theme.scheme === "dark" ? "rgb(171, 205, 239)" : "rgb(18, 52, 86)");
+    assert.equal(node("p").rect.y, 4);
+    assert.equal(node("p").style["padding-left"], "6px");
+    assert.equal(node("p").after.content, '"!"');
+    assert.equal(node("strong").text, "清单");
+    assert.equal(node("section").style["flex-wrap"], "wrap");
+    assert.match(node("section").style["background-image"], /linear-gradient/);
+    assert.equal(node("input").attributes.placeholder, "Find");
+    assert.ok(facts.nodes.some(n => n.attributes.type === "checkbox" && n.attributes.checked === ""));
+    assert.equal(node("progress").attributes.value, "40");
+    assert.equal(node("textarea").attributes.placeholder, "Notes");
+    assert.equal(node("button").text, "Go");
+    assert.ok(node("hr"));
+    assert.equal(facts.nodes.find(n => n.text === "Hidden").rect.width, 0);
+    assert.match(node("div").style["box-shadow"], /6px/);
+    vectors.push(node("svg").image);
+  }
+  assert.notEqual(vectors[0], vectors[1]);
+  const { output, ...inspectArgs } = exportArgs("HtmlPage", html, { section:"assets" });
+  const selected = (await job("project", inspectArgs)).result;
+  assert.deepEqual(selected.report.media, capture.media);
+  const staged = JSON.parse(fs.readFileSync(capture.arkts_plan));
+  assert.deepEqual(Object.keys(staged.assets).sort(), [bitmap, ...vectors].map(n => path.parse(n).name).sort());
+  fs.writeFileSync(capture.candidate_page, `@Entry @Component struct HtmlPage {
+    build() { Column() { Text('任务清单'); Image($r('app.media.${path.parse(bitmap).name}')) } }
+  }`);
+  const htmlPage = await stageAndImport({ ...captureArgs, plan:capture.arkts_plan, output:path.join(directory, "staged-html") }, /任务清单/);
+  assert.ok(pages().includes("pages/HtmlPage"));
+  assert.equal(htmlPage.reference_scale, 2);
+  assert.equal(sha(fs.readFileSync(htmlPage.reference_image)), capture.layout[0].frames[0].sha256);
 
   fs.writeFileSync(path.join(materials, "host.ets"), `@Entry
 @Component
@@ -188,8 +197,10 @@ struct HostPage {
     }
   }
 }`);
-  assert.equal(await exportAndImport("HostPage", { format: "arkts", file: "host.ets" }, { ...reference, assets: { host_badge: "badge.png" } },
-    /Text\('Reviewed host conversion'\)/), "host_badge.png");
+  const host = await stageAndImport(exportArgs("HostPage", { format:"arkts", file:"host.ets" },
+    { ...reference, assets:{ host_badge:"badge.png" } }), /Reviewed host conversion/);
+  assert.deepEqual(host.image_ids, { host_badge: "host_badge.png" });
+  assert.deepEqual(fs.readFileSync(host.reference_image), image);
   const hostPage = path.join(project, "entry/src/main/ets/pages/HostPage.ets");
   const oldPage = fs.readFileSync(hostPage, "utf8");
   const revision = `import { HdsNavigation, ScrollEffectType, hdsMaterial } from '@kit.UIDesignKit';
@@ -257,21 +268,18 @@ struct HostPage {
     assert.equal(fs.existsSync(input.output), false);
   };
   fs.writeFileSync(path.join(materials, "dynamic.html"), "<section><script>fetch('/anything')</script></section>");
-  await assertRejected(exportArgs("DynamicPage", { format: "html", file: "dynamic.html" }), "CAPABILITY_UNAVAILABLE");
-  fs.writeFileSync(path.join(materials, "atrule.html"), "<style>@media (max-width: 600px) { .a { color: #000; } }</style><p class='a'>Hi</p>");
-  await assertRejected(exportArgs("AtRulePage", { format: "html", file: "atrule.html" }), "CAPABILITY_UNAVAILABLE");
-  fs.writeFileSync(path.join(materials, "pseudo.html"), "<style>.a:hover { color: #000; }</style><p class='a'>Hi</p>");
-  await assertRejected(exportArgs("PseudoPage", { format: "html", file: "pseudo.html" }), "CAPABILITY_UNAVAILABLE");
-  fs.writeFileSync(path.join(materials, "external-css.html"), '<link rel="stylesheet" href="app.css"><p>Hi</p>');
-  await assertRejected(exportArgs("ExternalCssPage", { format: "html", file: "external-css.html" }), "CAPABILITY_UNAVAILABLE");
+  await assertRejected(exportArgs("DynamicPage", { ...html, file: "dynamic.html" }), "CAPABILITY_UNAVAILABLE");
+  await assertRejected(exportArgs("MissingViewport", { format: "html", file: html.file }), "INVALID_INPUT");
+  fs.writeFileSync(path.join(materials, "external-css.html"), '<link rel="stylesheet" href="https://example.org/app.css"><p>Hi</p>');
+  await assertRejected(exportArgs("ExternalCssPage", { ...html, file: "external-css.html" }), "CAPABILITY_UNAVAILABLE");
   assert.equal((await raw("ui", { action: "visual", reference_image: visual.reference_image, candidate_image: visual.reference_image,
     score_script: path.join(materials, "dynamic.html") })).data.error.code, "CAPABILITY_UNAVAILABLE");
   await assertRejected(exportArgs("RetiredFigma", { format: "figma", file: "mockup.html" }), "INVALID_INPUT");
   await assertRejected(exportArgs("RetiredJsx", { format: "jsx", file: "mockup.html" }), "INVALID_INPUT");
   fs.writeFileSync(path.join(materials, "escape.html"), '<img src="../outside.png">');
-  await assertRejected(exportArgs("EscapedAsset", { format: "html", file: "escape.html" }), "INVALID_INPUT");
+  await assertRejected(exportArgs("EscapedAsset", { ...html, file: "escape.html" }), "INVALID_INPUT");
   fs.writeFileSync(path.join(materials, "external-svg.html"), '<svg xmlns="http://www.w3.org/2000/svg"><image href="https://example.org/resource.png"/></svg>');
-  await assertRejected(exportArgs("ExternalAsset", { format: "html", file: "external-svg.html" }), "CAPABILITY_UNAVAILABLE");
+  await assertRejected(exportArgs("ExternalAsset", { ...html, file: "external-svg.html" }), "CAPABILITY_UNAVAILABLE");
   const { result } = await job("project", { action: "build", project, wait: 0 });
   const hap = result.artifacts.find(({ path }) => path.endsWith(".hap"));
   assert.ok(hap);
@@ -279,7 +287,7 @@ struct HostPage {
   const resources = [];
   for await (const entry of archive.eachEntry()) if (/\.(?:png|svg)$/.test(entry.fileName)) resources.push(path.basename(entry.fileName));
   assert.equal(resources.filter((file) => file === bitmap).length, 1);
-  assert.equal(resources.filter((file) => file === vector).length, 1);
+  for (const vector of vectors) assert.equal(resources.filter(file => file === vector).length, 1);
   assert.ok(resources.includes("host_badge.png"));
 });
 

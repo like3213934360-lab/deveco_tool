@@ -119,15 +119,7 @@ struct Index {
 });
 
 test("UI window input and installation-bound evidence on an explicitly selected app", async (t) => {
-  const { call, raw, job, ui, project, target, bundle, file, directory, defer } = await app(t);
-  const list = async () => {
-    for (let offset = 0; offset !== null;) {
-      const page = await call("device", { action: "app", operation: "list", target, offset, limit: 200 });
-      if (page.bundles.includes(bundle)) return true;
-      offset = page.next_offset;
-    }
-    return false;
-  };
+  const { call, raw, job, ui, project, target, bundle, file, directory, defer, installed: list } = await app(t);
   assert.equal(await list(), false, "Use a dedicated signed project whose app is not installed");
   const index = path.join(project, file), original = fs.readFileSync(index);
   defer(async () => {

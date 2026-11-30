@@ -1,0 +1,34 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { width: 320px; background:white; }
+.card { display: flex; flex-direction: column; padding: 12px; gap: 8px; background: #eef2f6; }
+.header { display: flex; justify-content: space-between; align-items: center; height: 32px; }
+.badge { width: 48px; height: 20px; background: #deedff; }
+.action { height: 36px; background: #174575; color: white; }
+.narrow { width: 240px; align-items: stretch; }
+.panes { display: flex; height: 48px; gap: 12px; }
+.left { flex: 1; background: #d7e9f7; }
+.right { flex: 2; background: #e9e0f8; }
+.fixed { width: 64px; height: 24px; }
+.end { align-self: flex-end; }
+.inset { width: auto; margin: 0 8px; }
+.grid { display: grid; grid-template-columns: 1fr 2fr; gap: 12px; height: 32px; }
+.cell { width: 100%; height: 32px; background: #d7e9f7; }
+.note { font-size: 14px; line-height: 24px; margin-top:4px; }
+@media (prefers-color-scheme: dark) { .card { background:#26374b; } .note { color:white; } }
+</style></head><body id="layoutRoot">
+  <section id="wideCard" class="card">
+    <header id="wideHeader" class="header"><span>Title</span><span id="wideBadge" class="badge">API</span></header>
+    <button id="wideAction" class="action">Inspect</button>
+  </section>
+  <section id="narrowCard" class="card narrow">
+    <header id="narrowHeader" class="header"><span>Title</span><span id="narrowBadge" class="badge">API</span></header>
+    <div id="panes" class="panes"><div id="firstPane" class="left"></div><div id="secondPane" class="right"></div></div>
+    <button id="fixedAction" class="fixed end">More</button>
+    <button id="sizedStretch" class="fixed" style="align-self:stretch">Fixed</button>
+    <button id="insetAction" class="action inset">Inspect</button>
+    <div id="grid" class="grid"><div id="gridLeft" class="cell"></div><div id="gridRight" class="cell"></div></div>
+    <p id="note" class="note">First line<br>第二行</p>
+  </section>
+</body></html>

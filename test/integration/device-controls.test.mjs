@@ -307,6 +307,35 @@ test("package install shares HAP/HSP staging and cleans it once on failure or ca
 });
 
 
+test("viewmode reads the system configuration when the legacy parameter is absent", async () => {
+  const header = "-----AbilityManagerService-----\n", record = "  AbilityRecord ID #72\n";
+  const line = (mode, display = 0) => '          configuration: ' + JSON.stringify({ [display + "#ohos.system.colorMode"]: mode }) + "\n";
+  const list = "AbilityRecord ID #12\n state #BACKGROUND\n ready #1\n" + record + " state #FOREGROUND\n ready #1\n";
+  const missing = 'Get parameter "persist.ace.darkmode" fail! errNum is:1002!';
+  let parameter = missing, detail;
+  f.calls = [];
+  f.respond = args => {
+    if (args.at(-1) === "param get persist.ace.darkmode") return reply(parameter);
+    assert.equal(args[3], "hidumper");
+    if (args.at(-1) === "-l") return reply(header + list);
+    assert.equal(args.at(-1), "-i 72 -c"); return reply(header + record + detail + " }");
+  };
+  for (const mode of ["dark", "light"]) {
+    detail = line(mode);
+    const result = await m.screenControl("target", "viewmode", undefined, signal);
+    assert.equal(result.value, mode); assert.equal(result.source, "AbilityManagerService system configuration");
+  }
+  for (const [text, code] of [[line("light") + line("dark"), "EVIDENCE_MISSING"], ["", "EVIDENCE_MISSING"],
+    ["configuration: {invalid}\n", "DEVICE_OUTPUT_INVALID"], [line("dark", 1), "CAPABILITY_UNAVAILABLE"], [line("auto"), "CAPABILITY_UNAVAILABLE"]]) {
+    detail = text;
+    await assert.rejects(m.screenControl("target", "viewmode", undefined, signal), { code });
+  }
+  parameter = "Permission denied";
+  f.calls = [];
+  await assert.rejects(m.screenControl("target", "viewmode", undefined, signal), { code: "CAPABILITY_UNAVAILABLE" });
+  assert.equal(f.calls.length, 1);
+});
+
 test("viewmode setter does not depend on a missing legacy parameter and accepts only exact idempotent receipt", async () => {
   f.calls = []; f.respond = args => args[3] === 'testhelper' ? reply('Set view mode to dark successfully.') : reply('Get parameter fail!', 1);
   const changed = await m.screenControl('target', 'viewmode', 'dark', signal);

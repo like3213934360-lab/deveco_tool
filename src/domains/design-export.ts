@@ -4,8 +4,7 @@ import { z } from "zod";
 import { DOMParser } from "@xmldom/xmldom";
 import { invariant, ToolError } from "../core/errors.js";
 import { fileSnapshot, inside, sha256 } from "../core/files.js";
-import { arkuiPage } from "./design-arkui.js";
-import { readHtml, type Element } from "./design-markup.js";
+import type { captureHtml } from "./design-browser.js";
 import type { Project } from "./project.js";
 
 const bytesPerImage = 4_194_304;
@@ -15,7 +14,12 @@ const options = z.object({
   module: z.string().min(1),
   page: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,79}$/),
   replace_sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
-  source: z.object({ format: z.enum(["html", "arkts"]), file: local }).strict(),
+  source: z.discriminatedUnion("format", [
+    z.object({ format: z.literal("html"), file: local, viewport: z.object({
+      width: z.number().int().min(1).max(4096), height: z.number().int().min(1).max(4096),
+    }).strict(), scale: z.union([z.literal(1), z.literal(2)]).default(1) }).strict(),
+    z.object({ format: z.literal("arkts"), file: local }).strict(),
+  ]),
   assets: z.record(z.string().min(1), local).optional(),
   reference: local.optional(),
   reference_scale: z.union([z.literal(1), z.literal(2)]).optional(),
@@ -102,8 +106,8 @@ export async function exportDesign(project: Project, plan: string, output: strin
   }
   const input = spec.source;
   const filename = relative(base, input.file), source = read(filename, 512_000), data = text(source, input.file);
-  let layout: Record<string, number> | undefined;
-  let page: string;
+  let capture: Awaited<ReturnType<typeof captureHtml>> | undefined;
+  let page: string | undefined;
   if (input.format === "arkts") {
     const escaped = new RegExp("\\bstruct\\s+" + spec.page + "\\b");
     invariant(/@Entry\b/.test(data) && /@Component\b/.test(data) && escaped.test(data),
@@ -114,48 +118,42 @@ export async function exportDesign(project: Project, plan: string, output: strin
     }
     page = data;
   } else {
-    const view = readHtml(data);
-    const used = new Map<string, string>();
-    page = arkuiPage(view, spec.page, (id, inlineSvg) => {
-      if (inlineSvg !== undefined) {
-        const buffer = Buffer.from(inlineSvg, "utf8");
-        const syntheticId = id || `inline_svg_${sha256(buffer).slice(0, 12)}`;
-        const previous = used.get(syntheticId);
-        if (previous) return previous;
-        const key = addMedia(buffer, syntheticId, ".svg");
-        used.set(syntheticId, key);
-        return key;
-      }
-      const previous = used.get(id);
-      if (previous) return previous;
+    invariant(!spec.reference && !spec.reference_scale, "INVALID_INPUT", "HTML references come from the browser. Set source.scale for the reference pixel ratio.");
+    const used = new Set<string>();
+    const recordImage = (id: string, buffer: Buffer, ext: string) => addMedia(buffer, id, ext) + ext;
+    capture = await (await import("./design-browser.js")).captureHtml(data, sha256(source), input.viewport, input.scale, signal, (id, kind) => {
       const mapped = localAssets.get(id);
       const file = mapped ? relative(base, mapped) : relative(path.dirname(filename), id);
-      const key = addMedia(read(file, bytesPerImage), id, path.extname(file).toLowerCase());
-      used.set(id, key);
-      return key;
-    });
-    invariant([...localAssets.keys()].every((id) => used.has(id)), "INVALID_INPUT", "Asset map includes an unused entry");
-    const tags = new Map<string, number>();
-    const visit = (element: Element) => {
-      tags.set(element.tag, (tags.get(element.tag) ?? 0) + 1);
-      for (const child of element.children) if (typeof child !== "string") visit(child);
-    };
-    visit(view);
-    layout = Object.fromEntries(tags);
+      const ext = path.extname(file).toLowerCase();
+      if (mapped) used.add(id);
+      if (kind === "image") {
+        const buffer = read(file, bytesPerImage);
+        const mediaName = recordImage(id, buffer, ext);
+        return { bytes: buffer, mediaName, contentType: ext === ".png" ? "image/png" : "image/svg+xml" };
+      }
+      invariant(kind === "stylesheet" ? ext === ".css" : [".woff", ".woff2"].includes(ext),
+        "CAPABILITY_UNAVAILABLE", "Use local CSS stylesheets and WOFF/WOFF2 fonts", { file: id });
+      return { bytes: read(file, kind === "stylesheet" ? 512_000 : bytesPerImage),
+        contentType: kind === "stylesheet" ? "text/css;charset=utf-8" : "font/" + ext.slice(1) };
+    }, recordImage);
+    invariant([...localAssets.keys()].every(id => used.has(id)), "INVALID_INPUT", "Asset map includes an unused entry");
   }
-  const pageBytes = Buffer.byteLength(page);
-  invariant(pageBytes <= 256_000 && pageBytes + bytes <= totalImageBytes,
-    "INVALID_INPUT", "The page and media exceed the import size limit");
-  const reference = spec.reference ? png(read(relative(base, spec.reference), bytesPerImage), spec.reference) : undefined;
+  if (page !== undefined) {
+    const pageBytes = Buffer.byteLength(page);
+    invariant(pageBytes <= 256_000 && pageBytes + bytes <= totalImageBytes, "INVALID_INPUT", "The page and media exceed the import size limit");
+  }
+  const reference = spec.reference ? png(read(relative(base, spec.reference), 16 * 1024 * 1024), spec.reference) : undefined;
   const componentReference = spec.component_reference ? png(read(relative(base, spec.component_reference), bytesPerImage), spec.component_reference) : undefined;
   signal.throwIfAborted();
   const pageFile = spec.page + ".ets";
   const files = [...media].map(([key, value]) => ({ name: key + value.ext, source: "media/" + key + value.ext, sha256: value.sha256 }));
   const bundle = { module: spec.module,
     page: { name: spec.page, source: pageFile, replace_sha256: spec.replace_sha256 }, media: files.map(({ name, source }) => ({ name, source })) };
-  const inspection = { format: input.format, producer: input.format === "arkts" ? "provided" : "native",
-    source_sha256: sha256(source), sha256: sha256(page), media: files,
-    image_ids: Object.fromEntries(imageIds), layout: layout ?? null, risks: reference ? [] : ["NO_REFERENCE_SCREENSHOT"],
+  const inspection = { format: input.format, producer: capture ? "chromium" : "provided",
+    source_sha256: sha256(source), ...(page !== undefined && { sha256: sha256(page) }), media: files,
+    ...(capture && { browser: capture.browser, resources: capture.resources }),
+    ...(capture && output && { next: "Read both layout files and matching reference frames, author the ArkUI page, then export the supplied ArkTS plan and review import_page. Build and compare each device theme at the same viewport." }),
+    image_ids: Object.fromEntries(imageIds), layout: capture?.themes ?? null, risks: reference || capture ? [] : ["NO_REFERENCE_SCREENSHOT"],
     semantic_reviewed: false, ...(reference && { reference_sha256: sha256(reference), reference_scale: spec.reference_scale ?? 1 }),
     ...(componentReference && { component_reference_sha256: sha256(componentReference) }) };
   if (output === undefined) {
@@ -192,11 +190,19 @@ export async function exportDesign(project: Project, plan: string, output: strin
       signal.throwIfAborted();
       write("media/" + key + image.ext, image.bytes);
     }
-    write(pageFile, page);
+    if (capture) {
+      write("source.html", source);
+      for (const [name, bytes] of capture.files) { signal.throwIfAborted(); write(name, bytes); }
+      write("arkts-plan.json", JSON.stringify({ module: spec.module, page: spec.page, replace_sha256: spec.replace_sha256,
+        source: { format: "arkts", file: pageFile }, assets: Object.fromEntries(files.map(f => [path.parse(f.name).name, f.source])),
+        reference: capture.themes[0]!.frames[0]!.file, reference_scale: input.format === "html" ? input.scale : undefined,
+        ...(componentReference && { component_reference: "component-reference.png" }) }, null, 2) + "\n");
+    }
+    if (page !== undefined) write(pageFile, page);
     if (reference) write("reference.png", reference);
     if (componentReference) write("component-reference.png", componentReference);
     signal.throwIfAborted();
-    write("import.json", JSON.stringify(bundle, null, 2) + "\n");
+    if (page !== undefined) write("import.json", JSON.stringify(bundle, null, 2) + "\n");
   } catch (error) {
     const current = fs.lstatSync(destination, { throwIfNoEntry: false });
     invariant(current?.isDirectory() && current.dev === owned.dev && current.ino === owned.ino,
@@ -220,7 +226,8 @@ export async function exportDesign(project: Project, plan: string, output: strin
     }
     throw error;
   }
-  return { ...inspection, page: path.join(destination, pageFile), plan: path.join(destination, "import.json"),
+  return { ...inspection, ...(capture ? { output: destination, arkts_plan: path.join(destination, "arkts-plan.json"),
+    candidate_page: path.join(destination, pageFile) } : { page: path.join(destination, pageFile), plan: path.join(destination, "import.json") }),
     ...(reference && { reference_image: path.join(destination, "reference.png") }),
     ...(componentReference && { component_reference_image: path.join(destination, "component-reference.png") }) };
 }

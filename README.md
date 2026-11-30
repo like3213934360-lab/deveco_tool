@@ -137,21 +137,25 @@ MCP 运行时按文件到期时间清理；退出或电脑休眠期间不能执�
 
 `project action=templates` 列出 `empty-ability`（默认）和 `native-cpp`。创建 Native C++ 模板会加入 CMake、NAPI 示例和 ArkTS 调用页。`code action=check` 可同时检查 `.ets` 与 C/C++ 文件，返回合计及分语言诊断。`fix=true` 只用于纯 ArkTS/TypeScript 文件。
 
-`project action=export_page` 接收本地 JSON `plan`。省略 `output` 可只读检查输入和媒体摘要、图层资源映射、布局元素及参考图。计划支持 `reference_scale`（1 或 2）和独立的 `component_reference` PNG。提供新的绝对路径 `output` 时写入 ArkTS、媒体、`import.json` 和可选的参考 PNG。返回的 `plan` 可直接预览导入。将 `reference_image` 传给 `ui visual` 或 `project verify` 可与设备截图比较，也可用 `candidate_image` 指定本地 PNG 做离线比较。
+`project action=export_page` 接收本地 JSON 计划。HTML 设计稿按上游 DevEco Code 的流程先由 Chromium 排版，再由宿主模型依据测量结果编写原生 ArkUI。需要已有 Google Chrome，或在 MCP 的环境变量 `DEVECO_CHROME` 中指定 Chromium 可执行文件的绝对路径。浏览器只读取本地静态设计及其资源；缺少浏览器或资源时，任务会报告失败。
 
-例如，将以下片段保存为 `design.html`，与导出计划 `plan.json` 放在同一目录。
+例如，将以下片段保存为 `design.html`，与 `plan.json` 放在同一目录。按实际设计画布填写 `viewport` 的逻辑宽高，可用 `source.scale` 选择参考图像素比 1（默认）或 2。
 
 ```html
-<style>.card { padding: 16px; background-color: #ffffff; }</style>
+<style>
+  .card { padding: 16px; color: #18232e; background: white; }
+  @media (prefers-color-scheme: dark) { .card { color: white; background: #18232e; } }
+</style>
 <section class="card"><p>任务清单</p></section>
 ```
 
 ```json
-{"module":"entry","page":"DesignPage","source":{"format":"html","file":"design.html"}}
+{"module":"entry","page":"DesignPage","source":{"format":"html","file":"design.html","viewport":{"width":360,"height":640}}}
 ```
 
-- `html` 支持完整文档与 HTML 片段、`<style>` 选择器级联与 `:root` CSS 变量、`padding`/`margin` 四值简写、`flex`（含 `layoutWeight`/`flexShrink`/`flexBasis`/`wrap`/反向排列）、`display: grid`、`overflow-y/x: auto/scroll`（生成 `Scroll`）、`border`、`border-radius`、`box-shadow`、`linear-gradient`、行内 `Span` 富文本、`input`/`textarea`/`button`/`hr`/`progress` 控件，以及内联 `<svg>` 自动抽取为媒体资源；动态脚本、外部样式表、伪类与媒体查询会被显式拒绝。
-- `arkts` 暂存调用方提供的 `.ets`，包括从截图重建或转换为 HDS 的候选。此时 `assets` 的键是 ArkTS 中使用的媒体资源名。修订已导入页面时，在导出计划里添加当前页面的 `replace_sha256`。
+1. 将计划传给 `export_page`。省略 `output` 可只读检查摘要；提供新的绝对目录可保存原稿、媒体、浅色和深色各自的布局 JSON、逐屏 PNG 和长页总览。两种模式分别记录实际坐标、计算样式、文字行框和资源。滚动时以主要纵向滚动区为准；横向溢出及其他滚动区会列入结果。本地 CSS、PNG、SVG、WOFF/WOFF2 资源按 HTML 目录解析，也可通过计划里的 `assets` 映射到计划目录内的文件。
+2. 宿主读取两份布局和对应参考帧，选择原生组件，按设计的两套样式处理主题，把 ArkUI 写到返回的 `candidate_page`。将 `arkts_plan` 作为 `plan` 第二次调用 `export_page`，使用新的输出目录，即可得到 `import_page` 使用的导入计划。已有 ArkTS 也可直接使用 `source.format="arkts"`；其 `assets` 键是媒体资源名。修订现有页面时填写当前页面的 `replace_sha256`。
+3. 预览导入并应用后，构建并运行到目标设备。在相同设计宽度、主题、滚动位置和内容区域下，用 `ui visual` 比较参考帧和真机截图，再根据差异修正页面。ArkTS 暂存计划默认携带浅色首帧；深色与后续各帧在 HTML 输出的 `layout[].frames` 中。已知的独立组件参考图可用 `component_reference` 指定。
 
 `project action=import_page` 将已导出的本地 ArkUI 页面和媒体导入所选的 `entry` 或 `feature` 模块。`plan` 指向本地 JSON，暂存文件路径以该 JSON 所在目录为准。
 
@@ -210,7 +214,7 @@ FPS 无有效数据返回 `verdict=inconclusive` 和 `diagnostic_artifact`；`re
 
 设备平台操作统一在 `device`：`action=app` 配合 `operation=list/info/foreground/start/stop/install/uninstall/clear_cache/clear_data`，无需工程目录。安装传入 `files`（HAP 与应用内 HSP 一起传入）、`user`、`install_timeout`（SDK 秒数）；不提供应用间 HSP 安装，[平台安装说明](https://github.com/openharmony/docs/blob/master/zh-cn/application-dev/tools/bm-tool.md#安装命令install)明确未向第三方应用开放该能力。结果为后台任务，使用 `job wait` 继续等待。卸载和清数据需要 `allow_data_reset=true`。`start` 接受 bundle/ability/module 或 Want 的 URI/action，仅确认系统接受请求，不等于应用正常运行。
 
-`file operation=exists/delete remote=...` 只删除指定文件，不递归删除目录，失败不重复尝试。`clipboard operation=read/write/clear` 使用设备 testhelper。`screen` 提供 size/status/wake/sleep、rotation/rotate（value=0..3）、rotation_lock（布尔值）、sleeptime（毫秒、-1 或 restore）和 viewmode（dark/light）；`system` 提供 time/timezone 的读取与设置，以及 unlock/control_center/notification_center 手势。设备缺少权限或命令时明确失败；结果中的 `verified`、`state_verified` 和 `runtime_verified` 限定证据范围。滑动不代表成功解锁，密码锁仍需要用户解锁。旋转只发送一次设置请求，最多等待 2 秒读取实际方向；UiTest 可能同时解除旋转锁，调用方需显式恢复。viewmode 设置不依赖旧版系统参数；参数缺失仍会明确拒绝查询，设置回执不代替应用颜色配置验收。测试修改设置后应按原值恢复；sleeptime=restore 取消 MCP 设置的息屏覆盖。安装的 install_timeout 遵循 bm 的 180–600 秒范围。剪贴板保留原始空白与特殊字符，写入/清空后读取校验；time/timezone 返回去除命令提示的值，便于恢复原设置。
+`file operation=exists/delete remote=...` 只删除指定文件，不递归删除目录，失败不重复尝试。`clipboard operation=read/write/clear` 使用设备 testhelper。`screen` 提供 size/status/wake/sleep、rotation/rotate（value=0..3）、rotation_lock（布尔值）、sleeptime（毫秒、-1 或 restore）和 viewmode（dark/light）；`system` 提供 time/timezone 的读取与设置，以及 unlock/control_center/notification_center 手势。设备缺少权限或命令时明确失败；结果中的 `verified`、`state_verified` 和 `runtime_verified` 限定证据范围。滑动不代表成功解锁，密码锁仍需要用户解锁。旋转只发送一次设置请求，最多等待 2 秒读取实际方向；UiTest 可能同时解除旋转锁，调用方需显式恢复。viewmode 查询返回当前深浅色及数据来源。缺少旧参数时，从 AbilityManagerService 已就绪记录末尾的系统配置读取主屏颜色模式。缺少有效记录或颜色值会返回错误。此查询不判断自动切换计划；设置回执与应用实际配色需分别核实。测试修改设置后应按原值恢复；sleeptime=restore 取消 MCP 设置的息屏覆盖。安装的 install_timeout 遵循 bm 的 180–600 秒范围。剪贴板保留原始空白与特殊字符，写入/清空后读取校验；time/timezone 返回去除命令提示的值，便于恢复原设置。
 
 例如 `device {action:"app",operation:"foreground",target:"<serial>"}` 查询前台，`device {action:"screen",operation:"viewmode",value:"dark",target:"<serial>"}` 切换深色；`ui {action:"find",window:123,selector:{text:"保存",text_match:"prefix"},timeout_ms:3000,target:"<serial>"}` 等待指定窗口的匹配控件。查找结果用 offset/limit 分页；选择器还支持 description、focused、scrollable、long_clickable、checkable、within（子树 id/key）和负 index。保留结构化选择器，支持 XPath 1.0 和正则，不解析 CLI DSL/Base64。`project clean` 可传 modules（含 name@target）、execution_mode 和 wait；不传模块保持 SDK 默认清理范围。
 
@@ -418,7 +422,7 @@ Test steps and reviews inherit the app, window and display selected in `test_sta
 
 `project create` accepts a nonempty `device_types` array containing `phone`, `tablet`, `2in1`, `car`, `wearable` and/or `tv` (default `["phone"]`). It deduplicates the array, writes `entry/src/main/module.json5` and returns the chosen types. Invalid types, existing-file conflicts and unavailable API mappings fail before writing.
 
-`project export_page` converts local static HTML and CSS into an ArkUI page and media resources. It also accepts a supplied ArkTS page. Omit `output` for read-only inspection of source, media and layout. Set `output` to a new directory to export. Pass the returned `plan` to `project import_page` and optionally compare `reference_image` with a device screenshot or a saved `candidate_image`. Read `review_artifact` with `job read`, then pass its `review_sha256` to apply. Revisions require the current file's `replace_sha256`. The [plan examples above](#工具) show both inputs.
+`project export_page` measures local static HTML with an installed Chrome (or an absolute `DEVECO_CHROME` executable). Supply the logical design width and height in `source.viewport`. Omit `output` for a summary, or select a new directory to capture computed layout and reference frames in both color schemes. The host writes native ArkUI to `candidate_page` using those measurements, then exports `arkts_plan` to a second directory and reviews the returned import plan. Compare the built page with the matching theme, frame and viewport on the target device. [Plan example](#工具)
 
 `emulator start` supports `boot_mode=coldboot` (preserve data), `snapshot` (restore saved Quick Boot state) and `reset` (**erase instance data**). Omission uses the instance default; legacy `cold=true` means `coldboot`, and conflicting arguments fail. Explicit `snapshot` requires Quick Boot, saved VM state and evidence from this launch's restore log. Missing snapshots, failed restores or unverifiable restores fail without a coldboot retry. A snapshot may restore its original HDC port; a mismatch with the requested port fails too.
 

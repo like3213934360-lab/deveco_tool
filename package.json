@@ -1,6 +1,6 @@
 {
   "name": "deveco-mcp",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "description": "Lean HarmonyOS MCP server: build, deploy, device UI, code intelligence and updatable knowledge packs for any MCP host.",
   "type": "module",
   "license": "MIT",
@@ -54,6 +54,7 @@
     "test:ui-selectors": "node tools/build.mjs && node --test --test-name-pattern=\"^UI query selectors\" test/e2e/ui.test.mjs",
     "test:debug": "node tools/build.mjs && node --test --test-name-pattern=\"^ArkTS debugger\" test/e2e/ui.test.mjs",
     "test:ui-displays": "node tools/build.mjs && node --test --test-name-pattern=\"^UI display inventory\" test/e2e/ui.test.mjs",
+    "test:design-layout": "node tools/build.mjs && node --test test/e2e/design-layout.test.mjs",
     "test:ui-multidisplay": "node tools/build.mjs && node --test --test-name-pattern=\"^UI extended display\" test/e2e/ui.test.mjs",
     "test:build-signing": "node tools/build.mjs && node --test test/e2e/build-signing.test.mjs",
     "test:release-signing": "node tools/build.mjs && node --test --test-name-pattern=\"^release automatic signing$\" test/e2e/sign-cloud.test.mjs"
@@ -62,6 +63,7 @@
     "@xmldom/xmldom": "0.9.12",
     "json5": "2.2.3",
     "parse5": "8.1.1",
+    "playwright-core": "1.65.1",
     "ws": "8.23.0",
     "xpath": "0.0.35",
     "yauzl": "3.4.0",

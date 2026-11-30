@@ -1,5 +1,10 @@
 # Changelog / 更新日志
 
+## v3.0.0 (2026-11-30)
+
+- HTML 设计稿改用 Chromium 实测布局、计算样式和深浅色逐屏参考图，再由宿主编写原生 ArkUI。HTML 计划需指定 `source.viewport`。旧的 CSS 解析器和直接生成 ArkUI 的导出路径已移除。
+- 修复部分真机无法读取深浅色模式的问题。设备缺少旧系统参数时，从系统配置读取主屏当前主题。
+
 ## v2.0.0 (2026-11-30)
 
 - **不兼容变更**：`project export_page` 移除 JSX、Figma、Pixso、MasterGo 和蓝湖输入。已有导出计划需先将源文件转换为静态 HTML 或 ArkTS 页面，再更新 `source.format` 和 `source.file`。

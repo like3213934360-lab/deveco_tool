@@ -182,16 +182,47 @@ export async function clipboard(target: string, operation: string, text: string 
   return { target, command_confirmed: true, content_verified: true };
 }
 
+async function readViewMode(target: string, signal: AbortSignal) {
+  try {
+    const current = await checkedCommand(target, ["param", "get", "persist.ace.darkmode"], signal);
+    invariant(["dark", "light"].includes(current), "CAPABILITY_UNAVAILABLE", "Device does not expose a recognized viewmode", { output: current });
+    return { target, value: current, source: "persist.ace.darkmode" };
+  } catch (error) {
+    if (!(error instanceof ToolError) || error.code !== "CAPABILITY_UNAVAILABLE" ||
+      error.details?.output !== 'Get parameter "persist.ace.darkmode" fail! errNum is:1002!') throw error;
+  }
+  // AbilityRecord::DumpClientInfo appends AppScheduler::GetConfiguration after the client dump.
+  const dump = async (options: string) => {
+    const result = await shell(target, ["hidumper", "-s", "AbilityManagerService", "-a", options], signal, 15000);
+    invariant(!result.truncated, "DEVICE_OUTPUT_INVALID", "Incomplete AbilityManagerService dump");
+    invariant(result.code === 0 && /^-+AbilityManagerService-+\r?$/m.test(result.stdout),
+      "CAPABILITY_UNAVAILABLE", "Device did not expose AbilityManagerService diagnostics");
+    return result.stdout;
+  };
+  const list = await dump("-l");
+  const records = list.split(/^\s*AbilityRecord ID #/m).slice(1).filter(record => /^\d+\b/.test(record) && /^\s*ready #1\b/m.test(record));
+  const ready = records.find(record => /^\s*state #FOREGROUND\b/m.test(record)) ?? records[0];
+  invariant(ready, "CAPABILITY_UNAVAILABLE", "No ready ability record exposes the system configuration");
+  const id = /^\d+/.exec(ready)![0];
+  const detail = await dump(`-i ${id} -c`);
+  const configs = [...detail.matchAll(/^[ \t]*configuration:[ \t]*(.*)$/gm)];
+  invariant(configs.length === 1 && new RegExp(`^\\s*AbilityRecord ID #${id}\\s*$`, "m").test(detail) &&
+    detail.slice(configs[0]!.index! + configs[0]![0].length).trim() === "}",
+    "EVIDENCE_MISSING", "AbilityManagerService did not report a unique system configuration for the selected record");
+  let configuration;
+  try { configuration = JSON.parse(configs[0]![1]!); }
+  catch { throw new ToolError("DEVICE_OUTPUT_INVALID", "Invalid system configuration in AbilityManagerService dump"); }
+  const current = configuration?.["0#ohos.system.colorMode"];
+  invariant(current === "dark" || current === "light", "CAPABILITY_UNAVAILABLE", "Default display system color mode is unavailable");
+  return { target, value: current, source: "AbilityManagerService system configuration", display: 0 };
+}
+
 export async function screenControl(target: string, operation: string, value: number | boolean | string | undefined, signal: AbortSignal) {
   if (operation === "size") return { target, screen: (await deviceInfo(target, signal)).screen };
   if (["rotation", "rotate", "rotation_lock"].includes(operation)) return displayControl(target, operation, value, signal);
   if (operation === "viewmode") {
     invariant(value === undefined || value === "dark" || value === "light", "INVALID_INPUT", "viewmode value must be dark|light; omit to query");
-    if (value === undefined) {
-      const current = await checkedCommand(target, ["param", "get", "persist.ace.darkmode"], signal);
-      invariant(["dark", "light"].includes(current), "CAPABILITY_UNAVAILABLE", "Device does not expose a recognized viewmode", { output: current });
-      return { target, value: current, source: "persist.ace.darkmode" };
-    }
+    if (value === undefined) return readViewMode(target, signal);
     // The system getter used by testhelper is independent of the optional legacy parameter.
     // In particular, a missing persist.ace.darkmode must not prevent a supported setter.
     const result = await shell(target, ["testhelper", "set-viewmode", value], signal, 15000);
