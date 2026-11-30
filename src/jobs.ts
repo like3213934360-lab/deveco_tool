@@ -642,6 +642,12 @@ defineJob<import("./domains/project-test.js").ProjectTestInput>({
     return (await import("./domains/project-test.js")).runProjectTests(ctx.input, ctx.signal, ctx.job_id);
   } }], summarize: (o) => o.tests,
 });
+defineJob<import("./domains/profiler.js").ProfileOptions & { target?: string }>({
+  kind: "device_profile", steps: [{ id: "profile", effect: true, replay: false, async run(ctx) {
+    const target = ctx.input.target ?? await (await import("./domains/device.js")).resolveTarget(ctx.input.target, ctx.signal);
+    return (await import("./domains/profiler.js")).profileColdStart(target, ctx.input, ctx.signal, ctx.job_id);
+  } }], summarize: (o) => o.profile,
+});
 defineJob<import("./domains/verify.js").VerifyInput>({
   kind: "verify", steps: [{ id: "verify", effect: true, replay: false, async run(ctx) {
     return (await import("./domains/verify.js")).runVerification(ctx.input, ctx.signal, ctx.job_id);

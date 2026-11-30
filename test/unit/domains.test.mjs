@@ -30,6 +30,9 @@ fs.writeFileSync(entry, [
   `export { parseDuration } from ${JSON.stringify(path.join(root, "src/domains/device.ts"))};`,
   `export { projectRoots, findProjectRoot, selectRunModules, BuildOutputParser, cleanArguments, buildOutputs } from ${JSON.stringify(path.join(root, "src/domains/project.ts"))};`,
   `export { readonlySqlAllowed, readonlyShellArgs, appDatabasePath } from ${JSON.stringify(path.join(root, "src/domains/device.ts"))};`,
+  `export { readHtml } from ${JSON.stringify(path.join(root, "src/domains/design-markup.ts"))};`,
+  `export { arkuiPage } from ${JSON.stringify(path.join(root, "src/domains/design-arkui.ts"))};`,
+  `export { profilerRuntime, extractLaunchMetrics, parseHiperfReport } from ${JSON.stringify(path.join(root, "src/domains/profiler.ts"))};`,
 ].join("\n"));
 await build({ entryPoints: [entry], outfile: path.join(out, "entry.mjs"), bundle: true, format: "esm", platform: "node", packages: "external", logLevel: "error", nodePaths: [path.join(root, "node_modules")] });
 fs.symlinkSync(path.join(root, "node_modules"), path.join(out, "node_modules"), "junction"); // junction: no admin rights needed on Windows
@@ -760,4 +763,167 @@ test('checker recomputes project diagnostics after fixes and reverts without dup
     { file: 'a.ets', line: 1, column: 1, message: 'a' },
   ]);
   assert.deepEqual(Array.from(sorted, d => d.message), ['a', 'c', 'b']);
+});
+
+test("html-to-arkui compiles CSS cascade, vars, inheritance, grid, scroll, gradients, controls, inline svg, and rejects unsupported CSS", () => {
+  const html = `
+    <style>
+      :root { --accent: #0a59f7; --space: 4px 8px 12px 16px; }
+      body { color: rgba(16, 24, 40, 0.9); font-size: 1rem; }
+      #shell { overflow-y: auto; padding: var(--space); background: linear-gradient(90deg, #fff 0%, #f5f7fa 100%); }
+      .grid-box > .tile { border: 1px solid #d0d7de; border-radius: 8px 4px; box-shadow: 0 2px 6px rgba(0, 0, 0, 0.12); }
+      .grid-box { display: grid; grid-template-columns: 1fr 2fr; gap: 10px; }
+      .row { display: flex; flex-wrap: wrap; gap: 8px; }
+      .grow { flex: 1; }
+      .cta { background-color: var(--accent); color: #fff; }
+      .hidden { display: none; }
+    </style>
+    <div id="shell">
+      <p><span>Hello</span> <strong>ArkUI</strong></p>
+      <div class="row">
+        <input type="search" placeholder="Find" class="grow"/>
+        <input type="checkbox" checked/>
+        <button class="cta">Go</button>
+      </div>
+      <div class="grid-box"><div class="tile"><p>A</p></div><div class="tile"><p>B</p></div></div>
+      <textarea placeholder="Notes"></textarea>
+      <hr/>
+      <progress value="40" max="100"></progress>
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M0 0h10v10H0z"/></svg>
+      <p class="hidden">Skip me</p>
+    </div>
+  `;
+  const tree = m.readHtml(html);
+  const assets = [];
+  const code = m.arkuiPage(tree, "DemoPage", (src, inlineSvg) => {
+    assets.push({ src, inlineSvg });
+    return inlineSvg ? "inline_svg_0" : "img_0";
+  });
+  assert.match(code, /struct DemoPage/);
+  assert.match(code, /Scroll\(\)/);
+  assert.match(code, /linearGradient\(/);
+  assert.match(code, /padding\(\{ top: 4, right: 8, bottom: 12, left: 16 \}\)/);
+  assert.match(code, /Search\(\{ placeholder: "Find" \}\)/);
+  assert.match(code, /Checkbox\(\)\.select\(true\)/);
+  assert.match(code, /layoutWeight\(1\)/);
+  assert.match(code, /Grid\(\)/);
+  assert.match(code, /GridItem\(\)/);
+  assert.match(code, /TextArea\(\{ placeholder: "Notes" \}\)/);
+  assert.match(code, /Divider\(\)/);
+  assert.match(code, /Progress\(\{ value: 40, total: 100 \}\)/);
+  assert.match(code, /Span\("ArkUI"\)/);
+  assert.match(code, /\.fontColor\("#e6101828"\)/); // inherited body rgba color normalized to #AARRGGBB
+  assert.doesNotMatch(code, /Skip me/);
+  assert.equal(assets.length, 1);
+  assert.match(assets[0].inlineSvg, /viewBox="0 0 24 24"/);
+  assert.match(code, /Image\(\$r\('app\.media\.inline_svg_0'\)\)\.width\(24\)\.height\(24\)/);
+
+  assert.throws(() => m.readHtml("<style>@media (max-width:600px){.a{color:#000}}</style><p>x</p>"), { code: "CAPABILITY_UNAVAILABLE" });
+  assert.throws(() => m.readHtml("<style>.a:hover{color:#000}</style><p class='a'>x</p>"), { code: "CAPABILITY_UNAVAILABLE" });
+  assert.throws(() => m.arkuiPage(m.readHtml("<div style='position: fixed; top: 0'>x</div>"), "FixedPage", () => "x"), { code: "CAPABILITY_UNAVAILABLE" });
+  assert.throws(() => m.arkuiPage(m.readHtml("<p style='transform: scale(1.2)'>x</p>"), "TransformPage", () => "x"), { code: "CAPABILITY_UNAVAILABLE" });
+});
+
+test("profilerRuntime detects official CLT jar and extractLaunchMetrics computes real anchors and blockers", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const cltRoot = fs.mkdtempSync(path.join(out, "clt-"));
+  const javaBin = path.join(cltRoot, "tool/jre/bin", process.platform === "win32" ? "java.exe" : "java");
+  const jarPath = path.join(cltRoot, "profiler/lib/profiler-cli-1.2.0-all.jar");
+  const propPath = path.join(cltRoot, "profiler/lib/conf/cli.properties");
+  fs.mkdirSync(path.dirname(javaBin), { recursive: true });
+  fs.mkdirSync(path.dirname(propPath), { recursive: true });
+  fs.writeFileSync(path.join(cltRoot, "tool/jre/release"), 'JAVA_VERSION="24.0.1"\n');
+  fs.writeFileSync(javaBin, "stub");
+  fs.writeFileSync(jarPath, "stub-jar");
+  fs.writeFileSync(propPath, "cli.mode=local\n");
+  const rt = m.profilerRuntime({ kind: "clt", root: cltRoot, content: cltRoot, components: { java: javaBin } });
+  assert.equal(rt?.engine, "profiler_cli");
+  assert.equal(rt?.jar, jarPath);
+  assert.equal(rt?.cli_config, propPath);
+
+  const dbPath = path.join(out, "launch.db");
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    CREATE TABLE trace_range (start_ts INTEGER, end_ts INTEGER);
+    CREATE TABLE process (id INTEGER PRIMARY KEY, ipid INTEGER, pid INTEGER, name TEXT, start_ts INTEGER, slice_count INTEGER);
+    CREATE TABLE thread (id INTEGER PRIMARY KEY, itid INTEGER, tid INTEGER, name TEXT, is_main_thread INTEGER, ipid INTEGER, start_ts INTEGER, end_ts INTEGER, switch_count INTEGER);
+    CREATE TABLE callstack (id INTEGER PRIMARY KEY, callid INTEGER, ts INTEGER, dur INTEGER, name TEXT, depth INTEGER);
+    CREATE TABLE frame_slice (id INTEGER PRIMARY KEY, ipid INTEGER, itid INTEGER, ts INTEGER, dur INTEGER, type INTEGER, flag INTEGER, depth INTEGER);
+    CREATE TABLE thread_state (id INTEGER PRIMARY KEY, itid INTEGER, ts INTEGER, dur INTEGER, state TEXT, cpu INTEGER);
+  `);
+  db.exec(`
+    INSERT INTO trace_range VALUES (1000000000, 1500000000);
+    INSERT INTO process VALUES (1, 1, 4242, 'com.example.dem', 1015000000, 6);
+    INSERT INTO thread VALUES (1, 10, 4242, 'com.example.dem', 1, 1, 1015000000, 1400000000, 4), (2, 11, 4243, 'worker', 0, 1, 1020000000, 1300000000, 1);
+    INSERT INTO callstack VALUES
+      (1, 10, 1010000000, 12000000, 'StartAbility com.example.demo', 0),
+      (2, 10, 1025000000, 30000000, 'AbilityStage::OnCreate', 0),
+      (3, 10, 1060000000, 18000000, 'UIContent::Initialize', 0),
+      (4, 10, 1090000000, 24000000, 'LoadPage pages/Index', 0),
+      (5, 10, 1110000000, 35000000, 'HeavySyncInit', 1),
+      (6, 10, 1150000000, 10000000, 'FlushVsync', 0);
+    INSERT INTO frame_slice VALUES (1, 1, 10, 1160000000, 16000000, 0, 0, 0);
+    INSERT INTO thread_state VALUES
+      (1, 10, 1010000000, 100000000, 'Running', 0),
+      (2, 10, 1110000000, 30000000, 'R', 0),
+      (3, 10, 1140000000, 25000000, 'D', 0),
+      (4, 10, 1165000000, 11000000, 'S', 0);
+  `);
+  db.close();
+
+  const perfDbPath = path.join(out, "perf.db");
+  const perfDb = new DatabaseSync(perfDbPath);
+  perfDb.exec(`
+    CREATE TABLE data_dict (id INTEGER PRIMARY KEY, data TEXT);
+    CREATE TABLE perf_thread (id INTEGER, thread_id INTEGER, process_id INTEGER, thread_name TEXT);
+    CREATE TABLE perf_files (id INTEGER, file_id INTEGER, serial_id INTEGER, symbol TEXT, path TEXT);
+    CREATE TABLE perf_callchain (id INTEGER, callchain_id INTEGER, depth INTEGER, file_id INTEGER, symbol_id INTEGER, name INTEGER);
+    CREATE TABLE perf_sample (id INTEGER, callchain_id INTEGER, timeStamp INTEGER, thread_id INTEGER, event_count INTEGER);
+    INSERT INTO perf_thread VALUES (1, 4242, 4242, 'com.example.dem');
+    INSERT INTO perf_files VALUES (1, 100, 0, 'HotInit', '/system/lib64/libapp.so'), (2, 100, 1, 'ColdHelper', '/system/lib64/libapp.so');
+    INSERT INTO perf_callchain VALUES (1, 1001, 0, 100, 0, -1), (2, 1002, 0, 100, 1, -1);
+    INSERT INTO perf_sample VALUES (1, 1001, 100, 4242, 1), (2, 1001, 200, 4242, 1), (3, 1002, 300, 4242, 1);
+  `);
+  perfDb.close();
+
+  const metrics = await m.extractLaunchMetrics(dbPath, { bundle: "com.example.demo", pid: 4242, limit: 5 }, perfDbPath);
+  assert.equal(metrics.verdict, "captured");
+  assert.equal(metrics.pid, 4242);
+  assert.equal(metrics.cold_start_ms, 166); // (1160M + 16M - 1010M) / 1e6 = 166ms
+  assert.equal(metrics.scheduling.running_ms, 100);
+  assert.equal(metrics.scheduling.runnable_ms, 30);
+  assert.equal(metrics.scheduling.io_wait_ms, 25);
+  assert.equal(metrics.scheduling.sleep_ms, 11);
+  assert.equal(metrics.main_thread_blockers[0].name, "HeavySyncInit");
+  assert.deepEqual(metrics.cpu_hotspots, [
+    { symbol: "HotInit", file: "/system/lib64/libapp.so", samples: 2, percent: 66.7 },
+    { symbol: "ColdHelper", file: "/system/lib64/libapp.so", samples: 1, percent: 33.3 },
+  ]);
+  const hpText = [
+    "Heating count dso func",
+    "30.19% 781116 /system/lib64/libc++.so std::__h::chrono::steady_clock::now()",
+    "18.55% 479934 /system/lib64/libhitrace_meter.so StartTraceEx",
+  ].join("\n");
+  assert.deepEqual(m.parseHiperfReport(hpText, 5), [
+    { symbol: "std::__h::chrono::steady_clock::now()", file: "/system/lib64/libc++.so", count: 781116, percent: 30.19 },
+    { symbol: "StartTraceEx", file: "/system/lib64/libhitrace_meter.so", count: 479934, percent: 18.55 },
+  ]);
+
+  const emptyDbPath = path.join(out, "inconclusive.db");
+  const db2 = new DatabaseSync(emptyDbPath);
+  db2.exec(`
+    CREATE TABLE trace_range (start_ts INTEGER, end_ts INTEGER);
+    CREATE TABLE process (id INTEGER PRIMARY KEY, ipid INTEGER, pid INTEGER, name TEXT, start_ts INTEGER, slice_count INTEGER);
+    CREATE TABLE thread (id INTEGER PRIMARY KEY, itid INTEGER, tid INTEGER, name TEXT, is_main_thread INTEGER, ipid INTEGER, start_ts INTEGER, end_ts INTEGER, switch_count INTEGER);
+    CREATE TABLE callstack (id INTEGER PRIMARY KEY, callid INTEGER, ts INTEGER, dur INTEGER, name TEXT, depth INTEGER);
+    CREATE TABLE frame_slice (id INTEGER PRIMARY KEY, ipid INTEGER, itid INTEGER, ts INTEGER, dur INTEGER, type INTEGER, flag INTEGER, depth INTEGER);
+    CREATE TABLE thread_state (id INTEGER PRIMARY KEY, itid INTEGER, ts INTEGER, dur INTEGER, state TEXT, cpu INTEGER);
+    INSERT INTO trace_range VALUES (1000, 2000);
+    INSERT INTO process VALUES (1, 1, 9999, 'com.example.dem', NULL, 0);
+    INSERT INTO thread VALUES (1, 20, 9999, 'main', 1, 1, NULL, NULL, 0);
+  `);
+  db2.close();
+  const inc = await m.extractLaunchMetrics(emptyDbPath, { bundle: "com.example.demo", pid: 9999, limit: 5 });
+  assert.equal(inc.verdict, "inconclusive");
+  assert.equal(inc.cold_start_ms, null);
 });

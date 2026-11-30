@@ -1,5 +1,12 @@
 # Changelog / 更新日志
 
+## v2.0.0 (2026-11-30)
+
+- **不兼容变更**：`project export_page` 移除 JSX、Figma、Pixso、MasterGo 和蓝湖输入。已有导出计划需先将源文件转换为静态 HTML 或 ArkTS 页面，再更新 `source.format` 和 `source.file`。
+- 增强 HTML 转 ArkUI。可从完整 HTML 文档或片段读取内嵌 CSS 的级联样式和变量，生成网格、滚动容器、弹性布局、渐变、阴影、富文本及表单控件。内联 SVG 自动导出为媒体资源。
+- 新增应用冷启动分析。`device profile` 可在设备上采集启动过程，也可离线分析本地 trace。报告根据采集数据给出首帧耗时、启动阶段、主线程阻塞、帧统计和 CPU 热点。
+- 工程验收新增 `profile` 检查，可用 `max.cold_start_ms` 设置冷启动耗时上限，或与已有基线比较。
+
 ## v1.8.3 (2026-11-30)
 
 - 状态库写锁改为异步等待。并发状态写入期间，MCP 仍可响应其他请求。

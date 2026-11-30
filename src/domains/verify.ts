@@ -19,7 +19,7 @@ export const planSchema = z.object({
   prepare: commandSchema.optional(), cleanup: commandSchema.optional(),
   checks: z.array(z.object({
     id: z.string().regex(/^[\w.-]{1,80}$/),
-    type: z.enum(["build", "deploy", "test", "flow", "assert", "visual", "perf", "layout", "crash", "diagnostics", "lint", "api_scan", "launch", "command", "entries", "form", "appanalyzer", "deeplink"]),
+    type: z.enum(["build", "deploy", "test", "flow", "assert", "visual", "perf", "layout", "crash", "diagnostics", "lint", "api_scan", "launch", "command", "entries", "form", "appanalyzer", "deeplink", "profile"]),
     required: z.boolean().default(true), options: z.record(z.string(), z.unknown()).default({}),
     affects: z.array(z.string().min(1)).default([]),
     baseline: z.string().regex(/^[\w.-]{1,80}$/).optional(),
@@ -39,9 +39,9 @@ export const planSchema = z.object({
 type Plan = z.infer<typeof planSchema>;
 type Check = Plan["checks"][number];
 export interface VerifyInput { project: string; product?: string; plan: string; output: string; target?: string; changed_only?: boolean; base?: string; baseline_mode?: "compare" | "record"; allow_commands?: boolean }
-const destinations: Record<string, [string, string]> = { build: ["project", "build"], deploy: ["run", "deploy"], test: ["project", "test"], flow: ["ui_flow", "replay"], assert: ["ui", "assert"], visual: ["ui", "visual"], perf: ["ui", "perf"], layout: ["ui", "layout"], crash: ["diagnose", "crash"], diagnostics: ["code", "check"], lint: ["code", "lint"], api_scan: ["code", "api_scan"], launch: ["run", "launch"], entries: ["project", "entries"], form: ["ui", "form"] };
-const deviceTypes = new Set(["deploy", "flow", "assert", "visual", "perf", "layout", "crash", "launch", "form", "appanalyzer", "deeplink"]);
-const installationEvidence = new Set(["flow", "assert", "visual", "perf", "layout", "crash", "form", "appanalyzer"]);
+const destinations: Record<string, [string, string]> = { build: ["project", "build"], deploy: ["run", "deploy"], test: ["project", "test"], flow: ["ui_flow", "replay"], assert: ["ui", "assert"], visual: ["ui", "visual"], perf: ["ui", "perf"], layout: ["ui", "layout"], crash: ["diagnose", "crash"], diagnostics: ["code", "check"], lint: ["code", "lint"], api_scan: ["code", "api_scan"], launch: ["run", "launch"], entries: ["project", "entries"], form: ["ui", "form"], profile: ["device", "profile"] };
+const deviceTypes = new Set(["deploy", "flow", "assert", "visual", "perf", "layout", "crash", "launch", "form", "appanalyzer", "deeplink", "profile"]);
+const installationEvidence = new Set(["flow", "assert", "visual", "perf", "layout", "crash", "form", "appanalyzer", "profile"]);
 export function readPlan(input: VerifyInput) {
   const file = path.resolve(input.project, input.plan);
   const raw = fs.readFileSync(file, "utf8");
@@ -72,10 +72,11 @@ function callInput(check: Check, input: VerifyInput, bundle: string | undefined)
       "INVALID_INPUT", "Pass API scan files or modules, not both", { check: check.id });
   }
   const args: Record<string, unknown> = { ...check.options, action };
-  if (["project", "run", "code", "ui_flow", "diagnose"].includes(tool) || ["visual", "layout", "form"].includes(check.type)) args.project = input.project;
-  if ((["project", "run"].includes(tool) || ["diagnostics", "lint", "form"].includes(check.type)) && input.product) args.product = input.product;
+  if (["project", "run", "code", "ui_flow", "diagnose"].includes(tool) || ["visual", "layout", "form", "profile"].includes(check.type)) args.project = input.project;
+  if ((["project", "run"].includes(tool) || ["diagnostics", "lint", "form", "profile"].includes(check.type)) && input.product) args.product = input.product;
   if (checkNeedsDevice(check)) args.target = input.target;
-  if (["perf", "layout", "crash"].includes(check.type)) args.bundle ??= bundle;
+  if (["perf", "layout", "crash", "profile"].includes(check.type)) args.bundle ??= bundle;
+  if (check.type === "profile") invariant(args.local === undefined, "INVALID_INPUT", "Verification profile checks measure the selected device");
   if (check.type === "visual" && args.reference_image === undefined) { args.require_baseline = input.baseline_mode !== "record"; args.update = input.baseline_mode === "record"; }
   if (check.type === "diagnostics") invariant(!args.fix, "INVALID_INPUT", "Verification diagnostics cannot fix sources");
   if (check.type === "crash") args.strict = true;
@@ -146,6 +147,7 @@ export function judge(type: string, result: any): Verdict {
   }
   if (type === "visual") return ["created", "updated"].includes(result.baseline) ? "recorded" : result.same === true && !result.global_shift ? "passed" : "failed";
   if (type === "perf") return result.source !== "composer" || result.verdict === "inconclusive" || result.sampling?.status !== "overlapping" || result.excluded_intervals?.length || result.activity_verified !== true ? "inconclusive" : "passed";
+  if (type === "profile") return result.verdict === "captured" ? "passed" : "inconclusive";
   if (type === "crash") return result.reports?.length ? "failed" : "passed";
   if (type === "layout" && result.density_source === "assumed") return "inconclusive";
   return result.passed === true ? "passed" : "failed";
@@ -155,6 +157,7 @@ function measurements(type: string, result: any, elapsed: number): Measurement {
   if (type === "build") return { metrics: { build_ms: lower(result.elapsed_ms), warnings: lower(result.warnings ?? 0), package_bytes: lower((result.artifacts ?? []).reduce((n: number, a: any) => n + a.bytes, 0)) } };
   if (type === "launch") return { metrics: { launch_check_ms: lower(elapsed) } };
   if (type === "perf" && result.frame_ms) return { metrics: { p95_ms: lower(result.frame_ms.p95), jank_rate: lower(result.jank_rate), fps: { value: result.avg_fps, direction: "higher" } } };
+  if (type === "profile" && typeof result.cold_start_ms === "number") return { metrics: { cold_start_ms: lower(result.cold_start_ms) } };
   if (type === "diagnostics") return { metrics: { warnings: lower(result.warnings), errors: lower(result.errors) }, diagnostics: diagnosticKeys(result.issues ?? []) };
   if (type === "lint") return { metrics: { warnings: lower((result.counts?.warning ?? 0) + (result.counts?.warn ?? 0)), errors: lower(result.counts?.error ?? 0), findings: lower(result.total) } };
   if (type === "api_scan") return { metrics: { findings: lower(result.findings) } };
@@ -251,7 +254,7 @@ export async function runVerification(input: VerifyInput, signal: AbortSignal, j
         const exceeded = Object.entries(c.max).filter(([k, max]) => measured.metrics[k] && measured.metrics[k]!.value > max);
         if (missing.length) verdicts.push("inconclusive");
         if (exceeded.length) verdicts.push("failed");
-        if (["perf", "launch"].includes(c.type) && !c.baseline && !Object.keys(c.max).length) verdicts.push("inconclusive");
+        if (["perf", "launch", "profile"].includes(c.type) && !c.baseline && !Object.keys(c.max).length) verdicts.push("inconclusive");
         let baseline;
         if (c.baseline && !verdicts.some((v) => v === "failed" || v === "inconclusive")) {
           baseline = qualityBaseline(project.root, c.baseline, { sdk, device, type: c.type, options: c.options, command_sha256: c.command ? sha256(JSON.stringify(c.command)) : undefined, repeats: c.repeats, product: project.product, measurement: "median-v1" }, measured, input.baseline_mode ?? "compare", c.tolerance_percent);

@@ -131,7 +131,7 @@ export async function releaseResource(resource: string, ownerPid: number) {
   return { released: resource, owner_pid: ownerPid, effects_replayed: false };
 }
 
-const asynchronous = new Set(["project.clean", "project.sync", "project.build", "project.test", "project.verify", "project.export_page", "run.build_run", "run.deploy", "ui_flow.replay", "sign.auto", "knowledge.update", "ui.form"]);
+const asynchronous = new Set(["project.clean", "project.sync", "project.build", "project.test", "project.verify", "project.export_page", "run.build_run", "run.deploy", "ui_flow.replay", "sign.auto", "knowledge.update", "ui.form", "device.profile"]);
 
 /** Resolve aliases before locking and before executing; the caller then uses this exact device. */
 export async function operationResources(name: string, input: Record<string, any>, signal: AbortSignal): Promise<{ keys: string[]; target?: string }> {
@@ -144,6 +144,7 @@ export async function operationResources(name: string, input: Record<string, any
     const { appDatabasePath } = await import("../domains/device.js");
     appDatabasePath(input.bundle ?? "", input.db, input.module);
   }
+  if (name === "device" && action === "profile" && input.local !== undefined) return { keys: [] };
   if (!name.startsWith("job:") && (asynchronous.has(`${name}.${action}`) || (name === "ui" && action === "layout" && input.forms) || (name === "code" && action === "lsp_restart" && input.resync))) return { keys: [] };
   if (name === "ui" && action === "act" && (input.duration_ms !== undefined || input.timeout_ms !== undefined || input.wait !== undefined || input.request_key !== undefined)
     && (await import("../domains/uibatch.js")).uiActionJob(input)) return { keys: [] };
@@ -153,7 +154,7 @@ export async function operationResources(name: string, input: Record<string, any
     : undefined;
   if (hot) { input.module = hot.module; input.target = hot.target; }
   const job = name.startsWith("job:") ? name.slice(4) : undefined;
-  const device = job ? ["device_install", "testing_run", "build_run", "deploy", "flow_replay", "hot_reload", "hot_reset", "form_check", "form_inventory", "ui_long_press", "ui_scroll", "ark_debug_start"].includes(job) || (job === "project_test" && input.kind === "instrument") || (job === "verify" && !!input.target)
+  const device = job ? ["device_install", "device_profile", "testing_run", "build_run", "deploy", "flow_replay", "hot_reload", "hot_reset", "form_check", "form_inventory", "ui_long_press", "ui_scroll", "ark_debug_start"].includes(job) || (job === "project_test" && input.kind === "instrument") || (job === "verify" && !!input.target)
     : name === "run" || (name === "code" && action === "debug" && input.op === "attach") || (name === "device" && ["app", "file", "clipboard", "screen", "system", "font", "location", "network_sim", "playback", "sqlite", "send", "recv", "scenario", "databases", "fixture", "trace"].includes(action))
       || (name === "ui" && !["test_finish", "test_export", "test_log", "record_receipts", "record_archive", "record_restore"].includes(action))
       || (name === "ui_flow" && ["record", "stop"].includes(action));

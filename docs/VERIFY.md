@@ -23,7 +23,9 @@ deveco-mcp verify --project /absolute/project --plan verify.json --target SERIAL
 
 CLI 仅 passed 返回 0，包括基线录制在内的其他结果均非零。MCP 用 `project {action:"verify",project,plan,output,target,wait:0}`，持续 `job wait` 到终态，再读 verdict。`output` 必须是新目录，位于工程源码外或 `.arkpilot/` 下，并在 `DEVECO_STATE_DIR` 外；不会覆盖原报告。JSON、JUnit、离线 HTML、原始 artifact 和 SHA-256 manifest 不参与短期 retention。请自行保管证据目录，其中可含工程路径、设备标识、截图和应用日志。
 
-计划支持 build、deploy、test、flow、assert、visual、layout、perf、crash、diagnostics、lint、api_scan、launch、command、entries、form、appanalyzer、deeplink。`options` 使用对应动作的参数，工程、产品和设备由计划入口统一指定。准备动作执行前会校验检查参数。`source-integrity` 覆盖未提交和未跟踪的源码。
+计划支持 build、deploy、test、flow、assert、visual、layout、perf、profile、crash、diagnostics、lint、api_scan、launch、command、entries、form、appanalyzer、deeplink。`options` 使用对应动作的参数，工程、产品和设备由计划入口统一指定。准备动作执行前会校验检查参数。`source-integrity` 覆盖未提交和未跟踪的源码。
+
+`profile` 在所选设备上停止并重新启动应用，采集冷启动数据。用 `max.cold_start_ms` 指定毫秒上限，或用 `baseline` 比较启动耗时。单独分析已有 trace 时，用 `device action=profile local=<绝对路径>`。
 
 `lint` 调用 Code Linter 并保留原始诊断，可用 `max.warnings` 约束警告数。`api_scan` 使用 SDK 的兼容性扫描器，`from` 和 `to` 可从 `code action=api_versions` 选择，原始 CSV 随报告导出。用 `required:false` 让扫描结果只作为参考。两个检查均收集只读证据。计划完成 `deploy` 后，后续设备取证会核对该次安装的身份。发现重新安装或无法核对时，该项证据不能通过。
 

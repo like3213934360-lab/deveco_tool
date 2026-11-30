@@ -446,26 +446,26 @@ export const codeTool = tool({
 export const deviceTool = tool({
   name: "device",
   title: "Devices/logs/files",
-  description: "list/info: devices. action=log: HiLog; shell: read-only. action=sqlite: write=true to mutate; databases: RDBs; fixture: owned table. scenario: testing; trace: hitrace. app/file/font/clipboard/screen/system: operation. send/recv: files. location: coordinates/GPX. network_sim: preset or limits; stop restores owned state. playback: session_id/bundle; seek in seconds.",
+  description: "list/info: devices. action=log: HiLog; shell: read-only. action=sqlite: write=true to mutate; databases: RDBs; fixture: owned table. scenario: testing; trace: hitrace; profile: cold-start. app/file/font/clipboard/screen/system: operation. send/recv: files. location: coordinates/GPX. network_sim: preset/limits. playback: session_id/bundle; seek s.",
   schema: z.object({
-    action: z.enum(["list", "info", "log", "shell", "sqlite", "send", "recv", "databases", "scenario", "fixture", "trace", "app", "file", "clipboard", "screen", "system", "font", "location", "network_sim", "playback"]),
+    action: z.enum(["list", "info", "log", "shell", "sqlite", "send", "recv", "databases", "scenario", "fixture", "trace", "profile", "app", "file", "clipboard", "screen", "system", "font", "location", "network_sim", "playback"]),
     operation: z.enum(["background", "clear_data", "grant", "revoke", "prepare", "inspect", "cleanup", "list", "info", "foreground", "start", "stop", "uninstall", "install", "clear_cache", "exists", "delete", "read", "write", "clear", "size", "rotation", "rotate", "rotation_lock", "sleeptime", "viewmode", "wake", "sleep", "status", "time", "timezone", "unlock", "control_center", "notification_center", "set", "enable", "disable", "play", "pause", "next", "previous", "forward", "rewind", "seek"]).optional(),
     ability: z.string().optional(),
     want: z.object({ uri: z.string().max(4096).optional(), action: z.string().max(256).optional(), parameters: z.record(z.string(), z.union([z.string().max(4096), z.number().int(), z.boolean()])).optional() }).strict().optional(),
-    files: z.array(z.string()).min(1).max(64).optional().describe("Install: absolute HAP/HSP paths"),
-    replace: z.boolean().optional().describe("app install: default true"),
-    user: z.number().int().min(0).optional().describe("app install: OS user ID"),
-    install_timeout: z.number().int().min(180).max(600).optional().describe("bm wait seconds"),
-    text: z.string().max(16384).optional().describe("clipboard write"),
+    files: z.array(z.string()).min(1).max(64).optional().describe("HAP/HSP paths"),
+    replace: z.boolean().optional().describe("default true"),
+    user: z.number().int().min(0).optional().describe("OS user ID"),
+    install_timeout: z.number().int().min(180).max(600).optional().describe("wait s"),
+    text: z.string().max(16384).optional().describe("write text"),
     latitude: z.number().min(-90).max(90).optional(), longitude: z.number().min(-180).max(180).optional(),
     altitude: z.number().min(-10000).max(10000).optional(), speed: z.number().min(0).optional(), bearing: z.number().min(0).max(360).optional(),
-    interval: z.number().int().min(1).max(3600).optional().describe("location update interval in seconds"),
-    scenario_id: z.number().int().min(1).max(8).optional().describe("network_sim: preset ID"),
+    interval: z.number().int().min(1).max(3600).optional().describe("GPS interval s"),
+    scenario_id: z.number().int().min(1).max(8).optional().describe("preset ID"),
     up_bandwidth: z.number().positive().optional(), down_bandwidth: z.number().positive().optional(),
     up_latency: z.number().int().min(0).optional(), down_latency: z.number().int().min(0).optional(),
     up_drop: z.number().min(0).max(1).optional(), down_drop: z.number().min(0).max(1).optional(),
     session_id: z.string().min(1).max(256).optional(), position_seconds: z.number().min(0).max(Number.MAX_SAFE_INTEGER / 1000).optional(),
-    value: z.union([z.string().max(256), z.number().int(), z.boolean()]).optional().describe("Value to set; omit to query"),
+    value: z.union([z.string().max(256), z.number().int(), z.boolean()]).optional().describe("Set value; omit=query"),
     offset: z.number().int().min(0).optional(),
     limit: z.number().int().min(1).max(200).optional(),
     wait: fields.wait,
@@ -476,26 +476,27 @@ export const deviceTool = tool({
     rows: z.array(z.record(z.string(), z.string())).min(1).max(500).optional(),
     seconds: z.number().int().min(1).max(30).optional(),
     categories: z.array(z.string()).min(1).max(10).optional(),
-    db: z.string().optional().describe("sqlite: absolute device path or RDB name (app.db) + debuggable bundle"),
-    module: z.string().optional().describe("sqlite db name: required owning module from module.json5 (entry/default)"),
-    sql: z.string().max(20000).optional().describe("sqlite: SQL or .tables/.schema"),
-    write: z.boolean().optional().describe("sqlite: allow modifying statements"),
+    db: z.string().optional().describe("db path or RDB name + bundle"),
+    module: z.string().optional().describe("owning module"),
+    sql: z.string().max(20000).optional().describe("SQL or .tables/.schema"),
+    write: z.boolean().optional().describe("allow writes"),
     target: fields.target,
     bundle: z.string().optional().describe("log: app process; sqlite: debuggable app owning db"),
-    grep: z.string().optional().describe("log: regex filter"),
-    level: z.enum(["D", "I", "W", "E", "F"]).optional().describe("log: minimum level"),
+    grep: z.string().optional().describe("regex"),
+    level: z.enum(["D", "I", "W", "E", "F"]).optional().describe("min level"),
     lines: z.number().int().min(1).max(20000).optional(),
     clear: z.boolean().optional(),
-    from: z.string().optional().describe("log: start age, e.g. 5m/30s/1h; no 'ago'"),
-    to: z.string().optional().describe("log: end age, e.g. 1m; omit for now"),
-    follow: z.boolean().optional().describe("log: newer than cursor; await wait_ms; returns next cursor"),
-    cursor: z.string().optional().describe("log follow: previous cursor (omit initially)"),
-    wait_ms: z.number().int().min(0).max(30000).optional().describe("log follow: max wait for new lines (default 5000)"),
-    command: z.string().optional().describe("shell: read-only command line"),
-    name: z.string().max(256).optional().describe("font uninstall: installed font name"),
+    from: z.string().optional().describe("log: start age, e.g. 5m/30s/1h"),
+    to: z.string().optional().describe("log: end age, e.g. 1m"),
+    follow: z.boolean().optional().describe("log: poll from cursor"),
+    cursor: z.string().optional().describe("previous cursor"),
+    wait_ms: z.number().int().min(0).max(30000).optional().describe("poll wait ms (5000)"),
+    command: z.string().optional().describe("read-only command"),
+    name: z.string().max(256).optional().describe("font name"),
     local: z.string().optional(),
     remote: z.string().optional(),
-    project: z.string().optional().describe("log: project root for error source files/lines/code"),
+    project: z.string().optional().describe("log/profile: project root"),
+    product: fields.product,
   }),
   params: {
     list: [], info: ["target"],
@@ -508,6 +509,7 @@ export const deviceTool = tool({
     screen: ["target", "operation", "value"], system: ["target", "operation", "value"],
     databases: ["target", "bundle", "module"], scenario: ["target", "operation", "bundle", "permission", "allow_data_reset"],
     fixture: ["target", "operation", "db", "bundle", "module", "fixture_id", "rows"], trace: ["target", "seconds", "categories"],
+    profile: ["target", "bundle", "ability", "module", "project", "product", "seconds", "local", "limit", "wait", "request_key"],
     log: ["target", "bundle", "grep", "level", "lines", "clear", "from", "to", "follow", "cursor", "wait_ms", "project"],
     shell: ["target", "command"], sqlite: ["target", "db", "module", "sql", "write", "bundle", "lines"],
     send: ["target", "local", "remote"], recv: ["target", "local", "remote"],
@@ -551,6 +553,18 @@ export const deviceTool = tool({
         invariant(input.bundle, "INVALID_INPUT", "A relative db name needs bundle");
         device.appDatabasePath(input.bundle, input.db, input.module);
       }
+    }
+    if (input.action === "profile") {
+      if (input.local !== undefined) {
+        invariant(input.target === undefined && input.module === undefined && input.seconds === undefined && input.wait === undefined && input.request_key === undefined,
+          "INVALID_INPUT", "Offline profile analysis uses local (and optional bundle/ability/project/product/limit) without live device options");
+        return (await import("../domains/profiler.js")).analyzeTraceFile(input.local, { bundle: input.bundle, ability: input.ability, project: input.project, product: input.product, limit: input.limit ?? 10 }, ctx.signal);
+      }
+      invariant(input.bundle || input.project, "INVALID_INPUT", "profile requires bundle, project, or local");
+      invariant(input.seconds === undefined || (input.seconds >= 2 && input.seconds <= 30), "INVALID_INPUT", "profile seconds must be in 2..30");
+      if (input.project) (await import("../domains/project.js")).inspectProject(input.project, input.product);
+      const target = await device.resolveTarget(input.target, ctx.signal);
+      return startAndWait("device_profile", { target, bundle: input.bundle, ability: input.ability, module: input.module, project: input.project, product: input.product, seconds: input.seconds ?? 6, limit: input.limit ?? 10 }, input.request_key, input.wait ?? 15000, ctx.signal);
     }
     const target = await device.resolveTarget(input.target, ctx.signal);
     switch (input.action) {

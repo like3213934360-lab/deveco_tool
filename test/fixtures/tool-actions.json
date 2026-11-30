@@ -44,6 +44,7 @@
   "device.scenario",
   "device.fixture",
   "device.trace",
+  "device.profile",
   "device.app",
   "device.file",
   "device.font",

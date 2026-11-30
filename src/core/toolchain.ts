@@ -35,7 +35,7 @@ export function toolchain(): Toolchain {
     "DevEco Studio or Command Line Tools not found",
     { searched: requested || null },
     'Set "studio" or "clt" in the JSON file referenced by DEVECO_CONFIG');
-  const key = `${requested}|${cfg.java_home ?? ""}|${cfg.appanalyzer_clt ?? ""}`;
+  const key = `${requested}|${cfg.java_home ?? ""}|${cfg.appanalyzer_clt ?? ""}|${cfg.profiler_clt ?? ""}`;
   if (cached?.key === key) return cached.value;
 
   const root = fs.realpathSync.native(requested);

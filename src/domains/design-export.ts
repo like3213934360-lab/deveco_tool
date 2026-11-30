@@ -5,11 +5,7 @@ import { DOMParser } from "@xmldom/xmldom";
 import { invariant, ToolError } from "../core/errors.js";
 import { fileSnapshot, inside, sha256 } from "../core/files.js";
 import { arkuiPage } from "./design-arkui.js";
-import { figmaFrame } from "./design-figma.js";
-import { lanhuFrame } from "./design-lanhu.js";
-import { mastergoFrame } from "./design-mastergo.js";
-import { readHtml, readJsx, type Element } from "./design-markup.js";
-import { pixsoFrame } from "./design-pixso.js";
+import { readHtml, type Element } from "./design-markup.js";
 import type { Project } from "./project.js";
 
 const bytesPerImage = 4_194_304;
@@ -19,13 +15,7 @@ const options = z.object({
   module: z.string().min(1),
   page: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,79}$/),
   replace_sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
-  source: z.discriminatedUnion("format", [
-    z.object({ format: z.enum(["html", "jsx", "arkts"]), file: local }).strict(),
-    z.object({ format: z.literal("figma"), file: local, node: z.string().regex(/^\d+:\d+$/).optional() }).strict(),
-    z.object({ format: z.literal("pixso"), file: local, node: z.string().min(1).max(120).optional() }).strict(),
-    z.object({ format: z.literal("mastergo"), file: local, node: z.string().min(1).max(120).optional() }).strict(),
-    z.object({ format: z.literal("lanhu"), file: local, context: local }).strict(),
-  ]),
+  source: z.object({ format: z.enum(["html", "arkts"]), file: local }).strict(),
   assets: z.record(z.string().min(1), local).optional(),
   reference: local.optional(),
   reference_scale: z.union([z.literal(1), z.literal(2)]).optional(),
@@ -111,9 +101,7 @@ export async function exportDesign(project: Project, plan: string, output: strin
     return key;
   }
   const input = spec.source;
-  const snapshot = ["figma", "pixso", "mastergo", "lanhu"].includes(input.format);
-  const filename = relative(base, input.file), source = read(filename, snapshot ? 4_194_304 : 256_000), data = text(source, input.file);
-  const context = input.format === "lanhu" ? read(relative(base, input.context), 256_000) : undefined;
+  const filename = relative(base, input.file), source = read(filename, 512_000), data = text(source, input.file);
   let layout: Record<string, number> | undefined;
   let page: string;
   if (input.format === "arkts") {
@@ -126,16 +114,21 @@ export async function exportDesign(project: Project, plan: string, output: strin
     }
     page = data;
   } else {
-    const readers = { figma: figmaFrame, pixso: pixsoFrame, mastergo: mastergoFrame };
-    const view = input.format === "html" ? readHtml(data) : input.format === "jsx" ? readJsx(data) :
-      input.format === "lanhu" ? lanhuFrame(json(data, input.file), json(text(context!, input.context), input.context), new Set(localAssets.keys())) :
-      readers[input.format](json(data, input.file), "node" in input ? input.node : undefined);
+    const view = readHtml(data);
     const used = new Map<string, string>();
-    page = arkuiPage(view, spec.page, (id) => {
+    page = arkuiPage(view, spec.page, (id, inlineSvg) => {
+      if (inlineSvg !== undefined) {
+        const buffer = Buffer.from(inlineSvg, "utf8");
+        const syntheticId = id || `inline_svg_${sha256(buffer).slice(0, 12)}`;
+        const previous = used.get(syntheticId);
+        if (previous) return previous;
+        const key = addMedia(buffer, syntheticId, ".svg");
+        used.set(syntheticId, key);
+        return key;
+      }
       const previous = used.get(id);
       if (previous) return previous;
       const mapped = localAssets.get(id);
-      invariant(mapped || !snapshot, "EVIDENCE_MISSING", "Supply the exported image for this design layer", { id });
       const file = mapped ? relative(base, mapped) : relative(path.dirname(filename), id);
       const key = addMedia(read(file, bytesPerImage), id, path.extname(file).toLowerCase());
       used.set(id, key);
@@ -161,14 +154,14 @@ export async function exportDesign(project: Project, plan: string, output: strin
   const bundle = { module: spec.module,
     page: { name: spec.page, source: pageFile, replace_sha256: spec.replace_sha256 }, media: files.map(({ name, source }) => ({ name, source })) };
   const inspection = { format: input.format, producer: input.format === "arkts" ? "provided" : "native",
-    source_sha256: sha256(source), ...(context && { context_sha256: sha256(context) }), sha256: sha256(page), media: files,
+    source_sha256: sha256(source), sha256: sha256(page), media: files,
     image_ids: Object.fromEntries(imageIds), layout: layout ?? null, risks: reference ? [] : ["NO_REFERENCE_SCREENSHOT"],
     semantic_reviewed: false, ...(reference && { reference_sha256: sha256(reference), reference_scale: spec.reference_scale ?? 1 }),
     ...(componentReference && { component_reference_sha256: sha256(componentReference) }) };
   if (output === undefined) {
     if (!spec.section || spec.section === "all") return { inspected: true, ...inspection };
     const sections = {
-      input: { format: input.format, source_sha256: inspection.source_sha256, context_sha256: inspection.context_sha256 },
+      input: { format: input.format, source_sha256: inspection.source_sha256 },
       assets: { media: files, image_ids: inspection.image_ids, reference_sha256: inspection.reference_sha256, component_reference_sha256: inspection.component_reference_sha256 },
       layout: inspection.layout, risks: inspection.risks, fallbacks: { semantic_reviewed: false },
     };

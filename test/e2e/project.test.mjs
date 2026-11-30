@@ -138,71 +138,45 @@ test("design exports compile through reviewed ArkUI import", async (t) => {
     <h1 style="color: #246">收件箱 &amp; 草稿</h1><div style="display: flex; gap: 8px; align-items: center; justify-content: space-between">
       <img src="badge.png" width="24" height="24" alt="未读"/><p>待查看</p>
     </div></main></body></html>`);
-  fs.writeFileSync(path.join(materials, "design.tsx"), `const CardText = ({ caption }) => <p style={{fontWeight: 600}}>{caption}</p>;
-  function Card({ title }) { return <CardText caption={title}/>; }
-  export default function Mockup() {
-    return <section style={{ display: "flex", flexDirection: "column", gap: 12, padding: 10, backgroundColor: "#eeeeee" }}>
-      <h2>JSX Card</h2><div style={{display: "flex", flexWrap: "wrap", gap: 8, alignContent: "flex-start"}}>
-      <img src={"badge.png"} width={20} height={20}/><Card title="Next item"/></div>
-    </section>
-  }`);
-  const rectangle = (x, y, width, height) => ({ x, y, width, height });
-  const frame = {
-    id: "3:1", type: "FRAME", absoluteBoundingBox: rectangle(100, 50, 360, 320), clipsContent: true,
-    fills: [{ type: "SOLID", color: { r: 1, g: 1, b: 1, a: 1 } }],
-    children: [
-      { id: "3:2", type: "TEXT", characters: "Figma Inbox", absoluteBoundingBox: rectangle(116, 70, 160, 30),
-        style: { fontSize: 18, fontWeight: 600, textAlignHorizontal: "LEFT" },
-        fills: [{ type: "SOLID", color: { r: 0, g: 0, b: 0, a: 1 } }] },
-      { id: "3:3", type: "VECTOR", name: "Badge", absoluteBoundingBox: rectangle(115, 104, 24, 24) },
-    ],
-  };
-  fs.writeFileSync(path.join(materials, "figma.json"), JSON.stringify({ nodes: { "3:1": { document: frame } } }));
   const bitmap = await exportAndImport("HtmlPage", { format: "html", file: "mockup.html" }, reference, /Text\("收件箱 & 草稿"\)/);
   assert.match(fs.readFileSync(path.join(project, "entry/src/main/ets/pages/HtmlPage.ets"), "utf8"),
-    /\.alignItems\(VerticalAlign.Center\)\.justifyContent\(FlexAlign.SpaceBetween\)/);
-  assert.equal(await exportAndImport("JsxPage", { format: "jsx", file: "design.tsx" }, reference, /Text\("Next item"\)\.fontWeight\(600\)/, true), bitmap);
-  assert.match(fs.readFileSync(path.join(project, "entry/src/main/ets/pages/JsxPage.ets"), "utf8"), /wrap: FlexWrap.Wrap.*main: LengthMetrics.vp\(8\).*cross: LengthMetrics.vp\(8\)/);
-  assert.equal(await exportAndImport("FigmaPage", { format: "figma", file: "figma.json", node: "3:1" }, { ...reference, assets: { "3:3": "badge.png" } },
-    /Text\("Figma Inbox"\).*\.position\(\{ x: 16, y: 20 \}\)/, true), bitmap);
-  const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M0 0h10v10H0z" fill="#246"/></svg>';
-  fs.writeFileSync(path.join(materials, "mark.svg"), svg);
-  const paint = (r, g, b) => ({ type: "SOLID", visible: true, color: { r, g, b, a: 1 } });
-  fs.writeFileSync(path.join(materials, "pixso.json"), JSON.stringify({ pixTreeNodes: [{
-    guid: "5:1", type: "FRAME", width: 360, height: 320, left: 0, top: 0, fillPaints: [paint(245, 240, 234)], childNode: [
-      { guid: "5:2", type: "TEXT", width: 180, height: 28, left: 12, top: 10, nodeText: "Pixso Draft", fontSize: 18, fontWeight: 600, fillPaints: [paint(10, 20, 30)] },
-      { guid: "5:3", type: "VECTOR", width: 24, height: 24, left: 12, top: 55, svgSha: "exported-vector" },
-    ],
-  }] }));
-  const vector = await exportAndImport("PixsoPage", { format: "pixso", file: "pixso.json" }, { ...reference, assets: { "5:3": "mark.svg" } },
-    /Text\("Pixso Draft"\).*\.position\(\{ x: 12, y: 10 \}\)/, false, svg);
+    /\.alignItems\(VerticalAlign\.Center\)\.justifyContent\(FlexAlign\.SpaceBetween\)/);
+
+  fs.writeFileSync(path.join(materials, "rich.html"), `<!doctype html><html><head><style>
+    :root { --brand: #1f4e78; --pad: 12px 16px; }
+    body { color: #222222; font-size: 14px; }
+    .screen { overflow-y: auto; padding: var(--pad); background: linear-gradient(135deg, #ffffff 0%, #f1f5f9 100%); }
+    .card { border: 1px solid #d0d7de; border-radius: 12px 12px 8px 8px; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.08); padding: 12px; gap: 10px; }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .grow { flex: 1; }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .badge { width: 24px; height: 24px; }
+    .cta { background-color: var(--brand); color: #ffffff; border-radius: 8px; padding: 8px 14px; }
+  </style></head><body><main class="screen">
+    <section class="card">
+      <h1><span>概览</span> <strong style="color: #1f4e78">看板</strong></h1>
+      <div class="row"><img class="badge" src="badge.png" alt="徽标"/><input type="text" placeholder="搜索任务" class="grow"/><button class="cta">提交</button></div>
+      <div class="grid"><div><span>指标 A</span></div><div><span>指标 B</span></div></div>
+    </section>
+  </main></body></html>`);
+  assert.equal(await exportAndImport("RichHtmlPage", { format: "html", file: "rich.html" }, reference,
+    /Scroll\(\)/, true), bitmap);
+  const richCode = fs.readFileSync(path.join(project, "entry/src/main/ets/pages/RichHtmlPage.ets"), "utf8");
+  assert.match(richCode, /Grid\(\)/);
+  assert.match(richCode, /GridItem\(\)/);
+  assert.match(richCode, /Flex\(\{ wrap: FlexWrap\.Wrap/);
+  assert.match(richCode, /\.layoutWeight\(1\)/);
+  assert.match(richCode, /TextInput\(\{ placeholder: "搜索任务" \}\)/);
+  assert.match(richCode, /Button\("提交"\)/);
+  assert.match(richCode, /linearGradient\(/);
+  assert.match(richCode, /shadow\(/);
+  assert.match(richCode, /Span\("看板"\)/);
+
+  const inlineSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M0 0h10v10H0z" fill="#246"/></svg>';
+  fs.writeFileSync(path.join(materials, "vector.html"), `<!doctype html><html><body><section style="padding: 12px"><p>矢量图标</p>${inlineSvg}</section></body></html>`);
+  const vector = await exportAndImport("VectorHtmlPage", { format: "html", file: "vector.html" }, reference,
+    /Image\(\$r\('app\.media\./, false, inlineSvg);
   assert.ok(vector.endsWith(".svg"));
-  const geometry = (relativeX, relativeY, width, height) => ({ relativeX, relativeY, width, height });
-  fs.writeFileSync(path.join(materials, "mastergo.json"), JSON.stringify({ dsl: {
-    styles: { "paint_1:1": { value: ["#FFFFFF"] }, "font_9:1": { value: { size: "20", weight: "600" } } },
-    nodes: [{ type: "FRAME", id: "1:2", layoutStyle: geometry(0, 0, 360, 320), fill: "paint_1:1", children: [
-      { id: "1:3", type: "TEXT", text: [{ text: "MasterGo Card", font: "font_9:1" }], layoutStyle: geometry(14, 18, 160, 24) },
-      { id: "1:4", type: "PATH", svgShortKey: "S0:Icon|1:4", layoutStyle: geometry(14, 48, 24, 24) },
-    ] }],
-  } }));
-  assert.equal(await exportAndImport("MastergoPage", { format: "mastergo", file: "mastergo.json", node: "1:2" },
-    { ...reference, assets: { "1:4": "mark.svg" } }, /Text\("MasterGo Card"\).*\.position\(\{ x: 14, y: 18 \}\)/, true, svg), vector);
-  const lanhuNode = (node_id, parent_id, source_order, node_type, bounds) => ({
-    node_id, parent_id, source_order, node_type, bounds, name: node_id, source_visible: true, text: null, asset_ids: [],
-  });
-  const lanhuInput = { format: "lanhu", file: "node-index.json", context: "design-context.json" };
-  const lanhuContext = { schemaVersion: 1, canvas: { width: 360, height: 320 }, coordinateSpace: "source_canvas",
-    coordinateMapping: { verified: true }, identity: { snapshotId: "verified-7" }, nodeIndex: { complete: true, count: 3, total: 3 } };
-  fs.writeFileSync(path.join(materials, lanhuInput.context), JSON.stringify(lanhuContext));
-  fs.writeFileSync(path.join(materials, lanhuInput.file), JSON.stringify({ schemaVersion: 1, snapshotId: "verified-7", complete: true, total: 3, nodes: [
-    lanhuNode("board", null, 0, "artboard-group", rectangle(0, 0, 360, 320)),
-    { ...lanhuNode("title", "board", 1, "text", rectangle(12, 8, 180, 24)), text: "蓝湖草稿",
-      text_spec: { text_runs: [{ offset_unit: "utf16", start: 0, length: 4, text: "蓝湖草稿", font_size: 17,
-        font_weight: null, color: "rgba(30,45,60,1)" }] } },
-    { ...lanhuNode("icon", "board", 2, "shapeLayer", rectangle(12, 40, 24, 24)), asset_ids: ["icon:image"] },
-  ] }));
-  assert.equal(await exportAndImport("LanhuPage", lanhuInput, { ...reference, assets: { icon: "mark.svg" } },
-    /Text\("蓝湖草稿"\).*\.position\(\{ x: 12, y: 8 \}\)/, true, svg), vector);
 
   fs.writeFileSync(path.join(materials, "host.ets"), `@Entry
 @Component
@@ -282,21 +256,22 @@ struct HostPage {
     assert.equal(rejected.error.code, expected, JSON.stringify(rejected));
     assert.equal(fs.existsSync(input.output), false);
   };
-  fs.writeFileSync(path.join(materials, "dynamic.jsx"), "<section>{fetch('/anything')}</section>");
-  await assertRejected(exportArgs("DynamicPage", { format: "jsx", file: "dynamic.jsx" }), "CAPABILITY_UNAVAILABLE");
-  fs.writeFileSync(path.join(materials, "recursive.jsx"), "function Loop() {return <Loop/>} export default () => <Loop/>");
-  await assertRejected(exportArgs("RecursivePage", { format: "jsx", file: "recursive.jsx" }), "INVALID_INPUT");
+  fs.writeFileSync(path.join(materials, "dynamic.html"), "<section><script>fetch('/anything')</script></section>");
+  await assertRejected(exportArgs("DynamicPage", { format: "html", file: "dynamic.html" }), "CAPABILITY_UNAVAILABLE");
+  fs.writeFileSync(path.join(materials, "atrule.html"), "<style>@media (max-width: 600px) { .a { color: #000; } }</style><p class='a'>Hi</p>");
+  await assertRejected(exportArgs("AtRulePage", { format: "html", file: "atrule.html" }), "CAPABILITY_UNAVAILABLE");
+  fs.writeFileSync(path.join(materials, "pseudo.html"), "<style>.a:hover { color: #000; }</style><p class='a'>Hi</p>");
+  await assertRejected(exportArgs("PseudoPage", { format: "html", file: "pseudo.html" }), "CAPABILITY_UNAVAILABLE");
+  fs.writeFileSync(path.join(materials, "external-css.html"), '<link rel="stylesheet" href="app.css"><p>Hi</p>');
+  await assertRejected(exportArgs("ExternalCssPage", { format: "html", file: "external-css.html" }), "CAPABILITY_UNAVAILABLE");
   assert.equal((await raw("ui", { action: "visual", reference_image: visual.reference_image, candidate_image: visual.reference_image,
-    score_script: path.join(materials, "recursive.jsx") })).data.error.code, "CAPABILITY_UNAVAILABLE");
-  await assertRejected(exportArgs("NoFigmaAsset", { format: "figma", file: "figma.json", node: "3:1" }), "EVIDENCE_MISSING");
-  fs.writeFileSync(path.join(materials, lanhuInput.context), JSON.stringify({ ...lanhuContext, identity: { snapshotId: "other" } }));
-  await assertRejected(exportArgs("MismatchedSnapshot", lanhuInput, { assets: { icon: "mark.svg" } }), "EVIDENCE_MISSING");
-  await assertRejected(exportArgs("FigmaLink", { format: "figma", url: "https://www.figma.com/design/abc?node-id=3-1" }), "INVALID_INPUT");
-  await assertRejected(exportArgs("MasterGoLink", { format: "mastergo", url: "https://mastergo.com/file/abc?layer_id=1:2" }), "INVALID_INPUT");
+    score_script: path.join(materials, "dynamic.html") })).data.error.code, "CAPABILITY_UNAVAILABLE");
+  await assertRejected(exportArgs("RetiredFigma", { format: "figma", file: "mockup.html" }), "INVALID_INPUT");
+  await assertRejected(exportArgs("RetiredJsx", { format: "jsx", file: "mockup.html" }), "INVALID_INPUT");
   fs.writeFileSync(path.join(materials, "escape.html"), '<img src="../outside.png">');
   await assertRejected(exportArgs("EscapedAsset", { format: "html", file: "escape.html" }), "INVALID_INPUT");
-  fs.writeFileSync(path.join(materials, "external.svg"), '<svg xmlns="http://www.w3.org/2000/svg"><image href="https://example.org/resource.png"/></svg>');
-  await assertRejected(exportArgs("ExternalAsset", { format: "pixso", file: "pixso.json" }, { assets: { "5:3": "external.svg" } }), "CAPABILITY_UNAVAILABLE");
+  fs.writeFileSync(path.join(materials, "external-svg.html"), '<svg xmlns="http://www.w3.org/2000/svg"><image href="https://example.org/resource.png"/></svg>');
+  await assertRejected(exportArgs("ExternalAsset", { format: "html", file: "external-svg.html" }), "CAPABILITY_UNAVAILABLE");
   const { result } = await job("project", { action: "build", project, wait: 0 });
   const hap = result.artifacts.find(({ path }) => path.endsWith(".hap"));
   assert.ok(hap);

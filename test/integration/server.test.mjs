@@ -577,3 +577,62 @@ test("entry graph handles independent project layouts, duplicate names and inval
     });
   } finally { await client.close(); fs.rmSync(project, { recursive: true, force: true }); }
 });
+
+test("device action=profile routes offline profiler_cli, validates inputs, and verifies profile gates", async (t) => {
+  const work = fs.mkdtempSync(path.join(state, "prof-int-"));
+  const cltRoot = path.join(work, "clt");
+  const cfgPath = path.join(work, "config.json");
+  const tracePath = path.join(work, "sample.htrace");
+  const jarPath = path.join(cltRoot, "profiler/lib/profiler-cli-1.4.0-all.jar");
+  const propPath = path.join(cltRoot, "profiler/lib/conf/cli.properties");
+  const javaBin = path.join(cltRoot, "tool/jre/bin", process.platform === "win32" ? "java.exe" : "java");
+  fs.mkdirSync(path.dirname(propPath), { recursive: true });
+  fs.mkdirSync(path.dirname(javaBin), { recursive: true });
+  fs.writeFileSync(jarPath, "jar");
+  fs.writeFileSync(propPath, "cli.mode=local\n");
+  fs.writeFileSync(path.join(cltRoot, "tool/jre/release"), 'JAVA_VERSION="24.0.2"\n');
+  fs.writeFileSync(tracePath, "dummy-htrace-bytes");
+  fs.writeFileSync(cfgPath, JSON.stringify({ profiler_clt: cltRoot }));
+
+  const client = connect({ DEVECO_STATE_DIR: state, DEVECO_CONFIG: cfgPath });
+  t.after(async () => {
+    await client.close();
+    fs.rmSync(work, { recursive: true, force: true });
+  });
+  await client.initialize();
+
+  const missingArgs = await client.call("device", { action: "profile" });
+  assert.equal(missingArgs.isError, true);
+  assert.equal(missingArgs.data.error.code, "INVALID_INPUT");
+
+  const missingFile = await client.call("device", { action: "profile", local: path.join(work, "absent.htrace") });
+  assert.equal(missingFile.isError, true);
+  assert.equal(missingFile.data.error.code, "INVALID_INPUT");
+
+  if (process.platform !== "win32") {
+    fs.writeFileSync(javaBin, `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (!args.includes("--sun-misc-unsafe-memory-access=allow") || !args.includes("--enable-native-access=ALL-UNNAMED")) process.exit(2);
+if (!args.some((a) => a.startsWith("-Dcli.config="))) process.exit(3);
+const cmd = args.slice(args.indexOf("-jar") + 2);
+if (cmd[0] === "analyze" && cmd[1] === "high-cost-function") {
+  console.log(JSON.stringify({ hotspots: [{ symbol: "initApp", self_ms: 42.5 }] }));
+} else if (cmd[0] === "performance" && cmd[1] === "lost-frames") {
+  console.log(JSON.stringify({ lost_frames: 1 }));
+} else {
+  process.exit(4);
+}
+`);
+    fs.chmodSync(javaBin, 0o755);
+    const prof = await client.call("device", { action: "profile", local: tracePath, bundle: "com.example.app" });
+    assert.equal(prof.isError, false, JSON.stringify(prof.data));
+    assert.equal(prof.data.engine, "profiler_cli");
+    assert.equal(prof.data.verdict, "captured");
+    assert.deepEqual(prof.data.high_cost_functions, { hotspots: [{ symbol: "initApp", self_ms: 42.5 }] });
+    assert.deepEqual(prof.data.lost_frames, { lost_frames: 1 });
+    assert.ok(prof.data.report_artifact);
+    const report = await client.call("job", { action: "read", artifact_id: prof.data.report_artifact });
+    assert.equal(report.isError, false);
+    assert.equal(JSON.parse(report.data.content).engine, "profiler_cli");
+  }
+});

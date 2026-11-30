@@ -62,6 +62,7 @@ node bin/deveco-mcp.mjs init --host codex --project .      # 项目级配置（.
 | --- | --- |
 | `clt` | Command Line Tools 路径，可以代替 `studio` |
 | `appanalyzer_clt` | 单独提供 AppAnalyzer 的 Command Line Tools 根目录 |
+| `profiler_clt` | 单独提供 `profiler-cli` JAR 的 Command Line Tools 根目录 |
 | `java_home` | 使用的 JDK |
 | `state_dir` | 状态目录，默认 `~/.deveco-mcp` |
 | `retention_days` | 固定为 1。电脑端截图、录屏、日志及未被改写的 `save_path` / `test_export` 副本满 24 小时自动删除 |
@@ -138,13 +139,18 @@ MCP 运行时按文件到期时间清理；退出或电脑休眠期间不能执�
 
 `project action=export_page` 接收本地 JSON `plan`。省略 `output` 可只读检查输入和媒体摘要、图层资源映射、布局元素及参考图。计划支持 `reference_scale`（1 或 2）和独立的 `component_reference` PNG。提供新的绝对路径 `output` 时写入 ArkTS、媒体、`import.json` 和可选的参考 PNG。返回的 `plan` 可直接预览导入。将 `reference_image` 传给 `ui visual` 或 `project verify` 可与设备截图比较，也可用 `candidate_image` 指定本地 PNG 做离线比较。
 
-```json
-{"module":"entry","page":"DesignPage","source":{"format":"figma","file":"frame.json","node":"3:1"},"assets":{"3:3":"badge.png"},"reference":"frame.png"}
+例如，将以下片段保存为 `design.html`，与导出计划 `plan.json` 放在同一目录。
+
+```html
+<style>.card { padding: 16px; background-color: #ffffff; }</style>
+<section class="card"><p>任务清单</p></section>
 ```
 
-- `html` 和 `jsx` 接受静态标签、换行 Flex 布局和本地 PNG/SVG。`jsx` 可展开同文件内的函数组件和 const 箭头组件，支持解构字符串或数字参数。运行时逻辑、事件处理器、外部样式和脚本会被拒绝。
-- `figma`、`pixso` 和 `mastergo` 分别接受 Figma REST 节点快照、Pixso 完整 `pixTreeNodes` 快照和 MasterGo `dsl` 快照。用 `node` 选择画板，`assets` 以图层 ID 对应导出的本地 PNG 或 SVG。生成页面保留已支持图层的几何位置。
-- `lanhu` 用 `file` 和 `context` 读取匹配的 `node-index.json` 与 `design-context.json`。要求完整节点列表和已验证的源画板坐标。支持本地容器、统一样式的文本和按图层 ID 绑定的导出图片。
+```json
+{"module":"entry","page":"DesignPage","source":{"format":"html","file":"design.html"}}
+```
+
+- `html` 支持完整文档与 HTML 片段、`<style>` 选择器级联与 `:root` CSS 变量、`padding`/`margin` 四值简写、`flex`（含 `layoutWeight`/`flexShrink`/`flexBasis`/`wrap`/反向排列）、`display: grid`、`overflow-y/x: auto/scroll`（生成 `Scroll`）、`border`、`border-radius`、`box-shadow`、`linear-gradient`、行内 `Span` 富文本、`input`/`textarea`/`button`/`hr`/`progress` 控件，以及内联 `<svg>` 自动抽取为媒体资源；动态脚本、外部样式表、伪类与媒体查询会被显式拒绝。
 - `arkts` 暂存调用方提供的 `.ets`，包括从截图重建或转换为 HDS 的候选。此时 `assets` 的键是 ArkTS 中使用的媒体资源名。修订已导入页面时，在导出计划里添加当前页面的 `replace_sha256`。
 
 `project action=import_page` 将已导出的本地 ArkUI 页面和媒体导入所选的 `entry` 或 `feature` 模块。`plan` 指向本地 JSON，暂存文件路径以该 JSON 所在目录为准。
@@ -412,7 +418,7 @@ Test steps and reviews inherit the app, window and display selected in `test_sta
 
 `project create` accepts a nonempty `device_types` array containing `phone`, `tablet`, `2in1`, `car`, `wearable` and/or `tv` (default `["phone"]`). It deduplicates the array, writes `entry/src/main/module.json5` and returns the chosen types. Invalid types, existing-file conflicts and unavailable API mappings fail before writing.
 
-`project export_page` stages ArkTS and media from static HTML or JSX, local Figma/Pixso/MasterGo/Lanhu snapshots, or a supplied ArkTS page. Omit `output` for read-only inspection of source, media and layout. Set `output` to a new directory to export. Pass the returned `plan` to `project import_page` and optionally compare `reference_image` with a device screenshot or a saved `candidate_image`. Read `review_artifact` with `job read`, then pass its `review_sha256` to apply. Revisions require the current file's `replace_sha256`. The [plan examples above](#工具) show both inputs.
+`project export_page` converts local static HTML and CSS into an ArkUI page and media resources. It also accepts a supplied ArkTS page. Omit `output` for read-only inspection of source, media and layout. Set `output` to a new directory to export. Pass the returned `plan` to `project import_page` and optionally compare `reference_image` with a device screenshot or a saved `candidate_image`. Read `review_artifact` with `job read`, then pass its `review_sha256` to apply. Revisions require the current file's `replace_sha256`. The [plan examples above](#工具) show both inputs.
 
 `emulator start` supports `boot_mode=coldboot` (preserve data), `snapshot` (restore saved Quick Boot state) and `reset` (**erase instance data**). Omission uses the instance default; legacy `cold=true` means `coldboot`, and conflicting arguments fail. Explicit `snapshot` requires Quick Boot, saved VM state and evidence from this launch's restore log. Missing snapshots, failed restores or unverifiable restores fail without a coldboot retry. A snapshot may restore its original HDC port; a mismatch with the requested port fails too.
 
