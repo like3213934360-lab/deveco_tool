@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { getEventListeners } from "node:events";
 import { after, test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { build } from "esbuild";
 import { temporaryDirectory } from "../support/workspace.mjs";
@@ -58,17 +59,29 @@ test("warm checker requests release abort listeners after every result", async (
 
 test("cancellation during checker startup rejects promptly and kills its owned process", async () => {
   fs.writeFileSync(mode, "silent");
+  fs.writeFileSync(started, "");
   const controller = new AbortController(), pending = m.arktsCheck(project, [], controller.signal);
-  const before = performance.now();
-  const timer = setTimeout(() => controller.abort(), 200);
-  try { await assert.rejects(pending, { code: "CANCELLED" }); }
-  finally { clearTimeout(timer); }
-  assert.ok(performance.now() - before < 1500);
+  const waitForStart = async () => {
+    const deadline = performance.now() + 5000;
+    while (performance.now() < deadline) {
+      const match = /^(\d+)\n/.exec(fs.readFileSync(started, "utf8"));
+      if (match) return Number(match[1]);
+      await delay(20, undefined, { signal: controller.signal });
+    }
+    assert.fail("checker did not start");
+  };
+  let pid;
+  try {
+    pid = await Promise.race([waitForStart(), pending.then(() => assert.fail("checker completed before startup cancellation"))]);
+    const before = performance.now();
+    controller.abort();
+    await assert.rejects(pending, { code: "CANCELLED", message: "Cancelled during checker startup" });
+    assert.ok(performance.now() - before < 1500);
+  } finally { controller.abort(); }
   assert.equal(getEventListeners(controller.signal, "abort").length, 0);
-  const pid = Number(fs.readFileSync(started, "utf8").trim().split("\n").at(-1));
   for (let i = 0; i < 50; i++) {
     try { process.kill(pid, 0); } catch (error) { if (error.code === "ESRCH") return; throw error; }
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await delay(20);
   }
   assert.fail("cancelled checker still running");
 });
