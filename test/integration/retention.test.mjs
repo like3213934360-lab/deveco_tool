@@ -71,8 +71,10 @@ test("owned test workspaces expire only after 24 hours and all parent/child user
   const state = temporaryDirectory("deveco-retention-workspaces-");
   const outside = path.join(state, "keep.txt"); fs.writeFileSync(outside, "user file");
   const unowned = path.join(path.dirname(old.directory), path.basename(old.directory) + "-unowned"); fs.mkdirSync(unowned); fs.writeFileSync(path.join(unowned, "keep"), "not disposable");
-  const dead = spawn(process.execPath, ["-e", ""], { stdio: "ignore" }); await once(dead, "close");
-  const marker = (area, age) => { const file = path.join(area.directory, ".deveco-temporary.json"), value = JSON.parse(fs.readFileSync(file)); fs.writeFileSync(file, JSON.stringify({ ...value, created: Date.now() - age, pids: [dead.pid] })); };
+  // A PID that just exited can be reused by a collector or a parallel test.
+  const deadPid = 0x7fff_ffff;
+  assert.throws(() => process.kill(deadPid, 0), { code: "ESRCH" });
+  const marker = (area, age) => { const file = path.join(area.directory, ".deveco-temporary.json"), value = JSON.parse(fs.readFileSync(file)); fs.writeFileSync(file, JSON.stringify({ ...value, created: Date.now() - age, pids: [deadPid] })); };
   marker(old, 86400001); marker(held, 86400001); marker(fresh, 0); marker(external, 86400001);
   fs.symlinkSync(outside, path.join(old.directory, "external.txt"));
   const child = connect({ DEVECO_STATE_DIR: path.join(held.directory, "state"), DEVECO_CONFIG: path.join(state, "none.json"), DEVECO_COORDINATION_DIR: path.join(state, "coordination") });
@@ -85,11 +87,11 @@ test("owned test workspaces expire only after 24 hours and all parent/child user
     while ([old, external].some((area) => fs.existsSync(area.directory)) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
     assert.equal(fs.existsSync(old.directory), false); assert.equal(fs.existsSync(external.directory), false); assert.ok(fs.existsSync(held.directory)); assert.ok(fs.existsSync(fresh.directory));
     assert.equal(fs.readFileSync(outside, "utf8"), "user file"); assert.ok(fs.existsSync(unowned));
-    await child.close(); await collector.close();
+    await collector.close(); await child.close();
     collector = connect({ DEVECO_STATE_DIR: path.join(state, "collector"), DEVECO_CONFIG: path.join(state, "none.json"), DEVECO_COORDINATION_DIR: path.join(state, "coordination") });
     await collector.initialize(); const stopped = Date.now() + 3000;
     while (fs.existsSync(held.directory) && Date.now() < stopped) await new Promise((r) => setTimeout(r, 20));
-    assert.equal(fs.existsSync(held.directory), false, "a dead parent and closed child no longer pin a workspace");
+    assert.equal(fs.existsSync(held.directory), false, `a dead parent and closed child no longer pin a workspace\n${collector.stderr}`);
     assert.doesNotMatch(collector.stderr, /\[retention\]/);
   } finally { await child.close(); await collector?.close(); for (const area of [old, held, fresh, external]) area.remove(); fs.rmSync(unowned, { recursive: true, force: true }); fs.rmSync(state, { recursive: true, force: true }); }
 });
