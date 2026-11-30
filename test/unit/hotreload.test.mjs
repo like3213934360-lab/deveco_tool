@@ -7,12 +7,15 @@ import path from "node:path";
 import { after, test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { build } from "esbuild";
+import { bundleInputScan } from "../support/input-scan.mjs";
 
 const root = path.resolve(import.meta.dirname, "../.."), work = temporaryDirectory("deveco-hot-");
 process.env.DEVECO_STATE_DIR = path.join(work, "state");
 const fixture = globalThis.__devecoHot = { stamp: "1:2", patch: 3000001, calls: [], fail: false, compile: 0 };
 const output = path.join(work, "deveco-hot.mjs");
-await build({ entryPoints: [path.join(root, "src/domains/hotreload.ts")], outfile: output, bundle: true, format: "esm", platform: "node", packages: "external", logLevel: "error", plugins: [{ name: "sdk", setup(b) {
+await bundleInputScan(work);
+await build({ stdin: { contents: 'export * from "./src/domains/hotreload.ts"; export { hotIdentity, packageBuildReceipt, scanHotProject } from "./src/domains/hotpath.ts"; export { closeAllSessions } from "./src/core/sessions.ts";', resolveDir: root },
+  outfile: output, bundle: true, format: "esm", platform: "node", packages: "external", logLevel: "error", plugins: [{ name: "sdk", setup(b) {
   b.onResolve({ filter: /(?:device|proc|toolchain)\.js$/ }, (a) => a.importer.replaceAll("\\", "/").endsWith("/domains/hotreload.ts") ? { path: path.basename(a.path, ".js"), namespace: "fixture" } : undefined);
   b.onLoad({ filter: /.*/, namespace: "fixture" }, (a) => ({ contents: {
     toolchain: `export const toolCommand=()=>({});`,
@@ -24,17 +27,25 @@ await build({ entryPoints: [path.join(root, "src/domains/hotreload.ts")], outfil
   }[a.path] }));
 } }] });
 const m = await import(pathToFileURL(output).href);
-after(() => { fs.rmSync(output, { force: true }); fs.rmSync(work, { recursive: true, force: true }); delete globalThis.__devecoHot; });
+after(async () => { await m.closeAllSessions(); fs.rmSync(work, { recursive: true, force: true }); delete globalThis.__devecoHot; });
 const signal = new AbortController().signal;
-async function baseline() {
+async function baseline({ extraSource = false } = {}) {
   Object.assign(fixture, { stamp: "1:2", patch: 3000001, calls: [], fail: false, compile: 0, keepPatch: false, query: undefined, patchOutput: undefined, onCompile: undefined });
   const projectRoot = fs.mkdtempSync(path.join(work, "project-"));
   const project = { root: projectRoot, product: "default", bundleName: "com.test.hot", modules: [{ name: "entry", type: "entry", root: path.join(projectRoot, "entry"), target: "default" }] };
   const source = path.join(project.modules[0].root, "src/main/ets/Index.ets");
   fs.mkdirSync(path.dirname(source), { recursive: true }); fs.writeFileSync(source, "original source");
-  const packages = ["entry.hap", "shared.hsp"].map((name) => { const file = path.join(projectRoot, name); fs.writeFileSync(file, `original ${name}`); return { path: file, sha256: crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex") }; });
+  if (extraSource) fs.writeFileSync(path.join(path.dirname(source), "Second.ets"), "second baseline");
   fs.writeFileSync(path.join(projectRoot, "build-profile.json5"), JSON.stringify({ app: { products: [{ name: "default" }] } }));
-  await m.recordBaseline(project, "entry", project.bundleName, "owned", signal, packages);
+  const identity = m.hotIdentity(await m.scanHotProject(project, signal));
+  const packages = ["entry.hap", "shared.hsp"].map((name) => {
+    const dir = path.join(projectRoot, "build", name), file = path.join(dir, name);
+    fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(file, `original ${name}`);
+    const sha256 = crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+    fs.writeFileSync(m.packageBuildReceipt(dir), JSON.stringify({ package: name, inputs: identity, sha256 }));
+    return { path: file, sha256 };
+  });
+  await m.recordBaseline(project, "entry", project.bundleName, "owned", signal, packages, { installed: "1:2" });
   const state = path.join(project.modules[0].root, "build/default/intermediates/deveco-mcp-hot.json");
   return { project, source, packages, state, read: () => JSON.parse(fs.readFileSync(state, "utf8")) };
 }
@@ -84,9 +95,18 @@ test("cancelled reset preserves original archive and issues no device mutation",
 test("a package changed since installation cannot replace an existing baseline", async () => {
   const b = await baseline(), previous = fs.readFileSync(b.state, "utf8");
   fs.writeFileSync(b.packages[0].path, "changed after install");
-  await assert.rejects(m.recordBaseline(b.project, "entry", "com.test.hot", "owned", signal, b.packages), (e) => e.code === "CONFLICT");
+  await assert.rejects(m.recordBaseline(b.project, "entry", "com.test.hot", "owned", signal, b.packages, { installed: "1:2" }), { code: "CONFLICT" });
   assert.equal(fs.readFileSync(b.state, "utf8"), previous);
   assert.equal(fs.readdirSync(path.dirname(b.state)).filter((n) => n.startsWith("deveco-mcp-baseline-")).length, 1);
+  assert.equal(fixture.compile, 1);
+});
+
+test("a source edit after packaging cannot become a baseline for the installed packages", async () => {
+  const b = await baseline(), prior = b.read();
+  fs.writeFileSync(b.source, "new source after the installed build");
+  await assert.rejects(m.recordBaseline(b.project, "entry", b.project.bundleName, "owned", signal, b.packages, { installed: "1:2" }),
+    { code: "BASELINE_INCOMPATIBLE" });
+  assert.deepEqual(b.read(), prior);
   assert.equal(fixture.compile, 1);
 });
 
@@ -95,9 +115,7 @@ function patchOutput(b) {
   fixture.query = "apply quick fix successfully";
 }
 test("explicit patch files advance only sent digests; other edits remain pending", async () => {
-  const b = await baseline(), second = path.join(path.dirname(b.source), "Second.ets");
-  fs.writeFileSync(second, "second baseline");
-  await m.recordBaseline(b.project, "entry", b.project.bundleName, "owned", signal, b.packages);
+  const b = await baseline({ extraSource: true }), second = path.join(path.dirname(b.source), "Second.ets");
   fs.writeFileSync(b.source, "first edit"); fs.writeFileSync(second, "second edit");
   const before = b.read(); patchOutput(b);
   const first = await m.applyHotReload(b.project, "entry", signal, () => {}, { files: [b.source] });

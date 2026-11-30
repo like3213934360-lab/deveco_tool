@@ -354,6 +354,57 @@ test("recording receipt tools are offline and preserve legacy bytes", async (t) 
   assert.equal(again.data.pending[0].raw, raw);
 });
 
+test("an MCP request still responds while another request is waiting for a state writer", async (t) => {
+  const client = connect(env); t.after(() => client.close()); await client.initialize();
+  assert.equal((await client.call("ui", { action: "record_receipts" })).isError, false);
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(path.join(state, "state.db"));
+  const target = "locked-receipt", raw = JSON.stringify({ name: "locked.mp4", started: 1 });
+  db.exec("PRAGMA busy_timeout=5000");
+  db.prepare("INSERT INTO kv(key,value) VALUES(?,?)").run(`screenrecord:${target}`, raw);
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const archived = client.call("ui", { action: "record_archive", target, name: "locked.mp4" });
+    let completed = false;
+    void archived.then(() => { completed = true; }, () => { completed = true; });
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.deepEqual((await client.request("ping", {}, 900)).result, {});
+      assert.equal(completed, false);
+      assert.ok(db.prepare("SELECT value FROM kv WHERE key=?").get(`screenrecord:${target}`));
+    } finally { db.exec("ROLLBACK"); }
+    const result = await archived;
+    assert.equal(result.isError, false);
+    assert.equal(result.data.raw, raw);
+    const list = await client.call("ui", { action: "record_receipts", target });
+    assert.deepEqual(list.data.pending, []);
+    assert.equal(list.data.archived.filter((receipt) => receipt.target === target).length, 1);
+  } finally { db.close(); }
+});
+
+test("MCP cancellation before durable enqueue never starts project cleanup", async (t) => {
+  const client = connect(env); t.after(() => client.close()); await client.initialize();
+  assert.equal((await client.call("job", { action: "list" })).isError, false);
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(path.join(state, "state.db"));
+  const input = { action: "clean", project: path.join(state, "disposable-clean-project"), request_key: "cancel-before-enqueue", wait: 0 };
+  try {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      await assert.rejects(client.call("project", input, 150), /timed out/);
+      assert.deepEqual((await client.request("ping", {}, 1000)).result, {});
+      assert.equal(db.prepare("SELECT id FROM jobs WHERE key=?").get(input.request_key), undefined);
+    } finally { db.exec("ROLLBACK"); }
+    await new Promise(resolve => setTimeout(resolve, 180));
+    assert.equal(db.prepare("SELECT id FROM jobs WHERE key=?").get(input.request_key), undefined);
+    const control = await client.call("project", { ...input, request_key: "normal-clean-enqueue" });
+    assert.ok(control.data.job_id);
+    const retry = await client.call("project", { ...input, request_key: "normal-clean-enqueue", wait: 100 });
+    assert.equal(retry.data.job_id, control.data.job_id);
+    assert.equal(retry.data.deduplicated, true);
+  } finally { db.close(); }
+});
+
 test("entry graph exposes declared main/device scope and callable product-specific handles with declaration locations", async () => {
   const project = path.join(state, "entry-graph"), client = connect(env);
   const write = (file, text) => { const full = path.join(project, file); fs.mkdirSync(path.dirname(full), { recursive: true }); fs.writeFileSync(full, text); };

@@ -40,7 +40,7 @@ async function compilePackage(root, dist) {
   const staging = path.join(dist, "builds", `.staging-${nonce}`);
   try {
     await build({
-      entryPoints: [path.join(root, "src/cli.ts")], outdir: staging,
+      entryPoints: [path.join(root, "src/cli.ts"), path.join(root, "src/input-scan-worker.ts")], outdir: staging,
       bundle: true, splitting: true, format: "esm", platform: "node", target: "node22",
       packages: "external", sourcemap: "linked", chunkNames: "chunks/[name]-[hash]", logLevel: "warning",
       define: { __DEVECO_BUILD__: JSON.stringify({ version, input_hash, generation }) },

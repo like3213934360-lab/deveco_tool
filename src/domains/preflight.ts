@@ -4,6 +4,7 @@ import path from "node:path";
 import { kvGet, kvSet } from "../core/db.js";
 import { readJson5 } from "../core/files.js";
 import type { Toolchain } from "../core/toolchain.js";
+import { scanInputs } from "./input-scan.js";
 
 // Incremental preflight checks only changed ArkTS sources. Files with errors are rechecked.
 const skip = new Set(["node_modules", "oh_modules", "build", ".hvigor", ".git", ".idea", ".preview", ".arkpilot", "libs"]);
@@ -17,12 +18,13 @@ export type SourceSnapshot = Record<string, string>;
 export interface AnalysisSelection { product?: string; modules?: string[]; targets?: Record<string, string> }
 
 // Keep the size and digest in the same fields as older "mtime,ctime:size:digest" snapshots.
-export function snapshotFile(file: string, buffer: Buffer) {
+export function snapshotFile(file: string, buffer: Buffer, check?: () => void) {
   const hash = crypto.createHash("sha1");
   const fd = fs.openSync(file, "r");
   let size = 0;
   try {
     for (let n; (n = fs.readSync(fd, buffer)) > 0;) {
+      check?.();
       hash.update(buffer.subarray(0, n));
       size += n;
     }
@@ -37,12 +39,13 @@ export function sourceIdentity(snapshot: SourceSnapshot) {
 }
 
 // Filesystems can give distinct same-size writes identical timestamps. Read current bytes.
-export function snapshotSources(root: string): SourceSnapshot {
+export function snapshotSources(root: string, check?: () => void): SourceSnapshot {
   const buffer = Buffer.allocUnsafe(64 * 1024);
   const out: SourceSnapshot = {};
   const base = path.resolve(root);
   const stack = [base];
   while (stack.length) {
+    check?.();
     const dir = stack.pop()!;
     let entries: fs.Dirent[];
     entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -52,7 +55,7 @@ export function snapshotSources(root: string): SourceSnapshot {
       if (e.isDirectory()) { stack.push(full); continue; }
       const rel = path.relative(base, full).replaceAll("\\", "/");
       if (!trackedSource(rel)) continue;
-      out[rel] = snapshotFile(full, buffer);
+      out[rel] = snapshotFile(full, buffer, check);
     }
   }
   return out;
@@ -63,7 +66,7 @@ const analysisFile = /\.(?:ets|[cm]?[tj]sx?|json5?|har|hsp)$/;
 const resourcePath = /(?:^|\/)(?:src\/main|AppScope)\/resources(?:\/|$)/;
 
 /** Source, module and package inputs to the checker. Generated profiles participate only in result reuse. */
-export function analysisInputs(root: string, selection: AnalysisSelection = {}, sdk?: Toolchain, reuse = false): SourceSnapshot {
+export function analysisInputs(root: string, selection: AnalysisSelection = {}, sdk?: Toolchain, reuse = false, check?: () => void): SourceSnapshot {
   const result: SourceSnapshot = Object.create(null);
   const buffer = Buffer.allocUnsafe(64 * 1024), base = path.resolve(root);
   const profileFile = path.join(base, "build-profile.json5");
@@ -93,13 +96,16 @@ export function analysisInputs(root: string, selection: AnalysisSelection = {}, 
   const record = (file: string, size: number, projectInput = true) => {
     if (reuse && bytes + size > 24 * 1024 * 1024) throw new Error("ArkTS input set exceeds the result-reuse budget");
     bytes += size;
-    result[relative(file)] = snapshotFile(file, buffer);
     if (reuse && projectInput && /\.(?:ets|[cm]?[tj]sx?)$/.test(file)) {
-      const input = fs.readFileSync(file, "utf8");
+      const data = fs.readFileSync(file);
+      bytes += data.length - size;
+      if (bytes > 24 * 1024 * 1024) throw new Error("ArkTS input set exceeds the result-reuse budget");
+      result[relative(file)] = `content:${data.length}:${crypto.createHash("sha1").update(data).digest("hex").slice(0, 16)}`;
+      const input = data.toString("utf8");
       for (const ref of input.matchAll(/\b(?:from\s+|import\s*(?:\(\s*)?|require\s*\(\s*)["'](\.\.?[/\\][^"'\r\n]+)["']/g)) {
         localReferences.add(path.resolve(path.dirname(file), ref[1]!));
       }
-    }
+    } else result[relative(file)] = snapshotFile(file, buffer, check);
     if (path.basename(file) === "oh-package.json5") {
       const manifest = readJson5(file);
       for (const name of ["dependencies", "devDependencies", "dynamicDependencies"]) {
@@ -113,6 +119,7 @@ export function analysisInputs(root: string, selection: AnalysisSelection = {}, 
     }
   };
   while (stack.length) {
+    check?.();
     const file = stack.pop()!;
     if (visited.has(file)) continue;
     visited.add(file);
@@ -167,15 +174,17 @@ const key = (root: string) => `preflight:${path.resolve(root)}`;
  * files=undefined: no baseline yet (first preflight) or too many edits to be worth scoping -> whole project.
  * files=[]: nothing changed since the last preflight.
  */
-export async function changedSources(root: string, maxFiles = 200, selection?: AnalysisSelection, sdk?: Toolchain) {
-  const raw = await kvGet(key(root));
+export async function changedSources(root: string, maxFiles = 200, selection?: AnalysisSelection, sdk?: Toolchain, signal?: AbortSignal) {
+  return scanInputs({ kind: "changed", project: root, previous: await kvGet(key(root)), maxFiles, selection, sdk }, signal);
+}
+
+export function comparePreflight(root: string, snapshot: SourceSnapshot, raw: string | undefined, maxFiles: number, check?: () => void) {
   const previous = raw ? JSON.parse(raw) as { snapshot?: SourceSnapshot; failing?: string[] } : undefined;
-  const snapshot = analysisInputs(root, selection, sdk);
   if (!previous?.snapshot || Object.keys(previous.snapshot).some((file) => !Object.hasOwn(snapshot, file))) return { files: undefined, snapshot };
   const changed = [...new Set([...diffSources(previous.snapshot, snapshot), ...(previous.failing ?? [])])];
   if (changed.length > maxFiles || changed.some((file) => !trackedSource(file))) return { files: undefined, snapshot };
   // A changed export breaks its importers although they did not change: check those too.
-  const importers = importersOf(root, changed, Object.keys(snapshot).filter(trackedSource), 50);
+  const importers = importersOf(root, changed, Object.keys(snapshot).filter(trackedSource), 50, check);
   return { files: [...new Set([...changed, ...importers])].sort(), snapshot, ...(importers.length ? { importers: importers.length } : {}) };
 }
 
@@ -184,12 +193,13 @@ export async function changedSources(root: string, maxFiles = 200, selection?: A
  * dependents whose type check can change. Module imports (@ohos/..., HAR names) are not followed;
  * those importers are still checked by hvigor at build time. Bounded to `limit` files. Pure-ish (reads files).
  */
-export function importersOf(root: string, changed: string[], all: string[], limit = 50) {
+export function importersOf(root: string, changed: string[], all: string[], limit = 50, check?: () => void) {
   if (!changed.length) return [];
   const targets = new Set(changed.map((f) => f.replace(/\.(ets|ts)$/, "")));
   const out: string[] = [];
   const re = /\bfrom\s+['"](\.{1,2}\/[^'"]+)['"]|\bimport\s*\(\s*['"](\.{1,2}\/[^'"]+)['"]\s*\)/g;
   for (const file of all) {
+    check?.();
     if (targets.has(file.replace(/\.(ets|ts)$/, "")) || out.length >= limit) continue;
     let text: string;
     try { text = fs.readFileSync(path.join(root, file), "utf8"); } catch { continue; }

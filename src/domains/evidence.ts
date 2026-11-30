@@ -1,9 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
+import { isArtifactReference } from "../core/artifact-refs.js";
 import { database } from "../core/db.js";
 import { invariant } from "../core/errors.js";
 import { fileSha256, sha256, walk } from "../core/files.js";
 import { stateDir } from "../core/config.js";
+import { withResources } from "../core/operations.js";
 
 export type Verdict = "passed" | "failed" | "blocked" | "inconclusive" | "not_run" | "recorded";
 export interface CheckResult { id: string; type: string; required: boolean; verdict: Verdict; elapsed_ms: number; detail: unknown }
@@ -47,34 +49,42 @@ export async function exportEvidence(directory: string, report: { results: Check
   const canonical = path.join(fs.realpathSync(parent), path.relative(parent, directory));
   const rel = path.relative(fs.existsSync(stateDir()) ? fs.realpathSync(stateDir()) : path.resolve(stateDir()), canonical);
   invariant(rel.startsWith("..") || path.isAbsolute(rel), "INVALID_INPUT", "Permanent evidence must be outside DEVECO_STATE_DIR");
-  invariant(!fs.existsSync(directory), "CONFLICT", "Evidence directory already exists; choose a new directory");
-  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const refs = new Set<string>();
-  const visit = (x: unknown): void => {
-    if (typeof x === "string" && /^a_[\da-f]{16}$/.test(x)) refs.add(x);
-    else if (Array.isArray(x)) x.forEach(visit);
-    else if (x && typeof x === "object") Object.values(x).forEach(visit);
-  };
-  visit(report);
-  const db = await database();
-  const copied = new Set<string>();
-  // JSON artifacts may themselves contain artifact references. Copy their transitive closure.
-  for (const id of refs) {
-    if (copied.has(id)) continue;
-    const row = db.prepare("SELECT file,mime FROM artifacts WHERE id=?").get(id) as { file: string; mime: string } | undefined;
-    invariant(row && fs.existsSync(row.file), "EVIDENCE_MISSING", `Referenced artifact is missing: ${id}`, { directory });
-    const name = `${id}${path.extname(row.file)}`;
-    fs.copyFileSync(row.file, path.join(directory, name), fs.constants.COPYFILE_EXCL); fs.chmodSync(path.join(directory, name), 0o600);
-    copied.add(id);
-    if (row.mime === "application/json") visit(JSON.parse(fs.readFileSync(row.file, "utf8")));
-  }
-  const write = (name: string, data: string) => fs.writeFileSync(path.join(directory, name), data, { flag: "wx", mode: 0o600 });
-  write("report.json", JSON.stringify(report, null, 2));
-  write("junit.xml", junit(report.results));
-  const rows = report.results.map((r) => `<tr><td>${escape(r.id)}</td><td>${escape(r.type)}</td><td>${escape(r.verdict)}</td><td><details><summary>Evidence</summary><pre>${escape(JSON.stringify(r.detail, null, 2))}</pre></details></td></tr>`).join("");
-  write("index.html", `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Verification evidence</title><style>body{font:16px system-ui;max-width:1200px;margin:32px auto;padding:16px}table{border-collapse:collapse;width:100%}td,th{padding:12px;text-align:left;border:1px solid #ccc}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style><h1>Verification: ${escape(report.verdict)}</h1><p>Scope: ${escape(report.scope)}. Required missing evidence does not pass.</p><a href="report.json">JSON</a> · <a href="junit.xml">JUnit</a> · <a href="manifest.json">Checksums</a><table><tr><th>Check</th><th>Type</th><th>Verdict</th><th>Detail</th></tr>${rows}</table><h2>Artifacts</h2><ul>${[...copied].map((id) => { const file = fs.readdirSync(directory).find((f) => f.startsWith(id))!; return `<li><a href="${escape(file)}">${escape(file)}</a></li>`; }).join("")}</ul></html>`);
-  const files = [];
-  for (const name of fs.readdirSync(directory).sort()) files.push({ file: name, bytes: fs.statSync(path.join(directory, name)).size, sha256: await fileSha256(path.join(directory, name)) });
-  write("manifest.json", JSON.stringify({ schema: 1, created_at: new Date().toISOString(), files }, null, 2));
-  return { directory, manifest: path.join(directory, "manifest.json"), files: files.length + 1 };
+  const available = () => invariant(!fs.lstatSync(directory, { throwIfNoEntry: false }), "CONFLICT", "Evidence directory already exists; choose a new directory");
+  available();
+  fs.mkdirSync(path.dirname(directory), { recursive: true });
+  const staged = fs.mkdtempSync(path.join(path.dirname(directory), ".deveco-evidence-"));
+  try {
+    const refs = new Set<string>();
+    const visit = (value: unknown, field = ""): void => {
+      if (typeof value === "string" && isArtifactReference(value, field)) refs.add(value);
+      else if (Array.isArray(value)) for (const item of value) visit(item, field);
+      else if (value && typeof value === "object") for (const [key, item] of Object.entries(value)) visit(item, key);
+    };
+    visit(report.results.map((result) => result.detail));
+    const db = await database();
+    const copied = new Set<string>();
+    // JSON artifacts may themselves contain artifact references. Copy their transitive closure.
+    for (const id of refs) {
+      if (copied.has(id)) continue;
+      const row = db.prepare("SELECT file,mime FROM artifacts WHERE id=?").get(id) as { file: string; mime: string } | undefined;
+      invariant(row && fs.existsSync(row.file), "EVIDENCE_MISSING", `Referenced artifact is missing: ${id}`, { directory });
+      const name = `${id}${path.extname(row.file)}`;
+      fs.copyFileSync(row.file, path.join(staged, name), fs.constants.COPYFILE_EXCL); fs.chmodSync(path.join(staged, name), 0o600);
+      copied.add(id);
+      if (row.mime === "application/json") visit(JSON.parse(fs.readFileSync(row.file, "utf8")));
+    }
+    const write = (name: string, data: string) => fs.writeFileSync(path.join(staged, name), data, { flag: "wx", mode: 0o600 });
+    write("report.json", JSON.stringify(report, null, 2));
+    write("junit.xml", junit(report.results));
+    const rows = report.results.map((r) => `<tr><td>${escape(r.id)}</td><td>${escape(r.type)}</td><td>${escape(r.verdict)}</td><td><details><summary>Evidence</summary><pre>${escape(JSON.stringify(r.detail, null, 2))}</pre></details></td></tr>`).join("");
+    write("index.html", `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Verification evidence</title><style>body{font:16px system-ui;max-width:1200px;margin:32px auto;padding:16px}table{border-collapse:collapse;width:100%}td,th{padding:12px;text-align:left;border:1px solid #ccc}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style><h1>Verification: ${escape(report.verdict)}</h1><p>Scope: ${escape(report.scope)}. Required missing evidence does not pass.</p><a href="report.json">JSON</a> · <a href="junit.xml">JUnit</a> · <a href="manifest.json">Checksums</a><table><tr><th>Check</th><th>Type</th><th>Verdict</th><th>Detail</th></tr>${rows}</table><h2>Artifacts</h2><ul>${[...copied].map((id) => { const file = fs.readdirSync(staged).find((f) => f.startsWith(id))!; return `<li><a href="${escape(file)}">${escape(file)}</a></li>`; }).join("")}</ul></html>`);
+    const files = [];
+    for (const name of fs.readdirSync(staged).sort()) files.push({ file: name, bytes: fs.statSync(path.join(staged, name)).size, sha256: await fileSha256(path.join(staged, name)) });
+    write("manifest.json", JSON.stringify({ schema: 1, created_at: new Date().toISOString(), files }, null, 2));
+    await withResources([`evidence:${process.platform === "win32" ? canonical.toLowerCase() : canonical}`], "verify-export", async () => {
+      available();
+      fs.renameSync(staged, directory);
+    });
+    return { directory, manifest: path.join(directory, "manifest.json"), files: files.length + 1 };
+  } finally { fs.rmSync(staged, { recursive: true, force: true }); }
 }

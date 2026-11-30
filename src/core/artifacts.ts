@@ -3,9 +3,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { config, stateDir } from "./config.js";
-import { database } from "./db.js";
+import { database, writeState } from "./db.js";
 import { invariant } from "./errors.js";
-import { collectStorage, storageDeadline, storageTransaction, reportCleanup, type CleanupResult } from "./storage.js";
+import { collectStorage, storageDeadline, reportCleanup, type CleanupResult } from "./storage.js";
 import { cleanupAudit, auditDeadline } from "./audit.js";
 
 const extensions: Record<string, string> = {
@@ -32,12 +32,12 @@ export function artifactPath(mime = "text/plain") {
 
 export async function commitArtifact(id: string, file: string, mime: string, jobId?: string) {
   const bytes = fs.statSync(file, { throwIfNoEntry: false })?.size ?? 0;
-  const db = await database();
-  db
-    .prepare("INSERT OR REPLACE INTO artifacts(id,job_id,file,mime,bytes,created) VALUES(?,?,?,?,?,?)")
-    .run(id, jobId ?? null, file, mime, bytes, Date.now());
-  db.prepare("DELETE FROM retention_failures WHERE path=?").run(file);
-  scheduleCleanup(1000);
+  await writeState((db) => {
+    db.prepare("INSERT OR REPLACE INTO artifacts(id,job_id,file,mime,bytes,created) VALUES(?,?,?,?,?,?)")
+      .run(id, jobId ?? null, file, mime, bytes, Date.now());
+    db.prepare("DELETE FROM retention_failures WHERE path=?").run(file);
+  });
+  scheduleCleanup(1000, "quota");
   return { artifact_id: id, bytes, mime };
 }
 
@@ -80,10 +80,12 @@ let wakeAt = Infinity;
 let maintenanceAt = 0;
 let discoveryAt = 0;
 let orphanAt = Infinity;
+let quotaAt = Infinity;
+let jobsAt = Infinity;
 let stopped = false;
 
 /** Age checks use indexed, bounded pages; directory discovery and quotas run only on maintenance. */
-async function sweep(maintenance: boolean, discover: boolean) {
+async function sweep(maintenance: boolean, discover: boolean, jobs: boolean, quota: boolean) {
   const db = await database();
   const cfg = config();
   const cutoff = Date.now() - DAY;
@@ -91,10 +93,9 @@ async function sweep(maintenance: boolean, discover: boolean) {
   const pending: { path: string; code: string; current: () => boolean }[] = [];
   const blocked = db.prepare("SELECT 1 FROM retention_failures WHERE path=?");
   const mark = db.prepare("INSERT OR IGNORE INTO retention_failures(path,code,failed_at) VALUES(?,?,?)");
-  const flushFailures = () => {
+  const flushFailures = async () => {
     if (!pending.length) return;
-    db.exec("BEGIN IMMEDIATE");
-    try {
+    await writeState(() => {
       for (const item of pending) {
         if (!item.current()) continue;
         if (mark.run(item.path, item.code, Date.now()).changes) {
@@ -102,9 +103,8 @@ async function sweep(maintenance: boolean, discover: boolean) {
           result.first_failure ??= { path: item.path, code: item.code };
         }
       }
-      db.exec("COMMIT");
-      pending.length = 0;
-    } catch (error) { db.exec("ROLLBACK"); throw error; }
+    });
+    pending.length = 0;
   };
   const remove = async (file: string, current: () => boolean) => {
     try { await fs.promises.unlink(file); result.removed++; return true; }
@@ -122,19 +122,17 @@ async function sweep(maintenance: boolean, discover: boolean) {
     while (bytesToFree > 0) {
       const rows = select.all(...params, created, last) as { key: string; file: string; bytes: number; created: number }[];
       if (!rows.length) break;
-      const removed = [];
+      const removed: typeof rows = [];
       for (const row of rows) {
         if (bytesToFree <= 0) break;
         if (!unchanged.get(row.key, row.created) || blocked.get(row.file)) continue;
         if (await remove(row.file, () => !!unchanged.get(row.key, row.created))) { removed.push(row); bytesToFree -= row.bytes; }
       }
       // One short transaction per page, never hold a SQLite lock across filesystem awaits.
-      db.exec("BEGIN IMMEDIATE");
-      try {
+      if (removed.length) await writeState(() => {
         for (const row of removed) forget.run(row.key, row.created);
-        db.exec("COMMIT");
-      } catch (error) { db.exec("ROLLBACK"); throw error; }
-      flushFailures();
+      });
+      await flushFailures();
       const end = rows[rows.length - 1]!;
       created = end.created; last = end.key;
       await yieldTurn();
@@ -152,7 +150,7 @@ async function sweep(maintenance: boolean, discover: boolean) {
   for (;;) {
     const rows = exportsDue.all(cutoff, exportedAt, exportedPath) as { path: string; identity: string; created: number }[];
     if (!rows.length) break;
-    storageTransaction(db, () => {
+    await writeState(() => {
       for (const row of rows) {
         const fields = [row.path, row.identity, row.created] as const;
         if (!sameExport.get(...fields) || blocked.get(row.path)) continue;
@@ -177,32 +175,33 @@ async function sweep(maintenance: boolean, discover: boolean) {
     await yieldTurn();
   }
   if (maintenance || Date.now() >= auditDeadline()) await cleanupAudit(cutoff);
-  if (maintenance) {
+  if (maintenance) await writeState((db) => {
     db.prepare("DELETE FROM exports WHERE created<=?").run(cutoff);
+    db.prepare("DELETE FROM ui_tests WHERE updated<=?").run(cutoff);
+  });
+  if (jobs) {
     const active = "('queued','running','needs_input')";
-    const old = db.prepare(`SELECT id FROM jobs WHERE status NOT IN ${active} AND (updated<=? OR id IN (SELECT id FROM jobs WHERE status NOT IN ${active} ORDER BY updated DESC LIMIT -1 OFFSET ?)) LIMIT ${BATCH}`);
+    const old = db.prepare(`SELECT id,updated,status FROM jobs WHERE status NOT IN ${active} AND (updated<=? OR id IN (SELECT id FROM jobs WHERE status NOT IN ${active} ORDER BY updated DESC LIMIT -1 OFFSET ?)) LIMIT ${BATCH}`);
     while (true) {
-      const rows = old.all(cutoff, cfg.max_jobs) as { id: string }[];
+      const rows = old.all(cutoff, cfg.max_jobs) as { id: string; updated: number; status: string }[];
       if (!rows.length) break;
-      db.exec("BEGIN IMMEDIATE");
-      try {
-        for (const { id } of rows) {
-          db.prepare("DELETE FROM jobs WHERE id=?").run(id);
+      await writeState((db) => {
+        const remove = db.prepare("DELETE FROM jobs WHERE id=? AND updated=? AND status=?");
+        for (const { id, updated, status } of rows) {
+          if (!remove.run(id, updated, status).changes) continue;
           db.prepare("DELETE FROM effects WHERE job_id=?").run(id);
           db.prepare("DELETE FROM events WHERE job_id=?").run(id);
         }
-        db.exec("COMMIT");
-      } catch (error) { db.exec("ROLLBACK"); throw error; }
+      });
       await yieldTurn();
     }
     await prune("job_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM jobs WHERE jobs.id=artifacts.job_id)");
+  }
+  if (quota) {
     const budget = cfg.max_artifact_mb * 1024 * 1024;
     // Unreclaimable files cannot be made smaller by repeatedly evicting healthy new output.
     const { used } = db.prepare("SELECT COALESCE(SUM(bytes),0) AS used FROM artifacts WHERE NOT EXISTS (SELECT 1 FROM retention_failures WHERE path=artifacts.file)").get() as { used: number };
     if (used > budget) await prune("1", [], used - budget);
-    if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ui_tests'").get()) {
-      db.prepare("DELETE FROM ui_tests WHERE updated<=?").run(cutoff);
-    }
   }
   // Discover crash leftovers hourly, streaming directory entries instead of retaining a file list.
   // Once discovered, each earliest orphan deadline participates in the same timer as registered files.
@@ -225,10 +224,10 @@ async function sweep(maintenance: boolean, discover: boolean) {
           else orphanAt = Math.min(orphanAt, expires);
         }
       }
-      if (++count % BATCH === 0) { flushFailures(); await yieldTurn(); }
+      if (++count % BATCH === 0) { await flushFailures(); await yieldTurn(); }
     }
   }
-  flushFailures();
+  await flushFailures();
   if (Date.now() >= storageDeadline()) {
     const stored = await collectStorage();
     result.removed += stored.removed; result.failed += stored.failed;
@@ -243,9 +242,12 @@ export async function cleanup(maintenance = true, discover = true): Promise<Clea
   // Concurrent requests arriving together still share the next sweep; failed paths stay blocked.
   await cleaning;
   if (!cleaning) {
+    const now = Date.now(), jobs = maintenance || now >= jobsAt, quota = maintenance || now >= quotaAt;
     if (maintenance) maintenanceAt = Date.now() + 3600000;
     if (discover) discoveryAt = Date.now() + 3600000;
-    cleaning = sweep(maintenance, discover).finally(() => { cleaning = undefined; });
+    if (jobs) jobsAt = Infinity;
+    if (quota) quotaAt = Infinity;
+    cleaning = sweep(maintenance, discover, jobs, quota).finally(() => { cleaning = undefined; });
   }
   return cleaning;
 }
@@ -258,8 +260,7 @@ export function exportIdentity(file: string) {
 export async function trackExport(file: string, publish?: () => void) {
   const resolved = path.resolve(file);
   const existing = publish ? undefined : exportIdentity(resolved);
-  const db = await database();
-  storageTransaction(db, () => {
+  await writeState((db) => {
     publish?.();
     const identity = publish ? exportIdentity(resolved) : existing;
     invariant(identity, "EVIDENCE_MISSING", "Exported file is missing", { file: resolved });
@@ -304,7 +305,7 @@ async function tick() {
     const artifact = db.prepare("SELECT created FROM artifacts WHERE NOT EXISTS (SELECT 1 FROM retention_failures WHERE path=artifacts.file) ORDER BY created LIMIT 1").get() as { created: number } | undefined;
     const exported = db.prepare("SELECT created FROM exported_files WHERE NOT EXISTS (SELECT 1 FROM retention_failures WHERE path=exported_files.path) ORDER BY created LIMIT 1").get() as { created: number } | undefined;
     // Cheap reconciliation catches another writer, wall-clock changes and wake from sleep.
-    arm(Math.min(Date.now() + RECHECK, maintenanceAt, discoveryAt, orphanAt, storageDeadline(), auditDeadline(), (artifact?.created ?? Infinity) + DAY, (exported?.created ?? Infinity) + DAY));
+    arm(Math.min(Date.now() + RECHECK, maintenanceAt, discoveryAt, orphanAt, jobsAt, quotaAt, storageDeadline(), auditDeadline(), (artifact?.created ?? Infinity) + DAY, (exported?.created ?? Infinity) + DAY));
   } catch (error) {
     stopped = true;
     clearTimeout(timer);
@@ -316,10 +317,12 @@ async function tick() {
 }
 
 /** One unref timer for deadlines and coalesced quota checks, off the handshake path. */
-export function scheduleCleanup(delayMs = 0) {
+export function scheduleCleanup(delayMs = 0, work?: "jobs" | "quota") {
   if (stopped) return;
-  maintenanceAt = Math.min(maintenanceAt, Date.now() + delayMs);
-  arm(Date.now() + delayMs);
+  const at = Date.now() + delayMs;
+  if (work === "jobs") jobsAt = Math.min(jobsAt, at);
+  if (work === "quota") quotaAt = Math.min(quotaAt, at);
+  arm(at);
 }
 
 /** Stop before closing SQLite; pending filesystem operations must finish first. */

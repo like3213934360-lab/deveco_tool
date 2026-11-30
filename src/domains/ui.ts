@@ -9,7 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { artifactDir, commitArtifact, saveArtifact, writeExport } from "../core/artifacts.js";
 import { config, assetRoot } from "../core/config.js";
 import { errorResult, invariant, ToolError } from "../core/errors.js";
-import { clip } from "../core/files.js";
+import { clip, fileTransferCompleted } from "../core/files.js";
 import { assertConnected, deviceInfo, hdc, shell } from "./device.js";
 
 import { queryNodes } from "./ui-query.js";
@@ -423,8 +423,9 @@ export async function dumpTree(target: string, signal?: AbortSignal, maxAgeMs = 
   if (scope.display !== undefined) extra.push("-d", String(scope.display));
   const nodes = await dumpRaw(target, extra, signal);
   if (scope.window !== undefined && scope.bundle) {
-    invariant(nodes.some((n) => n.bundle), "EVIDENCE_MISSING", "Window tree does not expose bundle identity; use window or bundle alone");
-    return nodes.filter((n) => n.bundle === scope.bundle);
+    const owned = nodes.filter((n) => n.bundle === scope.bundle);
+    invariant(owned.length, "EVIDENCE_MISSING", "The requested window does not contain a tree from the selected bundle");
+    return owned;
   }
   if (!scoped) cache.set(target, { at: Date.now(), nodes });
   return nodes;
@@ -440,8 +441,9 @@ async function dumpRaw(target: string, extra: string[], signal?: AbortSignal): P
       await assertConnected(target, signal);
       throw new ToolError("UI_DUMP_FAILED", `uitest dumpLayout failed: ${dump.stdout.trim().slice(0, 300)}`, undefined, "Make sure the screen is on and unlocked");
     }
-    await hdc(["-t", target, "file", "recv", remote, local], signal, 30000, true);
-    if (!fs.existsSync(local)) { await assertConnected(target, signal); throw new ToolError("UI_DUMP_FAILED", "Layout file transfer failed"); }
+    const transfer = await hdc(["-t", target, "file", "recv", remote, local], signal, 30000, true);
+    signal?.throwIfAborted();
+    if (!fileTransferCompleted(transfer) || !fs.existsSync(local)) { await assertConnected(target, signal); throw new ToolError("UI_DUMP_FAILED", "Layout file transfer failed"); }
     return flatten(JSON.parse(fs.readFileSync(local, "utf8")));
   } finally {
     fs.rmSync(local, { force: true });
@@ -452,12 +454,43 @@ export function invalidate(target: string) {
   cache.delete(target);
 }
 
-export async function screenshot(target: string, options: { format?: "jpeg" | "png"; width?: number; display?: number; save_path?: string } = {}, signal?: AbortSignal) {
+type ScreenshotOptions = { format?: "jpeg" | "png"; width?: number; display?: number; save_path?: string };
+type Screenshot = { artifact_id: string; bytes: number; mime: string; saved?: string };
+
+async function finalizedScreenshot(file: string, format: "jpeg" | "png", signal?: AbortSignal) {
+  const handle = await fs.promises.open(file, "r");
+  try {
+    const { size } = await handle.stat();
+    const png = format === "png";
+    if (size < (png ? 45 : 16)) return false;
+    const head = Buffer.alloc(png ? 24 : 3), tail = Buffer.alloc(png ? 12 : 2);
+    const [start, end] = await Promise.all([handle.read(head, 0, head.length, 0), handle.read(tail, 0, tail.length, size - tail.length)]);
+    signal?.throwIfAborted();
+    if (start.bytesRead !== head.length || end.bytesRead !== tail.length) return false;
+    return png ? head.subarray(0, 16).toString("hex") === "89504e470d0a1a0a0000000d49484452"
+      && head.readUInt32BE(16) > 0 && head.readUInt32BE(20) > 0 && tail.toString("hex") === "0000000049454e44ae426082"
+      : head.toString("hex") === "ffd8ff" && tail.toString("hex") === "ffd9";
+  } finally { await handle.close(); }
+}
+
+export function screenshot(target: string, options: ScreenshotOptions & { artifactOnly: true }, signal?: AbortSignal): Promise<Screenshot>;
+export function screenshot(target: string, options?: ScreenshotOptions, signal?: AbortSignal): Promise<Screenshot & { data: string }>;
+export async function screenshot(target: string, options: ScreenshotOptions & { artifactOnly?: boolean } = {}, signal?: AbortSignal) {
   const format = options.format ?? "jpeg";
   const remote = `/data/local/tmp/deveco-shot-${crypto.randomBytes(4).toString("hex")}.${format}`;
   const mime = format === "png" ? "image/png" : "image/jpeg";
   const id = `a_${crypto.randomBytes(8).toString("hex")}`;
   const local = path.join(artifactDir(), `${id}.${format === "png" ? "png" : "jpg"}`);
+  const capture = async (args: string[]) => {
+    const result = await shell(target, args, signal, 30000);
+    if (result.code !== 0 || !/success/i.test(result.stdout) || /\[Fail\]|\bfailed\b/i.test(result.stdout + result.stderr)) {
+      await assertConnected(target, signal);
+      throw new ToolError("SCREENSHOT_FAILED", "snapshot_display did not confirm a screenshot", { output: clip(result.stdout + result.stderr, 300) },
+        "Check whether the selected display is awake and unlocked");
+    }
+    return result;
+  };
+  let committed = false;
   try {
     const args = ["snapshot_display", "-f", remote, "-t", format, ...(options.display !== undefined ? ["-i", String(options.display)] : [])];
     // Downscale on-device: bytes drive token cost; ~1080px wide keeps text legible.
@@ -466,25 +499,27 @@ export async function screenshot(target: string, options: { format?: "jpeg" | "p
     const screenKey = options.display ? `${target}/${options.display}` : target;
     const known = nativeSizes.get(screenKey);
     if (known && known.w > width) args.push("-w", String(width), "-h", String(Math.round((known.h * width) / known.w)));
-    const probe = await shell(target, args, signal, 30000);
-    if (!/success/i.test(probe.stdout)) await assertConnected(target, signal);
-    invariant(/success/i.test(probe.stdout), "SCREENSHOT_FAILED", `snapshot_display failed: ${probe.stdout.trim().slice(0, 300)}`,
-      undefined, "Screen may be off or locked; wake/unlock the device");
+    const probe = await capture(args);
     const native = /process:[^\n]*?width:\s*(\d+)[^\n]*?height:\s*(\d+)/i.exec(probe.stdout) ?? /width:\s*(\d+)[^\n]*?height:\s*(\d+)/i.exec(probe.stdout);
     if (native) {
       const size = { w: Number(native[1]), h: Number(native[2]) };
       nativeSizes.set(screenKey, size);
       if (!known && size.w > width)
-        await shell(target, [...args, "-w", String(width), "-h", String(Math.round((size.h * width) / size.w))], signal, 30000);
+        await capture([...args, "-w", String(width), "-h", String(Math.round((size.h * width) / size.w))]);
     }
-    await hdc(["-t", target, "file", "recv", remote, local], signal, 30000, true);
-    if (!(fs.existsSync(local) && fs.statSync(local).size > 0)) await assertConnected(target, signal);
-    invariant(fs.existsSync(local) && fs.statSync(local).size > 0, "SCREENSHOT_FAILED", "Screenshot transfer failed");
-    const data = fs.readFileSync(local);
+    const transfer = await hdc(["-t", target, "file", "recv", remote, local], signal, 30000, true);
+    if (!fileTransferCompleted(transfer) || !fs.existsSync(local)) {
+      await assertConnected(target, signal);
+      throw new ToolError("SCREENSHOT_FAILED", "Screenshot transfer failed", { output: clip(transfer.stdout + transfer.stderr, 300) });
+    }
+    invariant(await finalizedScreenshot(local, format, signal), "SCREENSHOT_FAILED", `Screenshot is not a finalized ${format.toUpperCase()} file`);
+    const data = options.artifactOnly ? undefined : await fs.promises.readFile(local, { signal });
     const saved = options.save_path ? await saveCopy(local, options.save_path) : undefined;
     const artifact = await commitArtifact(id, local, mime);
-    return { artifact_id: artifact.artifact_id, bytes: artifact.bytes, mime, data: data.toString("base64"), ...(saved ? { saved } : {}) };
+    committed = true;
+    return { artifact_id: artifact.artifact_id, bytes: artifact.bytes, mime, ...(data ? { data: data.toString("base64") } : {}), ...(saved ? { saved } : {}) };
   } finally {
+    if (!committed) fs.rmSync(local, { force: true });
     await shell(target, ["rm", "-f", remote], undefined, 5000).catch(() => {}); // awaited: the host may exit right after this call
   }
 }
@@ -603,7 +638,7 @@ export async function diagnoseScreen(target: string, bundle: string, scope: { wi
   };
   const json = async (data: unknown) => (await saveArtifact(JSON.stringify(data), "application/json")).artifact_id;
   const captures = await Promise.all([
-    capture("screenshot", async () => (await screenshot(target, { display: window.display, format: "png" }, captureSignal)).artifact_id),
+    capture("screenshot", async () => (await screenshot(target, { display: window.display, format: "png", artifactOnly: true }, captureSignal)).artifact_id),
     capture("layout", async () => json(await dumpTree(target, captureSignal, 0, layoutScope))),
     capture("windows", () => json(windows)),
     capture("installed_bundle", async () => json(await appControl(target, { operation: "info", bundle }, captureSignal))),
@@ -1195,38 +1230,53 @@ export function agentRpc(socket: net.Socket, api: string, self: string, args: un
 
 /* ------------------------------ assertions ------------------------------ */
 
-export async function waitFor(target: string, selector: Selector, state: "visible" | "hidden", timeoutMs: number, signal?: AbortSignal, autoAccept = false, scope: { window?: number; bundle?: string; display?: number } = {}) {
-  const deadline = Date.now() + timeoutMs;
-  let last: UiNode[] = [];
+async function observeUntil(target: string, selector: Selector, satisfied: (matches: UiNode[]) => boolean, timeoutMs: number,
+  caller: AbortSignal | undefined, scope: { window?: number; bundle?: string; display?: number }, autoAccept = false) {
   const accepted: { text: string; kind: string }[] = [];
-  for (;;) {
-    signal?.throwIfAborted();
-    let nodes = await dumpTree(target, signal, 0, scope);
-    if (autoAccept) {
-      const consent = await acceptAgreements(target, signal, nodes, 0, scope.display);
-      nodes = consent.nodes ?? nodes;
-      accepted.push(...consent.accepted);
+  const deadline = performance.now() + timeoutMs;
+  const budget = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined;
+  const signal = caller && budget ? AbortSignal.any([caller, budget]) : caller ?? budget;
+  const timeout = () => new ToolError("TIMEOUT", `UI observation exceeded ${timeoutMs} ms`);
+  try {
+    for (;;) {
+      signal?.throwIfAborted();
+      let nodes = await dumpTree(target, signal, 0, scope);
+      signal?.throwIfAborted();
+      if (autoAccept) {
+        const consent = await acceptAgreements(target, signal, nodes, 0, scope.display);
+        nodes = consent.nodes ?? nodes;
+        accepted.push(...consent.accepted);
+      }
+      const matches = select(nodes, selector), done = satisfied(matches);
+      const remaining = deadline - performance.now();
+      signal?.throwIfAborted();
+      if (budget && remaining <= 0) throw timeout();
+      if (done || remaining <= 400) {
+        const context = done || matches.length ? {} : await missingUiContext(target, scope, signal);
+        if (!done && budget) await delay(Math.max(0, deadline - performance.now()), undefined, { signal: caller });
+        return { matches, accepted, context };
+      }
+      await delay(400, undefined, { signal });
     }
-    last = select(nodes, selector);
-    const ok = state === "visible" ? last.length > 0 : last.length === 0;
-    const result = { passed: ok, state, matches: last.slice(0, 3).map(describe), ...automaticResult(accepted) };
-    if (ok || Date.now() >= deadline) return { ...result, ...(!last.length ? await missingUiContext(target, scope, signal) : {}) };
-    await delay(Math.min(400, Math.max(0, deadline - Date.now())), undefined, { signal });
+  } catch (error) {
+    caller?.throwIfAborted();
+    if (budget?.aborted && !(error instanceof ToolError && error.code === "PROCESS_CLEANUP_FAILED")) throw timeout();
+    throw error;
   }
 }
 
+export async function waitFor(target: string, selector: Selector, state: "visible" | "hidden", timeoutMs: number, signal?: AbortSignal, autoAccept = false, scope: { window?: number; bundle?: string; display?: number } = {}) {
+  const satisfied = (matches: UiNode[]) => state === "visible" ? matches.length > 0 : matches.length === 0;
+  const { matches, accepted, context } = await observeUntil(target, selector, satisfied, timeoutMs, signal, scope, autoAccept);
+  return { passed: satisfied(matches), state, matches: matches.slice(0, 3).map(describe), ...automaticResult(accepted), ...context };
+}
+
 export async function findElements(target: string, selector: Selector, options: { window?: number; bundle?: string; display?: number; timeout_ms?: number; limit?: number; offset?: number }, signal: AbortSignal) {
-  const deadline = Date.now() + (options.timeout_ms ?? 0);
-  for (;;) {
-    signal.throwIfAborted();
-    const matches = select(await dumpTree(target, signal, 0, options), selector);
-    if (matches.length || Date.now() >= deadline) {
-      const offset = options.offset ?? 0, limit = options.limit ?? 20;
-      return { count: matches.length, matches: matches.slice(offset, offset + limit).map(describe), next_offset: offset + limit < matches.length ? offset + limit : null, timed_out: !matches.length && !!options.timeout_ms, scope: { window: options.window, bundle: options.bundle, display: options.display },
-        ...(!matches.length ? await missingUiContext(target, options, signal) : {}) };
-    }
-    await delay(Math.min(400, Math.max(0, deadline - Date.now())), undefined, { signal });
-  }
+  const { matches, context } = await observeUntil(target, selector, (matches) => matches.length > 0, options.timeout_ms ?? 0, signal, options);
+  const offset = options.offset ?? 0, limit = options.limit ?? 20;
+  return { count: matches.length, matches: matches.slice(offset, offset + limit).map(describe),
+    next_offset: offset + limit < matches.length ? offset + limit : null, timed_out: !matches.length && !!options.timeout_ms,
+    scope: { window: options.window, bundle: options.bundle, display: options.display }, ...context };
 }
 
 export function describe(n: UiNode) {
@@ -1309,37 +1359,33 @@ export async function recordingReceipts(target?: string) {
 
 /** Atomically preserve an exact receipt and release its transport slot, without device I/O. */
 export async function archiveRecording(target: string, expectedFile: string, reason?: string) {
-  const { database } = await import("../core/db.js");
-  const db = await database(), key = `screenrecord:${target}`;
+  const { writeState } = await import("../core/db.js");
+  const key = `screenrecord:${target}`;
   const receipt_id = crypto.randomUUID();
-  db.exec("BEGIN IMMEDIATE");
-  try {
+  return writeState((db) => {
     const row = db.prepare("SELECT value FROM kv WHERE key=?").get(key) as { value: string } | undefined;
     invariant(row, "NOT_FOUND", "No pending receipt at this target");
     invariant((JSON.parse(row.value) as Recording).name === expectedFile, "CONFLICT", "Receipt changed; list record_receipts and confirm its name");
     const archived = { target, raw: row.value, receipt: JSON.parse(row.value), archived_at: new Date().toISOString(), reason };
     db.prepare("INSERT INTO kv(key,value) VALUES(?,?)").run(`screenrecord-archive:${receipt_id}`, JSON.stringify(archived));
     db.prepare("DELETE FROM kv WHERE key=? AND value=?").run(key, row.value);
-    db.exec("COMMIT");
     return { receipt_id, ...archived, note: "Receipt archived offline; no device recording was stopped and no video was deleted" };
-  } catch (error) { db.exec("ROLLBACK"); throw error; }
+  });
 }
 
 /** Restore only into an empty slot. This never rebinds identity or toggles a recorder. */
 export async function restoreRecording(receiptId: string) {
-  const { database } = await import("../core/db.js");
-  const db = await database(), key = `screenrecord-archive:${receiptId}`;
-  db.exec("BEGIN IMMEDIATE");
-  try {
+  const { writeState } = await import("../core/db.js");
+  const key = `screenrecord-archive:${receiptId}`;
+  return writeState((db) => {
     const row = db.prepare("SELECT value FROM kv WHERE key=?").get(key) as { value: string } | undefined;
     invariant(row, "NOT_FOUND", "Archived recording receipt not found");
     const archived = JSON.parse(row.value) as { target: string; raw: string };
     const restored = db.prepare("INSERT INTO kv(key,value) VALUES(?,?) ON CONFLICT(key) DO NOTHING").run(`screenrecord:${archived.target}`, archived.raw);
     invariant(restored.changes === 1, "CONFLICT", "Target already has a pending receipt; archive was retained");
     db.prepare("DELETE FROM kv WHERE key=? AND value=?").run(key, row.value);
-    db.exec("COMMIT");
     return { restored: true, target: archived.target, receipt: JSON.parse(archived.raw), note: "Restored offline. Identity must match before record_stop; legacy unbound receipts cannot be used to toggle a device" };
-  } catch (error) { db.exec("ROLLBACK"); throw error; }
+  });
 }
 
 // Session state lives in SQLite so a restarted server can still stop/retrieve a recording.
@@ -1349,12 +1395,13 @@ async function session(target: string): Promise<Recording | undefined> {
   return raw ? (JSON.parse(raw) as Recording) : undefined;
 }
 async function setSession(target: string, value: Recording | undefined, expectedName?: string) {
-  const { kvSet, database } = await import("../core/db.js");
+  const { kvSet, writeState } = await import("../core/db.js");
   if (value && expectedName) {
-    const updated = (await database()).prepare("UPDATE kv SET value=? WHERE key=? AND json_extract(value,'$.name')=?").run(JSON.stringify(value), `screenrecord:${target}`, expectedName);
+    const updated = await writeState((db) => db.prepare("UPDATE kv SET value=? WHERE key=? AND json_extract(value,'$.name')=?")
+      .run(JSON.stringify(value), `screenrecord:${target}`, expectedName));
     invariant(updated.changes === 1, "CONFLICT", "Recording receipt changed during start; it was not overwritten");
   } else if (value) await kvSet(`screenrecord:${target}`, JSON.stringify(value));
-  else (await database()).prepare("DELETE FROM kv WHERE key=? AND json_extract(value,'$.name')=?").run(`screenrecord:${target}`, expectedName!);
+  else await writeState((db) => db.prepare("DELETE FROM kv WHERE key=? AND json_extract(value,'$.name')=?").run(`screenrecord:${target}`, expectedName!));
 }
 
 /** Parse an identified service instance; an empty/error/truncated dump is never idle evidence. */
@@ -1423,8 +1470,9 @@ export async function startRecording(target: string, signal?: AbortSignal) {
   const name = `devecomcp-${Date.now()}-${crypto.randomBytes(2).toString("hex")}.mp4`;
   const current: Recording = { name, started: Date.now(), identity };
   // Persist intent before the toggle, so interruption cannot lose the pending recording.
-  const { database } = await import("../core/db.js");
-  const claimed = (await database()).prepare("INSERT INTO kv(key,value) VALUES(?,?) ON CONFLICT(key) DO NOTHING").run(`screenrecord:${target}`, JSON.stringify(current));
+  const { writeState } = await import("../core/db.js");
+  const claimed = await writeState((db) => db.prepare("INSERT INTO kv(key,value) VALUES(?,?) ON CONFLICT(key) DO NOTHING")
+    .run(`screenrecord:${target}`, JSON.stringify(current)), signal);
   invariant(claimed.changes === 1, "CONFLICT", "Another recording session already owns this target");
   const result = await shell(target, ["aa", "start", ...RECORDER, "--ps", "CustomizedFileName", name], signal, 15000);
   invariant(result.code === 0 && /success/i.test(result.stdout) && !/fail|error/i.test(result.stdout + result.stderr), "UI_RECORD_FAILED", `Screen recorder start was not confirmed: ${(result.stdout + result.stderr).trim().slice(0, 200)}`,
@@ -1460,9 +1508,9 @@ export async function stopRecording(target: string, options: { discard?: boolean
   }
   invariant(!active || active === current.recorder, "CONFLICT", "Active recorder does not match the saved session; it was not stopped", { file: current.name });
   if (active && !current.stopping) {
-    const { database } = await import("../core/db.js");
-    const updated = (await database()).prepare("UPDATE kv SET value=? WHERE key=? AND value=?")
-      .run(JSON.stringify({ ...current, stopping: true }), `screenrecord:${target}`, JSON.stringify(current));
+    const { writeState } = await import("../core/db.js");
+    const updated = await writeState((db) => db.prepare("UPDATE kv SET value=? WHERE key=? AND value=?")
+      .run(JSON.stringify({ ...current, stopping: true }), `screenrecord:${target}`, JSON.stringify(current)), signal);
     invariant(updated.changes === 1, "CONFLICT", "Recording session changed during stop");
     await shell(target, ["aa", "start", ...RECORDER], signal, 15000);
   }
@@ -1486,7 +1534,7 @@ export async function stopRecording(target: string, options: { discard?: boolean
     invariant(exported.code === 0 && exported.stdout.includes(staging) && !/\[FAIL\]|\berror\b/i.test(exported.stdout + exported.stderr), "UI_RECORD_FAILED", `Export failed: ${(exported.stdout + exported.stderr).trim().slice(0, 400)}`,
       { file: current.name, uri }, "Session retained; no video recovered. An unreadable or empty source is not proof that media export is unsupported. Inspect recorder/media logs before retrying; discard=true explicitly releases the receipt");
     await hdc(["-t", target, "file", "recv", staging, local], signal, 120000);
-    invariant(mp4Video(fs.readFileSync(local)), "UI_RECORD_FAILED", "Export is not a finalized MP4 video; recording session retained");
+    invariant(await mp4Video(local, signal), "UI_RECORD_FAILED", "Export is not a finalized MP4 video; recording session retained");
   } catch (error) {
     failure = error;
   }
@@ -1514,16 +1562,48 @@ export function recordingUri(output: string) {
 }
 
 /** Container sanity check; codec playback is verified separately on the target environment. */
-export function mp4Video(bytes: Buffer) {
-  const boxes: { type: string; body: Buffer }[] = [];
-  for (let offset = 0; offset < bytes.length;) {
-    if (bytes.length - offset < 8) return false;
-    let size = bytes.readUInt32BE(offset), header = 8;
-    if (size === 1) { if (bytes.length - offset < 16) return false; const big = bytes.readBigUInt64BE(offset + 8); if (big > BigInt(Number.MAX_SAFE_INTEGER)) return false; size = Number(big); header = 16; }
-    if (size === 0) size = bytes.length - offset;
-    if (size < header || offset + size > bytes.length) return false;
-    boxes.push({ type: bytes.toString("ascii", offset + 4, offset + 8), body: bytes.subarray(offset + header, offset + size) }); offset += size;
-  }
-  return boxes.some((b) => b.type === "ftyp") && boxes.some((b) => b.type === "mdat" && b.body.length > 0)
-    && boxes.some((b) => b.type === "moov" && b.body.includes(Buffer.from("vide")));
+export async function mp4Video(file: string, signal?: AbortSignal) {
+  const handle = await fs.promises.open(file, "r");
+  try {
+    const header = Buffer.allocUnsafe(16), metadata = Buffer.allocUnsafe(65536);
+    const { size: length } = await handle.stat();
+    let format = false, samples = false, video = false;
+    const read = async (buf: Buffer, size: number, offset: number) => {
+      let total = 0;
+      while (total < size) {
+        signal?.throwIfAborted();
+        const { bytesRead } = await handle.read(buf, total, size - total, offset + total);
+        if (!bytesRead) return false;
+        total += bytesRead;
+      }
+      return true;
+    };
+    for (let offset = 0; offset < length;) {
+      if (length - offset < 8 || !await read(header, Math.min(16, length - offset), offset)) return false;
+      let size = header.readUInt32BE(0), headerBytes = 8;
+      if (size === 1) {
+        if (length - offset < 16) return false;
+        const extended = header.readBigUInt64BE(8);
+        if (extended > BigInt(Number.MAX_SAFE_INTEGER)) return false;
+        size = Number(extended); headerBytes = 16;
+      }
+      if (size === 0) size = length - offset;
+      if (size < headerBytes || size > length - offset) return false;
+      const end = offset + size, type = header.toString("ascii", 4, 8);
+      if (type === "ftyp") format = true;
+      if (type === "mdat" && size > headerBytes) samples = true;
+      if (type === "moov" && !video) {
+        for (let pos = offset + headerBytes; end - pos >= 4;) {
+          const n = Math.min(metadata.length, end - pos);
+          if (!await read(metadata, n, pos)) return false;
+          if (metadata.subarray(0, n).includes("vide")) { video = true; break; }
+          if (pos + n === end) break;
+          pos += n - 3; // A video handler marker may straddle chunks.
+        }
+      }
+      offset = end;
+    }
+    signal?.throwIfAborted();
+    return format && samples && video && (await handle.stat()).size === length;
+  } finally { await handle.close(); }
 }

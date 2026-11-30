@@ -3,7 +3,7 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { stateDir } from "../core/config.js";
-import { database } from "../core/db.js";
+import { database, writeState } from "../core/db.js";
 import { invariant, ToolError } from "../core/errors.js";
 import { spawnIndependent } from "../core/proc.js";
 import { resolveRegion } from "./region-services.js";
@@ -65,17 +65,16 @@ async function load(provider: Provider): Promise<{ value: Credentials; data: Buf
   }
 }
 async function save(provider: Provider, value: Credentials | undefined, expected?: Buffer) {
-  const db = await database();
-  if (!value) { db.prepare("DELETE FROM credentials WHERE provider=?").run(provider); return; }
+  if (!value) { await writeState((db) => db.prepare("DELETE FROM credentials WHERE provider=?").run(provider)); return; }
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv("aes-256-gcm", secret(), iv);
   cipher.setAAD(Buffer.from(provider));
   const body = Buffer.concat([cipher.update(JSON.stringify(value)), cipher.final()]);
   const encrypted = Buffer.concat([iv, cipher.getAuthTag(), body]);
   if (expected) {
-    const changed = db.prepare("UPDATE credentials SET data=? WHERE provider=? AND data=?").run(encrypted, provider, expected);
+    const changed = await writeState((db) => db.prepare("UPDATE credentials SET data=? WHERE provider=? AND data=?").run(encrypted, provider, expected));
     invariant(changed.changes === 1, "AUTH_REQUIRED", "Login changed during token refresh; the old refresh was discarded");
-  } else db.prepare("INSERT OR REPLACE INTO credentials(provider,data) VALUES(?,?)").run(provider, encrypted);
+  } else await writeState((db) => db.prepare("INSERT OR REPLACE INTO credentials(provider,data) VALUES(?,?)").run(provider, encrypted));
 }
 
 async function checkJwt(jwt: string, refresh: boolean, region: Region, base: string, signal?: AbortSignal) {

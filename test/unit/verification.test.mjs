@@ -167,7 +167,25 @@ test('permanent evidence is complete after original artifacts are removed', asyn
   assert.equal(fs.readFileSync(path.join(out, `${artifact.artifact_id}.txt`), 'utf8'), 'raw evidence');
   assert.ok(fs.readFileSync(path.join(out, 'index.html'), 'utf8').includes('junit.xml'));
   await assert.rejects(m.exportEvidence(out, { results: [] }), { code: 'CONFLICT' });
-  await assert.rejects(m.exportEvidence(path.join(work, 'missing'), { results: [], missing: 'a_0123456789abcdef' }), { code: 'EVIDENCE_MISSING' });
+});
+
+test('evidence export treats ordinary IDs as text and publishes only complete directories', async () => {
+  const directory = path.join(work, 'export-retry'), id = 'a_0123456789abcdef';
+  const result = { id, type: 'entries', required: true, verdict: 'passed', elapsed_ms: 2 };
+  await assert.rejects(m.exportEvidence(directory, { results: [{ ...result, detail: { missing_artifact: id } }] }), { code: 'EVIDENCE_MISSING' });
+  assert.equal(fs.existsSync(directory), false);
+  assert.equal(fs.readdirSync(work).some(name => name.startsWith('.deveco-evidence-')), false);
+  const leaf = await m.saveArtifact('nested evidence');
+  const parent = await m.saveArtifact(JSON.stringify({ screenshot: leaf.artifact_id, text: id }), 'application/json');
+  await m.exportEvidence(directory, { results: [{ ...result, detail: { report_artifact: parent.artifact_id, text: id } }] });
+  const keys = JSON.parse(fs.readFileSync(path.join(directory, 'manifest.json'), 'utf8')).files.map(entry => entry.file);
+  assert.ok(keys.some(name => name.startsWith(leaf.artifact_id)));
+  assert.ok(keys.some(name => name.startsWith(parent.artifact_id)));
+  assert.equal(keys.some(name => name.startsWith(id)), false);
+  const parallel = path.join(work, 'export-parallel');
+  const results = await Promise.allSettled([1, 2].map(value => m.exportEvidence(parallel, { results: [], value })));
+  assert.equal(results.filter(result => result.status === 'fulfilled').length, 1);
+  assert.ok([1, 2].includes(JSON.parse(fs.readFileSync(path.join(parallel, 'report.json'), 'utf8')).value));
 });
 test('locks coordinate processes with different state directories and preserve nested ownership', async () => {
   const key = m.projectResource(work);

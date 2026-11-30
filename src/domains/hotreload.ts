@@ -8,6 +8,7 @@ import { toolCommand } from "../core/toolchain.js";
 import { hdc, install, installStamp, pidOf, resolveTarget, shell } from "./device.js";
 import { BuildOutputParser, localModuleDependencies, mainAbility, runnableDeviceTypes, selectRunModules, type Module, type Project } from "./project.js";
 import { decryptPassword } from "./sign.js";
+import { hotIdentity, matchesBuiltPackage, scanHotProject } from "./hotpath.js";
 
 /*
  * Hot reload = HQF quick fix applied to the running app (no reinstall, no restart):
@@ -28,6 +29,7 @@ interface ModuleBaseline {
 interface Baseline extends ModuleBaseline {
   bundle: string; target: string; at: number;
   debugLine?: boolean;
+  build_identity?: string;
   launch?: { module: string; ability: string };
   others?: ModuleBaseline[];
   patchVersion?: number;
@@ -214,7 +216,7 @@ async function devHqf(project: Project, modules: Module[], signal: AbortSignal, 
  * Baseline: compile the unchanged module once through the cold-reload pipeline so hvigor
  * writes the symbol map (loader_out/ets/symbolMap.map) that later patch compiles diff against.
  */
-export async function recordBaseline(project: Project, selection: string | string[], bundle: string, target: string, signal: AbortSignal, packages: { path: string; sha256: string }[], options: Pick<Baseline, "debugLine" | "launch"> = {}) {
+export async function recordBaseline(project: Project, selection: string | string[], bundle: string, target: string, signal: AbortSignal, packages: { path: string; sha256: string }[], options: Pick<Baseline, "debugLine" | "launch"> & { installed: string | undefined }) {
   const names = Array.isArray(selection) ? selection : [selection];
   invariant(names.length && new Set(names).size === names.length, "INVALID_INPUT", "Choose distinct hot-reload modules");
   const modules = names.map((name) => {
@@ -223,8 +225,11 @@ export async function recordBaseline(project: Project, selection: string | strin
     return m;
   });
   invariant(packages?.length, "NOT_FOUND", "Installed package receipt is missing; deploy again with hot_reload=true");
+  const { installed, ...patchOptions } = options;
   const stamp = await installStamp(target, bundle, signal);
-  invariant(stamp, "EFFECT_UNCERTAIN", "Cannot identify the installed baseline");
+  invariant(stamp && stamp === installed, "EFFECT_UNCERTAIN", "Cannot identify the same installation recorded by the deploy step");
+  const snapshot = await scanHotProject(project, signal);
+  const identity = hotIdentity(snapshot);
   const file = statePath(project, names[0]!);
   const superseded = baselineModules(project).map((name) => {
     const file = statePath(project, name);
@@ -254,6 +259,8 @@ export async function recordBaseline(project: Project, selection: string | strin
       invariant(await fileSha256(path.join(archive, name)) === pkg.sha256, "CONFLICT", `Package changed after deployment: ${name}`);
       saved.push({ file: name, sha256: pkg.sha256 });
     }
+    invariant(packages.every((pkg) => matchesBuiltPackage(pkg, identity)), "BASELINE_INCOMPATIBLE",
+      "Current sources do not match the compiler receipt for every installed package", undefined, "Build and deploy the current sources to record a new hot-reload baseline");
     try {
       for (const state of states) {
         writeBuildConfig(project, state.module, false);
@@ -263,9 +270,10 @@ export async function recordBaseline(project: Project, selection: string | strin
       invariant(result.code === 0, "BUILD_FAILED", "Hot reload baseline compile failed", { ...diagnostics, tail: clip(result.stderr || result.stdout, 1500) });
     } finally { clearBuildConfig(project); }
     invariant(saved.every((p) => fs.existsSync(path.join(archive, p.file))), "CONFLICT", "Baseline packages were removed during compilation");
+    invariant(hotIdentity(await scanHotProject(project, signal)) === identity, "BASELINE_INCOMPATIBLE", "Build inputs changed while recording the hot-reload baseline");
     invariant(await installStamp(target, bundle, signal) === stamp, "CONFLICT", "Installed app changed while recording the baseline");
     const [first, ...others] = states;
-    const baseline: Baseline = { ...first!, ...(others.length ? { others } : {}), bundle, target, at: Date.now(), ...options, restore: { directory, install: stamp, packages: saved } };
+    const baseline: Baseline = { ...first!, ...(others.length ? { others } : {}), bundle, target, at: Date.now(), ...patchOptions, build_identity: identity, restore: { directory, install: stamp, packages: saved } };
     atomicWrite(file, JSON.stringify(baseline));
   } catch (error) {
     fs.rmSync(archive, { recursive: true, force: true });
@@ -275,7 +283,7 @@ export async function recordBaseline(project: Project, selection: string | strin
     if (prior.file !== file) fs.rmSync(prior.file, { force: true });
     if (prior.baseline.restore) fs.rmSync(baselineArchive(prior.file, prior.baseline.restore.directory), { recursive: true, force: true });
   }
-  return { baseline: true, module: names[0], ...(names.length > 1 ? { modules: names } : {}), files: states.reduce((sum, state) => sum + Object.keys(state.files).length, 0), packages: saved.length };
+  return { snapshot, identity, install: stamp };
 }
 
 /** bm quickfix -r only deletes inactive patches. Restore the exact installed packages instead. */
@@ -417,6 +425,7 @@ export async function applyHotReload(project: Project, module: string, signal: A
   const { file, baseline } = findBaseline(project, module);
   const { others, bundle, target, debugLine, restore } = baseline;
   invariant(bundle === project.bundleName && (!options.target || options.target === target), "CONFLICT", "Hot-reload device/bundle does not match the recorded baseline");
+  invariant(baseline.build_identity, "BASELINE_INCOMPATIBLE", "This hot-reload baseline has no verified build identity", undefined, "Build and deploy with hot_reload=true again");
   invariant(!baseline.pending, "EFFECT_UNCERTAIN", "A previous apply could not be verified. Reset the baseline before applying again");
   const launchTarget = options.restart ? baseline.launch ?? mainAbility(project, module) : undefined;
   invariant(restore?.install && await installStamp(target, bundle, signal) === restore.install,

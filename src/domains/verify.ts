@@ -210,7 +210,7 @@ export async function runVerification(input: VerifyInput, signal: AbortSignal, j
           const bindInstallation = deployed && checkNeedsDevice(c) && installationEvidence.has(c.type);
           if (c.type === "deploy" && project.bundleName) { deployed = true; installation = undefined; }
           if (bindInstallation) await verifyInstallation();
-          if (c.type === "launch") await dispatch("run", { action: "stop", project: input.project, target: input.target }, signal);
+          if (c.type === "launch") await dispatch("run", { action: "stop", project: input.project, product: project.product, target: input.target }, signal);
           let result;
           if (c.command) result = await command(c.command, project.root, signal);
           else if (c.type === "appanalyzer") {

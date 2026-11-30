@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { selectorSchema } from "../domains/selectors.js";
 export { selectorSchema } from "../domains/selectors.js";
-import { invariant } from "../core/errors.js";
+import { errorResult, invariant } from "../core/errors.js";
 import * as repeatModule from "../domains/repeat.js";
 import { fields, MAX_WAIT_MS, SYNC_WAIT_MS, tool } from "../registry.js";
 
@@ -10,11 +10,12 @@ let jobsReady: Promise<void> | undefined;
 export function ensureJobs() {
   return (jobsReady ??= import("../jobs.js").then(() => undefined));
 }
-async function startAndWait(kind: string, input: unknown, key: string | undefined, wait: number | undefined) {
+export async function startAndWait(kind: string, input: unknown, key: string | undefined, wait: number | undefined, signal: AbortSignal) {
+  signal.throwIfAborted();
   await ensureJobs();
   const { startJob, waitJob } = await import("../core/jobs.js");
-  const { job_id, deduplicated } = await startJob(kind, input, key);
-  const status = await waitJob(job_id, wait ?? 1500);
+  const { job_id, deduplicated } = await startJob(kind, input, key, signal);
+  const status = await waitJob(job_id, wait ?? 1500, signal);
   return deduplicated ? { ...status, deduplicated } : status;
 }
 
@@ -103,14 +104,14 @@ export const projectTool = tool({
       if (operation === "install" || operation === "update") {
         invariant(service && /^[A-Za-z][A-Za-z0-9_-]{0,79}$/.test(service) && !plan && !target && !task_id && update_service === undefined,
           "INVALID_INPUT", "Testing service maintenance requires one service key");
-        return startAndWait("testing_service", { operation, service }, request_key, wait);
+        return startAndWait("testing_service", { operation, service }, request_key, wait, ctx.signal);
       }
       invariant(service === undefined, "INVALID_INPUT", "service is only used for install or update");
       if (operation === "start") {
         invariant(plan && target && !task_id, "INVALID_INPUT", "Testing start requires a vendor JSON plan and one exact target");
         const selected = await (await import("../domains/device.js")).resolveTarget(target, ctx.signal);
         const params = testing.testingPlan(plan, selected);
-        return startAndWait("testing_run", { target: selected, params, update_service }, request_key, wait);
+        return startAndWait("testing_run", { target: selected, params, update_service }, request_key, wait, ctx.signal);
       }
       invariant(!plan && !target && update_service === undefined && !request_key && wait === undefined, "INVALID_INPUT", "These options apply only to Testing start");
       if (operation === "services" && !task_id) return testing.testingServices(ctx.signal);
@@ -125,7 +126,7 @@ export const projectTool = tool({
       case "export_page": {
         invariant(input.plan && input.output !== "", "INVALID_INPUT", "export_page requires a design plan");
         const { project, product, plan, output, request_key, wait } = input;
-        return startAndWait("export_page", { project, product, plan, output }, request_key, wait);
+        return startAndWait("export_page", { project, product, plan, output }, request_key, wait, ctx.signal);
       }
       case "import_page": {
         invariant(input.plan && (input.review_sha256 === undefined || /^[a-f0-9]{64}$/.test(input.review_sha256)), "INVALID_INPUT", "import_page requires a plan path and optional preview review_sha256");
@@ -134,13 +135,13 @@ export const projectTool = tool({
       }
       case "test":
         invariant(input.kind, "INVALID_INPUT", "test requires kind=local|instrument");
-        return startAndWait("project_test", input, input.request_key, input.wait);
+        return startAndWait("project_test", input, input.request_key, input.wait, ctx.signal);
       case "verify": {
         invariant(input.plan && input.output, "INVALID_INPUT", "verify requires plan and output");
         const verify = await import("../domains/verify.js");
         const jobInput = { ...input, project: input.project, plan: input.plan, output: input.output };
         if (verify.planNeedsDevice(verify.readPlan(jobInput).plan)) jobInput.target = await (await import("../domains/device.js")).resolveTarget(input.target, ctx.signal);
-        return startAndWait("verify", jobInput, input.request_key, input.wait);
+        return startAndWait("verify", jobInput, input.request_key, input.wait, ctx.signal);
       }
       case "info":
         return project.projectInfo(project.inspectProject(input.project, input.product));
@@ -149,11 +150,11 @@ export const projectTool = tool({
         return project.createProject({ ...input, project: input.project, app_name: input.app_name, bundle_name: input.bundle_name });
       }
       case "clean":
-        return startAndWait("project_clean", input, input.request_key, input.wait);
+        return startAndWait("project_clean", input, input.request_key, input.wait, ctx.signal);
       case "sync":
-        return startAndWait("sync", { project: input.project, product: input.product }, input.request_key, input.wait);
+        return startAndWait("sync", { project: input.project, product: input.product }, input.request_key, input.wait, ctx.signal);
       case "build":
-        return startAndWait("build", { project: input.project, product: input.product, modules: input.modules, task: input.task, mode: input.mode, signing_config: input.signing_config, debug_line: input.debug_line, clean: input.clean, preflight: input.preflight ?? true }, input.request_key, input.wait);
+        return startAndWait("build", { project: input.project, product: input.product, modules: input.modules, task: input.task, mode: input.mode, signing_config: input.signing_config, debug_line: input.debug_line, clean: input.clean, preflight: input.preflight ?? true }, input.request_key, input.wait, ctx.signal);
     }
   },
 });
@@ -235,7 +236,7 @@ export const runTool = tool({
         const missing = Object.entries(flow.variables).filter(([k, v]) => v.required && input.flow_variables?.[k] === undefined).map(([k]) => k);
         invariant(!missing.length, "INVALID_INPUT", `then_flow ${input.then_flow} needs flow_variables: ${missing.join(", ")}`);
       }
-      return startAndWait(input.action === "build_run" && input.skip_build ? "deploy" : input.action, input, input.request_key, input.wait ?? 3000);
+      return startAndWait(input.action === "build_run" && input.skip_build ? "deploy" : input.action, input, input.request_key, input.wait ?? 3000, ctx.signal);
     }
     const { inspectProject, mainAbility, runnableDeviceTypes } = await import("../domains/project.js");
     const device = await import("../domains/device.js");
@@ -386,7 +387,7 @@ export const codeTool = tool({
       if (input.op === "start") {
         invariant(input.project && !input.session_id && input.thread === undefined, "INVALID_INPUT", "Debug start requires project; omit session_id and thread");
         const { project, product, target, module, modules, ability, bundle, output_path, skip_build, stop_at_entry } = input;
-        return startAndWait("ark_debug_start", { project, product, target, module, modules, ability, bundle, output_path, skip_build, stop_at_entry }, undefined, input.wait);
+        return startAndWait("ark_debug_start", { project, product, target, module, modules, ability, bundle, output_path, skip_build, stop_at_entry }, undefined, input.wait, ctx.signal);
       }
       invariant((input.wait === undefined || input.op === "events") && input.modules === undefined && input.skip_build === undefined && input.stop_at_entry === undefined,
         "INVALID_INPUT", "Debug wait requires start/events. Modules and launch flags require start");
@@ -428,7 +429,7 @@ export const codeTool = tool({
       case "lsp_restart":
         if (input.resync) {
           invariant(!input.product || input.language === "arkts", "INVALID_INPUT", "product is supported only for ArkTS resync");
-          return startAndWait("lsp_resync", { project, language: input.language ?? "all", product: input.product }, undefined, input.wait);
+          return startAndWait("lsp_resync", { project, language: input.language ?? "all", product: input.product }, undefined, input.wait, ctx.signal);
         }
         invariant(input.wait === undefined && input.product === undefined, "INVALID_INPUT", "wait and product require resync=true");
         return code.restartLsp(project, input.language ?? "all");
@@ -518,7 +519,7 @@ export const deviceTool = tool({
       controls.validateControl(input);
       if (input.action === "app" && input.operation === "install") {
         device.validatePackages(input.files ?? [], { install_timeout: input.install_timeout });
-        return startAndWait("device_install", input, input.request_key, input.wait);
+        return startAndWait("device_install", input, input.request_key, input.wait, ctx.signal);
       }
       const target = await device.resolveTarget(input.target, ctx.signal);
       switch (input.action) {
@@ -535,7 +536,10 @@ export const deviceTool = tool({
     }
     if (input.action === "list") {
       const targets = await device.listTargets(ctx.signal);
-      return { devices: await Promise.all(targets.map((t) => device.deviceInfo(t, ctx.signal).catch(() => ({ target: t })))) };
+      return { devices: await Promise.all(targets.map((t) => device.deviceInfo(t, ctx.signal).catch((error: unknown) => {
+        ctx.signal.throwIfAborted();
+        return { target: t, error: errorResult(error) };
+      }))) };
     }
     if (input.action === "shell") {
       invariant(input.command, "INVALID_INPUT", "command is required");
@@ -701,7 +705,7 @@ export const uiTool = tool({
       diagnose: ["target", "bundle", "window", "display"],
       perf: ["target", "steps", "repeat", "bundle"],
       visual: ["target", "window", "display", "project", "name", "update", "threshold", "require_baseline", "context", "reference_image", "candidate_image", "score_script"],
-      layout: ["target", "window", "display", "project", "bundle", "forms", "then_flow", "keep_running", "min_target_vp", "strict_targets", "request_key", "wait"],
+      layout: ["target", "window", "display", "project", "product", "bundle", "forms", "then_flow", "keep_running", "min_target_vp", "strict_targets", "request_key", "wait"],
       record_start: ["target"], record_status: ["target"], record_stop: ["target", "discard", "external", "save_path"],
       record_receipts: ["target"], record_archive: ["target", "name", "reason"], record_restore: ["receipt_id"],
       test_start: ["target", "window", "display", "plan", "project", "bundle", "fresh_start"],
@@ -722,12 +726,14 @@ export const uiTool = tool({
     if (input.timeout_ms !== undefined && input.action === "act") invariant(!input.steps && ["scroll_start", "scroll_end", "scroll_find"].includes(input.op ?? ""),
       "INVALID_INPUT", "Use a top-level act timeout_ms with scroll_start, scroll_end or scroll_find");
     const ui = await import("../domains/ui.js");
-    if (input.window !== undefined && (input.action === "act" || input.action === "test_step" && input.op)) {
-      invariant(input.op && !input.steps && ui.windowActions.has(input.op), "INVALID_INPUT", "Pass one supported window-scoped touch or text operation");
-      invariant(input.op !== "pinch" && input.op !== "rotate" || input.selector, "INVALID_INPUT", "Window-scoped pinch and rotate require a selector");
-    }
-    if (input.display !== undefined && (input.action === "act" || input.action === "test_step" && input.op))
-      invariant(input.window !== undefined, "INVALID_INPUT", "Input on a named display requires a window on that display");
+    const validateActionScope = ({ window, display }: { window?: number; display?: number }) => {
+      if (window !== undefined) {
+        invariant(input.op && !input.steps && ui.windowActions.has(input.op), "INVALID_INPUT", "Pass one supported window-scoped touch or text operation");
+        invariant(input.op !== "pinch" && input.op !== "rotate" || input.selector, "INVALID_INPUT", "Window-scoped pinch and rotate require a selector");
+      }
+      if (display !== undefined) invariant(window !== undefined, "INVALID_INPUT", "Input on a named display requires a window on that display");
+    };
+    if (input.action === "act") validateActionScope(input);
     if (input.action === "test_step") {
       invariant(input.test_id, "INVALID_INPUT", "test_id is required");
       invariant(!input.uri || !input.op, "INVALID_INPUT", "Pass URI or op");
@@ -758,7 +764,7 @@ export const uiTool = tool({
       }
       const kind = input.form_action === "exercise" ? "form_check" : input.form_action === "matrix" ? "form_matrix" : "form_inventory";
       const { wait, request_key, ...jobInput } = input;
-      return startAndWait(kind, jobInput, request_key, wait ?? 1500);
+      return startAndWait(kind, jobInput, request_key, wait ?? 1500, ctx.signal);
     }
     if (input.action === "visual" && input.score_script !== undefined) invariant(input.candidate_image && input.reference_image, "INVALID_INPUT", "score_script needs two local PNGs");
     if (input.action === "visual" && input.candidate_image !== undefined) {
@@ -789,19 +795,22 @@ export const uiTool = tool({
     if (input.action === "layout" && input.forms) {
       invariant(input.project, "INVALID_INPUT", "layout forms needs project");
       invariant(input.target === undefined && input.bundle === undefined && input.window === undefined && input.display === undefined, "INVALID_INPUT", "layout forms selects its own emulators and project bundle");
-      return startAndWait("layout_check", { project: input.project, forms: input.forms, then_flow: input.then_flow, keep_running: input.keep_running, min_target_vp: input.min_target_vp, strict_targets: input.strict_targets }, input.request_key, input.wait ?? 3000);
+      return startAndWait("layout_check", { project: input.project, product: input.product, forms: input.forms, then_flow: input.then_flow, keep_running: input.keep_running, min_target_vp: input.min_target_vp, strict_targets: input.strict_targets }, input.request_key, input.wait ?? 3000, ctx.signal);
     }
+    if (input.action === "layout") invariant(input.product === undefined, "INVALID_INPUT", "product applies only to the emulator layout matrix");
     let projectTypes: string[] | undefined;
     if (input.action === "test_start" && input.project && !input.target) {
       const { inspectProject, runnableDeviceTypes } = await import("../domains/project.js");
       try { projectTypes = runnableDeviceTypes(inspectProject(input.project)); } catch { /* reported by test_start below */ }
     }
-    const sessionTarget = input.test_id && ["test_step", "review"].includes(input.action) ? await (await uitest()).testTarget(input.test_id) : undefined;
-    invariant(!sessionTarget || !input.target || sessionTarget === input.target, "CONFLICT", "UI test belongs to another device");
-    const target = await resolveTarget(sessionTarget ?? input.target, ctx.signal, projectTypes);
-    const scope = { window: input.window, bundle: input.bundle, display: input.display };
-    const inputWindow = () => input.window === undefined ? undefined : ui.visibleWindow(target, input.window, input.display, ctx.signal);
-    const inputDisplay = async () => (await inputWindow())?.display ?? input.display;
+    const binding = input.test_id && ["test_step", "review"].includes(input.action)
+      ? await (await uitest()).testBinding(input.test_id, input.outcome === undefined ? ctx.signal : undefined) : undefined;
+    invariant(!binding || !input.target || binding.target === input.target, "CONFLICT", "UI test belongs to another device");
+    const target = await resolveTarget(binding?.target ?? input.target, ctx.signal, projectTypes);
+    const selected = !input.uri && input.window === undefined && input.display === undefined ? binding?.scope ?? input : input;
+    const scope = { window: selected.window, bundle: binding?.bundle ?? input.bundle, display: selected.display };
+    const inputWindow = () => scope.window === undefined ? undefined : ui.visibleWindow(target, scope.window, scope.display, ctx.signal);
+    const inputDisplay = async () => (await inputWindow())?.display ?? scope.display;
     const displayInfo = async (id: number) => {
       const screen = (await (await import("../domains/displays.js")).listDisplays(target, true, ctx.signal)).displays.find(d => d.id === id);
       invariant(screen, "EVIDENCE_MISSING", `Display ${id} is not available`);
@@ -825,12 +834,12 @@ export const uiTool = tool({
           const density = "vpr" in screen && typeof screen.vpr === "number" ? screen.vpr : undefined;
           return { window: selected?.id, display, ...checkLayout(scopedNodes, { w: w!, h: h! }, { bundle: input.bundle, density, min_target_vp: input.min_target_vp, strict_targets: input.strict_targets }) };
         }
-        const { deviceInfo, shell } = await import("../domains/device.js");
-        const [nodes, info, dms] = await Promise.all([ui.dumpTree(target, ctx.signal), deviceInfo(target, ctx.signal),
-          shell(target, ["hidumper", "-s", "DisplayManagerService", "-a", "-a"], ctx.signal, 10000).catch(() => undefined)]);
-        const density = Number(/VirtualPixelRatio:\s*([\d.]+)/.exec(dms?.stdout ?? "")?.[1]) || undefined;
-        const win = (await ui.listWindows(target, false, ctx.signal).catch(() => [])).find((w) => w.focused && w.bounds);
-        const size = win?.bounds ? { w: win.bounds[2]!, h: win.bounds[3]! } : info.screen ? { w: info.screen.width, h: info.screen.height } : { w: 1080, h: 2400 };
+        const { deviceScreen } = await import("../domains/device.js");
+        const [nodes, { screen, density }, windows] = await Promise.all([ui.dumpTree(target, ctx.signal), deviceScreen(target, ctx.signal),
+          ui.listWindows(target, false, ctx.signal).catch(() => [])]);
+        ctx.signal.throwIfAborted();
+        const win = windows.find((w) => w.focused && w.bounds);
+        const size = win?.bounds ? { w: win.bounds[2]!, h: win.bounds[3]! } : screen ? { w: screen.width, h: screen.height } : { w: 1080, h: 2400 };
         const bundle = input.bundle ?? nodes.find((n) => n.bundle && !/systemui|sceneboard|launcher/.test(n.bundle) && n.text)?.bundle ?? undefined;
         return { window: `${size.w}x${size.h}`, ...(bundle ? { bundle } : {}), ...checkLayout(nodes, size, { bundle, density, min_target_vp: input.min_target_vp, strict_targets: input.strict_targets }) };
       }
@@ -876,17 +885,18 @@ export const uiTool = tool({
           scope: { window: input.window, display: await inputDisplay(), bundle } }, ctx.signal);
       }
       case "test_step": {
-        invariant(input.test_id, "INVALID_INPUT", "test_id is required");
+        invariant(binding, "INVALID_INPUT", "test_id is required");
+        if (input.op) validateActionScope(scope);
         const display = await inputDisplay();
-        const consent = input.op && input.window === undefined ? await ui.acceptAgreements(target, ctx.signal) : undefined;
-        const action = input.op ? await buildAction({ ...input, display, timeout_ms: undefined }, target, ui, ctx.signal) : undefined;
+        const consent = input.op && scope.window === undefined ? await ui.acceptAgreements(target, ctx.signal, undefined, 0, display) : undefined;
+        const action = input.op ? await buildAction({ ...input, ...scope, display, timeout_ms: undefined }, target, ui, ctx.signal) : undefined;
         const assert = input.visible || input.hidden ? { visible: input.visible, hidden: input.hidden, timeout_ms: input.timeout_ms } : undefined;
-        return (await uitest()).testStep(input.test_id, { checklist_item: input.checklist_item, description: input.description, uri: input.uri, action: action?.action, selector: input.selector, automatic: consent?.accepted, assert, scope: { window: input.window, display } }, ctx.signal);
+        return (await uitest()).testStep(binding, { checklist_item: input.checklist_item, description: input.description, uri: input.uri, action: action?.action, selector: input.selector, automatic: consent?.accepted, assert, scope: { ...scope, display } }, ctx.signal);
       }
       case "review": {
-        invariant(input.test_id, "INVALID_INPUT", "test_id is required");
+        invariant(binding, "INVALID_INPUT", "test_id is required");
         invariant(input.outcome === undefined || input.window === undefined && input.display === undefined, "INVALID_INPUT", "An existing review already has a selected display");
-        return (await uitest()).review(input.test_id, { checklist_item: input.checklist_item, requirement: input.requirement, outcome: input.outcome, reason: input.reason, review_id: input.review_id, display: await inputDisplay() }, ctx.signal);
+        return (await uitest()).review(binding, { checklist_item: input.checklist_item, requirement: input.requirement, outcome: input.outcome, reason: input.reason, review_id: input.review_id, display: input.outcome === undefined ? await inputDisplay() : undefined }, ctx.signal);
       }
       case "screenshot": {
         const shot = await ui.screenshot(target, { format: input.format, width: input.width, display: await inputDisplay(), save_path: input.save_path }, ctx.signal);
@@ -924,7 +934,7 @@ export const uiTool = tool({
         invariant(queued || input.wait === undefined && input.request_key === undefined, "INVALID_INPUT", "wait and request_key on act require timed long_click or native scroll");
         if (queued && !ctx.fromJob) {
           const { wait, request_key, ...jobInput } = input;
-          return startAndWait(queued, { ...jobInput, target }, request_key, wait);
+          return startAndWait(queued, { ...jobInput, target }, request_key, wait, ctx.signal);
         }
         const display = await inputDisplay();
         const consent = await ui.acceptAgreements(target, ctx.signal, undefined, 0, display);
@@ -991,7 +1001,7 @@ export const uiTool = tool({
   },
 });
 
-type UiInput = Omit<import("../domains/uibatch.js").BatchStep, "op"> & { op?: z.infer<typeof uiOpSchema>; window?: number; display?: number };
+type UiInput = Omit<import("../domains/uibatch.js").BatchStep, "op"> & { op?: z.infer<typeof uiOpSchema>; window?: number; display?: number; bundle?: string };
 
 /** Resolve both gesture endpoints on the same layout snapshot. */
 async function buildAction(input: UiInput, target: string, ui: typeof import("../domains/ui.js"), signal: AbortSignal) {
@@ -1000,8 +1010,8 @@ async function buildAction(input: UiInput, target: string, ui: typeof import("..
   const start = needsPoint.has(input.op) ? input.selector : undefined;
   let node: import("../domains/ui.js").UiNode | undefined, end: import("../domains/ui.js").UiNode | undefined;
   const finish = input.op === "scroll_find" ? undefined : input.to;
-  if (finish || start && input.window !== undefined) {
-    const nodes = await ui.dumpTree(target, signal, 0, { window: input.window, display: input.display });
+  if (finish || start && (input.window !== undefined || input.display !== undefined || input.bundle !== undefined)) {
+    const nodes = await ui.dumpTree(target, signal, 0, { window: input.window, display: input.display, bundle: input.bundle });
     if (start) node = ui.requireMatch(ui.select(nodes, start), start);
     if (finish) end = ui.requireMatch(ui.select(nodes, finish), finish);
   } else if (start) node = await ui.resolveOne(target, start, signal);
@@ -1093,7 +1103,7 @@ export const uiFlowTool = tool({
       }
       case "replay":
         invariant(input.id, "INVALID_INPUT", "id is required");
-        return startAndWait("flow_replay", { project: input.project, target: input.target, id: input.id, variables: input.variables ?? {}, repair: input.repair ?? false, snapshot: input.snapshot ?? false }, input.request_key, input.wait ?? 5000);
+        return startAndWait("flow_replay", { project: input.project, target: input.target, id: input.id, variables: input.variables ?? {}, repair: input.repair ?? false, snapshot: input.snapshot ?? false }, input.request_key, input.wait ?? 5000, ctx.signal);
     }
   },
 });
@@ -1197,7 +1207,7 @@ export const knowledgeTool = tool({
       case "status": return kb.status(input.check ?? true, ctx.signal);
       case "update":
         // Downloads can take minutes on slow networks: run as a job and return early.
-        return input.check ? kb.status(true, ctx.signal, { source: input.file, version: input.version }) : startAndWait("kb_update", { version: input.version, source: input.file, force: input.force }, undefined, input.limit ?? 20000);
+        return input.check ? kb.status(true, ctx.signal, { source: input.file, version: input.version }) : startAndWait("kb_update", { version: input.version, source: input.file, force: input.force }, undefined, input.limit ?? 20000, ctx.signal);
       case "rollback": return kb.rollback();
     }
   },

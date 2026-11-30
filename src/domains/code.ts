@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { artifactPath, commitArtifact, saveArtifact } from "../core/artifacts.js";
-import { assetRoot, stateDir } from "../core/config.js";
+import { assetRoot, config, stateDir } from "../core/config.js";
 import { invariant, ToolError } from "../core/errors.js";
 import { isFile, sha256, walk } from "../core/files.js";
 import { LspClient } from "../core/lsp-client.js";
@@ -11,7 +11,7 @@ import { killTree, run, spawnManaged } from "../core/proc.js";
 import { pool } from "../core/sessions.js";
 import { component, toolCommand, toolchain, type Toolchain } from "../core/toolchain.js";
 import { buildFailureHints } from "./diagnose.js";
-import { analysisInputs, sourceIdentity } from "./preflight.js";
+import { scanInputs } from "./input-scan.js";
 
 /* ------------------------------ ArkTS static check ------------------------------ */
 
@@ -29,7 +29,7 @@ interface CheckerProcess {
  * check pays ~6s to build the SDK type graph, later checks ~2s. Pooled per
  * toolchain and closed after the idle timeout.
  */
-const checkers = pool<CheckerProcess>(1);
+const checkers = pool<CheckerProcess>(1, () => Math.min(config().session_idle_minutes, 1) * 60000);
 
 function startChecker(signal: AbortSignal): Promise<CheckerProcess> {
   signal.throwIfAborted();
@@ -100,15 +100,7 @@ interface CheckerRequest {
   targets?: Record<string, string>;
 }
 
-let lastCheck: { key: string; result: any } | undefined;
-
-function checkKey(request: CheckerRequest, sdk: Toolchain) {
-  try {
-    const snapshot = analysisInputs(request.project, request, sdk, true);
-    if (request.files?.some((file) => !Object.hasOwn(snapshot, path.relative(request.project, file).replaceAll("\\", "/")))) return;
-    return JSON.stringify([request.project, request.files ?? null, sourceIdentity(snapshot)]);
-  } catch { /* Only a complete bounded snapshot may reuse a result. */ }
-}
+const recentChecks = new Map<string, any>();
 
 export async function arktsCheck(projectRoot: string, files: string[] | undefined, signal: AbortSignal, fix = false, selection: Pick<CheckerRequest, "product" | "targets"> = {}, reuse = true) {
   signal.throwIfAborted();
@@ -116,14 +108,23 @@ export async function arktsCheck(projectRoot: string, files: string[] | undefine
   invariant(tc.components.etsLoader, "CAPABILITY_UNAVAILABLE", "SDK ets-loader not found; ArkTS check needs a full SDK");
   const root = path.resolve(projectRoot);
   const request = { project: root, files: files?.map((f) => path.resolve(root, f)), fix, ...selection };
-  if (fix) lastCheck = undefined;
-  const key = !fix && reuse ? checkKey(request, tc) : undefined;
-  if (key !== undefined && key === lastCheck?.key) return formatCheck(lastCheck.result, root, false, files !== undefined);
+  if (fix) recentChecks.clear();
+  const checkKey = () => scanInputs({ kind: "key", project: root, files: request.files, selection: request, sdk: tc }, signal);
+  const key = !fix && reuse ? await checkKey() : undefined;
+  if (key && recentChecks.has(key)) {
+    const result = recentChecks.get(key);
+    recentChecks.delete(key);
+    recentChecks.set(key, result);
+    return formatCheck(result, root, false, files !== undefined);
+  }
   let result = await checkOnce(tc.root, request, signal);
   // The warm daemon died (killed along with a cancelled job, OOM): one retry on a fresh daemon.
   if (result?.error === "ArkTS checker exited") result = await checkOnce(tc.root, request, signal);
   invariant(!result?.error, result?.errorCode ?? "CHECK_FAILED", `ArkTS check could not run: ${result?.error}`, result?.details);
-  if (key !== undefined && Buffer.byteLength(JSON.stringify(result)) <= 256 * 1024 && key === checkKey(request, tc)) lastCheck = { key, result };
+  if (key && Buffer.byteLength(JSON.stringify(result)) <= 256 * 1024 && key === await checkKey()) {
+    recentChecks.set(key, result);
+    if (recentChecks.size > 4) recentChecks.delete(recentChecks.keys().next().value!);
+  }
   return formatCheck(result, root, fix, files !== undefined);
 }
 
@@ -250,7 +251,7 @@ interface LspSession {
   nextVersion: number;
   close(): Promise<void>;
 }
-const sessions = pool<LspSession>(3);
+const sessions = pool<LspSession>(3, () => Math.min(config().session_idle_minutes, 3) * 60000);
 
 /**
  * Command line of the SDK language server (shared by MCP sessions and `serve-lsp`).

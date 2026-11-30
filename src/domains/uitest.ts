@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { saveArtifact } from "../core/artifacts.js";
-import { database } from "../core/db.js";
+import { database, writeState } from "../core/db.js";
 import { errorResult, invariant, ToolError } from "../core/errors.js";
 import { forceStop, installStamp, launch, launchDeepLink, pidOf, shell } from "./device.js";
 import { automaticResult, act, compact, dumpTree, invalidate, screenshot, waitFor, type Action, type AutomaticAction, type AutomaticResult, type Selector } from "./ui.js";
@@ -32,10 +32,12 @@ export interface StepRecord extends AutomaticResult {
   at: number;
 }
 export interface Review { checklist_item?: number; step: number; screenshot: string; requirement: string; outcome?: "passed" | "failed" | "insufficient"; reason?: string }
+type TestScope = { window?: number; display?: number; bundle?: string };
 export interface TestSession {
   id: string;
   target: string;
   bundle?: string;
+  scope?: TestScope;
   installation?: string;
   installation_changed?: boolean;
   plan: string;
@@ -49,21 +51,22 @@ export interface TestSession {
   report?: string;
 }
 
-async function ensureTable() {
-  const db = await database();
-  db.exec("CREATE TABLE IF NOT EXISTS ui_tests (id TEXT PRIMARY KEY, data TEXT NOT NULL, updated INTEGER NOT NULL)");
-  return db;
-}
 async function load(id: string): Promise<TestSession> {
-  const row = (await ensureTable()).prepare("SELECT data FROM ui_tests WHERE id=?").get(id) as { data: string } | undefined;
+  const row = (await database()).prepare("SELECT data FROM ui_tests WHERE id=?").get(id) as { data: string } | undefined;
   invariant(row, "NOT_FOUND", `UI test ${id} not found`);
   return JSON.parse(row.data) as TestSession;
 }
 async function save(s: TestSession) {
-  (await ensureTable()).prepare("INSERT OR REPLACE INTO ui_tests(id,data,updated) VALUES(?,?,?)").run(s.id, JSON.stringify(s), Date.now());
+  await writeState((db) => db.prepare("INSERT OR REPLACE INTO ui_tests(id,data,updated) VALUES(?,?,?)").run(s.id, JSON.stringify(s), Date.now()));
 }
 
 export async function testTarget(id: string) { return (await load(id)).target; }
+export async function testBinding(id: string, signal?: AbortSignal) {
+  const session = await load(id);
+  invariant(session.status === "running", "CONFLICT", `Test ${id} is ${session.status}`);
+  if (signal) await checkInstallation(session, signal);
+  return session;
+}
 
 async function checkInstallation(session: TestSession, signal: AbortSignal) {
   if (!session.bundle) return;
@@ -96,7 +99,7 @@ export function checklist(plan: string): string[] {
 }
 
 async function shot(target: string, signal?: AbortSignal, display?: number) {
-  return (await screenshot(target, { width: 720, display }, signal)).artifact_id;
+  return (await screenshot(target, { width: 720, display, artifactOnly: true }, signal)).artifact_id;
 }
 
 /** App log for [since, now]: hilog lines of the app process within the step window. */
@@ -117,7 +120,7 @@ async function logWindow(target: string, bundle: string | undefined, since: numb
   return lines.join("\n");
 }
 
-export async function startTest(target: string, input: { plan: string; bundle?: string; ability?: string; module?: string; fresh_start?: boolean; scope?: { window?: number; display?: number; bundle?: string } }, signal: AbortSignal) {
+export async function startTest(target: string, input: { plan: string; bundle?: string; ability?: string; module?: string; fresh_start?: boolean; scope?: TestScope }, signal: AbortSignal) {
   const installation = input.bundle ? await installStamp(target, input.bundle, signal) : undefined;
   invariant(!input.bundle || installation, "EVIDENCE_MISSING", "Cannot identify the installed test app");
   if (input.fresh_start && input.bundle) {
@@ -128,11 +131,11 @@ export async function startTest(target: string, input: { plan: string; bundle?: 
   }
   const s: TestSession = {
     id: `t_${Date.now().toString(36)}${crypto.randomBytes(2).toString("hex")}`,
-    target, bundle: input.bundle, installation, plan: input.plan, checklist: checklist(input.plan),
+    target, bundle: input.bundle, scope: input.scope ?? { bundle: input.bundle }, installation, plan: input.plan, checklist: checklist(input.plan),
     status: "running", started: Date.now(), steps: [], reviews: [], logs: [],
   };
-  const baseline = await shot(target, signal, input.scope?.display);
-  const nodes = await dumpTree(target, signal, 0, input.scope);
+  const baseline = await shot(target, signal, s.scope?.display);
+  const nodes = await dumpTree(target, signal, 0, s.scope);
   invariant(!input.bundle || await installStamp(target, input.bundle, signal) === installation, "EVIDENCE_MISSING", "Installed app changed during the UI baseline");
   s.steps.push({ n: 0, kind: "observe", description: "baseline", after: baseline, elements: compact(nodes, { interactive: true, limit: 120, bundle: input.bundle }), at: Date.now() });
   await save(s);
@@ -149,22 +152,20 @@ export function validateDeepLink(value: string) {
   "INVALID_INPUT", "Use a custom-scheme URI with a host and path. Omit credentials, ports and fragments");
 }
 
-export async function testStep(testId: string, step: { checklist_item?: number; description?: string; action?: Action; selector?: Selector; uri?: string; automatic?: AutomaticAction[];
-  assert?: { visible?: Selector; hidden?: Selector; timeout_ms?: number }; scope?: { window?: number; display?: number } }, signal: AbortSignal) {
-  const s = await load(testId);
-  invariant(s.status === "running", "CONFLICT", `Test ${testId} is ${s.status}`);
+export async function testStep(s: TestSession, step: { checklist_item?: number; description?: string; action?: Action; selector?: Selector; uri?: string; automatic?: AutomaticAction[];
+  assert?: { visible?: Selector; hidden?: Selector; timeout_ms?: number }; scope?: TestScope }, signal: AbortSignal) {
   invariant(step.action || step.assert || step.uri, "INVALID_INPUT", "Pass op, uri, visible or hidden");
   if (step.uri !== undefined) {
     invariant(!step.action && s.bundle, "INVALID_INPUT", "Deep links need a bundled test session. Omit op");
     validateDeepLink(step.uri);
   }
   const item = step.assert ? checklistItem(s, step.checklist_item) : step.checklist_item;
-  await checkInstallation(s, signal);
+  const scope = step.uri ? { bundle: s.bundle } : step.scope ?? s.scope ?? { bundle: s.bundle };
   const started = Date.now();
   const record: StepRecord = { n: s.steps.length, checklist_item: item, asserted: !!step.assert, kind: step.uri ? "deeplink" : step.action ? "act" : "assert", description: step.description, action: step.action, selector: step.selector, at: started, ...automaticResult(step.automatic) };
   try {
     if (step.uri) {
-      record.before = await shot(s.target, signal, step.scope?.display);
+      record.before = await shot(s.target, signal, scope.display);
       await launchDeepLink(s.target, s.bundle!, step.uri, signal);
       invalidate(s.target);
       const visible = await waitFor(s.target, { bundle: s.bundle }, "visible", step.assert?.timeout_ms ?? 5000, signal, false, { bundle: s.bundle });
@@ -172,7 +173,7 @@ export async function testStep(testId: string, step: { checklist_item?: number; 
       record.passed = true;
     }
     if (step.action) {
-      record.before = await shot(s.target, signal, step.scope?.display);
+      record.before = await shot(s.target, signal, scope.display);
       const performed = await act(s.target, step.action, signal);
       Object.assign(record, automaticResult(record, performed));
       await new Promise((r) => setTimeout(r, 600));
@@ -180,8 +181,7 @@ export async function testStep(testId: string, step: { checklist_item?: number; 
     }
     if (step.assert) {
       const selector = (step.assert.visible ?? step.assert.hidden)!;
-      const verdict = await waitFor(s.target, selector, step.assert.visible ? "visible" : "hidden", step.assert.timeout_ms ?? 5000, signal, step.scope?.window === undefined,
-        step.uri ? { bundle: s.bundle } : step.scope);
+      const verdict = await waitFor(s.target, selector, step.assert.visible ? "visible" : "hidden", step.assert.timeout_ms ?? 5000, signal, scope.window === undefined, scope);
       record.passed = verdict.passed;
       record.detail = verdict;
       Object.assign(record, automaticResult(record, verdict));
@@ -190,8 +190,8 @@ export async function testStep(testId: string, step: { checklist_item?: number; 
     record.passed = false;
     record.detail = step.uri ? { error: errorResult(error) } : { error: (error as Error).message };
   }
-  record.after = await shot(s.target, signal, step.scope?.display).catch(() => undefined);
-  const nodes = await dumpTree(s.target, signal, 0, step.scope).catch(() => []);
+  record.after = await shot(s.target, signal, scope.display).catch(() => undefined);
+  const nodes = await dumpTree(s.target, signal, 0, scope).catch(() => []);
   record.elements = compact(nodes, { interactive: true, limit: 80, bundle: s.bundle });
   const log = await logWindow(s.target, s.bundle, started, signal).catch(() => "");
   if (log) {
@@ -211,8 +211,7 @@ export async function testStep(testId: string, step: { checklist_item?: number; 
 }
 
 /** Start a visual review: returns the screenshot for the host to judge; submit with outcome. */
-export async function review(testId: string, input: { checklist_item?: number; requirement?: string; outcome?: "passed" | "failed" | "insufficient"; reason?: string; review_id?: number; display?: number }, signal: AbortSignal) {
-  const s = await load(testId);
+export async function review(s: TestSession, input: { checklist_item?: number; requirement?: string; outcome?: "passed" | "failed" | "insufficient"; reason?: string; review_id?: number; display?: number }, signal: AbortSignal) {
   if (input.outcome !== undefined) {
     const index = input.review_id ?? s.reviews.findIndex((r) => r.outcome === undefined);
     const pending = s.reviews[index];
@@ -225,8 +224,7 @@ export async function review(testId: string, input: { checklist_item?: number; r
   }
   invariant(input.requirement, "INVALID_INPUT", "requirement is required to start a review (what the screen must look like)");
   const item = checklistItem(s, input.checklist_item);
-  await checkInstallation(s, signal);
-  const shotResult = await screenshot(s.target, { width: 1080, display: input.display }, signal);
+  const shotResult = await screenshot(s.target, { width: 1080, display: input.display ?? s.scope?.display }, signal);
   await checkInstallation(s, signal);
   s.reviews.push({ checklist_item: item, step: s.steps.length, screenshot: shotResult.artifact_id, requirement: input.requirement });
   await save(s);
@@ -245,23 +243,24 @@ export async function finishTest(testId: string) {
   const assertions = s.steps.filter((st) => st.kind === "assert" || st.asserted).length;
   const missing = missingChecklist(s);
   const missingInstallation = s.installation_changed || s.status === "running" && s.bundle && !s.installation;
-  s.status = failedControl.length || failedReview.length ? "failed" : missingInstallation || missing.length || unresolved.length || (assertions === 0 && s.reviews.length === 0) ? "inconclusive" : "passed";
-  s.finished = Date.now();
-  const md = [
+  if (s.status === "running") {
+    s.status = failedControl.length || failedReview.length ? "failed" : missingInstallation || missing.length || unresolved.length || (assertions === 0 && s.reviews.length === 0) ? "inconclusive" : "passed";
+    s.finished = Date.now();
+    const md = [
     `# UI test ${s.id}: ${s.status.toUpperCase()}`, "", `Device: ${s.target}${s.bundle ? `  App: ${s.bundle}` : ""}`, `Duration: ${Math.round((s.finished - s.started) / 1000)}s`, "",
     ...(s.installation ? [`Installation: ${s.installation}`, ""] : []),
     "## Plan", s.plan, "", "## Steps",
     ...s.steps.map((st) => `- #${st.n} [${st.kind}] ${st.passed === undefined ? "" : st.passed ? "PASS" : "FAIL"} ${st.description ?? ""} ${st.action ? JSON.stringify(st.action) : ""} ${st.detail ? JSON.stringify(st.detail).slice(0, 300) : ""}`.trim()),
     "", "## Visual reviews",
     ...s.reviews.map((r, i) => `- R${i} ${r.outcome ?? "PENDING"}: ${r.requirement}${r.reason ? ` — ${r.reason}` : ""}`),
-  ].join("\n");
-  const artifact = await saveArtifact(md, "text/markdown");
-  s.report = artifact.artifact_id;
-  await save(s);
+    ].join("\n");
+    s.report = (await saveArtifact(md, "text/markdown")).artifact_id;
+    await save(s);
+  }
   return {
     test_id: s.id, status: s.status, installation: s.installation, steps: s.steps.length, failed_steps: failedControl.map((st) => st.n), failed_reviews: failedReview.length,
     checklist_coverage: { total: s.checklist.length, completed: s.checklist.length - missing.length, missing },
-    unresolved_reviews: unresolved.length, report_artifact: artifact.artifact_id,
+    unresolved_reviews: unresolved.length, report_artifact: s.report,
     ...(s.status === "inconclusive" ? { hint: missingInstallation ? "Start a new test against a verified installation" : assertions === 0 && !s.reviews.length ? "No assertion or review was recorded: a test needs evidence" : "Complete missing checklist assertions and pending/insufficient reviews" } : {}),
   };
 }

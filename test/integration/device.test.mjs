@@ -10,7 +10,8 @@ import { temporaryDirectory } from "../support/workspace.mjs";
 const root = path.resolve(import.meta.dirname, "../..");
 const work = temporaryDirectory("device"), bundle = path.join(work, "device.mjs");
 const fixture = globalThis.__devecoDevice = { calls: [], result: { code: 0, signal: null, stdout: '[{"ok":1}]', stderr: "" } };
-await build({ stdin: { contents: `export { recvFile, sendFile, clearLog, sqlite, appDatabasePath, launchAndCheck, selectLogLines, hilog } from ${JSON.stringify(path.join(root, "src/domains/device.ts"))};`, resolveDir: root }, outfile: bundle,
+await build({ stdin: { contents: `export { recvFile, sendFile, clearLog, sqlite, appDatabasePath, launchAndCheck, selectLogLines, hilog } from './src/domains/device.ts';
+  export { grepMatcher } from './src/core/grep.ts';`, resolveDir: root }, outfile: bundle,
   bundle: true, format: "esm", platform: "node", packages: "external", logLevel: "error", plugins: [{ name: "device-process", setup(b) {
     b.onResolve({ filter: /(?:proc|toolchain|ui|repeat)\.js$/ }, (a) => a.importer.replaceAll("\\", "/").endsWith("/domains/device.ts") ? { path: path.basename(a.path, ".js"), namespace: "fixture" } : undefined);
     b.onLoad({ filter: /.*/, namespace: "fixture" }, (a) => ({ contents: {
@@ -23,31 +24,73 @@ await build({ stdin: { contents: `export { recvFile, sendFile, clearLog, sqlite,
   } }] });
 const m = await import(pathToFileURL(bundle).href);
 
-test("log grep rejects malformed and pathological expressions without blocking later reads", () => {
-  assert.throws(() => m.selectLogLines("message", { limit: 1, grep: "[" }), { code: "INVALID_INPUT" });
+test("log grep rejects malformed and pathological expressions without blocking later reads", async () => {
+  const before = fixture.calls.length;
+  await assert.rejects(m.hilog("fixture-device", { follow: true, wait_ms: 30000, grep: "[" }), { code: "INVALID_INPUT" });
+  assert.equal(fixture.calls.length, before, "a malformed expression never starts the device reader");
   const start = performance.now();
-  assert.throws(() => m.selectLogLines("a".repeat(10000) + "!", { limit: 1, grep: "(a+)+$" }), /100 ms/);
+  assert.throws(() => m.selectLogLines("a".repeat(10000) + "!", { limit: 1, match: m.grepMatcher("(a+)+$") }), /100 ms/);
   assert.ok(performance.now() - start < 1500);
-  assert.equal(m.selectLogLines("one\nTWO", { limit: 1, grep: "two" }).text, "TWO");
+  assert.equal(m.selectLogLines("one\nTWO", { limit: 1, match: m.grepMatcher("two") }).text, "TWO");
 });
 after(() => { fs.rmSync(work, { recursive: true, force: true }); delete globalThis.__devecoDevice; });
 
 test("log filtering precedes limits and follow preserves matches sharing a timestamp", async () => {
   const stamp = '10-16 10:00:00.123';
   const raw = [`${stamp} E app: first needle`, `${stamp} E app: second needle`, `${stamp} I noise`, '10-16 10:00:01.000 I noise'].join('\n');
-  assert.match(m.selectLogLines(raw, { limit: 1, grep: 'needle' }).text, /second needle$/);
-  const first = m.selectLogLines(raw, { limit: 1, grep: 'needle', cursor: '10-16 09:59:59.000' });
+  const match = m.grepMatcher('needle');
+  assert.match(m.selectLogLines(raw, { limit: 1, match }).text, /second needle$/);
+  const first = m.selectLogLines(raw, { limit: 1, match, cursor: '10-16 09:59:59.000' });
   assert.match(first.text, /first needle$/); assert.equal(first.has_more, true);
-  const second = m.selectLogLines(raw, { limit: 1, grep: 'needle', cursor: first.cursor });
+  const second = m.selectLogLines(raw, { limit: 1, match, cursor: first.cursor });
   assert.match(second.text, /second needle$/); assert.equal(second.has_more, false);
-  assert.equal(m.selectLogLines(raw, { limit: 1, grep: 'needle', cursor: second.cursor }).text, '');
-  assert.equal(m.selectLogLines(raw, { limit: 3, grep: 'needle', lower: '10-16 10:00:01.000' }).text, '');
+  assert.equal(m.selectLogLines(raw, { limit: 1, match, cursor: second.cursor }).text, '');
+  assert.equal(m.selectLogLines(raw, { limit: 3, match, lower: Date.UTC(2000, 9, 16, 10, 0, 1) }).text, '');
   fixture.respond = ({ args }) => {
-    assert.match(args.at(-1), /tail -n 50001$/);
-    return { code: 0, stdout: raw, stderr: '', truncated: false };
+    assert.match(args.at(-1), /tail -n 50002$/);
+    return { code: 0, stdout: raw + '\n__DEVECO_HILOG_EXIT__0\n', stderr: '', truncated: false };
   };
   try { const result = await m.hilog('fixture-device', { lines: 1, grep: 'needle' }); assert.match(result.tail, /second needle$/); assert.equal(result.scan.has_more, true); }
   finally { delete fixture.respond; }
+});
+
+test("snapshot reports HiLog failures independently of the final shell pipe", async () => {
+  try {
+    for (const [code, stdout] of [
+      [0, 'permission denied\n__DEVECO_HILOG_EXIT__13\n'],
+      [1, '__DEVECO_HILOG_EXIT__0\n'],
+      [0, 'output cut off before the receipt'],
+    ]) {
+      fixture.respond = () => ({ code, stdout, stderr: '' });
+      await assert.rejects(m.hilog('fixture-device', { lines: 10 }), { code: 'DEVICE_OUTPUT_INVALID' });
+    }
+    fixture.respond = () => ({ code: 0, stdout: '__DEVECO_HILOG_EXIT__0\n', stderr: '' });
+    assert.equal((await m.hilog('fixture-device', { lines: 10 })).lines, 0);
+  } finally { delete fixture.respond; }
+});
+
+test("HiLog snapshot windows and earlier cursors cross December to January", async () => {
+  const raw = [
+    '12-31 23:58:59.000 I outside the requested window',
+    '12-31 23:59:58.000 I before midnight',
+    '01-01 00:00:10.000 I after midnight',
+    '01-01 00:00:25.000 I after the upper bound',
+  ].join('\n');
+  fixture.respond = ({ args }) => {
+    const command = args.at(-1);
+    if (command.startsWith('date ')) return { code: 0, stdout: '20270101000030', stderr: '' };
+    return { code: 0, stdout: raw + '\n__DEVECO_HILOG_EXIT__0\n', stderr: '' };
+  };
+  try {
+    const window = await m.hilog('fixture-device', { from: '60s', to: '15s' });
+    assert.equal(window.lines, 2);
+    assert.match(window.tail, /before midnight[\s\S]+after midnight/);
+    assert.match(fixture.calls.at(-1).command.args.at(-1), /12-31 23:59.*01-01 00:00/);
+    const page = await m.hilog('fixture-device', { follow: true, cursor: '12-31 23:59:58.000#1', wait_ms: 0, lines: 1 });
+    assert.match(page.tail, /after midnight$/);
+    assert.equal(page.cursor, '01-01 00:00:10.000#1');
+    assert.equal(page.scan.has_more, true);
+  } finally { delete fixture.respond; }
 });
 
 test("SQLite paths with whitespace or option-like text stay inside one quoted database argument", async () => {

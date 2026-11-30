@@ -5,7 +5,7 @@ import os from "node:os";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import type { DatabaseSync } from "node:sqlite";
 import { packageRoot, stateDir } from "./config.js";
-import { database } from "./db.js";
+import { database, writeState } from "./db.js";
 import { invariant } from "./errors.js";
 import { withResourceSnapshot } from "./operations.js";
 
@@ -21,12 +21,7 @@ export function reportCleanup(result: CleanupResult) {
 
 /** Serialize only pointer/pin changes, never network IO or recursive removal. */
 export async function storageGuard<T>(fn: (db: DatabaseSync) => T): Promise<T> {
-  return storageTransaction(await database(), fn);
-}
-export function storageTransaction<T>(db: DatabaseSync, fn: (db: DatabaseSync) => T): T {
-  db.exec("BEGIN IMMEDIATE");
-  try { const value = fn(db); db.exec("COMMIT"); return value; }
-  catch (error) { db.exec("ROLLBACK"); throw error; }
+  return writeState(fn);
 }
 
 function pins(db: DatabaseSync) {
@@ -63,8 +58,8 @@ export function pinStorage(db: DatabaseSync, file: string) {
   invariant(!pins(db).some((p) => p.kind === "delete" && overlaps(p.path, file)), "RESOURCE_BUSY", "Storage is being reclaimed", { path: file });
   const owner = crypto.randomUUID();
   db.prepare("INSERT INTO retention_pins VALUES(?,?,?,?)").run(file, owner, process.pid, "use");
-  return () => {
-    db.prepare("DELETE FROM retention_pins WHERE path=? AND owner=?").run(file, owner);
+  return async () => {
+    await writeState((state) => state.prepare("DELETE FROM retention_pins WHERE path=? AND owner=?").run(file, owner));
     requestStorageCleanup();
   };
 }
@@ -79,7 +74,7 @@ export async function temporaryStorage<T>(dir: string, fn: () => Promise<T>): Pr
   });
   try { return await fn(); }
   finally {
-    release();
+    await release();
     reportCleanup(await removeStorage(dir));
   }
 }
@@ -125,7 +120,6 @@ export async function removeStorage(file: string, eligible: () => boolean = () =
     return true;
   });
   if (!claimed) return result;
-  const db = await database();
   try {
     // Hot-state writers in older hosts do not pin files. Their resource gate must stay held
     // through the unlink, without yielding; new writers are also excluded by the delete pin.
@@ -138,10 +132,11 @@ export async function removeStorage(file: string, eligible: () => boolean = () =
   }
   catch (error) {
     const code = ((error as NodeJS.ErrnoException).code ?? "UNKNOWN").slice(0, 64);
-    if (db.prepare("INSERT OR IGNORE INTO retention_failures VALUES(?,?,?)").run(file, code, Date.now()).changes) {
+    const marked = await writeState((db) => db.prepare("INSERT OR IGNORE INTO retention_failures VALUES(?,?,?)").run(file, code, Date.now()));
+    if (marked.changes) {
       result.failed = 1; result.first_failure = { path: file, code };
     }
-  } finally { db.prepare("DELETE FROM retention_pins WHERE path=? AND owner=?").run(file, owner); }
+  } finally { await writeState((db) => db.prepare("DELETE FROM retention_pins WHERE path=? AND owner=?").run(file, owner)); }
   return result;
 }
 

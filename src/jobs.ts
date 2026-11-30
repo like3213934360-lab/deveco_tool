@@ -98,7 +98,7 @@ defineJob<FormJobInput & { form_cases: { target?: string; emulator?: { device_ty
     const { ToolError, errorResult } = await import("./core/errors.js");
     const cleanupFailed = (code: unknown) => code === "FORM_CLEANUP_FAILED" || code === "EMULATOR_CLEANUP_FAILED";
     const runChild = async (kind: string, input: Record<string, unknown>, key: string) => {
-      const { job_id } = await startJob(kind, input, key);
+      const { job_id } = await startJob(kind, input, key, ctx.signal);
       try {
         let result;
         do { result = await waitJob(job_id, 1000); ctx.signal.throwIfAborted(); } while (["queued", "running"].includes(result.status));
@@ -176,7 +176,7 @@ const preflightStep = {
     // reported alongside the build instead of blocking it.
     try {
       // Only the .ets/.ts files edited since the last preflight (LingDong: 0.4 s vs 4-22 s for all 1,659).
-      const scope = await changedSources(ctx.input.project, 200, selection, toolchain());
+      const scope = await changedSources(ctx.input.project, 200, selection, toolchain(), ctx.signal);
       const source_identity = sourceIdentity(scope.snapshot);
       if (scope.files && !scope.files.length) return { errors: 0, warnings: 0, scope: "unchanged", files: 0, source_identity };
       const result = await arktsCheck(ctx.input.project, scope.files, ctx.signal, false,
@@ -191,6 +191,7 @@ const preflightStep = {
         ...(result.errors ? { issues: result.issues.slice(0, 10) } : {}),
       };
     } catch (error) {
+      ctx.signal.throwIfAborted();
       ctx.log(`preflight unavailable: ${(error as Error).message}`);
       return { skipped: true };
     }
@@ -200,21 +201,21 @@ const preflightStep = {
 /** A resumed build must not reuse findings from code the caller has since repaired. */
 async function buildWithPreflight<T extends object>(ctx: StepContext<BuildInput>, compile: () => Promise<T>) {
   if (ctx.input.preflight === false || !ctx.outputs.preflight || ctx.outputs.preflight.skipped) return compile();
-  const { analysisInputs, sourceIdentity } = await import("./domains/preflight.js");
+  const { scanInputs } = await import("./domains/input-scan.js");
   const { parseModuleSpecs } = await import("./domains/project.js");
   const { toolchain } = await import("./core/toolchain.js");
   const selection = { product: ctx.input.product, modules: ctx.input.modules, targets: parseModuleSpecs(ctx.input.modules).targets };
   const sdk = toolchain();
-  const identity = () => sourceIdentity(analysisInputs(ctx.input.project, selection, sdk));
-  let before = identity();
+  const identity = () => scanInputs({ kind: "identity", project: ctx.input.project, selection, sdk }, ctx.signal);
+  let before = await identity();
   if (ctx.outputs.preflight.source_identity !== before) {
     ctx.log(`preflight source changed or unverified; refreshing findings${ctx.outputs.preflight.report_artifact ? ` from ${ctx.outputs.preflight.report_artifact}` : ""}`);
     ctx.outputs.preflight = await preflightStep.run(ctx);
-    before = identity();
+    before = await identity();
   }
   const built = await compile();
   // Edits during the compiler run also prevent a same-source comparison.
-  return { ...built, source_identity: before === identity() ? before : null };
+  return { ...built, source_identity: before === await identity() ? before : null };
 }
 
 const buildStep = {
@@ -235,17 +236,13 @@ const buildStep = {
   },
 };
 
-/**
- * Only findings matched to the compiled source snapshot can be overruled. Older jobs or
- * concurrent source edits retain their static findings without inventing a compiler comparison.
- */
+/** Equal inputs establish identity, but a build receipt does not establish diagnostic coverage. */
 export function settlePreflight(preflight: any, buildSucceeded: boolean, builtIdentity?: string | null) {
   if (!preflight?.errors || !buildSucceeded) return preflight;
-  if (!preflight.source_identity || preflight.source_identity !== builtIdentity)
-    return { ...preflight, source_match: false, note: "Static findings were not matched to the compiled source snapshot; they are not classified as false positives. report_artifact retains the original static findings." };
-  const { issues, ...summary } = preflight;
-  return { ...summary, errors: 0, overruled: preflight.errors,
-    note: `The static preflight flagged ${preflight.errors} error(s), but the compiler accepted the code: they were false positives. Do not change code for them. report_artifact retains the original static findings, not the build verdict.` };
+  const sourceMatch = !!preflight.source_identity && preflight.source_identity === builtIdentity;
+  return { ...preflight, source_match: sourceMatch, note: sourceMatch
+    ? "The SDK build passed its requested task. The build receipt does not establish which static findings it covered; report_artifact retains the original diagnostics."
+    : "The static findings could not be matched to the compiled source snapshot; report_artifact retains the original diagnostics." };
 }
 
 defineJob<BuildInput>({
@@ -303,15 +300,15 @@ const hotStep = {
     if (!module || !project.bundleName) return { path: "full", fallback_reason: "no entry module to quick-fix" };
     const { installStamp, pidOf } = await import("./domains/device.js");
     const [install, pid] = await Promise.all([installStamp(target, project.bundleName, ctx.signal), pidOf(target, project.bundleName, ctx.signal)]);
-    let sources: ReturnType<typeof hp.currentSources>, inputs: ReturnType<typeof hp.inputsSnapshot>;
+    const { scanInputs } = await import("./domains/input-scan.js");
+    let observed;
     try {
-      sources = hp.currentSources(project.root);
-      inputs = hp.inputsSnapshot(project.root, externalModules);
+      observed = await scanInputs({ kind: "hot", project: project.root, externalModules }, ctx.signal);
     } catch (error) {
       ctx.signal.throwIfAborted();
       return { path: "full", fallback_reason: `Build input identity is unverified: ${String(error)}` };
     }
-    const decision = hp.decideHot(state, { target, install, running: !!pid, sources, inputs, product: project.product, module: module.name, moduleTarget: module.target, modules, moduleRel: path.relative(project.root, module.root).replaceAll("\\", "/") });
+    const decision = hp.decideHot(state, { target, install, running: !!pid, ...observed, product: project.product, module: module.name, moduleTarget: module.target, modules, moduleRel: path.relative(project.root, module.root).replaceAll("\\", "/") });
     if (!decision.hot && decision.unchanged) {
       // Same code, same installed copy: skip build + install; the launch step restarts it (fresh state).
       return { path: "relaunch", note: "No changes since the last deploy: relaunched the installed app" };
@@ -325,7 +322,7 @@ const hotStep = {
       // ran would otherwise keep showing the old UI (seen in the e2e gesture page test).
       const ability = ctx.input.ability ?? mainAbility(project, module.name).ability;
       const applied = await applyHotReload(project, module.name, ctx.signal, ctx.log, { target: ctx.outputs.target.target, files: decision.files.map((f) => path.join(project.root, f)), restart: true, ability });
-      await hp.writeState(file, { ...state!, sources });
+      await hp.writeState(file, { ...state!, sources: observed.sources });
       if (applied.launch && !applied.launch.started) {
         // The patched code crashes on startup: same diagnosis as a normal deploy.
         const { crashSummary } = await import("./domains/diagnose.js");
@@ -352,7 +349,7 @@ const baselineStep = {
   when: (ctx: { input: RunInput; outputs: Record<string, any> }) => autoMode(ctx.input) && !wentHot(ctx) && !relaunchOnly(ctx),
   async run(ctx: { input: RunInput; outputs: Record<string, any>; signal: AbortSignal; log(m: string): void }) {
     try {
-      const { hp, project, target, module, modules, file, externalModules } = await hotContext(ctx);
+      const { hp, project, target, module, modules, file } = await hotContext(ctx);
       if (!module || !project.bundleName || !["entry", "feature"].includes(module.type)) return { recorded: false };
       const previous = hp.readState(file);
       const iterating = !!previous?.last_full && Date.now() - previous.last_full < ITERATING_MS;
@@ -364,14 +361,13 @@ const baselineStep = {
       }
       const started = Date.now();
       const { recordBaseline } = await import("./domains/hotreload.js");
-      // Snapshot before compiling: an edit made while the baseline compiles is then seen as a change.
-      const sources = hp.currentSources(project.root), inputs = hp.inputsSnapshot(project.root, externalModules);
-      await recordBaseline(project, module.name, project.bundleName, target, ctx.signal, ctx.outputs.install?.package_files);
-      const { installStamp } = await import("./domains/device.js");
-      const install = (await installStamp(target, project.bundleName, ctx.signal)) ?? "";
-      await hp.writeState(file, { ...base, install, sources, inputs });
+      // Invalidate the previous shortcut before attempting a baseline for a new installation.
+      await hp.writeState(file, { ...base, install: "", sources: {}, inputs: {} });
+      const receipt = await recordBaseline(project, module.name, project.bundleName, target, ctx.signal, ctx.outputs.install?.package_files, { installed: ctx.outputs.install?.stamp });
+      await hp.writeState(file, { ...base, install: receipt.install, build_identity: receipt.identity, ...receipt.snapshot });
       return { recorded: true, elapsed_ms: Date.now() - started, note: "later build_run calls quick-fix code changes of this module in seconds" };
     } catch (error) {
+      ctx.signal.throwIfAborted();
       ctx.log(`baseline not recorded: ${(error as Error).message}`);
       return { recorded: false, error: (error as Error).message.slice(0, 200) };
     }
@@ -494,7 +490,7 @@ const baseRunSteps = (build: boolean): Step<RunInput>[] => [
       // Only packages of the selected modules: never ship the watch HAP to a phone (or vice versa).
       const selected = project.modules.filter((m) => (ctx.outputs.select.modules as string[]).includes(m.name));
       const haps = ctx.outputs.build?.artifacts?.length
-        ? (ctx.outputs.build.artifacts as { path: string; module?: string }[]).filter((a) => !a.module || selected.some((m) => m.name === a.module))
+        ? (ctx.outputs.build.artifacts as { path: string; module?: string; sha256: string }[]).filter((a) => !a.module || selected.some((m) => m.name === a.module))
         : await buildOutputs(project, "assembleHap", selected.filter((m) => m.type !== "shared"));
       invariant(haps.length, "NOT_FOUND", `No built package for ${selected.map((m) => m.name).join(", ")}`, undefined,
         "Use run action=build_run, or project action=build modules=[...] first");
@@ -505,8 +501,12 @@ const baseRunSteps = (build: boolean): Step<RunInput>[] => [
       const paths = [...new Set([...haps.map((p: { path: string }) => p.path), ...hsp.map((p) => p.path)])];
       const unsigned = paths.filter((p) => /-unsigned\.h[as]p$/.test(p));
       const { fileSha256 } = await import("./core/files.js");
-      const package_files = ctx.input.hot_reload || ctx.input.debug_line || autoMode(ctx.input) ? await Promise.all(paths.map(async (path) => ({ path,
-        module: [...haps, ...hsp].find((p) => p.path === path)?.module, sha256: await fileSha256(path) }))) : undefined;
+      const package_files = ctx.input.hot_reload || ctx.input.debug_line || autoMode(ctx.input) ? await Promise.all(paths.map(async (path) => {
+        const artifact = [...haps, ...hsp].find((p) => p.path === path)!;
+        const sha256 = await fileSha256(path);
+        invariant(sha256 === artifact.sha256, "CONFLICT", "Package changed before deployment", { path });
+        return { path, module: artifact.module, sha256 };
+      })) : undefined;
       const installed = await install(ctx.outputs.target.target, paths, ctx.signal);
       const stamp = project.bundleName ? await installStamp(ctx.outputs.target.target, project.bundleName, ctx.signal) : undefined;
       return { ...installed, packages: paths.map((p) => p.split(/[\\/]/).pop()), package_files, stamp, ...(unsigned.length ? { unsigned: unsigned.length } : {}) };
@@ -533,7 +533,7 @@ const baseRunSteps = (build: boolean): Step<RunInput>[] => [
       if (ctx.input.hot_reload) {
         const { recordBaseline } = await import("./domains/hotreload.js");
         await recordBaseline(project, ctx.input.hot_reload_module ?? main.module, project.bundleName, ctx.outputs.target.target, ctx.signal, ctx.outputs.install?.package_files,
-          { debugLine: ctx.input.debug_line, launch: { module: main.module, ability: ctx.input.ability ?? main.ability } });
+          { installed: ctx.outputs.install?.stamp, debugLine: ctx.input.debug_line, launch: { module: main.module, ability: ctx.input.ability ?? main.ability } });
       }
       return result;
     },
@@ -556,7 +556,7 @@ const baseRunSteps = (build: boolean): Step<RunInput>[] => [
 const runSummary = (o: Record<string, any>) => ({
   device: o.target?.target, modules: o.select?.modules, module_selection: o.select?.reason,
   ...(o.hot ? { path: o.hot.path, ...(o.hot.fallback_reason ? { fallback_reason: o.hot.fallback_reason } : {}), ...(o.hot.note ? { note: o.hot.note } : {}), ...(o.hot.path === "hot_reload" ? { hot_reload: { files: o.hot.files, elapsed_ms: o.hot.elapsed_ms, note: "Quick-fixed the installed app (no rebuild/reinstall) and relaunched it with the new code" } } : {}) } : {}),
-  ...(o.baseline?.recorded ? { baseline: o.baseline } : {}), build: o.build ? {
+  ...(o.baseline?.recorded || o.baseline?.error ? { baseline: o.baseline } : {}), build: o.build ? {
     artifacts: [...(o.build.artifacts ?? []), ...(o.shared_package?.artifacts ?? [])].map((a: { path: string }) => a.path),
     elapsed_ms: o.build.elapsed_ms + (o.shared_package?.elapsed_ms ?? 0), warnings: o.build.warnings,
     ...(o.build.device_compat ? { device_compat: o.build.device_compat } : {}),

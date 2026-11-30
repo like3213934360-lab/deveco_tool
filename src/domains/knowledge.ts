@@ -10,8 +10,7 @@ import { config, packageRoot, stateDir } from "../core/config.js";
 import { invariant, ToolError } from "../core/errors.js";
 import { run } from "../core/proc.js";
 import { atomicWrite, fileSha256 } from "../core/files.js";
-import { storageGuard, storageTransaction, pinStorage, temporaryStorage, removeStorage, collectStorage, reportCleanup, requestStorageCleanup } from "../core/storage.js";
-import { database as stateDatabase } from "../core/db.js";
+import { storageGuard, pinStorage, temporaryStorage, removeStorage, collectStorage, reportCleanup, requestStorageCleanup } from "../core/storage.js";
 import { scheduleCleanup } from "../core/artifacts.js";
 
 /*
@@ -136,7 +135,7 @@ interface KnowledgeHandle {
   zip?: Promise<ZipIndex>;
   users: number;
   retired: boolean;
-  release: () => void;
+  release: () => Promise<void>;
 }
 let opened: KnowledgeHandle | undefined;
 
@@ -147,10 +146,10 @@ async function withKnowledge<T>(fn: (handle: KnowledgeHandle) => Promise<T>): Pr
     handle = opened;
     handle.users++;
   } else {
-    const [state, { DatabaseSync }] = await Promise.all([stateDatabase(), import("node:sqlite")]);
+    const { DatabaseSync } = await import("node:sqlite");
     let replacement: KnowledgeHandle | undefined, acquired: KnowledgeHandle | undefined;
     try {
-      handle = storageTransaction(state, (db) => {
+      handle = await storageGuard((db) => {
         const pack = activePack();
         invariant(pack, "KB_MISSING", "No knowledge pack is installed", undefined, "Run knowledge action=update to download one");
         if (opened?.dir !== pack.dir) {
@@ -181,7 +180,7 @@ async function withKnowledge<T>(fn: (handle: KnowledgeHandle) => Promise<T>): Pr
 async function disposeKnowledge(handle: KnowledgeHandle) {
   handle.db.close();
   if (handle.zip) await handle.zip.then(({ zip }) => closeZip(zip), () => {}); // A failed open was already reported to its reader.
-  handle.release();
+  await handle.release();
   scheduleCleanup(1000);
 }
 export async function closeKnowledge() {
@@ -546,7 +545,7 @@ function downloadFailure(error: unknown, signal: AbortSignal): never {
 export async function update(options: UpdateOptions, signal: AbortSignal): Promise<{ updated: boolean; version: string; reason?: string; previous?: string | null; counts?: Record<string, number>; source?: string; tag?: string; latest?: string; available_version?: string; compatibility?: Awaited<ReturnType<typeof resolveRemote>>["compatibility"] }> {
   const root = kbRoot();
   let tarball: string;
-  let releaseDownload: (() => void) | undefined;
+  let releaseDownload: (() => Promise<void>) | undefined;
   let integrity: string | undefined;
   let expectedVersion: string | undefined;
   const kind = sourceKind(options);
@@ -596,7 +595,7 @@ export async function update(options: UpdateOptions, signal: AbortSignal): Promi
       invariant(response.ok && response.body, "HTTP_ERROR", `Download failed with HTTP ${response.status}`);
       await pipeline(Readable.fromWeb(response.body as any), fs.createWriteStream(tarball), { signal }).catch((error) => downloadFailure(error, signal));
     } catch (error) {
-      releaseDownload();
+      await releaseDownload();
       reportCleanup(await removeStorage(tarball));
       throw error;
     }
@@ -637,7 +636,7 @@ export async function update(options: UpdateOptions, signal: AbortSignal): Promi
       return { updated: true, version: manifest.version, previous: previous ? `${previous.manifest.version} (${previous.origin})` : null, counts: manifest.counts };
     });
   } finally {
-    if (releaseDownload) { releaseDownload(); reportCleanup(await removeStorage(tarball)); }
+    if (releaseDownload) { await releaseDownload(); reportCleanup(await removeStorage(tarball)); }
     scheduleCleanup(1000);
   }
 }
@@ -663,7 +662,7 @@ export async function rollback() {
         atomicWrite(pointer, JSON.stringify({ version: manifest.version, directory: candidate, previous: null, at: new Date().toISOString() }));
       } else fs.rmSync(pointer);
     });
-  } finally { release(); }
+  } finally { await release(); }
   await closeKnowledge();
   requestStorageCleanup();
   reportCleanup(await collectStorage(true));

@@ -185,7 +185,7 @@ async function checkForm(form: string, input: LayoutInput, packages: string[], a
       const check = checkLayout(nodes, size, { bundle: app.bundle, density, min_target_vp: input.min_target_vp, strict_targets: input.strict_targets });
       const { saveTree } = await import("./ui.js");
       const tree = await saveTree(nodes).catch(() => undefined);
-      const shot = await (await import("./ui.js")).screenshot(target, { format: "jpeg", width: 720 }, signal).catch(() => undefined);
+      const shot = await (await import("./ui.js")).screenshot(target, { format: "jpeg", width: 720, artifactOnly: true }, signal).catch(() => undefined);
       results.push({ state, window: `${size.w}x${size.h}`, ...check, ...(shot ? { screenshot: shot.artifact_id } : {}), ...(tree ? { tree: tree.artifact_id } : {}) });
     }
     return { form, device: info.model ?? name, results, ...(input.keep_running ? { emulator: name, instance_path: instancePath, retained: true } : {}) };

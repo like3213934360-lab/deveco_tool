@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { invariant } from "../core/errors.js";
 import { fields, tool } from "../registry.js";
-import { ensureJobs } from "./core.js";
+import { startAndWait } from "./core.js";
 
 export const signTool = tool({
   name: "sign",
@@ -50,10 +50,7 @@ export const signTool = tool({
     switch (input.action) {
       case "auto": {
         invariant(input.project, "INVALID_INPUT", "project is required");
-        await ensureJobs();
-        const { startJob, waitJob } = await import("../core/jobs.js");
-        const { job_id } = await startJob("auto_sign", { project: input.project, product: input.product, team: input.team, acl: input.acl, force: input.force, type: input.type });
-        return waitJob(job_id, input.wait ?? 20000);
+        return startAndWait("auto_sign", { project: input.project, product: input.product, team: input.team, acl: input.acl, force: input.force, type: input.type }, undefined, input.wait ?? 20000, ctx.signal);
       }
       case "sign":
         invariant(input.file && input.out, "INVALID_INPUT", "file and out are required");

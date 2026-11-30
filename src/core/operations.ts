@@ -4,10 +4,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { setTimeout as pause } from "node:timers/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import { buildInfo } from "./config.js";
-import { invariant } from "./errors.js";
+import { invariant, ToolError } from "./errors.js";
 import { appendAudit, readAudit } from "./audit.js";
+import { waitForSqlite, writeTransaction } from "./sqlite.js";
 
 interface Owner { token: string; keys: Set<string> }
 const context = new AsyncLocalStorage<Owner>();
@@ -20,20 +21,6 @@ export function coordinationDirectory() {
   return path.resolve(process.env.DEVECO_COORDINATION_DIR ?? path.join(os.homedir(), ".deveco-mcp", "coordination"));
 }
 
-async function waitForCoordinator<T>(attempt: () => T, signal?: AbortSignal): Promise<T> {
-  const deadline = performance.now() + 5000;
-  for (;;) {
-    signal?.throwIfAborted();
-    try { return attempt(); }
-    catch (error) {
-      const code = Number((error as { errcode?: number }).errcode) & 255;
-      const remaining = deadline - performance.now();
-      if ((code !== 5 && code !== 6) || remaining <= 0) throw error;
-      await pause(Math.min(40, remaining), undefined, { signal });
-    }
-  }
-}
-
 function coordination() {
   if (coordinator) return coordinator;
   const opening = (async () => {
@@ -42,7 +29,7 @@ function coordination() {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     const db = new DatabaseSync(path.join(dir, "resources.db"));
     try {
-      await waitForCoordinator(() => {
+      await waitForSqlite(() => {
         db.exec("PRAGMA busy_timeout=0; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;");
         db.exec("CREATE TABLE IF NOT EXISTS locks(resource TEXT PRIMARY KEY, token TEXT NOT NULL, pid INTEGER NOT NULL, operation TEXT NOT NULL, acquired INTEGER NOT NULL)");
       });
@@ -65,7 +52,7 @@ export async function closeCoordination() {
 /** A dead process is evidence of interruption, never permission to repeat its effects. */
 export async function resourceStatus() {
   const db = await coordination();
-  const rows = await waitForCoordinator(() => db.prepare("SELECT resource,pid,operation,acquired FROM locks ORDER BY resource").all());
+  const rows = await waitForSqlite(() => db.prepare("SELECT resource,pid,operation,acquired FROM locks ORDER BY resource").all());
   return rows.map((r) => ({ ...r, owner_alive: alive(Number(r.pid)) }));
 }
 
@@ -75,18 +62,7 @@ function alive(pid: number) {
 }
 
 async function coordinatorWrite<T>(fn: (db: DatabaseSync) => T, signal?: AbortSignal): Promise<T> {
-  const db = await coordination();
-  const result = await waitForCoordinator(() => {
-    // Only acquisition may retry. A callback can write another database or the filesystem.
-    db.exec("BEGIN IMMEDIATE");
-    try {
-      const value = fn(db);
-      db.exec("COMMIT");
-      return { value };
-    } catch (error) { db.exec("ROLLBACK"); return { error }; }
-  }, signal);
-  if ("error" in result) throw result.error;
-  return result.value;
+  return writeTransaction(await coordination(), fn, signal);
 }
 
 /** Snapshot active owners under the same gate used by old and new operation writers. */
@@ -107,20 +83,34 @@ export function projectResource(project: string) {
 }
 
 /** Acquire all resources atomically; nested operations inherit ownership, other requests do not. */
-export async function withResources<T>(keys: string[], operation: string, fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+export async function withResources<T>(keys: string[], operation: string, fn: () => Promise<T>, signal?: AbortSignal, waitMs = 0): Promise<T> {
   if (!keys.length) return fn();
   const inherited = context.getStore();
   const owner = inherited ?? { token: crypto.randomUUID(), keys: new Set<string>() };
   const acquired = [...new Set(keys)].filter((k) => !owner.keys.has(k)).sort();
   if (!acquired.length) return fn();
-  await coordinatorWrite((db) => {
-    for (const key of acquired) {
-      const previous = db.prepare("SELECT pid,operation,acquired FROM locks WHERE resource=?").get(key);
-      invariant(!previous, "RESOURCE_BUSY", `Resource is reserved: ${key}`, previous ? { resource: key, ...previous, owner_alive: alive(Number(previous.pid)) } : undefined,
-        "Wait for the owning operation. For a dead owner inspect effects, then job release_resource with the exact resource and owner_pid; resources are never stolen automatically");
-      db.prepare("INSERT INTO locks VALUES(?,?,?,?,?)").run(key, owner.token, process.pid, operation, Date.now());
+  const deadline = performance.now() + waitMs;
+  for (;;) {
+    try {
+      await coordinatorWrite((db) => {
+        for (const key of acquired) {
+          const previous = db.prepare("SELECT pid,operation,acquired FROM locks WHERE resource=?").get(key);
+          if (previous) {
+            const ownerAlive = alive(Number(previous.pid));
+            throw new ToolError("RESOURCE_BUSY", `Resource is reserved: ${key}`, { resource: key, ...previous, owner_alive: ownerAlive },
+              "Wait for the owning operation. For a dead owner inspect effects, then job release_resource with the exact resource and owner_pid; resources are never stolen automatically",
+              waitMs > 0 && ownerAlive);
+          }
+          db.prepare("INSERT INTO locks VALUES(?,?,?,?,?)").run(key, owner.token, process.pid, operation, Date.now());
+        }
+      }, signal);
+      break;
+    } catch (error) {
+      const remaining = deadline - performance.now();
+      if (!(error instanceof ToolError && error.code === "RESOURCE_BUSY" && error.retryable) || remaining <= 0) throw error;
+      await delay(Math.min(50, remaining), undefined, { signal });
     }
-  }, signal);
+  }
   acquired.forEach((k) => owner.keys.add(k));
   try { return await context.run(owner, fn); }
   finally {
@@ -136,7 +126,7 @@ export async function withResources<T>(keys: string[], operation: string, fn: ()
 export async function releaseResource(resource: string, ownerPid: number) {
   const db = await coordination();
   invariant(!alive(ownerPid), "RESOURCE_BUSY", "The owner is still alive; cancel its job instead");
-  const result = await waitForCoordinator(() => db.prepare("DELETE FROM locks WHERE resource=? AND pid=?").run(resource, ownerPid));
+  const result = await waitForSqlite(() => db.prepare("DELETE FROM locks WHERE resource=? AND pid=?").run(resource, ownerPid));
   invariant(result.changes === 1, "CONFLICT", "Resource ownership changed or the resource was already released");
   return { released: resource, owner_pid: ownerPid, effects_replayed: false };
 }
@@ -209,14 +199,15 @@ export async function withOperation<T>(name: string, input: Record<string, any>,
     caller_claim: process.env.DEVECO_CALLER ?? null, caller_authenticated: false, build_id: buildInfo.input_hash };
   const record = async (phase: string, code?: string) => {
     const owner_id = context.getStore()?.token;
-    await appendAudit({ ...base, owner_id, job_id: input._job_id, at: new Date().toISOString(), phase, code });
+    await appendAudit({ ...base, owner_id, job_id: input._job_id, at: new Date().toISOString(), phase, code }, phase === "intent" ? signal : undefined);
   };
   const invoke = async () => {
     signal.throwIfAborted(); await record("intent");
-    try { const result = await fn(); await record("returned"); return result; }
+    try { signal.throwIfAborted(); const result = await fn(); await record("returned"); return result; }
     catch (error) { await record("error", (error as { code?: string }).code ?? "INTERNAL"); throw error; }
   };
-  return withResources(keys, name, () => target ? deviceSelection.run(target, invoke) : invoke(), signal);
+  const metadata = name === "ui" && (input.action === "windows" || input.action === "displays");
+  return withResources(keys, name, () => target ? deviceSelection.run(target, invoke) : invoke(), signal, metadata ? 3000 : 0);
 }
 
 /** Current composite operation only; unrelated caller/device audit history is never exported. */

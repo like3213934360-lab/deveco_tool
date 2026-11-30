@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { isArtifactReference } from "./core/artifact-refs.js";
 import { version } from "./core/config.js";
 import { errorResult, ToolError } from "./core/errors.js";
 import { McpServer } from "./mcp.js";
@@ -15,12 +16,11 @@ const instructions = [
   "Responses are summaries. Read any returned artifact id with job action=read artifact_id=<id>; line/limit page, grep filters. Artifacts and tracked local exports expire after 24h. Skill placement and updates are user-managed; no automatic distribution or synchronization.",
 ].join(" ");
 
-const ARTIFACT_ID = /^a_[0-9a-f]{16}$/;
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 /** Every artifact id in a response, wherever it is nested (result, error.details, reports[]...). Pure. */
 export function artifactIds(value: unknown, out = new Map<string, string>(), key = "", depth = 0): Map<string, string> {
   if (depth > 6 || value === null || value === undefined) return out;
-  if (typeof value === "string") { if (ARTIFACT_ID.test(value) && !out.has(value)) out.set(value, key || "artifact_id"); return out; }
+  if (typeof value === "string") { if (isArtifactReference(value, key) && !out.has(value)) out.set(value, key); return out; }
   if (Array.isArray(value)) { for (const v of value.slice(0, 50)) artifactIds(v, out, key, depth + 1); return out; }
   if (typeof value === "object") for (const [k, v] of Object.entries(value as Record<string, unknown>)) if (k !== "_image") artifactIds(v, out, k, depth + 1);
   return out;

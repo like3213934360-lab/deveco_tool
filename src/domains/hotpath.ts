@@ -1,9 +1,10 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { atomicWrite } from "../core/files.js";
-import { diffSources, snapshotFile, trackedSource, type SourceSnapshot } from "./preflight.js";
+import { atomicWrite, sha256 } from "../core/files.js";
+import { diffSources, snapshotFile, sourceIdentity, trackedSource, type SourceSnapshot } from "./preflight.js";
 import { pinStorage, storageGuard } from "../core/storage.js";
+import type { Project } from "./project.js";
 
 /*
  * run build_run mode=auto: patch the running app (HQF quick fix, ~5 s) instead of build + install +
@@ -23,10 +24,37 @@ export interface HotState {
   moduleRoot: string;
   target: string;
   install: string;
+  build_identity?: string;
   sources: SourceSnapshot;
   inputs: SourceSnapshot;
   /** time of the last full deploy (the baseline compile is paid only from the second deploy on) */
   last_full?: number;
+}
+
+export async function scanHotProject(project: Project, signal: AbortSignal) {
+  const [{ externalModuleRoots }, { scanInputs }] = await Promise.all([import("./project.js"), import("./input-scan.js")]);
+  return scanInputs({ kind: "hot", project: project.root, externalModules: externalModuleRoots(project) }, signal);
+}
+
+export function hotIdentity(snapshot: { sources: SourceSnapshot; inputs: SourceSnapshot }, restoredProfile?: string) {
+  let inputs = snapshot.inputs;
+  // The signing wrapper separately verifies and restores its one temporary configuration edit.
+  if (restoredProfile !== undefined) {
+    const digest = crypto.createHash("sha1").update(restoredProfile).digest("hex").slice(0, 16);
+    inputs = { ...inputs, "build-profile.json5": `content:${Buffer.byteLength(restoredProfile)}:${digest}` };
+  }
+  return sha256(sourceIdentity(snapshot.sources) + sourceIdentity(inputs));
+}
+
+export function packageBuildReceipt(directory: string) {
+  return path.join(directory, ".deveco-build-inputs.json");
+}
+
+export function matchesBuiltPackage(pkg: { path: string; sha256: string }, identity: string) {
+  const file = packageBuildReceipt(path.dirname(pkg.path));
+  if (!fs.existsSync(file)) return false;
+  const receipt = JSON.parse(fs.readFileSync(file, "utf8"));
+  return receipt.package === path.basename(pkg.path) && receipt.sha256 === pkg.sha256 && receipt.inputs === identity;
 }
 
 /**
@@ -34,16 +62,16 @@ export interface HotState {
  * code. Content-based like the source snapshot (an edit that is reverted is no change); each capture
  * reads the selected inputs, including external HAR files with unchanged timestamps.
  */
-export function inputsSnapshot(root: string, externalModules: string[] = []): SourceSnapshot {
-  const skip = new Set(["node_modules", "oh_modules", "build", ".hvigor", ".git", ".idea", ".preview", ".arkpilot", ".local", ".scratch", ".agents", ".codex"]);
+export function inputsSnapshot(root: string, externalModules: string[] = [], check?: () => void): SourceSnapshot {
+  const skip = new Set(["node_modules", "oh_modules", "build", ".hvigor", ".git", ".idea", ".cxx", ".preview", ".arkpilot", ".local", ".scratch", ".agents", ".codex"]);
   const base = path.resolve(root);
   const out: SourceSnapshot = {};
   const buffer = Buffer.allocUnsafe(64 * 1024);
   const stack = [base, ...new Set(externalModules)];
   while (stack.length) {
+    check?.();
     const dir = stack.pop()!;
-    let entries: fs.Dirent[];
-    entries = fs.readdirSync(dir, { withFileTypes: true });
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
     for (const e of entries) {
       if (skip.has(e.name)) continue;
       const full = path.join(dir, e.name);
@@ -53,7 +81,7 @@ export function inputsSnapshot(root: string, externalModules: string[] = []): So
       const local = !rel.startsWith("../") && !path.isAbsolute(rel);
       if ((local && trackedSource(rel) && /\/src\/main\/ets\//.test(rel)) || e.name === "BuildProfile.ets") continue;
       if (!e.isFile()) throw new Error(`Cannot prove build inputs for non-regular file: ${full}`);
-      out[rel] = snapshotFile(full, buffer);
+      out[rel] = snapshotFile(full, buffer, check);
     }
   }
   return out;
@@ -69,7 +97,7 @@ export type HotDecision = { hot: true; files: string[] } | { hot: false; reason:
 
 /** Decide whether a quick fix is equivalent to a redeploy. Pure (given the snapshots). */
 export function decideHot(state: HotState | undefined, now: { product: string; module: string; moduleTarget: string; modules: HotState["modules"]; target: string; install?: string; running: boolean; sources: SourceSnapshot; inputs: SourceSnapshot; moduleRel: string }): HotDecision {
-  if (!state || !state.install || typeof state.inputs !== "object" || !Array.isArray(state.modules) || !state.modules.length)
+  if (!state || !state.install || !state.build_identity || typeof state.inputs !== "object" || !Array.isArray(state.modules) || !state.modules.length)
     return { hot: false, reason: "no quick-fix baseline yet (recorded from the second deploy on)" };
   if (state.product !== now.product || state.module !== now.module || state.moduleTarget !== now.moduleTarget)
     return { hot: false, reason: "build product, module or module target changed" };
@@ -102,9 +130,6 @@ export function readState(file: string): HotState | undefined {
   try { return JSON.parse(fs.readFileSync(file, "utf8")) as HotState; } catch { return undefined; }
 }
 export async function writeState(file: string, state: HotState) {
-  await storageGuard((db) => {
-    const release = pinStorage(db, file);
-    try { atomicWrite(file, JSON.stringify(state)); } finally { release(); }
-  });
+  const release = await storageGuard((db) => pinStorage(db, file));
+  try { atomicWrite(file, JSON.stringify(state)); } finally { await release(); }
 }
-export { snapshotSources as currentSources } from "./preflight.js";

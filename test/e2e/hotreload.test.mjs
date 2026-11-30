@@ -3,8 +3,54 @@ import fs from "node:fs";
 import path from "node:path";
 import JSON5 from "json5";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { app } from "../support/acceptance.mjs";
 import { waitJob as terminal } from "../support/mcp.mjs";
+
+test("automatic deploy rebuilds edits made after installation before recording a baseline", async (t) => {
+  const { call, job, project, target, bundle, file, visible, defer } = await app(t);
+  const hasInstalled = async () => {
+    const { output } = await call("device", { action: "shell", target, command: `bm dump -n ${bundle}` });
+    if (/failed to get information and the parameters may be wrong/i.test(output)) return false;
+    assert.ok(output.includes(bundle) && /"installTime":\s*\d+/.test(output), "identify the test installation before cleanup");
+    return true;
+  };
+  if (!await hasInstalled()) defer(async () => {
+    if (await hasInstalled()) await call("run", { action: "uninstall", project, target });
+    assert.equal(await hasInstalled(), false);
+  });
+  const source = path.join(project, file), original = fs.readFileSync(source, "utf8");
+  assert.match(original, /Hello World/);
+  const extra = path.join(path.dirname(source), "BaselineTimingProbe.ets");
+  fs.writeFileSync(extra, "export const marker: number = 1;\n", { flag: "wx" });
+  defer(() => { fs.writeFileSync(source, original); fs.rmSync(extra, { force: true }); });
+  const action = { action: "build_run", project, target, wait: 0 };
+  await job("run", action);
+  fs.rmSync(extra);
+  const before = "Installed baseline A", after = "Workspace edit B";
+  fs.writeFileSync(source, original.replaceAll("Hello World", before));
+  const pending = await call("run", action), deadline = Date.now() + 120000;
+  while (true) {
+    const status = await call("job", { action: "status", job_id: pending.job_id });
+    assert.ok(["queued", "running"].includes(status.status) && Date.now() < deadline, JSON.stringify(status));
+    if (status.step === "launch") {
+      fs.writeFileSync(source, original.replaceAll("Hello World", after));
+      break;
+    }
+    await delay(60);
+  }
+  const installed = await terminal(call, pending);
+  assert.equal(installed.status, "succeeded", JSON.stringify(installed.error));
+  assert.equal(installed.result.baseline.recorded, false);
+  assert.match(installed.result.baseline.error, /compiler receipt/);
+  await visible(before);
+  const rebuilt = await job("run", action);
+  assert.equal(rebuilt.result.path, "full");
+  assert.ok(rebuilt.result.installed?.stamp);
+  await visible(after);
+  assert.equal((await job("run", action)).result.path, "relaunch");
+  await visible(after);
+});
 
 test("hot reload and deploy", async (t) => {
   const { call, directory: work, project, target, bundle, defer } = await app(t);

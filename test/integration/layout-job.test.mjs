@@ -21,7 +21,7 @@ await build({ stdin: { contents: `export { uiTool } from ${JSON.stringify(path.j
       jobs: `export async function startJob(kind,input){globalThis.__devecoLayoutFixture.job={kind,input}; return {job_id:'owned',deduplicated:false}};export async function waitJob(){return {status:'running',job_id:'owned'}};`,
       routing: `export async function resolveTarget(){const e=new Error('Several devices connected');e.code='DEVICE_AMBIGUOUS';throw e};`,
       flows: `export async function replayFlow(){return {passed:false,steps:1,error:{code:"ASSERT_FAILED"}}};`,
-      project: `export function inspectProject(root){return {root,bundleName:'com.test.layout',modules:[{name:'entry',type:'entry',deviceTypes:['phone']}]}};export function mainAbility(){return {ability:'EntryAbility',module:'entry'}};export async function buildOutputs(_p,task){return task==='assembleHap'?[{path:'/fake.hap'}]:[]};`,
+      project: `export function inspectProject(root,product){globalThis.__devecoLayoutFixture.product=product;return {root,product,bundleName:'com.test.layout',modules:[{name:'entry',type:'entry',deviceTypes:['phone']}]}};export function mainAbility(){return {ability:'EntryAbility',module:'entry'}};export async function buildOutputs(_p,task){return task==='assembleHap'?[{path:'/fake.hap'}]:[]};`,
       emulator: `const f=()=>globalThis.__devecoLayoutFixture;export async function requireScopedStop(){if(f().unsupportedStop)throw Object.assign(new Error("no scoped stop"),{code:"CAPABILITY_UNAVAILABLE"})};export async function images(){return {images:[{downloaded:true,device_type:'foldable',os_version:'HarmonyOS 7.0.0(26)'}]}};export async function listEmulators(){return f().instances};
         export async function createEmulator(input){f().mutations.push(['create',input]);f().instances.push({name:input.name,running:false})};export async function startEmulator(name,options){f().mutations.push(['start',name,options]);f().instances.find(e=>e.name===name).running=true;return {target:'owned-target'}};
         export async function stopEmulator(name,signal){if(signal.aborted)throw new Error('cleanup signal aborted');f().mutations.push(['stop',name]);f().instances.find(e=>e.name===name).running=false};export async function deleteEmulator(name){f().mutations.push(['delete',name]);if(f().rejectDelete)throw new Error('delete blocked');f().instances=f().instances.filter(e=>e.name!==name)};
@@ -87,9 +87,10 @@ test('forms preserve explicit target rules from tool entry through the job input
   const ctx={signal:new AbortController().signal};fixture.rejectFold=false;
   fixture.nodes=[{i:0,parent:null,type:'Button',text:'small',clickable:true,bundle:'com.test.layout',rect:{x1:100,y1:100,x2:160,y2:160}}];
   try{
-    await m.uiTool.handler({action:'layout',project:'/p',forms:['foldable'],strict_targets:true,min_target_vp:40},ctx);
+    await m.uiTool.handler({action:'layout',project:'/p',product:'selected',forms:['foldable'],strict_targets:true,min_target_vp:40},ctx);
     assert.equal(fixture.job.input.strict_targets,true);assert.equal(fixture.job.input.min_target_vp,40);
     const result=await m.layoutCheck(fixture.job.input,ctx.signal,()=>{},'strict');assert.equal(result.passed,false);
+    assert.equal(fixture.product,'selected');
     const count=fixture.mutations.length;
     for(const fields of [{bundle:'other'},{target:'other'}])await assert.rejects(m.uiTool.handler({action:'layout',project:'/p',forms:['foldable'],...fields},ctx),{code:'INVALID_INPUT'});
     fixture.unsupportedStop=true;await assert.rejects(m.withOwnedEmulator({owner:'unsupported',purpose:'x',device_type:'foldable',os_version:'HarmonyOS 7.0.0(26)'},ctx.signal,()=>{}),{code:'CAPABILITY_UNAVAILABLE'});

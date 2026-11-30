@@ -10,17 +10,18 @@ const root = path.resolve(import.meta.dirname, "../.."), work = temporaryDirecto
 process.env.DEVECO_STATE_DIR = work;
 process.env.DEVECO_CONFIG = path.join(work, "config.json");
 fs.writeFileSync(process.env.DEVECO_CONFIG, "{}");
-const f = globalThis.__devecoConsent = { frames: [], clicks: [], taps: 0 };
+const f = globalThis.__devecoConsent = { frames: [], clicks: [], taps: 0, jpeg: Buffer.from("/9j/4AAQSkZJRgABAgAAAQABAAD//gAQTGF2YzYyLjI4LjEwMgD/2wBDAAgEBAQEBAUFBQUFBQYGBgYGBgYGBgYGBgYHBwcICAgHBwcGBgcHCAgICAkJCQgICAgJCQoKCgwMCwsODg4RERT/xABLAAEBAAAAAAAAAAAAAAAAAAAACAEBAAAAAAAAAAAAAAAAAAAAABABAAAAAAAAAAAAAAAAAAAAABEBAAAAAAAAAAAAAAAAAAAAAP/AABEIABAAEAMBIgACEQADEQD/2gAMAwEAAhEDEQA/AJ/AB//Z", "base64") };
 const raw = (text, type = "Text", y = 0, attrs = {}) => ({ attributes: { type, text, bounds: `[0,${y}][200,${y + 40}]`, visible: true, enabled: true, ...attrs } });
 const dialog = (body, button, bundle) => ({ attributes: { bundleName: bundle, windowId: "dialog", bounds: "[0,0][400,800]" }, children: [raw(body), raw("不同意", "Button", 100), raw(button, "Button", 200)] });
 const app = () => ({ attributes: { bundleName: "example.application", windowId: "app", bounds: "[0,0][400,800]" }, children: [raw(`taps:${f.taps}`, "Button", 400, { id: "action", clickable: true })] });
-const reset = (frames) => { f.frames = frames; f.clicks = []; f.taps = 0; f.contextReads = 0; f.dumps = []; delete f.windowReply; m.invalidate("test"); };
+const reset = (frames) => { f.frames = frames; f.clicks = []; f.taps = 0; f.contextReads = 0; f.screenQueries = 0; f.metadataQueries = 0; f.removed = []; f.dumps = []; delete f.windowReply; m.invalidate("test"); };
 const bundle = path.join(work, "deveco-consent-integration.mjs");
 await build({ stdin: { contents: `export {uiTool} from ${JSON.stringify(path.join(root, "src/tools/core.ts"))};export * from ${JSON.stringify(path.join(root, "src/domains/ui.ts"))};export {runBatch} from ${JSON.stringify(path.join(root, "src/domains/uibatch.ts"))};export {replayFlow,writeFlow} from ${JSON.stringify(path.join(root, "src/domains/flows.ts"))};export {resetConfig} from ${JSON.stringify(path.join(root, "src/core/config.ts"))};export {closeDatabase} from ${JSON.stringify(path.join(root, "src/core/db.ts"))};`, resolveDir: root }, outfile: bundle, bundle: true, format: "esm", platform: "node", packages: "external", logLevel: "error", plugins: [{ name: "transport", setup(b) {
-  b.onResolve({ filter: /device\.js$/ }, (a) => /(?:domains\/(?:ui|flows)\.ts|tools\/core\.ts)$/.test(a.importer.replaceAll("\\", "/")) ? { path: "device", namespace: "fixture" } : undefined);
-  b.onLoad({ filter: /.*/, namespace: "fixture" }, () => ({ contents: `import fs from 'node:fs';const f=()=>globalThis.__devecoConsent;export async function resolveTarget(){return 'test'};export async function assertConnected(){};export async function forceStop(){};export async function launch(){};export async function deviceInfo(){return {screen:{width:400,height:800}}};
-    export async function hdc(args){const local=args.at(-1);fs.writeFileSync(local,local.endsWith('.png')?f().png:JSON.stringify(f().frames[0]));return {stdout:'',stderr:'',code:0}};
-    export async function shell(_target,args,signal){signal?.throwIfAborted();const command=args.join(' ');if(command.includes('WindowManagerService')){f().contextReads++;return f().windowReply??{code:0,stderr:'',stdout:'WindowName DisplayId Pid WinId Type\\nFixture 0 7 123 1\\nFocus window: 123'}};if(command.includes('dumpLayout')){if(f().dumpFailure)throw new Error('fixture observation unavailable');(f().dumps??=[]).push(command);return {stdout:'DumpLayout saved',stderr:'',code:0}};if(args[0]==='rm')return {stdout:'',stderr:'',code:0};if(f().scopedCommands&&/(snapshot_display|uiInput)/.test(command)){f().scopedCommands.push(command);f().onScopedCommand?.(command);return {stdout:'success',stderr:'',code:0}};if(command.includes('uiInput swipe')){f().swipes??=[];f().swipes.push(command);if(f().frames.length>1)f().frames.shift();return {stdout:'No Error',stderr:'',code:0}};const hit=/uiInput click (\\d+) (\\d+)/.exec(command);if(!hit)throw new Error('unexpected command '+command);f().clicks.push(Number(hit[2]));if(Number(hit[2])===220)f().frames.shift();else if(Number(hit[2])===420){f().taps++;f().onTap?.()};return {stdout:'No Error',stderr:'',code:0}};` }));
+  b.onResolve({ filter: /device\.js$/ }, (a) => /(?:domains\/(?:ui|flows|uitest)\.ts|tools\/core\.ts)$/.test(a.importer.replaceAll("\\", "/")) ? { path: "device", namespace: "fixture" } : undefined);
+  b.onLoad({ filter: /.*/, namespace: "fixture" }, () => ({ contents: `import fs from 'node:fs';import {setTimeout as pause} from 'node:timers/promises';const f=()=>globalThis.__devecoConsent;export async function resolveTarget(){return 'test'};export async function assertConnected(){};export async function forceStop(){};export async function launch(){};export async function launchDeepLink(){};export async function installStamp(){return '1:2'};export async function pidOf(){return undefined};export async function deviceInfo(){f().metadataQueries++;return {screen:{width:400,height:800}}};
+    export async function deviceScreen(){f().screenQueries++;return {screen:{width:400,height:800},density:2}};
+    export async function hdc(args){const local=args.at(-1);const screenshot=/\\.(png|jpg)$/.test(local);const bytes=local.endsWith('.png')?f().png:f().jpeg;fs.writeFileSync(local,screenshot?(f().brokenBytes??bytes):JSON.stringify(f().chosenTree?.(f().dumps.at(-1))??f().frames[0]));return screenshot&&f().badTransfer?{stdout:'',stderr:'interrupted',code:5}:{stdout:'FileTransfer finish',stderr:'',code:0}};
+    export async function shell(_target,args,signal){signal?.throwIfAborted();const command=args.join(' ');if(command.includes('WindowManagerService')){f().contextReads++;if(f().contextDelay)await pause(f().contextDelay,undefined,{signal});return f().windowReply??{code:0,stderr:'',stdout:'WindowName DisplayId Pid WinId Type\\nFixture 0 7 123 1\\nFocus window: 123'}};if(command.includes('dumpLayout')){if(f().dumpFailure)throw new Error('fixture observation unavailable');(f().dumps??=[]).push(command);if(f().dumpDelay)await pause(f().dumpDelay,undefined,{signal:f().ignoreDumpAbort?undefined:signal});return {stdout:'DumpLayout saved',stderr:'',code:0}};if(args[0]==='rm'){(f().removed??=[]).push(args.at(-1));return {stdout:'',stderr:'',code:0}};if(f().scopedCommands&&/(snapshot_display|uiInput)/.test(command)){f().scopedCommands.push(command);f().onScopedCommand?.(command);return {stdout:'success',stderr:'',code:0}};if(command.includes('snapshot_display'))return {stdout:'success',stderr:'',code:0};if(command.startsWith('hilog -x'))return {stdout:'',stderr:'',code:0};if(command==='date +%s')return {stdout:String(Math.floor(Date.now()/1000)),stderr:'',code:0};if(command.includes('uiInput swipe')){f().swipes??=[];f().swipes.push(command);if(f().frames.length>1)f().frames.shift();return {stdout:'No Error',stderr:'',code:0}};const hit=/uiInput click (\\d+) (\\d+)/.exec(command);if(!hit)throw new Error('unexpected command '+command);f().clicks.push(Number(hit[2]));if(Number(hit[2])===220)f().frames.shift();else if(Number(hit[2])===420){f().taps++;f().onTap?.()};return {stdout:'No Error',stderr:'',code:0}};` }));
 } }] });
 const m = await import(pathToFileURL(bundle).href);
 const ctx = { signal: new AbortController().signal };
@@ -41,9 +42,9 @@ test("absent UI matches report platform window context once, without guessing lo
     assert.equal(found.ui_context.requested_window_visible,false); assert.equal(f.contextReads,1);
     assert.match(found.hint,status==='lockscreen_visible'?/Unlock/:status==='desktop'?/desktop selectors remain valid/:/scope/);
     const absent=await m.uiTool.handler({action:'assert',target:'test',hidden:{text:'Missing'},timeout_ms:0},ctx);
-    assert.equal(absent.passed,true); assert.equal(absent.ui_context.status,status);
+    assert.equal(absent.passed,true); assert.equal(absent.ui_context,undefined);
     const visible=await m.uiTool.handler({action:'assert',target:'test',visible:{text:'Missing'},timeout_ms:0},ctx);
-    assert.equal(visible.passed,false); assert.equal(visible.hint,absent.hint);
+    assert.equal(visible.passed,false); assert.equal(visible.ui_context.status,status);
   }
   reset([app()]);
   const matched=await m.uiTool.handler({action:'find',target:'test',selector:{text:'taps:'}},ctx);
@@ -92,6 +93,11 @@ test("window-scoped observations and input use the selected display on the wire"
     };
     await assert.rejects(call({ action: "act", op: "input", x: 60, y: 400, text: "blocked", append: true, diff: false }), { code: "CONFLICT" });
     assert.deepEqual(f.scopedCommands.slice(4), ["uitest uiInput click 60 400 2"]);
+    assert.equal(Buffer.from(observed._image.data, "base64").compare(f.png), 0);
+    const archived = await m.screenshot("test", { format: "png", display: 2, artifactOnly: true }, ctx.signal);
+    assert.equal(archived.bytes, f.png.length);
+    assert.match(archived.artifact_id, /^a_/);
+    assert.equal(Object.hasOwn(archived, "data"), false);
   } finally { delete f.scopedCommands; delete f.onScopedCommand; delete f.png; }
 });
 
@@ -115,6 +121,87 @@ test("find and assert preserve window scope, wait for changing content and cance
     assert.match(f.dumps.at(-1), /-w 123 -d 2\b/);
     f.dumps = [];
   } finally { clearTimeout(timer); }
+});
+
+test("UI deadlines cancel a device dump and never certify a late matching observation", async () => {
+  reset([raw("Expected")]);
+  const selector = { text: "Expected", exact: true };
+  f.dumpDelay = 200;
+  try {
+    await assert.rejects(m.findElements("test", selector, { timeout_ms: 50, window: 123 }, ctx.signal), { code: "TIMEOUT" });
+    f.ignoreDumpAbort = true;
+    await assert.rejects(m.waitFor("test", selector, "visible", 50, ctx.signal, false, { window: 123 }), { code: "TIMEOUT" });
+    assert.equal(f.dumps.length, 2);
+    assert.equal(f.removed.length, 2);
+    assert.ok(f.removed.every((name, index) => f.dumps[index].includes(name)));
+  } finally { delete f.dumpDelay; delete f.ignoreDumpAbort; }
+});
+
+test("layout only reads one DisplayManager snapshot and skips unrelated metadata", async () => {
+  reset([app()]);
+  const result = await m.uiTool.handler({ action: "layout", target: "test" }, ctx);
+  assert.equal(result.window, "400x800");
+  assert.equal(f.screenQueries, 1);
+  assert.equal(f.metadataQueries, 0);
+  assert.equal(f.contextReads, 1);
+});
+
+test("UI test inherits the selected display and window for steps and capture", async () => {
+  reset([app()]);
+  f.windowReply = { code: 0, stderr: "", stdout: "WindowName DisplayId Pid WinId Type\nSelected 2 7 123 1\nSeparate 0 8 42 1\nFocus window: 123" };
+  f.scopedCommands = [];
+  f.chosenTree = (dump) => dump?.endsWith("-w 123 -d 2")
+    ? raw("Selected window", "Text", 0, { bundleName: "example.application", windowId: 123 })
+    : raw("Wrong window", "Text", 0, { bundleName: "example.unrelated", windowId: 42 });
+  const call = args => m.uiTool.handler({ target: "test", ...args }, ctx);
+  try {
+    const { test_id } = await call({ action: "test_start", plan: "1. Selected window", window: 123, display: 2, bundle: "example.application" });
+    const proof = await call({ action: "test_step", test_id, hidden: { text: "Wrong window" }, timeout_ms: 150 });
+    assert.equal(proof.passed, true);
+    assert.ok(f.dumps.every((dump) => dump.endsWith("-w 123 -d 2")));
+    const review = await call({ action: "review", test_id, requirement: "Selected window screenshot" });
+    assert.ok(review._image?.data);
+    assert.ok(f.scopedCommands.every((command) => command.endsWith("-i 2")));
+    const mismatch = await call({ action: "test_step", test_id, window: 42, display: 0, hidden: { text: "Wrong window" }, timeout_ms: 150 });
+    assert.equal(mismatch.passed, false, "an explicitly different window must still establish the app's identity");
+  } finally { delete f.chosenTree; delete f.scopedCommands; }
+});
+
+test("a finished UI test refuses additional reviews and keeps its report stable", async () => {
+  reset([app()]);
+  const call = args => m.uiTool.handler({ target: "test", ...args }, ctx);
+  const { test_id } = await call({ action: "test_start", plan: "1. View is ready" });
+  const review = await call({ action: "review", test_id, requirement: "View is ready" });
+  const finish = () => call({ action: "test_finish", test_id });
+  const first = await finish();
+  assert.equal(first.status, "inconclusive");
+  await assert.rejects(call({ action: "review", test_id, review_id: review.review_id, outcome: "passed" }), { code: "CONFLICT" });
+  await assert.rejects(call({ action: "review", test_id, requirement: "Try to alter the finished result" }), { code: "CONFLICT" });
+  assert.deepEqual(await finish(), first);
+});
+
+test("a satisfied hidden assertion completes before optional window metadata", async () => {
+  reset([app()]); f.contextDelay = 500;
+  try {
+    const result = await m.waitFor("test", { text: "Not present" }, "hidden", 100, ctx.signal);
+    assert.equal(result.passed, true);
+    assert.equal(f.contextReads, 0);
+  } finally { delete f.contextDelay; }
+});
+
+test("failed and unfinished screenshot transfers preserve an existing destination", async () => {
+  reset([app()]);
+  const file = path.join(work, "existing.png"), bytes = "keep the original";
+  fs.writeFileSync(file, bytes);
+  f.brokenBytes = Buffer.from("partial");
+  try {
+    for (const failure of [true, false]) {
+      f.badTransfer = failure;
+      await assert.rejects(m.screenshot("test", { format: "png", save_path: file }, ctx.signal), { code: "SCREENSHOT_FAILED" });
+      assert.equal(fs.readFileSync(file, "utf8"), bytes);
+    }
+    assert.equal(f.removed.filter((name) => name.includes("deveco-shot")).length, 2);
+  } finally { delete f.badTransfer; delete f.brokenBytes; fs.rmSync(file, { force: true }); }
 });
 
 test("ordinary UI selector resolves after unrelated agreements, and read-only observation never accepts", async () => {

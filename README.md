@@ -67,7 +67,7 @@ node bin/deveco-mcp.mjs init --host codex --project .      # 项目级配置（.
 | `retention_days` | 固定为 1。电脑端截图、录屏、日志及未被改写的 `save_path` / `test_export` 副本满 24 小时自动删除 |
 | `max_jobs` | 最多保留的任务数，默认 200 |
 | `max_artifact_mb` | 制品总大小上限，默认 512 |
-| `session_idle_minutes` | 语言服务等会话的空闲关闭时间，默认 10 |
+| `session_idle_minutes` | 会话的空闲关闭上限，默认 10 分钟。ArkTS 检查器最多保留 1 分钟，语言服务最多保留 3 分钟 |
 | `auto_accept_ui_agreements` | UI 操作、批量操作、流程回放及部署/测试断言自动处理协议与权限弹窗，默认 `true`；按同一窗口中的文案和控件状态识别，结果记录 `agreements_accepted`。纯观察不触发同意 |
 | `auto_complete_ui_onboarding` | 自动完成可识别的首次设置、欢迎页和功能介绍，默认 `true`；保留当前已选默认项，不改选项，记录 `onboarding_completed`。协议与权限由上一项独立控制，纯观察不触发处理 |
 | `kb_source` / `kb_upstream_tag` | 默认 `upstream` / `latest`；`daily` 需显式配置 |
@@ -116,6 +116,8 @@ MCP 运行时按文件到期时间清理；退出或电脑休眠期间不能执�
 
 `ui displays` 可查询显示器 ID。`tree`、`find`、`assert` 和 `observe` 接受 `display`，`observe` 的截图与布局使用同一显示器。发送窗口内输入时，`window` 用于识别显示器及焦点，显式 `display` 必须与该窗口所在显示器一致。
 
+`test_start` 保存应用、窗口和显示屏范围，`test_step` 与 `review` 默认沿用。结案后可读取、导出或重复获取同一份报告。折叠屏布局检查可用 `ui layout forms=[...] product=<产品>` 选择已构建产品。
+
 `code action=lsp_restart resync=true` 重新同步项目，检查语言服务初始化结果，可用 `language=arkts` 或 `cpp` 指定单侧。C/C++ 重建编译数据库。使用 `job wait` 查看完成状态。
 
 工程可通过 `build-profile.json5` 的 `modules[].srcPath` 引用工程目录外的本地 HAR。该模块的 manifest 名称须与声明一致，构建仍遵循 SDK 的模块约束。
@@ -125,6 +127,8 @@ MCP 运行时按文件到期时间清理；退出或电脑休眠期间不能执�
 宿主可读取 MCP 提示 `analyze`，按用户给出的故障证据调用 `diagnose`，通过 `job read` 读取报告及原始日志制品。
 
 用 `run build_run hot_reload=true` 保存基线后，`hot_reload apply` 可为入口或功能模块中已被应用引用的 `rawfile`、`resfile` 和 ArkTS 源码生成 HQF。补丁也可包含消费模块通过 `file:` 依赖的已声明 HAR，包括间接依赖、HAR 入口文件及 `src/main/ets` 下的源码。省略 `files` 时自动检查已记录文件的改动。传 `restart=true` 在安装后重新启动。连续补丁保留已应用的改动。显式列出 `files` 时也要包含本轮改过的历史补丁文件。用 `hot_reload reset` 恢复原安装包。
+
+记录热部署基线时核对源码、构建产物哈希和设备安装回执。使用已有包记录基线时，需要 MCP 构建生成的对应回执。源码与已安装的包无法对应时，后续自动 `build_run` 会完整构建。
 
 给 HSP 打 ArkTS 或资源补丁时，在 `run build_run hot_reload=true` 中传 `hot_reload_module=<HSP 模块>`，构建、安装 HSP 和声明的依赖包，并记录该模块的基线。随后在 `hot_reload apply/reset` 中传 `module=<HSP 模块>`。`restart=true` 会启动记录基线时使用的 Ability。功能模块也可通过 `hot_reload_module` 选择基线，应用可用对应模块的资源上下文读取补丁内容。
 
@@ -357,7 +361,7 @@ Other config keys:
 | `retention_days` | Fixed at 1. Local screenshots, recordings, logs and unmodified `save_path` / `test_export` copies expire after 24 hours |
 | `max_jobs` | Default 200 |
 | `max_artifact_mb` | Default 512 |
-| `session_idle_minutes` | Default 10 |
+| `session_idle_minutes` | Maximum idle time for sessions, default 10 minutes. The ArkTS checker closes after at most one minute and language servers after at most three minutes |
 | `auto_accept_ui_agreements` | Automatically accept agreement and permission dialogs during UI actions, batches, replay and deploy/test assertions. Default `true`; uses text and control state within the same window, reports `agreements_accepted`. Observation alone does not accept |
 | `auto_complete_ui_onboarding` | Complete recognizable first-run setup, welcome screens and feature tours with existing defaults. Default `true`; reports `onboarding_completed`. Consent uses its separate setting; observation remains read-only |
 | `kb_source` / `kb_upstream_tag` | Defaults: `upstream` / `latest`; opt in to `daily` |
@@ -390,6 +394,8 @@ Check the setup with `node bin/deveco-mcp.mjs doctor [project]`, or call the `do
 
 Use `run build_run hot_reload=true hot_reload_module=<module>` to record an explicit feature or HSP baseline. Pass the module to `hot_reload apply/reset`. An HSP can patch ArkTS, `rawfile` and `resfile`. Set `restart=true` to relaunch the ability recorded with the baseline. Entry and feature patches also track declared local HAR dependencies, including transitive assets and ArkTS source.
 
+A hot-reload baseline binds the source snapshot, the package hashes from the MCP build and the device installation. Recording a baseline from existing packages requires their build receipts. Automatic `build_run` rebuilds when it cannot match the current sources to the installed package.
+
 Pass multiple names in `hot_reload_module`, for example `["entry","shared"]`, to save one baseline for the group and apply their HQFs in one Quick Fix operation. Later applies preserve the group's prior patches. A reset through any group member restores the complete original package set.
 
 Use `ui act op=long_click duration_ms=<500–60000>` to set the hold time. Holds over 30 seconds run as jobs. `job cancel` releases the touch for an active hold. `scroll_find` accepts combined `key`, `text` and `type` matchers, horizontal `direction=left/right`, and `scroll_offset` in pixels.
@@ -401,6 +407,8 @@ Single `click`, `clear_text`, `swipe` and `drag` operations accept a `window` ID
 `scroll_find` accepts XPath, regular expressions, `within`, `id`, and `bundle`. These conditions are evaluated on each new layout and only match visible descendants of the container. `direction` specifies the direction to search, defaulting to `down`. A match returns `scroll_match`. A repeated viewport or expired deadline ends the search. The target selector does not accept `index`.
 
 `ui test_step` accepts `uri` to open a registered custom Deep Link in the session's bundle. Use `visible` or `hidden` to check the resulting page. Set `bundle` or `project` when starting the session. The step report omits URI parameters.
+
+Test steps and reviews inherit the app, window and display selected in `test_start`. Finished tests return the same report on subsequent calls. Pass `product` with `ui layout forms=[...]` to select an already built product for the emulator matrix.
 
 `project create` accepts a nonempty `device_types` array containing `phone`, `tablet`, `2in1`, `car`, `wearable` and/or `tv` (default `["phone"]`). It deduplicates the array, writes `entry/src/main/module.json5` and returns the chosen types. Invalid types, existing-file conflicts and unavailable API mappings fail before writing.
 

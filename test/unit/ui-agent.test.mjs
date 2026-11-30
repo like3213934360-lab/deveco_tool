@@ -57,11 +57,22 @@ test("agent cancellation closes the socket and removes request listeners", async
   assert.equal(socket.destroyed, true); assert.equal(socket.listenerCount("data"), 0);
 });
 
-test("recording export requires finalized MP4 video container and media bytes", () => {
+test("recording export validates bounded file reads and rejects unfinished MP4 containers", async () => {
   const box = (name, content) => { const b = Buffer.alloc(8 + content.length); b.writeUInt32BE(b.length); b.write(name, 4); content.copy(b, 8); return b; };
-  const valid = Buffer.concat([box("ftyp", Buffer.from("isom")), box("mdat", Buffer.from("samples")), box("moov", Buffer.from("vide"))]);
-  assert.equal(mp4Video(valid), true);
-  for (const bad of [Buffer.alloc(0), Buffer.from("[FAIL]"), valid.subarray(0, -1), box("ftyp", Buffer.from("isom")), Buffer.concat([box("ftyp", Buffer.from("isom")), box("mdat", Buffer.from("samples"))])]) assert.equal(mp4Video(bad), false);
+  const pathOnDisk = path.join(work, "container.mp4");
+  const media = Buffer.concat([box("ftyp", Buffer.from("isom")), box("mdat", Buffer.from("samples"))]);
+  const valid = Buffer.concat([media, box("moov", Buffer.concat([Buffer.alloc(65534), Buffer.from("vide")]))]);
+  fs.writeFileSync(pathOnDisk, valid);
+  assert.equal(await mp4Video(pathOnDisk), true, "the video marker can straddle two reads");
+  const payload = box("free", Buffer.alloc(0));
+  payload.writeUInt32BE(128 * 1024 * 1024);
+  fs.appendFileSync(pathOnDisk, payload);
+  fs.truncateSync(pathOnDisk, valid.length + payload.readUInt32BE());
+  assert.equal(await mp4Video(pathOnDisk), true);
+  for (const bad of [Buffer.alloc(0), Buffer.from("[FAIL]"), valid.subarray(0, -1), box("ftyp", Buffer.from("isom")), media]) {
+    fs.writeFileSync(pathOnDisk, bad);
+    assert.equal(await mp4Video(pathOnDisk), false);
+  }
 });
 
 

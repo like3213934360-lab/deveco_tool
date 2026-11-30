@@ -175,7 +175,7 @@ struct Index {
   assert.deepEqual(diagnostic.captures.map(c => c.name), ["screenshot", "layout", "windows", "installed_bundle", "app_log"]);
   const start = await ui({ action: "test_start", ...scope, bundle, plan: "1. Verify the submitted text" });
   assert.ok(start.installation);
-  const assertion = { action: "test_step", test_id: start.test_id, ...scope, checklist_item: 1, visible: { text: "Echo 窗口测试", exact: true } };
+  const assertion = { action: "test_step", test_id: start.test_id, checklist_item: 1, visible: { text: "Echo 窗口测试", exact: true } };
   assert.equal((await ui(assertion)).passed, true);
   const plan = path.join(directory, "install-evidence.json"), output = path.join(directory, "verification");
   fs.writeFileSync(plan, JSON.stringify({ schema: 1, checks: [

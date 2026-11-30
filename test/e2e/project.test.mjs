@@ -553,6 +553,17 @@ test("phone and wearable entry builds remain independently selectable", async (t
     assert.equal(built.result.artifacts.length, 1);
     assert.ok(path.basename(built.result.artifacts[0].path).startsWith(`${name}-`));
   }
+  const other = "watch/src/main/ets/pages/Index.ets";
+  fs.appendFileSync(path.join(project, other), "\nconst invalidInUnbuiltModule: string = 42;\n");
+  const scoped = await job("project", { action: "build", project, modules: ["entry"], wait: 0 });
+  assert.deepEqual(scoped.result.artifacts.map((artifact) => artifact.module), ["entry"]);
+  assert.ok(scoped.result.preflight.errors > 0);
+  assert.equal(scoped.result.preflight.source_match, true);
+  assert.equal(scoped.result.preflight.overruled, undefined);
+  assert.ok(scoped.result.preflight.issues.some((issue) => issue.file === path.normalize(other)));
+  const failed = await terminal(call, await call("project", { action: "build", project, modules: ["watch"], preflight: false, wait: 0 }));
+  assert.equal(failed.error.code, "BUILD_FAILED");
+  assert.ok(failed.error.details.diagnostics.some((issue) => /assignable/i.test(issue.message)));
 });
 
 test("local SDK runtime labels do not establish a native failure", async (t) => {

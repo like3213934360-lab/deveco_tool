@@ -91,8 +91,8 @@ function reportCleanup(error: unknown) {
 }
 
 const pools = new Set<SessionPool<any>>();
-export function pool<T extends Closable>(limit?: number) {
-  const created = new SessionPool<T>(limit);
+export function pool<T extends Closable>(limit?: number, idleMs?: () => number) {
+  const created = new SessionPool<T>(limit, idleMs);
   pools.add(created);
   return created;
 }

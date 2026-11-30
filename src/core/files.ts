@@ -32,6 +32,12 @@ export function sha256(data: string | Buffer) {
   return crypto.createHash("sha256").update(data).digest("hex");
 }
 
+/** HDC can report a transfer failure with exit code zero. */
+export function fileTransferCompleted(result: { code: number | null; stdout: string; stderr: string }) {
+  return result.code === 0 && /FileTransfer finish\b/i.test(result.stdout)
+    && !/\[Fail\]|\bfailed\b|\berror\b|permission denied/i.test(result.stdout + result.stderr);
+}
+
 export async function fileSha256(file: string): Promise<string> {
   const hash = crypto.createHash("sha256");
   for await (const chunk of fs.createReadStream(file)) hash.update(chunk as Buffer);

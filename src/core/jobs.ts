@@ -1,9 +1,8 @@
 import crypto from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { scheduleCleanup, saveArtifact } from "./artifacts.js";
-import { database } from "./db.js";
+import { database, writeState } from "./db.js";
 import { errorResult, invariant, ToolError } from "./errors.js";
-import { sha256 } from "./files.js";
 import { MAX_WAIT_MS } from "../registry.js";
 
 /**
@@ -50,6 +49,7 @@ const stateColumns = "id,kind,status,step,owner,created,updated";
 
 const definitions = new Map<string, JobDefinition>();
 const running = new Map<string, { controller: AbortController; done: Promise<void> }>();
+const launching = new Set<string>();
 
 export function defineJob<I>(definition: JobDefinition<I>) {
   definitions.set(definition.kind, definition as JobDefinition);
@@ -63,33 +63,50 @@ async function row(id: string): Promise<JobRow> {
 }
 async function update(id: string, fields: Partial<Omit<JobRow, "id">>) {
   const keys = Object.keys(fields);
-  (await database())
-    .prepare(`UPDATE jobs SET ${keys.map((k) => `${k}=?`).join(",")},updated=? WHERE id=?`)
-    .run(...keys.map((k) => (fields as Record<string, any>)[k] ?? null), Date.now(), id);
+  await writeState((db) => db.prepare(`UPDATE jobs SET ${keys.map((k) => `${k}=?`).join(",")},updated=? WHERE id=?`)
+    .run(...keys.map((k) => (fields as Record<string, any>)[k] ?? null), Date.now(), id));
 }
 async function event(id: string, message: string) {
-  (await database()).prepare("INSERT INTO events(job_id,at,message) VALUES(?,?,?)").run(id, Date.now(), message.slice(0, 2000));
+  await writeState((db) => db.prepare("INSERT INTO events(job_id,at,message) VALUES(?,?,?)").run(id, Date.now(), message.slice(0, 2000)));
 }
 
 /** Start a job. The same `key` with the same input returns the existing job (idempotent). */
-export async function startJob<I>(kind: string, input: I, key?: string) {
+export async function startJob<I>(kind: string, input: I, key?: string, signal?: AbortSignal) {
+  signal?.throwIfAborted();
   invariant(definitions.has(kind), "INVALID_INPUT", `Unknown job kind ${kind}`);
-  const db = await database();
   const payload = JSON.stringify(input);
-  if (key) {
-    const existing = db.prepare("SELECT id,input FROM jobs WHERE key=?").get(key) as { id: string; input: string } | undefined;
-    if (existing) {
-      invariant(sha256(existing.input) === sha256(payload), "CONFLICT", `request_key ${key} was already used with different input`,
-        { job_id: existing.id }, "Use a new request_key for a new intent");
-      return { job_id: existing.id, deduplicated: true };
-    }
-  }
   const id = `j_${Date.now().toString(36)}${crypto.randomBytes(3).toString("hex")}`;
-  const now = Date.now();
-  db.prepare("INSERT INTO jobs(id,kind,key,status,input,created,updated,owner) VALUES(?,?,?,?,?,?,?,?)")
-    .run(id, kind, key ?? null, "queued", payload, now, now, process.pid);
-  execute(id);
-  return { job_id: id, deduplicated: false };
+  launching.add(id);
+  try {
+    const result = await writeState((db) => {
+      if (key) {
+        const existing = db.prepare("SELECT id,kind,input FROM jobs WHERE key=?").get(key) as { id: string; kind: string; input: string } | undefined;
+        if (existing) {
+          invariant(existing.kind === kind && jobIntent(existing.input) === jobIntent(payload), "CONFLICT", `request_key ${key} was already used with different input`,
+            { job_id: existing.id }, "Use a new request_key for a new intent");
+          return { job_id: existing.id, deduplicated: true };
+        }
+      }
+      const now = Date.now();
+      db.prepare("INSERT INTO jobs(id,kind,key,status,input,created,updated,owner) VALUES(?,?,?,?,?,?,?,?)")
+        .run(id, kind, key ?? null, "queued", payload, now, now, process.pid);
+      return { job_id: id, deduplicated: false };
+    }, signal);
+    if (!result.deduplicated) execute(result.job_id);
+    return result;
+  } finally { launching.delete(id); }
+}
+
+function jobIntent(payload: string) {
+  const data = JSON.parse(payload);
+  if (data && typeof data === "object" && !Array.isArray(data)) {
+    delete data.wait;
+    delete data.request_key;
+  }
+  return JSON.stringify(data, (_key, value: unknown) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+    return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
+  });
 }
 
 function execute(id: string) {
@@ -135,10 +152,12 @@ function execute(id: string) {
                   throw new ToolError("EFFECT_UNCERTAIN", `Step ${step.id} was interrupted and its outcome is unknown`,
                     { step: step.id }, step.replay === false ? "Inspect external state, then resume to reconcile; force cannot replay this step" : "Inspect the device/project, then call job resume with force=true to run the step again");
               } else {
-                db.prepare("INSERT OR REPLACE INTO effects(job_id,step,state,updated) VALUES(?,?,?,?)").run(id, step.id, "intent", Date.now());
+                await writeState((db) => db.prepare("INSERT OR REPLACE INTO effects(job_id,step,state,updated) VALUES(?,?,?,?)").run(id, step.id, "intent", Date.now()), controller.signal);
+                controller.signal.throwIfAborted();
                 value = await step.run(ctx);
               }
-              db.prepare("UPDATE effects SET state='done',receipt=?,updated=? WHERE job_id=? AND step=?").run(JSON.stringify(value ?? null), Date.now(), id, step.id);
+              await writeState((db) => db.prepare("UPDATE effects SET state='done',receipt=?,updated=? WHERE job_id=? AND step=?")
+                .run(JSON.stringify(value ?? null), Date.now(), id, step.id));
             } else value = await step.run(ctx);
             outputs[step.id] = value ?? null;
             await update(id, { outputs: JSON.stringify(outputs) });
@@ -160,7 +179,7 @@ function execute(id: string) {
       await event(id, `${status}: ${failure.code} ${failure.message}`);
     } finally {
       if (running.get(id) === handle) running.delete(id);
-      scheduleCleanup(1000);
+      scheduleCleanup(1000, "jobs");
     }
   })();
   handle.done = done.catch((error: unknown) => { process.stderr.write(`[jobs] Could not persist terminal state for ${id}: ${String(error)}\n`); });
@@ -181,9 +200,10 @@ async function boundedJson(value: unknown, jobId: string) {
 async function settleOrphan(id: string, known?: JobState): Promise<JobState> {
   const current = known ?? (await database()).prepare(`SELECT ${stateColumns} FROM jobs WHERE id=?`).get(id) as JobState | undefined;
   invariant(current, "NOT_FOUND", `Job ${id} does not exist`);
-  if ((current.status === "queued" || current.status === "running") && !running.has(id)
+  if ((current.status === "queued" || current.status === "running") && !running.has(id) && !launching.has(id)
     && !(current.owner && current.owner !== process.pid && alive(current.owner))) {
-    (await database()).prepare("UPDATE jobs SET status='interrupted',updated=? WHERE id=? AND status IN ('queued','running') AND owner IS ? AND updated=?").run(Date.now(), id, current.owner, current.updated);
+    await writeState((db) => db.prepare("UPDATE jobs SET status='interrupted',updated=? WHERE id=? AND status IN ('queued','running') AND owner IS ? AND updated=?")
+      .run(Date.now(), id, current.owner, current.updated));
     return (await database()).prepare(`SELECT ${stateColumns} FROM jobs WHERE id=?`).get(id) as JobState;
   }
   return current;
@@ -249,20 +269,20 @@ export async function cancelJob(id: string) {
 
 export async function resumeJob(id: string, force = false) {
   const current = await settleOrphan(id);
-  invariant(!running.has(id), "CONFLICT", "Job is already running");
+  invariant(!running.has(id) && !launching.has(id), "CONFLICT", "Job is already running");
   invariant(["interrupted", "needs_input", "failed"].includes(current.status), "INVALID_INPUT", `Job is ${current.status}; only interrupted, needs_input or failed jobs can resume`);
   invariant(definitions.has(current.kind), "INVALID_INPUT", `Job kind ${current.kind} is not registered`);
-  const db = await database();
-  db.exec("BEGIN IMMEDIATE");
+  launching.add(id);
   try {
-    const claimed = db.prepare("UPDATE jobs SET status='running',owner=?,updated=? WHERE id=? AND status IN ('interrupted','needs_input','failed') AND owner IS ? AND updated=?")
-      .run(process.pid, Date.now(), id, current.owner, current.updated);
-    invariant(claimed.changes === 1 && !running.has(id), "CONFLICT", "Job was claimed or changed by another request");
-    if (force) for (const step of definitions.get(current.kind)!.steps)
-      if (step.replay !== false) db.prepare("DELETE FROM effects WHERE job_id=? AND step=? AND state='intent'").run(id, step.id);
-    db.exec("COMMIT");
-  } catch (error) { db.exec("ROLLBACK"); throw error; }
-  execute(id);
+    await writeState((db) => {
+      const claimed = db.prepare("UPDATE jobs SET status='running',owner=?,updated=? WHERE id=? AND status IN ('interrupted','needs_input','failed') AND owner IS ? AND updated=?")
+        .run(process.pid, Date.now(), id, current.owner, current.updated);
+      invariant(claimed.changes === 1 && !running.has(id), "CONFLICT", "Job was claimed or changed by another request");
+      if (force) for (const step of definitions.get(current.kind)!.steps)
+        if (step.replay !== false) db.prepare("DELETE FROM effects WHERE job_id=? AND step=? AND state='intent'").run(id, step.id);
+    });
+    execute(id);
+  } finally { launching.delete(id); }
   return jobStatus(id);
 }
 
@@ -282,9 +302,10 @@ export async function recoverJobs() {
   const db = await database();
   const rows = db.prepare("SELECT id,owner,updated FROM jobs WHERE status IN ('queued','running')").all() as { id: string; owner: number | null; updated: number }[];
   for (const { id, owner, updated } of rows) {
-    if (running.has(id)) continue; // started by this process
+    if (running.has(id) || launching.has(id)) continue; // started by this process
     if (owner && owner !== process.pid && alive(owner)) continue; // another live server owns it
-    db.prepare("UPDATE jobs SET status='interrupted',updated=? WHERE id=? AND status IN ('queued','running') AND owner IS ? AND updated=?").run(Date.now(), id, owner, updated);
+    await writeState((db) => db.prepare("UPDATE jobs SET status='interrupted',updated=? WHERE id=? AND status IN ('queued','running') AND owner IS ? AND updated=?")
+      .run(Date.now(), id, owner, updated));
   }
 }
 function alive(pid: number) {

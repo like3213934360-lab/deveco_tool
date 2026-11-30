@@ -11,7 +11,7 @@ process.env.DEVECO_STATE_DIR = path.join(work, "state");
 process.env.DEVECO_COORDINATION_DIR = path.join(work, "coordination");
 const bundle = path.join(work, "device-controls-test.mjs");
 const f = globalThis.__controls = { calls: [], respond: () => ({ code: 0, stdout: "success", stderr: "" }) };
-await build({ stdin: { contents: `export * from './src/domains/device-controls.ts'; export { playback, locationMock } from './src/domains/device-media-location.ts'; export { networkSimulation } from './src/domains/network-simulation.ts'; export { install, validatePackages, resolveTarget, shell } from './src/domains/device.ts'; export { closeDatabase } from './src/core/db.ts'; export { withOperation, closeCoordination } from './src/core/operations.ts';`, resolveDir: root }, outfile: bundle,
+await build({ stdin: { contents: `export * from './src/domains/device-controls.ts'; export { playback, locationMock } from './src/domains/device-media-location.ts'; export { networkSimulation } from './src/domains/network-simulation.ts'; export { install, validatePackages, resolveTarget, shell, deviceInfo, hilog } from './src/domains/device.ts'; export { ToolError } from './src/core/errors.ts'; export { closeDatabase } from './src/core/db.ts'; export { withOperation, withResources, closeCoordination } from './src/core/operations.ts';`, resolveDir: root }, outfile: bundle,
   bundle: true, platform: "node", format: "esm", packages: "external", logLevel: "error", plugins: [{ name: "transport", setup(b) {
     b.onResolve({ filter: /(?:proc|toolchain|ui)\.js$/ }, (a) => /domains\/(?:device|device-controls)\.ts$/.test(a.importer.replaceAll("\\", "/")) ? { path: path.basename(a.path, ".js"), namespace: "transport" } : undefined);
     b.onLoad({ filter: /.*/, namespace: "transport" }, (a) => ({ contents: {
@@ -28,6 +28,81 @@ after(async () => {
   fs.rmSync(work, { recursive: true, force: true });
 });
 function reply(stdout, code = 0, stderr = "") { return { code, stdout, stderr }; }
+
+test("device info starts the display query before waiting for parameter results", async () => {
+  f.calls = [];
+  let release;
+  const pending = new Promise((resolve) => { release = resolve; });
+  f.respond = async (args) => {
+    if (args[3] === "hidumper") return reply("Width: 1080\nHeight: 2400\nVirtualPixelRatio: 3\n");
+    await pending;
+    return reply(args.at(-1) === "const.product.model" ? "fixture" : "");
+  };
+  const reading = m.deviceInfo("fixture", signal);
+  try {
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(f.calls.filter((args) => args[3] === "param").length, 7);
+    assert.equal(f.calls.filter((args) => args.includes("DisplayManagerService")).length, 1);
+  } finally { release(); }
+  const data = await reading;
+  assert.equal(data.model, "fixture");
+  assert.deepEqual(data.screen, { width: 1080, height: 2400 });
+});
+
+test("device info reports a transport loss or unreadable metadata", async () => {
+  f.respond = () => reply("[Fail]Not match target founded, check connect-key please");
+  await assert.rejects(m.deviceInfo("fixture", signal), { code: "DEVICE_UNAVAILABLE" });
+  f.respond = () => reply("");
+  await assert.rejects(m.deviceInfo("fixture", signal), { code: "DEVICE_OUTPUT_INVALID" });
+});
+
+test("HiLog follows one stream with same-timestamp cursor ties and a bounded page", async () => {
+  const cursor = "10-10 12:00:00.000";
+  f.calls = [];
+  f.respond = (args, options) => {
+    assert.match(args[3], /exec hilog/);
+    for (const line of ["__DEVECO_HILOG_READY__", "10-10 11:59:00.000 I old", `${cursor} I first`, `${cursor} I next`, `${cursor} I skip C02C02/PARAM`, `${cursor} E last`])
+      options.onLine(line, "stdout");
+    return new Promise((_, reject) => options.signal.addEventListener("abort", () => reject(new m.ToolError("CANCELLED", "fixture stream stopped")), { once: true }));
+  };
+  const page = await m.hilog("fixture", { follow: true, cursor: `${cursor}#1`, wait_ms: 500, lines: 1 }, signal);
+  assert.equal(f.calls.length, 1);
+  assert.equal(page.tail, `${cursor} I next`);
+  assert.equal(page.cursor, `${cursor}#2`);
+  assert.equal(page.scan.has_more, true);
+  assert.equal(page.scan.possibly_truncated, false);
+  const next = await m.hilog("fixture", { follow: true, cursor: page.cursor, wait_ms: 500, lines: 4 }, signal);
+  assert.equal(next.tail, `${cursor} E last`);
+  assert.equal(next.cursor, `${cursor}#3`);
+});
+
+test("HiLog cancellation stops the reader and device disconnection remains an error", async () => {
+  const options = { follow: true, cursor: "10-10 12:00:00.000", wait_ms: 5000 };
+  let opened;
+  const started = new Promise((resolve) => { opened = resolve; });
+  f.respond = (_, transport) => {
+    transport.onLine("__DEVECO_HILOG_READY__", "stdout");
+    opened();
+    return new Promise((_, reject) => transport.signal.addEventListener("abort", () => reject(new m.ToolError("CANCELLED", "stopped")), { once: true }));
+  };
+  const controller = new AbortController(), reading = m.hilog("fixture", options, controller.signal);
+  await started;
+  controller.abort();
+  await assert.rejects(reading, { name: "AbortError" });
+  f.respond = () => reply("[Fail]Not match target founded, check connect-key please");
+  await assert.rejects(m.hilog("fixture", options, signal), { code: "DEVICE_UNAVAILABLE" });
+});
+
+test("live HiLog advances the December cursor when January begins", async () => {
+  const old = "12-31 23:59:59.990", fresh = "01-01 00:00:00.015";
+  f.respond = (_, transport) => {
+    for (const line of ["__DEVECO_HILOG_READY__", old + " I prior", fresh + " I new year"]) transport.onLine(line, "stdout");
+    return new Promise((_, reject) => transport.signal.addEventListener("abort", () => reject(new m.ToolError("CANCELLED", "stopped")), { once: true }));
+  };
+  const result = await m.hilog("fixture", { follow: true, cursor: old + "#1", wait_ms: 500, lines: 2 }, signal);
+  assert.equal(result.tail, fresh + " I new year");
+  assert.equal(result.cursor, fresh + "#1");
+});
 
 test("HDC resolves a device alias once per operation and still reports loss after resolution", async () => {
   f.calls = [];
@@ -53,6 +128,27 @@ test("HDC resolves a device alias once per operation and still reports loss afte
   connected = false;
   await assert.rejects(read("usb-serial"), { code: "DEVICE_UNAVAILABLE" });
   assert.equal(enumerations(), 2);
+});
+
+test("UI metadata queues behind a device owner and waiting requests can be cancelled", async () => {
+  f.respond = (args) => args[0] === "list" ? reply("fixture\n") : assert.fail(args.join(" "));
+  let unlock, held;
+  const acquired = new Promise(resolve => { held = resolve; });
+  const gate = new Promise(resolve => { unlock = resolve; });
+  const writer = m.withResources(["device:fixture"], "writer", async () => { held(); await gate; });
+  await acquired;
+  const cancelled = new AbortController(), executed = [];
+  const ui = (action, sig) => m.withOperation("ui", { action, target: "fixture" }, sig, async () => { executed.push(action); });
+  const extra = assert.rejects(ui("windows", cancelled.signal), { name: "AbortError" });
+  const waiting = [ui("windows", signal), ui("displays", signal)];
+  try {
+    await new Promise(resolve => setTimeout(resolve, 100));
+    assert.deepEqual(executed, []);
+    cancelled.abort();
+    await extra;
+  } finally { unlock(); await writer; }
+  await Promise.all(waiting);
+  assert.deepEqual(executed.sort(), ["displays", "windows"]);
 });
 
 test("failed simulation rolls back its active scenario and custom record, without suppressing the device failure", async () => {

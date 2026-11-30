@@ -4,9 +4,10 @@ import path from "node:path";
 import { artifactPath, commitArtifact } from "../core/artifacts.js";
 import { config, assetRoot } from "../core/config.js";
 import { invariant, ToolError } from "../core/errors.js";
-import { fileSha256, isFile, readJson5, walk } from "../core/files.js";
+import { atomicWrite, fileSha256, isFile, readJson5, walk } from "../core/files.js";
 import { run } from "../core/proc.js";
 import { sdkInfo, toolCommand, toolchain } from "../core/toolchain.js";
+import { packageBuildReceipt } from "./hotpath.js";
 
 export interface Module {
   name: string;
@@ -512,7 +513,12 @@ export async function buildProject(
   jobId?: string,
 ) {
   const { withBuildSigning } = await import("./build-signing.js");
-  return withBuildSigning(project.root, project.product, options.signing_config, signal, () => compileProject(project, options, signal, jobId));
+  const result = await withBuildSigning(project.root, project.product, options.signing_config, signal, (profile) => compileProject(project, options, signal, jobId, profile));
+  if ("artifacts" in result && result.hot_inputs) {
+    for (const artifact of result.artifacts) atomicWrite(packageBuildReceipt(path.dirname(artifact.path)),
+      JSON.stringify({ package: path.basename(artifact.path), sha256: artifact.sha256, inputs: result.hot_inputs }));
+  }
+  return result;
 }
 
 async function compileProject(
@@ -520,6 +526,7 @@ async function compileProject(
   options: Parameters<typeof buildProject>[1],
   signal: AbortSignal,
   jobId?: string,
+  restoredProfile?: string,
 ) {
   const task = options.task ?? "assembleHap";
   let modules = project.modules;
@@ -598,6 +605,17 @@ async function compileProject(
       for (const m of project.modules.filter((m) => m.type === "shared")) removePackages(path.join(m.root, "build", project.product, "outputs", m.target), suffix.assembleHsp);
     if (task === "assembleApp") removePackages(path.join(project.root, "build/outputs", project.product), suffix.assembleApp);
   }
+  const tracksHotInputs = task === "assembleHap" || task === "assembleHsp";
+  const capture = async () => {
+    const { hotIdentity, scanHotProject } = await import("./hotpath.js");
+    try { return hotIdentity(await scanHotProject(project, signal), restoredProfile); }
+    catch (error) {
+      signal.throwIfAborted();
+      if (!(error instanceof ToolError && error.code === "SOURCE_SCAN_FAILED")) throw error;
+      return { error: error.message };
+    }
+  };
+  const inputsBefore = tracksHotInputs ? await capture() : undefined;
   let buildError: unknown;
   const result = await hvigor(project, args, signal, "Build", jobId).catch((error: unknown) => { buildError = error; throw error; }).finally(() => {
     try { restoreProfiles(); }
@@ -627,12 +645,18 @@ async function compileProject(
       deviceCompat = summarizeVerified(await verifyDeviceApis(project, own, signal), result.device_apis.length - own.length);
     } catch { /* keep the compiler's unverified list */ }
   }
+  const inputsAfter = typeof inputsBefore === "string" ? await capture() : undefined;
+  const hotInputs = typeof inputsBefore === "string" && inputsAfter === inputsBefore ? inputsBefore : undefined;
+  const hotInputIssue = inputsBefore && !hotInputs ? typeof inputsBefore !== "string" ? inputsBefore.error
+    : typeof inputsAfter === "object" ? inputsAfter.error : "Build inputs changed during compilation" : undefined;
   return { success: true, task, product: project.product, mode, ...syncResult, artifacts, warnings: result.counts.warning, diagnostics: general.slice(0, 10),
+    ...(hotInputs ? { hot_inputs: hotInputs } : {}), ...(hotInputIssue ? { hot_input_issue: hotInputIssue } : {}),
     ...(deviceCompat ? { device_compat: deviceCompat } : {}), log_artifact: result.log_artifact, elapsed_ms: result.elapsed_ms };
 }
 
 function removePackages(dir: string, ext: string) {
   if (!fs.existsSync(dir)) return;
+  fs.rmSync(packageBuildReceipt(dir), { force: true });
   for (const name of fs.readdirSync(dir)) if (name.endsWith(ext) && fs.lstatSync(path.join(dir, name)).isFile()) fs.unlinkSync(path.join(dir, name));
 }
 

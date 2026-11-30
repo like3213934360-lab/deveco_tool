@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { test } from 'node:test';
+import JSON5 from 'json5';
 import { app, session } from '../support/acceptance.mjs';
 
 test('verification runs real Code Linter and API scanner into one report', async (t) => {
@@ -41,6 +42,32 @@ test('verification runs real Code Linter and API scanner into one report', async
     assert.equal(lint.results[0].verdict, 'failed');
     assert.ok(lint.results[0].detail.samples[0].issues.some(issue => issue.rule === '@typescript-eslint/await-thenable'));
   }
+});
+
+test('verification carries the selected product through stop, launch and report export', async (t) => {
+  const { call, job, project, target, directory, defer } = await app(t);
+  await job('run', { action: 'build_run', project, target, run_mode: 'full', wait: 0 });
+  const profile = path.join(project, 'build-profile.json5'), original = fs.readFileSync(profile);
+  const modified = JSON5.parse(original.toString());
+  const params = modified.app.products.find(product => product.name === 'default');
+  assert.ok(params, 'Select a dedicated test project with the default product');
+  params.name = 'reviewSelected';
+  modified.app.products.push({ ...params, name: 'reviewOther' });
+  assert.equal(new Set(modified.app.products.map(p => p.name)).size, modified.app.products.length);
+  for (const mod of modified.modules) for (const item of mod.targets ?? [])
+    if (item.applyToProducts?.includes('default')) item.applyToProducts = item.applyToProducts.map(p => p === 'default' ? 'reviewSelected' : p);
+  fs.writeFileSync(profile, JSON.stringify(modified, null, 2));
+  defer(() => fs.writeFileSync(profile, original));
+  const selected = await call('project', { action: 'info', project, product: 'reviewSelected' });
+  assert.equal(selected.product, 'reviewSelected');
+  const plan = path.join(directory, 'product-plan.json'), output = path.join(directory, 'product-report');
+  const id = 'a_0123456789abcdef';
+  fs.writeFileSync(plan, JSON.stringify({ schema: 1, checks: [{ id, type: 'launch', max: { launch_check_ms: 30000 } }] }));
+  await job('project', { action: 'verify', project, target, product: 'reviewSelected', plan, output, wait: 0 });
+  const report = JSON.parse(fs.readFileSync(path.join(output, 'report.json'), 'utf8'));
+  const launch = report.results.find(result => result.id === id);
+  assert.equal(launch.detail.samples[0].started, true, JSON.stringify(launch));
+  assert.ok(fs.existsSync(path.join(output, 'manifest.json')));
 });
 
 test('verification: real SDK accounting and permanent acceptance gate', async (t) => {

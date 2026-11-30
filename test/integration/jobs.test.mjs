@@ -1,4 +1,5 @@
 import { temporaryDirectory } from "../support/workspace.mjs";
+import { bundleInputScan } from "../support/input-scan.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -24,6 +25,7 @@ export * from ${JSON.stringify(path.resolve("src/core/artifacts.ts"))};
 export * from ${JSON.stringify(path.resolve("src/core/db.ts"))};
 export * from ${JSON.stringify(path.resolve("src/core/storage.ts"))};
 export { closeCoordination, resourceStatus } from ${JSON.stringify(path.resolve("src/core/operations.ts"))};
+export { appendAudit } from ${JSON.stringify(path.resolve("src/core/audit.ts"))};
 export { ToolError } from ${JSON.stringify(path.resolve("src/core/errors.ts"))};
 export { formatCheck } from ${JSON.stringify(path.resolve("src/domains/code.ts"))};
 export { testLog } from ${JSON.stringify(path.resolve("src/domains/uitest.ts"))};
@@ -32,6 +34,7 @@ export { writeState } from ${JSON.stringify(path.resolve("src/domains/hotpath.ts
 `);
 // The owned workspace resolves packages from the checkout without leaving shared harness files.
 const bundle = path.join(out, "harness.mjs");
+await bundleInputScan(out);
 await build({ entryPoints: [harness], outfile: bundle, bundle: true, format: "esm", platform: "node", packages: "external", logLevel: "error" });
 const m = await import(`${pathToFileURL(bundle).href}?t=${Date.now()}`);
 after(async () => {
@@ -118,13 +121,14 @@ test("runs steps in order, skips when=false, summarizes", async () => {
   assert.equal(effectRuns, 1);
 });
 
-test("request_key deduplicates identical input and rejects different input", async () => {
-  const first = await m.startJob("t_ok", { n: 5 }, "k1");
+test("request_key identifies the operation independently of wait or JSON member order", async () => {
+  const first = await m.startJob("t_ok", { n: 5, wait: 0, options: { a: 1, b: 2 } }, "k1");
   await m.waitJob(first.job_id, 5000);
-  const again = await m.startJob("t_ok", { n: 5 }, "k1");
+  const again = await m.startJob("t_ok", { options: { b: 2, a: 1 }, wait: 2000, n: 5 }, "k1");
   assert.equal(again.job_id, first.job_id);
   assert.equal(again.deduplicated, true);
   await assert.rejects(m.startJob("t_ok", { n: 6 }, "k1"), (e) => e.code === "CONFLICT");
+  await assert.rejects(m.startJob("t_fail", { n: 5, options: { a: 1, b: 2 } }, "k1"), { code: "CONFLICT" });
 });
 
 test("failures keep code, details and hint", async () => {
@@ -283,14 +287,15 @@ test("checker summaries distinguish dependency scope and retain every diagnostic
   assert.equal(match.matched_lines, 1);
   const preflight = { errors: result.errors, warnings: result.warnings, files: result.files, scope: "changed", diagnostic_scope: result.scope, report_artifact: result.report_artifact, issues: result.issues.slice(0, 10), source_identity: "checked-source" };
   const settled = m.settlePreflight(preflight, true, "checked-source");
-  assert.equal(settled.errors, 0);
-  assert.equal(settled.overruled, 2);
-  assert.equal(settled.issues, undefined, "The build summary cannot keep compiler-overruled errors active");
+  assert.equal(settled.errors, preflight.errors);
+  assert.equal(settled.overruled, undefined);
+  assert.deepEqual(settled.issues, preflight.issues);
+  assert.equal(settled.source_match, true);
   assert.equal(settled.report_artifact, result.report_artifact);
   assert.deepEqual(settled.diagnostic_scope, result.scope);
   assert.equal(settled.scope, "changed");
   assert.equal(settled.files, 1);
-  assert.match(settled.note, /original static findings, not the build verdict/);
+  assert.match(settled.note, /does not establish which static findings it covered/);
   assert.equal(preflight.errors, 2, "Settling a build must not rewrite original findings");
   assert.equal(m.settlePreflight(preflight, false), preflight);
   const clean = await m.formatCheck({ checkedFiles: [], errors: [], summary: { errorCount: 0, warnCount: 0, fileCount: 0 } }, root, false, false);
@@ -341,6 +346,29 @@ test("a job left running by a dead server reads as interrupted and resumes", asy
   // Cancel also works on an orphan.
   db.prepare("INSERT INTO jobs(id,kind,status,input,created,updated,owner) VALUES('j_orphan2','t_orphan','queued','{}',0,0,999999)").run();
   assert.equal((await m.cancelJob("j_orphan2")).status, "cancelled");
+});
+
+test("capture notifications coalesce and do not repeatedly scan the artifact directory", async (t) => {
+  await m.cleanup();
+  const original = fs.promises.opendir;
+  const scans = t.mock.method(fs.promises, "opendir", (...args) => original(...args));
+  for (let i = 0; i < 20; i++) await m.saveArtifact("small capture");
+  await new Promise((resolve) => setTimeout(resolve, 1300));
+  assert.equal(scans.mock.callCount(), 0);
+});
+
+test("audit wakeups leave artifact quota scheduling to capture notifications", async (t) => {
+  await m.cleanup();
+  const db = await m.database(), original = db.prepare.bind(db);
+  const queries = t.mock.method(db, "prepare", (sql) => original(sql));
+  const quota = () => queries.mock.calls.filter(({ arguments: [sql] }) => /COALESCE\(SUM\(bytes\),0\)/.test(sql)).length;
+  await m.appendAudit({ id: "event-only", at: new Date().toISOString() });
+  await new Promise((resolve) => setTimeout(resolve, 1200));
+  assert.equal(quota(), 0);
+  await m.saveArtifact("first");
+  await m.saveArtifact("second");
+  await new Promise((resolve) => setTimeout(resolve, 1300));
+  assert.equal(quota(), 1);
 });
 
 test("explicit cleanup observes files created after an earlier discovery snapshot", async (t) => {
@@ -518,15 +546,6 @@ test("byte quota evicts oldest files and retains recent files without reading me
   }
 });
 
-test("capture notifications coalesce and do not repeatedly scan the artifact directory", async (t) => {
-  await m.cleanup();
-  const original = fs.promises.opendir;
-  const scans = t.mock.method(fs.promises, "opendir", (...args) => original(...args));
-  for (let i = 0; i < 20; i++) await m.saveArtifact("small capture");
-  await new Promise((resolve) => setTimeout(resolve, 1300));
-  assert.equal(scans.mock.callCount(), 0);
-});
-
 test("an export refreshed during a cleanup batch keeps its new file and retention record", async (t) => {
   const db = await m.database();
   const dir = fs.realpathSync.native(out), exports = Array.from({ length: 65 }, (_, i) => path.join(dir, `refresh-${String(i).padStart(2, "0")}.mp4`));
@@ -578,12 +597,12 @@ test("managed storage retains current, rollback and live work; expires repair co
     assert.ok(fs.existsSync(path.join(backups, "busy")));
     assert.ok(fs.existsSync(path.join(backups, "fresh")));
     assert.equal(fs.readFileSync(path.join(keep, "user.txt"), "utf8"), "keep");
-    for (const release of releases) release();
+    for (const release of releases) await release();
     assert.equal((await m.collectStorage()).failed, 0);
     assert.equal(fs.existsSync(path.join(backups, "busy")), false);
     assert.equal(fs.existsSync(path.join(kb, ".upstream-ccdd")), false);
   } finally {
-    for (const release of releases) release();
+    for (const release of releases) await release();
     for (const dir of [kb, backups, keep]) fs.rmSync(dir, { recursive: true, force: true });
     fs.rmSync(recovery, { force: true });
   }
@@ -769,8 +788,9 @@ test("actual auto-deploy binds its baseline to every selected module target", as
       b.onResolve({ filter: /(?:core\/jobs|domains\/(?:device|hotreload))\.js$/ }, (a) => a.importer.replaceAll("\\", "/").endsWith("/src/jobs.ts") ? { path: a.path, namespace: "hot-fixture" } : undefined);
       b.onLoad({ filter: /.*/, namespace: "hot-fixture" }, (a) => ({ contents: a.path.includes("core/jobs")
         ? "export const defineJob=d=>globalThis.__hotSelectionJobs.set(d.kind,d);export const startJob=()=>{throw Error('unexpected start')};export const waitJob=startJob,cancelJob=startJob,jobStatus=startJob;"
-        : a.path.includes("hotreload") ? "export const recordBaseline=async()=>{};export const applyHotReload=()=>{throw Error('unexpected hot compile')};"
-          : "export const uninstall=async()=>{if(globalThis.__uninstallFailure)throw new Error('uninstall rejected');return {uninstalled:false,reason:'not_installed'}};export const installStamp=async()=> '100:200';export const pidOf=async()=>123;" }));
+        : a.path.includes("hotreload") ? "export const recordBaseline=async(project,_module,_bundle,_target,signal)=>{const hp=await import('./src/domains/hotpath.ts');const snapshot=await hp.scanHotProject(project,signal);return {snapshot,identity:hp.hotIdentity(snapshot),install:'100:200'}};export const applyHotReload=()=>{throw Error('unexpected hot compile')};"
+          : "export const uninstall=async()=>{if(globalThis.__uninstallFailure)throw new Error('uninstall rejected');return {uninstalled:false,reason:'not_installed'}};export const installStamp=async()=> '100:200';export const pidOf=async()=>123;",
+        resolveDir: process.cwd() }));
     } }] });
   const hp = await import(pathToFileURL(isolated).href);
   try {

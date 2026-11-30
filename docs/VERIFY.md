@@ -73,6 +73,8 @@ CLI 仅 passed 返回 0，包括基线录制在内的其他结果均非零。MCP
 
 ## 占用、恢复与审计
 
-跨进程工程/设备占用在默认 `~/.deveco-mcp/coordination`，独立 state_dir 不绕过它。显式 DEVECO_COORDINATION_DIR 选另一个协调域，所有共享设备的参与进程应一致。旧版本 MCP、外部 hdc/DevEco 不受此锁约束。冲突立即返回 RESOURCE_BUSY，无队列/自动抢占。`job resources` 查占用；死 owner 先检查副作用，再 `job release_resource resource owner_pid`；仍活着只能取消所属 job。签名补偿仍在锁内执行，嵌套验收沿用同一 owner。
+跨进程工程/设备占用在默认 `~/.deveco-mcp/coordination`，独立 state_dir 不绕过它。显式 DEVECO_COORDINATION_DIR 选另一个协调域，所有共享设备的参与进程应一致。旧版本 MCP、外部 hdc/DevEco 不受此锁约束。`ui windows` 与 `ui displays` 遇到活跃设备占用最多等待 3 秒，其他冲突立即返回 RESOURCE_BUSY。`job resources` 查占用；死 owner 先检查副作用，再 `job release_resource resource owner_pid`；仍活着只能取消所属 job。签名补偿仍在锁内执行，嵌套验收沿用同一 owner。
+
+`request_key` 对应任务的实际参数，`wait` 只改变本次响应等待时长。取消尚未入队的请求会阻止创建任务。已有 `job_id` 的任务通过 `job cancel` 取消。
 
 操作审计在 state/audit/operations.jsonl，含会话、PID、工程/设备资源、job、build_id、阶段。DEVECO_CALLER 只是声明，不冒充认证身份；不记录 SQL/凭据参数。verify 只导出本次 owner 的审计快照，job 完成回执仍在任务日志中。新 UI test_step/review 使用 checklist_item（1 起），覆盖完整计划才可通过；有操作没有断言不能覆盖条目。

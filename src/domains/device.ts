@@ -3,7 +3,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { artifactDir, saveArtifact } from "../core/artifacts.js";
 import { invariant, ToolError } from "../core/errors.js";
-import { clip } from "../core/files.js";
+import { clip, fileTransferCompleted } from "../core/files.js";
 import { grepMatcher } from "../core/grep.js";
 import { isOperationTarget } from "../core/operations.js";
 import { run, type RunResult } from "../core/proc.js";
@@ -90,20 +90,34 @@ export async function shell(target: string, command: string[], signal?: AbortSig
   return hdc(["-t", target, "shell", ...command], signal, timeoutMs, true);
 }
 
-export async function deviceInfo(target: string, signal?: AbortSignal) {
-  const params = ["const.product.model", "const.product.name", "const.ohos.apiversion", "const.product.software.version", "const.ohos.fullname", "ohos.qemu.hvd.name", "const.product.cpu.abilist"];
-  const values = await Promise.all(params.map((p) => shell(target, ["param", "get", p], signal, 10000).then((r) => r.stdout.trim()).catch(() => "")));
-  const get = (i: number) => (values[i] && !/fail|error|not found/i.test(values[i]!) ? values[i] : undefined);
-  const display = (await shell(target, ["hidumper", "-s", "DisplayManagerService", "-a", "-a"], signal, 10000).catch(() => undefined))?.stdout ?? "";
+export async function deviceScreen(target: string, signal?: AbortSignal) {
+  const result = await shell(target, ["hidumper", "-s", "DisplayManagerService", "-a", "-a"], signal, 10000);
+  signal?.throwIfAborted();
+  invariant(result.code === 0 && !result.truncated && !/permission denied|\[fail\]/i.test(result.stdout + result.stderr),
+    "DEVICE_OUTPUT_INVALID", "DisplayManager query failed", { code: result.code, output: clip(result.stderr || result.stdout, 300) });
+  const display = result.stdout;
   const w = /^\s*Width:\s*(\d{3,5})/m.exec(display)?.[1];
   const h = /^\s*Height:\s*(\d{3,5})/m.exec(display)?.[1];
   const size = w && h ? [display, w, h] : /render resolution=(\d{3,5})x(\d{3,5})/.exec(display);
+  const density = /VirtualPixelRatio:\s*([\d.]+)/.exec(display)?.[1];
+  return { screen: size ? { width: Number(size[1]), height: Number(size[2]) } : undefined, density: Number(density) || undefined };
+}
+
+export async function deviceInfo(target: string, signal?: AbortSignal) {
+  const params = ["const.product.model", "const.product.name", "const.ohos.apiversion", "const.product.software.version", "const.ohos.fullname", "ohos.qemu.hvd.name", "const.product.cpu.abilist"];
+  const [values, { screen }] = await Promise.all([
+    Promise.all(params.map((p) => shell(target, ["param", "get", p], signal, 10000).then((r) => r.code === 0 && !r.truncated ? r.stdout.trim() : ""))),
+    deviceScreen(target, signal),
+  ]);
+  signal?.throwIfAborted();
+  const get = (i: number) => (values[i] && !/fail|error|not found/i.test(values[i]!) ? values[i] : undefined);
+  invariant(screen || values.some((_, i) => get(i)), "DEVICE_OUTPUT_INVALID", "Device did not return readable identity or display information", { target });
   return {
     target,
     model: get(0), name: get(1), api_level: get(2) ? Number(get(2)) : undefined, software: get(3), os: get(4),
     emulator: get(5) ? { name: get(5) } : undefined,
     abi: get(6),
-    screen: size ? { width: Number(size[1]), height: Number(size[2]) } : undefined,
+    screen,
   };
 }
 
@@ -265,11 +279,23 @@ export function parseDuration(value: string): number {
   const m = /^(\d+(?:\.\d+)?)\s*(ms|s|m|h)?$/.exec(value.trim());
   invariant(m, "INVALID_INPUT", `Invalid duration ${value}`, undefined, "Use e.g. 30s, 5m, 1.5h or plain seconds");
   const n = Number(m[1]);
-  return Math.round(n * ({ ms: 1, s: 1000, m: 60000, h: 3600000 }[m[2] ?? "s"] ?? 1000));
+  const ms = Math.round(n * ({ ms: 1, s: 1000, m: 60000, h: 3600000 }[m[2] ?? "s"] ?? 1000));
+  invariant(Number.isSafeInteger(ms) && ms <= 8.64e15 - Date.now(), "INVALID_INPUT", "Duration is outside the supported date range");
+  return ms;
 }
 
-/** hilog line timestamp prefix "MM-DD HH:MM:SS.mmm" (lexically sortable within a year). */
+/** HiLog supplies month and day without the year. */
 const stampOf = (line: string) => /^(\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})/.exec(line)?.[1];
+const hilogFailure = /^(?:error:|\[fail\])|permission denied|invalid option/i;
+
+function logClock(reference: Date) {
+  const year = reference.getUTCFullYear(), month = reference.getUTCMonth() + 1;
+  return (stamp: string) => {
+    const delta = Number(stamp.slice(0, 2)) - month;
+    return Date.UTC(year + (delta > 6 ? -1 : delta < -6 ? 1 : 0), Number(stamp.slice(0, 2)) - 1, Number(stamp.slice(3, 5)),
+      Number(stamp.slice(6, 8)), Number(stamp.slice(9, 11)), Number(stamp.slice(12, 14)), Number(stamp.slice(15, 18)));
+  };
+}
 function formatStamp(ms: number) {
   const d = new Date(ms);
   const p = (n: number, w = 2) => String(n).padStart(w, "0");
@@ -291,9 +317,58 @@ export interface LogOptions {
   follow?: boolean; cursor?: string; wait_ms?: number;
 }
 
+async function followLogLines(target: string, filters: string[], cursor: string, clock: ReturnType<typeof logClock>, waitMs: number, limit: number, signal?: AbortSignal) {
+  const [since, consumed] = cursor.split("#") as [string, string?];
+  const sinceTime = clock(since);
+  const controller = new AbortController();
+  const streamSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+  const stop = () => controller.abort();
+  const deadline = setTimeout(stop, waitMs);
+  const marker = "__DEVECO_HILOG_READY__";
+  let ready = false, batch: NodeJS.Timeout | undefined, ordinal = 0, bytes = 0, scanned = 0, capped = false, issue: string | undefined;
+  const rows: string[] = [];
+  try {
+    const result = await run(toolCommand("hdc", ["-t", target, "shell", `printf '%s\\n' ${marker}; exec hilog ${filters.join(" ")}`]), {
+      signal: streamSignal, keepBytes: 8192, allowFailure: true,
+      onLine(line) {
+        if (line === marker) { ready = true; return; }
+        const stamp = stampOf(line);
+        if (!stamp) {
+          if (TARGET_GONE.test(line) || hilogFailure.test(line)) { issue = line; stop(); }
+          return;
+        }
+        if (line.includes("C02C02/PARAM")) return;
+        scanned++;
+        const time = clock(stamp);
+        if (time < sinceTime) return;
+        const size = Buffer.byteLength(line) + 1;
+        if (rows.length >= limit || bytes + size > 4 * 1024 * 1024) { capped = true; stop(); return; }
+        rows.push(line);
+        bytes += size;
+        if (stamp === since) ordinal++;
+        // Let the current output batch drain so a burst can fill a page.
+        if (!batch && (time > sinceTime || consumed !== undefined && ordinal > Number(consumed))) batch = setTimeout(stop, 50);
+      },
+    });
+    if (TARGET_GONE.test(result.stdout + result.stderr)) throw gone(target);
+    throw new ToolError("DEVICE_OUTPUT_INVALID", "The live HiLog stream ended before its deadline", { code: result.code, output: (result.stderr || result.stdout).slice(-500) });
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (issue && TARGET_GONE.test(issue)) throw gone(target);
+    if (issue) throw new ToolError("DEVICE_OUTPUT_INVALID", "HiLog could not start or continue streaming", { output: issue.slice(0, 500) });
+    if (!controller.signal.aborted || !(error instanceof ToolError && error.code === "CANCELLED")) throw error;
+    if (!ready) throw new ToolError("TIMEOUT", "The device did not open the HiLog stream within the wait period");
+  } finally {
+    clearTimeout(deadline);
+    clearTimeout(batch);
+  }
+  return { raw: rows.join("\n"), truncated: capped || scanned > limit };
+}
+
 export async function hilog(target: string, options: LogOptions, signal?: AbortSignal) {
   // `-x` (dump buffer) cannot be combined with -z; take the tail via the device shell instead.
   const lines = Math.min(options.lines ?? 300, 20000);
+  const match = options.grep ? grepMatcher(options.grep) : undefined;
   const filters: string[] = [];
   const levels = ["D", "I", "W", "E", "F"];
   if (options.level) filters.push("-L", levels.slice(levels.indexOf(options.level)).join(","));
@@ -305,71 +380,77 @@ export async function hilog(target: string, options: LogOptions, signal?: AbortS
   // Drop hilog's own permission noise (the query process logs its own PARAM reads).
   const scanLimit = options.grep || options.from || options.to || options.follow ? 50000 : lines;
   let transportTruncated = false;
-  const read = async (tail: number) => {
-    const result = await shell(target, [`hilog -x ${filters.join(" ")} | grep -v 'C02C02/PARAM' | tail -n ${tail}`], signal, 30000);
+  const read = async (tail: number, minutes: string[] = []) => {
+    const marker = "__DEVECO_HILOG_EXIT__";
+    const wanted = minutes.length ? ` | grep -F ${[...minutes, marker].map((p) => `-e '${p}'`).join(" ")}` : "";
+    // Carry HiLog's own exit status through grep and tail. The shell otherwise reports only tail's exit.
+    const command = `{ hilog -x ${filters.join(" ")} 2>&1; result=$?; printf '\\n${marker}%s\\n' "$result"; }${wanted} | grep -v -e 'C02C02/PARAM' -e '^$' | tail -n ${tail + 1}`;
+    const result = await shell(target, [command], signal, minutes.length ? 60000 : 30000);
     transportTruncated ||= result.truncated === true;
-    return result.stdout;
+    const exit = /(?:^|\r?\n)__DEVECO_HILOG_EXIT__(\d+)\s*$/.exec(result.stdout);
+    const raw = exit ? result.stdout.slice(0, exit.index) : result.stdout;
+    const issue = raw.split(/\r?\n/).find((line) => !stampOf(line) && hilogFailure.test(line)) ?? result.stderr.trim();
+    invariant(result.code === 0 && exit && exit[1] === "0" && !issue, "DEVICE_OUTPUT_INVALID", "HiLog snapshot did not complete successfully",
+      { code: result.code, hilog_exit: exit ? Number(exit[1]) : null, output: clip(issue || raw, 500) });
+    return raw;
   };
 
   // Time window: filter by line timestamps; scan a deeper tail so the window is covered.
-  let lower: string | undefined, upper: string | undefined;
-  if (options.from || options.to) {
-    const now = await deviceNow(target, signal);
-    if (options.from) lower = formatStamp(now - parseDuration(options.from));
-    if (options.to) upper = formatStamp(now - parseDuration(options.to));
-    invariant(!lower || !upper || lower <= upper, "INVALID_INPUT", "from must be further in the past than to (e.g. from=5m to=1m)");
-  }
+  const now = options.from || options.to || options.follow && !options.cursor ? await deviceNow(target, signal) : undefined;
+  const lower = options.from ? now! - parseDuration(options.from) : undefined;
+  const upper = options.to ? now! - parseDuration(options.to) : undefined;
+  invariant(lower === undefined || upper === undefined || lower <= upper, "INVALID_INPUT", "from must be further in the past than to (e.g. from=5m to=1m)");
+  const boundClock = now === undefined ? undefined : logClock(new Date(now));
   if (options.follow) {
-    // Stateless follow: the cursor is the last seen timestamp; poll the ring buffer tail briefly.
-    const since = options.cursor ?? formatStamp((await deviceNow(target, signal)) - 1000);
+    // A live reader processes each line once within this call. Zero wait explicitly takes one snapshot.
+    const since = options.cursor ?? formatStamp(now! - 1000);
     invariant(/^\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}(?:#\d+)?$/.test(since), "INVALID_INPUT", "cursor must come from a previous follow response");
-    const deadline = Date.now() + Math.min(options.wait_ms ?? 5000, 30000);
-    let raw = "", selection: ReturnType<typeof selectLogLines>;
-    do {
-      raw = await read(scanLimit + 1);
-      selection = selectLogLines(raw, { limit: lines, grep: options.grep, lower, upper, cursor: since });
-      if (selection.scanned_new || Date.now() >= deadline) break;
-      await new Promise((r) => setTimeout(r, 700));
-      signal?.throwIfAborted();
-    } while (true);
+    // With an existing cursor the month anchors the recent ring buffer, without another device query.
+    const anchor = boundClock ?? logClock(new Date(Date.UTC(2000, Number(since.slice(0, 2)) - 1, 1)));
+    invariant(formatStamp(anchor(since)) === since.split("#")[0], "INVALID_INPUT", "cursor contains an invalid date");
+    const waitMs = Math.min(options.wait_ms ?? 5000, 30000);
+    let raw: string;
+    if (waitMs > 0) {
+      const stream = await followLogLines(target, filters, since, anchor, waitMs, scanLimit, signal);
+      raw = stream.raw;
+      transportTruncated ||= stream.truncated;
+    } else raw = await read(scanLimit + 1);
+    const selection = selectLogLines(raw, { limit: lines, match, lower, upper, cursor: since, clock: anchor });
     return { ...(await summarizeLog(selection.text)), cursor: selection.cursor ?? since,
       scan: { limit: scanLimit, possibly_truncated: transportTruncated || raw.split(/\r?\n/).filter(Boolean).length > scanLimit, has_more: selection.has_more },
       next: "Call again with follow=true and this cursor; the cursor tracks consumed lines, including non-matches" };
   }
   let raw: string;
-  if (lower) {
+  if (lower !== undefined) {
     // Busy devices log >100k lines/hour, so a fixed tail misses older windows. Pre-filter on the
     // device by minute prefixes ("MM-DD HH:MM", fixed-string grep; no awk on devices), then trim
     // the exact bounds locally. Windows longer than 3h fall back to the newest 50k lines.
-    const start = Date.UTC(2000, Number(lower.slice(0, 2)) - 1, Number(lower.slice(3, 5)), Number(lower.slice(6, 8)), Number(lower.slice(9, 11)));
-    const endStamp = upper ?? formatStamp(await deviceNow(target, signal));
-    const end = Date.UTC(2000, Number(endStamp.slice(0, 2)) - 1, Number(endStamp.slice(3, 5)), Number(endStamp.slice(6, 8)), Number(endStamp.slice(9, 11)));
-    const minutes = Math.floor((end - start) / 60000) + 1;
+    const start = Math.floor(lower / 60000) * 60000;
+    const minutes = Math.floor(((upper ?? now!) - start) / 60000) + 1;
     if (minutes <= 180) {
       const prefixes = Array.from({ length: minutes }, (_, i) => formatStamp(start + i * 60000).slice(0, 11));
-      const pattern = prefixes.map((p) => `-e '${p}'`).join(" ");
-      const result = await shell(target, [`hilog -x ${filters.join(" ")} | grep -F ${pattern} | grep -v 'C02C02/PARAM' | tail -n ${scanLimit + 1}`], signal, 60000);
-      raw = result.stdout;
-      transportTruncated ||= result.truncated === true;
+      raw = await read(scanLimit + 1, prefixes);
     } else raw = await read(scanLimit + 1);
   } else raw = await read(scanLimit + 1);
-  const selection = selectLogLines(raw, { limit: lines, grep: options.grep, lower, upper });
+  const selection = selectLogLines(raw, { limit: lines, match, lower, upper, clock: boundClock });
   return { ...(await summarizeLog(selection.text)),
     scan: { limit: scanLimit, possibly_truncated: transportTruncated || raw.split(/\r?\n/).filter(Boolean).length > scanLimit, has_more: selection.has_more },
-    ...(lower || upper ? { window: { from: lower ?? null, to: upper ?? null } } : {}) };
+    ...(lower !== undefined || upper !== undefined ? { window: { from: lower === undefined ? null : formatStamp(lower), to: upper === undefined ? null : formatStamp(upper) } } : {}) };
 }
 
 /** Filter before limiting. Follow pages consume matching lines chronologically, including timestamp ties. */
-export function selectLogLines(raw: string, options: { limit: number; grep?: string; lower?: string; upper?: string; cursor?: string }) {
-  const match = options.grep ? grepMatcher(options.grep) : undefined;
+export function selectLogLines(raw: string, options: { limit: number; match?: ReturnType<typeof grepMatcher>; lower?: number; upper?: number; cursor?: string; clock?: ReturnType<typeof logClock> }) {
   const [since, consumed] = (options.cursor ?? "").split("#"), counts = new Map<string, number>();
+  const anchor = since ? Date.UTC(2000, Number(since.slice(0, 2)) - 1, 1) : options.upper ?? options.lower;
+  const clock = options.clock ?? (anchor === undefined ? undefined : logClock(new Date(anchor)));
+  const sinceTime = since ? clock!(since) : -Infinity;
   const records = raw.split(/\r?\n/).filter(Boolean).map((line) => {
     const stamp = stampOf(line), n = (counts.get(stamp ?? "") ?? 0) + 1;
     if (stamp) counts.set(stamp, n);
-    return { line, stamp, n, cursor: stamp ? `${stamp}#${n}` : undefined };
-  }).filter((r) => !options.cursor || r.stamp && (r.stamp > since! || r.stamp === since && consumed !== undefined && r.n > Number(consumed)));
-  const window = records.filter((r) => (!options.lower || r.stamp && r.stamp >= options.lower) && (!options.upper || r.stamp && r.stamp <= options.upper));
-  const hits = match?.(window.map((r) => r.line));
+    return { line, time: stamp ? clock?.(stamp) : undefined, n, cursor: stamp ? `${stamp}#${n}` : undefined };
+  }).filter((r) => !options.cursor || r.time !== undefined && (r.time > sinceTime || r.time === sinceTime && consumed !== undefined && r.n > Number(consumed)));
+  const window = records.filter((r) => (options.lower === undefined || r.time !== undefined && r.time >= options.lower) && (options.upper === undefined || r.time !== undefined && r.time <= options.upper));
+  const hits = options.match?.(window.map((r) => r.line));
   const matched = hits ? window.filter((_, i) => hits[i]) : window;
   const picked = options.cursor ? matched.slice(0, options.limit) : matched.slice(-options.limit);
   const hasMore = matched.length > picked.length;
@@ -447,7 +528,7 @@ export async function readFaultlog(target: string, name: string, signal?: AbortS
 export async function sendFile(target: string, local: string, remote: string, signal?: AbortSignal) {
   invariant(fs.existsSync(local), "NOT_FOUND", `${local} does not exist`);
   const result = await hdc(["-t", target, "file", "send", local, remote], signal, 300000, true);
-  invariant(result.code === 0 && /FileTransfer finish\b/i.test(result.stdout) && !/\[Fail\]|\bfailed\b|\berror\b|permission denied/i.test(result.stdout + result.stderr), "PROCESS_FAILED", `Send failed: ${clip(result.stdout + result.stderr, 300)}`);
+  invariant(fileTransferCompleted(result), "PROCESS_FAILED", `Send failed: ${clip(result.stdout + result.stderr, 300)}`);
   return { sent: local, remote };
 }
 export async function recvFile(target: string, remote: string, local: string, signal?: AbortSignal) {
@@ -457,7 +538,7 @@ export async function recvFile(target: string, remote: string, local: string, si
   try {
     const result = await hdc(["-t", target, "file", "recv", remote, received], signal, 300000, true);
     const stat = fs.lstatSync(received, { throwIfNoEntry: false });
-    invariant(result.code === 0 && /FileTransfer finish\b/i.test(result.stdout) && !/\[Fail\]|\bfailed\b|\berror\b|permission denied/i.test(result.stdout + result.stderr) && stat?.isFile(), "PROCESS_FAILED", `Receive failed: ${clip(result.stdout + result.stderr, 300)}`);
+    invariant(fileTransferCompleted(result) && stat?.isFile(), "PROCESS_FAILED", `Receive failed: ${clip(result.stdout + result.stderr, 300)}`);
     signal?.throwIfAborted();
     fs.renameSync(received, local);
     return { received: remote, local, bytes: stat!.size };

@@ -11,7 +11,7 @@ const changed = (text: string, edit: Edit) => text.slice(0, edit.start) + edit.o
 
 /** The recovery receipt stores only the edited signingConfig token, never credentials or a file copy.
  * Project ownership is held by the job coordinator throughout apply/build/restore. */
-export async function withBuildSigning<T extends object>(root: string, product: string, name: string | undefined, signal: AbortSignal, build: () => Promise<T>) {
+export async function withBuildSigning<T extends object>(root: string, product: string, name: string | undefined, signal: AbortSignal, build: (restoredProfile?: string) => Promise<T>) {
   const file = fs.realpathSync(path.join(root, "build-profile.json5"));
   const key = "build-signing:" + sha256(file);
   const restore = async () => {
@@ -56,7 +56,7 @@ export async function withBuildSigning<T extends object>(root: string, product: 
   try {
     signal.throwIfAborted();
     atomicWrite(file, selected, fs.statSync(file).mode & 0o777);
-    result = await build();
+    result = await build(original);
   } catch (error) { failure = error; throw error;
   } finally {
     try { await restore(); }

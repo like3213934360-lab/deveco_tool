@@ -37,7 +37,7 @@
 | `npm run test:recording` | 指定设备全新录制、取回、严格解码、最终 idle；不改变原视频 |
 | `npm run test:video -- /absolute/video.mp4 /absolute/new-receipt.json` | 只读检查已有视频，回执排他创建 |
 | `npm run test:prompts -- --snapshot /absolute/new-snapshot.json` | 实际 tools/list 与 instructions 字节/字符统计，不声称是 token 数 |
-| `npm run bench` | 握手、空闲 CPU/RSS、提示说明门限；需要 POSIX ps，预算不变 |
+| `npm run bench` | 握手、整个进程树的空闲 CPU/RSS、提示说明门限。需要 POSIX `ps`。附加 `-- --project <绝对工程路径> --file <ArkTS 文件>` 时先启动真实 SDK 检查器和语言服务，单独测量其常驻开销 |
 | `npm run upstream:sync -- --json` | 当前上游清单与本地独立能力映射；需要 Git/network |
 | `npm run test:model -- --host opencode --model provider/id --suite live --cases /absolute/cases.json --out /absolute/new-run` | 明确选择宿主/原模型的真实调用验收；遵守用户指定的模型与模态范围 |
 | `npm run test:models -- --out /absolute/new-matrix --rounds 2 --models provider/id,...` | 明确授权后才运行所选 OpenCode 免费模型矩阵；先核对当前目录中的工具调用、模态和费用，不自动降级/替换模型 |
@@ -98,10 +98,11 @@ node --test --test-concurrency=1 test/e2e/hotreload.test.mjs
 | `e2e/device-controls.test.mjs` 的 `device controls` | 使用对应 npm 入口；专用单签名 HAP，接入下述标记夹具，当前路径前提为 user 100。会清空专用应用数据，成功后留未安装；失败不补装/补卸。剪贴板原文不落调用日志，只留哈希/长度并立即恢复；不支持的查询真实失败，不用写入制造可读值 |
 | 同文件 `disposable emulator system controls` | 使用独立 npm 入口并显式开启双门，运行前确认实例属于本轮且可销毁；有 getter 的能力独立回读，无 getter 的 rotation_lock/sleeptime 或系统手势不声称状态已验证。时间修改最后执行，先恢复壁钟再恢复时区；恢复失败保留原错误并失败 |
 | 同文件 `device read-only command contracts` | 仅 E2E_DIR 和 E2E_TARGET；只读 shell、内存 SQLite 与参数拒绝，不安装/卸载应用或改变设备配置 |
-| `e2e/hotreload.test.mjs` | 完整夹具；热补丁、显式覆盖基线 reset、独立数据标记、多轮时限、依赖改变后部署；恢复源文件 |
+| `e2e/hotreload.test.mjs` | 完整夹具。覆盖热补丁、基线恢复、独立数据标记、多轮时限、依赖变更部署，以及安装后改源码导致重新构建。结束时恢复测试源码。 |
 | `e2e/ui.test.mjs` | 完整夹具已安装；批量负例、超时、视觉稳定性/损坏基线、滚动性能和失效流程；只删除本轮命名的基线/流程 |
-| 同文件 `UI window input and installation-bound evidence` | E2E_DIR、E2E_TARGET、专用 E2E_PROJECT；真机需有效 Debug 签名，测试前专用包未安装。验证窗口操作、截图/布局/日志取证和更换安装后的失效判定，结束后清理本轮应用 |
+| 同文件 `UI window input and installation-bound evidence` | E2E_DIR、E2E_TARGET、专用 E2E_PROJECT。真机需有效 Debug 签名，测试前专用包未安装。验证窗口操作、测试会话继承窗口、截图/布局/日志取证和更换安装后的失效判定，结束后清理本轮应用。 |
 | `e2e/verification.test.mjs` 的 `verification runs real Code Linter` | E2E_DIR、带 Code Linter 和 API 扫描器的真实 SDK；验证同份计划的原始诊断、扫描制品及验收判定 |
+| 同文件 `verification carries the selected product` | E2E_DIR、E2E_TARGET、含默认产品的专用 E2E_PROJECT。验证多产品启动验收和完整报告导出。 |
 | `e2e/soak.test.mjs` | 完整夹具、POSIX ps/lsof；100 次操作及 20 次部署，原 RSS/进程/句柄/临时文件/输出预算。采样包含宿主临时目录，同机其他测试也必须暂停，不能并行运行离线套件 |
 | `e2e/process.test.mjs` | POSIX、真实 SDK；仅 SIGKILL 本轮 MCP/检查器/LSP 子进程，验证任务恢复与无遗留子进程 |
 | `e2e/services.test.mjs` | 原登录、知识库、SDK 和 USB；只读服务清单、检索和账号团队查询 |

@@ -1,10 +1,11 @@
 import { temporaryDirectory } from "../support/workspace.mjs";
+import { bundleInputScan } from "../support/input-scan.mjs";
 // Efficiency features (batch UI steps, screen diff, incremental preflight, ...): pure logic, no device.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "esbuild";
 import { parseArgs, runCheck } from "../../resources/vendor/arkts-check.cjs";
@@ -19,6 +20,7 @@ fs.writeFileSync(entry, [
   `export { screenDiff, stepAction, visibleLabels } from ${src("domains/uibatch.ts")};`,
   `export { snapshotSources, diffSources, importersOf, sourceIdentity, analysisInputs, changedSources, rememberSources } from ${src("domains/preflight.ts")};`,
   `export { closeDatabase } from ${src("core/db.ts")};`,
+  `export { closeAllSessions } from ${src("core/sessions.ts")};`,
   `export { saveExecutedFlow, readFlow } from ${src("domains/flows.ts")};`,
   `export { parseSourceRefs, resolveRef, locate, snippet, mapPosition } from ${src("domains/sourcemap.ts")};`,
   `export { BuildOutputParser } from ${src("domains/project.ts")};`,
@@ -31,9 +33,11 @@ fs.writeFileSync(entry, [
   `export { buildFailureHints, parseCrash } from ${src("domains/diagnose.ts")};`,
   `export { artifactHint, artifactIds, validateTool } from ${src("server.ts")};`,
 ].join("\n"));
+await bundleInputScan(out);
 await build({ entryPoints: [entry], outfile: path.join(out, "entry.mjs"), bundle: true, format: "esm", platform: "node", packages: "external", logLevel: "error", nodePaths: [path.join(root, "node_modules")] });
 fs.symlinkSync(path.join(root, "node_modules"), path.join(out, "node_modules"), "junction");
 const m = await import(pathToFileURL(path.join(out, "entry.mjs")).href);
+after(() => m.closeAllSessions());
 
 test("task deadlines survive shared validation while synchronous UI waits stay bounded", () => {
   const input = { action: "test", project: "/fixture", kind: "instrument", timeout_ms: 600000, wait: 1000 };
@@ -289,7 +293,7 @@ test("auto hot reload: only provably equivalent changes are quick-fixed; every o
   const src = { "products/phone/src/main/ets/pages/Index.ets": "1:1:a", "features/tools/src/main/ets/A.ets": "1:1:b" };
   const i1 = { "products/phone/src/main/resources/base/element/string.json": "1:1:r1" };
   const modules = [{ name: "phone", target: "phoneTarget" }, { name: "tools", target: "default" }];
-  const state = { product: "phoneProduct", moduleTarget: "phoneTarget", modules, module: "phone", moduleRoot: "/p/products/phone", target: "D", install: "100:200", sources: src, inputs: i1 };
+  const state = { product: "phoneProduct", moduleTarget: "phoneTarget", modules, module: "phone", moduleRoot: "/p/products/phone", target: "D", install: "100:200", build_identity: "proven-build", sources: src, inputs: i1 };
   const now = (o = {}) => ({ product: "phoneProduct", moduleTarget: "phoneTarget", modules, module: "phone", target: "D", install: "100:200", running: true, sources: src, inputs: i1, moduleRel: "products/phone", ...o });
   for (const selection of [{ product: "watchProduct" }, { module: "watch" }, { moduleTarget: "watchTarget" }]) {
     assert.equal(m.decideHot(state, now(selection)).unchanged, undefined);
@@ -310,6 +314,7 @@ test("auto hot reload: only provably equivalent changes are quick-fixed; every o
   const reason = (s, n) => m.decideHot(s, n).reason;
   assert.match(reason(undefined, now()), /no quick-fix baseline/);
   assert.match(reason({ ...state, install: "" }, now()), /no quick-fix baseline/);
+  assert.equal(m.decideHot({ ...state, build_identity: undefined }, now()).unchanged, undefined, "older unproved state must not skip a build");
   assert.match(reason(state, now({ target: "E", sources: edit })), /another device/);
   assert.match(reason(state, now({ install: "100:300", sources: edit })), /reinstalled/);
   assert.match(reason(state, now({ running: false, sources: edit })), /not running/);
@@ -514,7 +519,7 @@ test("artifact read hints: every artifact id in any response shape gets a job re
   assert.equal(m.artifactHint("job", { content: a }, "read"), undefined);
   assert.ok(m.artifactHint("job", { status: "succeeded", result: { log_artifact: a } }, "wait"), "job wait results point at their logs too");
   // not every a_ string is an id
-  assert.equal(m.artifactIds({ text: "a_short", name: "a_0123456789abcdeg" }).size, 0);
+  assert.equal(m.artifactIds({ text: a, id: b, name: "a_0123456789abcdeg" }).size, 0);
   // bounded: many ids -> 3 listed + count
   const many = { files: Array.from({ length: 6 }, (_, i) => ({ artifact_id: `a_${String(i).repeat(16)}` })) };
   assert.match(m.artifactHint("ui", many), /\+3 more/);
