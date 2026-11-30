@@ -37,7 +37,7 @@ test("absent UI matches report platform window context once, without guessing lo
   ]) {
     reset([app()]);
     f.windowReply={code:0,stderr:'',stdout:`WindowName DisplayId Pid WinId Type\n${rows}\nFocus window: ${focus}`};
-    const found=await m.uiTool.handler({action:'find',target:'test',window:123,selector:{text:'Missing'},timeout_ms:10},ctx);
+    const found=await m.uiTool.handler({action:'find',target:'test',window:123,selector:{text:'Missing'}},ctx);
     assert.equal(found.count,0,name); assert.equal(found.ui_context.status,status,name);
     assert.equal(found.ui_context.requested_window_visible,false); assert.equal(f.contextReads,1);
     assert.match(found.hint,status==='lockscreen_visible'?/Unlock/:status==='desktop'?/desktop selectors remain valid/:/scope/);
