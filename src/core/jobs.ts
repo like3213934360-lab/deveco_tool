@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { processIsGone } from "./proc.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { scheduleCleanup, saveArtifact } from "./artifacts.js";
 import { database, writeState } from "./db.js";
@@ -193,6 +194,14 @@ async function boundedJson(value: unknown, jobId: string) {
   return JSON.stringify({ result_artifact: artifact.artifact_id, note: "Result too large; read it with job read" });
 }
 
+function isOrphan({ id, owner }: Pick<JobRow, "id" | "owner">) {
+  return !running.has(id) && !launching.has(id) && (!owner || owner === process.pid || processIsGone(owner));
+}
+function interruptJob({ id, owner, updated }: Pick<JobRow, "id" | "owner" | "updated">) {
+  return writeState((db) => db.prepare("UPDATE jobs SET status='interrupted',updated=? WHERE id=? AND status IN ('queued','running') AND owner IS ? AND updated=?")
+    .run(Date.now(), id, owner, updated));
+}
+
 /**
  * A queued/running row that no live process owns belongs to a crashed server: mark it interrupted
  * on first read (startup recovery runs later, off the handshake path, and may not have run yet).
@@ -200,10 +209,8 @@ async function boundedJson(value: unknown, jobId: string) {
 async function settleOrphan(id: string, known?: JobState): Promise<JobState> {
   const current = known ?? (await database()).prepare(`SELECT ${stateColumns} FROM jobs WHERE id=?`).get(id) as JobState | undefined;
   invariant(current, "NOT_FOUND", `Job ${id} does not exist`);
-  if ((current.status === "queued" || current.status === "running") && !running.has(id) && !launching.has(id)
-    && !(current.owner && current.owner !== process.pid && alive(current.owner))) {
-    await writeState((db) => db.prepare("UPDATE jobs SET status='interrupted',updated=? WHERE id=? AND status IN ('queued','running') AND owner IS ? AND updated=?")
-      .run(Date.now(), id, current.owner, current.updated));
+  if ((current.status === "queued" || current.status === "running") && isOrphan(current)) {
+    await interruptJob(current);
     return (await database()).prepare(`SELECT ${stateColumns} FROM jobs WHERE id=?`).get(id) as JobState;
   }
   return current;
@@ -301,15 +308,7 @@ export async function listJobs(limit = 20, status?: string) {
 export async function recoverJobs() {
   const db = await database();
   const rows = db.prepare("SELECT id,owner,updated FROM jobs WHERE status IN ('queued','running')").all() as { id: string; owner: number | null; updated: number }[];
-  for (const { id, owner, updated } of rows) {
-    if (running.has(id) || launching.has(id)) continue; // started by this process
-    if (owner && owner !== process.pid && alive(owner)) continue; // another live server owns it
-    await writeState((db) => db.prepare("UPDATE jobs SET status='interrupted',updated=? WHERE id=? AND status IN ('queued','running') AND owner IS ? AND updated=?")
-      .run(Date.now(), id, owner, updated));
-  }
-}
-function alive(pid: number) {
-  try { process.kill(pid, 0); return true; } catch { return false; }
+  for (const row of rows) if (isOrphan(row)) await interruptJob(row);
 }
 
 export async function shutdownJobs() {

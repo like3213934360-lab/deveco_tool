@@ -331,6 +331,31 @@ test("force resume never repeats a protected cloud mutation without a receipt", 
   assert.equal(runs, 0);
 });
 
+test("job status and recovery interrupt a foreign owner only when its PID is gone", async (t) => {
+  const db = await m.database(), owner = process.pid + 1;
+  const kill = process.kill.bind(process);
+  let probeError;
+  t.mock.method(process, "kill", (pid, signal) => {
+    if (pid !== owner || signal !== 0) return kill(pid, signal);
+    if (probeError) throw Object.assign(new Error(probeError), { code: probeError });
+    return true;
+  });
+  const insert = db.prepare("INSERT INTO jobs(id,kind,status,input,created,updated,owner) VALUES(?,'owner_probe',?,'{}',0,0,?)");
+  for (const status of ["running", "queued"]) {
+    for (probeError of [undefined, "EPERM", "EACCES", "ESRCH"]) {
+      const expected = probeError === "ESRCH" ? "interrupted" : status;
+      for (const readFirst of [true, false]) {
+        const id = `owner_probe_${status}_${probeError}_${readFirst}`;
+        insert.run(id, status, owner);
+        if (readFirst) assert.equal((await m.jobStatus(id)).status, expected);
+        await m.recoverJobs();
+        assert.equal(db.prepare("SELECT status FROM jobs WHERE id=?").get(id).status, expected);
+        db.prepare("DELETE FROM jobs WHERE id=?").run(id);
+      }
+    }
+  }
+});
+
 test("a job left running by a dead server reads as interrupted and resumes", async () => {
   const db = await m.database();
   let runs = 0;

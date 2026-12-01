@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
+import { processIsGone } from "./proc.js";
 import { buildInfo } from "./config.js";
 import { invariant, ToolError } from "./errors.js";
 import { appendAudit, readAudit } from "./audit.js";
@@ -53,12 +54,7 @@ export async function closeCoordination() {
 export async function resourceStatus() {
   const db = await coordination();
   const rows = await waitForSqlite(() => db.prepare("SELECT resource,pid,operation,acquired FROM locks ORDER BY resource").all());
-  return rows.map((r) => ({ ...r, owner_alive: alive(Number(r.pid)) }));
-}
-
-function alive(pid: number) {
-  try { process.kill(pid, 0); return true; }
-  catch (e) { return (e as NodeJS.ErrnoException).code !== "ESRCH"; }
+  return rows.map((r) => ({ ...r, owner_alive: !processIsGone(Number(r.pid)) }));
 }
 
 async function coordinatorWrite<T>(fn: (db: DatabaseSync) => T, signal?: AbortSignal): Promise<T> {
@@ -69,7 +65,7 @@ async function coordinatorWrite<T>(fn: (db: DatabaseSync) => T, signal?: AbortSi
 export function withResourceSnapshot<T>(fn: (owners: Set<string>) => T): Promise<T> {
   return coordinatorWrite((db) => {
     const rows = db.prepare("SELECT DISTINCT token,pid FROM locks").all() as { token: string; pid: number }[];
-    return fn(new Set(rows.filter((row) => alive(row.pid)).map((row) => row.token)));
+    return fn(new Set(rows.filter((row) => !processIsGone(row.pid)).map((row) => row.token)));
   });
 }
 
@@ -96,7 +92,7 @@ export async function withResources<T>(keys: string[], operation: string, fn: ()
         for (const key of acquired) {
           const previous = db.prepare("SELECT pid,operation,acquired FROM locks WHERE resource=?").get(key);
           if (previous) {
-            const ownerAlive = alive(Number(previous.pid));
+            const ownerAlive = !processIsGone(Number(previous.pid));
             throw new ToolError("RESOURCE_BUSY", `Resource is reserved: ${key}`, { resource: key, ...previous, owner_alive: ownerAlive },
               "Wait for the owning operation. For a dead owner inspect effects, then job release_resource with the exact resource and owner_pid; resources are never stolen automatically",
               waitMs > 0 && ownerAlive);
@@ -125,7 +121,7 @@ export async function withResources<T>(keys: string[], operation: string, fn: ()
 /** Release only a verified dead owner after explicit reconciliation by the caller. */
 export async function releaseResource(resource: string, ownerPid: number) {
   const db = await coordination();
-  invariant(!alive(ownerPid), "RESOURCE_BUSY", "The owner is still alive; cancel its job instead");
+  invariant(processIsGone(ownerPid), "RESOURCE_BUSY", "The owner is still alive; cancel its job instead");
   const result = await waitForSqlite(() => db.prepare("DELETE FROM locks WHERE resource=? AND pid=?").run(resource, ownerPid));
   invariant(result.changes === 1, "CONFLICT", "Resource ownership changed or the resource was already released");
   return { released: resource, owner_pid: ownerPid, effects_replayed: false };

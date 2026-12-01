@@ -7,6 +7,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { packageRoot, stateDir } from "./config.js";
 import { database, writeState } from "./db.js";
 import { invariant } from "./errors.js";
+import { processIsGone } from "./proc.js";
 import { withResourceSnapshot } from "./operations.js";
 
 const DAY = 86400000;
@@ -28,10 +29,7 @@ function pins(db: DatabaseSync) {
   const rows = db.prepare("SELECT path,owner,pid,kind FROM retention_pins").all() as { path: string; owner: string; pid: number; kind: string }[];
   const alive = new Map<number, boolean>();
   return rows.filter((row) => {
-    if (!alive.has(row.pid)) {
-      try { process.kill(row.pid, 0); alive.set(row.pid, true); }
-      catch (error) { alive.set(row.pid, (error as NodeJS.ErrnoException).code !== "ESRCH"); }
-    }
+    if (!alive.has(row.pid)) alive.set(row.pid, !processIsGone(row.pid));
     if (alive.get(row.pid)) return true;
     db.prepare("DELETE FROM retention_pins WHERE path=? AND owner=?").run(row.path, row.owner);
     return false;
@@ -166,10 +164,7 @@ function testWorkspace(file: string): { created: number; pids: number[] } | unde
 }
 function workspaceExpired(file: string) {
   const value = testWorkspace(file);
-  return !!value && value.created + DAY <= Date.now() && value.pids.every((pid) => {
-    try { process.kill(pid, 0); return false; }
-    catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
-  });
+  return !!value && value.created + DAY <= Date.now() && value.pids.every(processIsGone);
 }
 
 /** Pointer changes need a scan that starts after the change, even if an older sweep is running.
