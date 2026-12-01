@@ -247,6 +247,7 @@ test("logout aborts an in-flight token exchange and cannot restore credentials l
   await call("auth", { action: "logout", provider: "codegenie" });
   agc.delayedLogin.end(JWT);
   assert.equal((await call("auth", { action: "status", provider: "codegenie" })).logged_in, false);
+  assert.equal((await client.call("knowledge", { action: "search", query: "x", source: "cloud" })).data.error.code, "AUTH_REQUIRED");
   await assert.rejects(fetch(`http://127.0.0.1:${url.searchParams.get("port")}/callback`));
   const next = await call("auth", { action: "login", provider: "codegenie", open_browser: false });
   assert.notEqual(next.login_url, started.login_url);

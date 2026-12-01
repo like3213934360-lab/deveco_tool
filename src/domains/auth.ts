@@ -236,28 +236,3 @@ export async function teams(signal?: AbortSignal) {
     return { id: String(t.id), name, role: t.userType };
   }) };
 }
-
-/** One-time import of v0.x credentials (same AES-GCM format, provider as AAD). */
-export async function migrateLegacy(legacyStateDir: string) {
-  const { DatabaseSync } = await import("node:sqlite");
-  const file = path.join(legacyStateDir, "state.sqlite");
-  const keyFile = path.join(legacyStateDir, "credential.key");
-  invariant(fs.existsSync(file) && fs.existsSync(keyFile), "NOT_FOUND", `No v0.x credentials under ${legacyStateDir}`);
-  const legacyKey = fs.readFileSync(keyFile);
-  const db = new DatabaseSync(file, { readOnly: true });
-  const imported: string[] = [];
-  try {
-    for (const row of db.prepare("SELECT provider, ciphertext FROM credentials WHERE ciphertext IS NOT NULL").all() as { provider: Provider; ciphertext: Uint8Array }[]) {
-      const data = Buffer.from(row.ciphertext);
-      const decipher = crypto.createDecipheriv("aes-256-gcm", legacyKey, data.subarray(0, 12));
-      decipher.setAAD(Buffer.from(row.provider));
-      decipher.setAuthTag(data.subarray(12, 28));
-      const value = JSON.parse(Buffer.concat([decipher.update(data.subarray(28)), decipher.final()]).toString("utf8")) as Credentials;
-      await save(row.provider, value);
-      imported.push(row.provider);
-    }
-  } finally {
-    db.close();
-  }
-  return { imported };
-}

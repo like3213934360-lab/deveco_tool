@@ -4,18 +4,15 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { after, test } from "node:test";
-import { pathToFileURL } from "node:url";
-import { build } from "esbuild";
+import { importFixture } from "../support/bundle.mjs";
 
 const root = path.resolve(import.meta.dirname, "../.."), work = temporaryDirectory("deveco-signing-");
 const bundle = path.join(work, "deveco-signing.mjs"), cli = path.join(work, "signer.cjs");
 fs.writeFileSync(cli, `const fs=require('node:fs');const args=process.argv.slice(2);fs.writeFileSync(args[args.indexOf('-outFile')+1],JSON.stringify(args));`);
-await build({ stdin: { contents: `export * from ${JSON.stringify(path.join(root, "src/domains/sign.ts"))};`, resolveDir: root }, outfile: bundle,
-  bundle: true, format: "esm", platform: "node", packages: "external", logLevel: "error", plugins: [{ name: "local-signer", setup(b) {
+const m = await importFixture(bundle, { stdin: { contents: `export * from ${JSON.stringify(path.join(root, "src/domains/sign.ts"))};`, resolveDir: root }, plugins: [{ name: "local-signer", setup(b) {
     b.onResolve({ filter: /toolchain\.js$/ }, (a) => a.importer.replaceAll("\\", "/").endsWith("/domains/sign.ts") ? { path: "toolchain", namespace: "fixture" } : undefined);
     b.onLoad({ filter: /.*/, namespace: "fixture" }, () => ({ contents: `export function toolCommand(_,args){return {file:process.execPath,args:[${JSON.stringify(cli)},...args]}};export function toolchain(){throw new Error('unexpected SDK lookup')}` }));
   } }] });
-const m = await import(pathToFileURL(bundle).href);
 after(() => { fs.rmSync(bundle, { force: true }); fs.rmSync(work, { recursive: true, force: true }); });
 
 function project(products = [{ name: "phone", signingConfig: "debug" }], configs) {

@@ -1,12 +1,87 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import JSON5 from "json5";
 import { openPromise } from "yauzl";
 import { test } from "node:test";
 import { session, sha } from "../support/acceptance.mjs";
+import { importFixture } from "../support/bundle.mjs";
 import { waitJob as terminal } from "../support/mcp.mjs";
+import { workspace } from "../support/workspace.mjs";
+
+test("Chrome isolates successive and concurrent designs and releases the process", { timeout: 45_000 }, async t => {
+  const scratch = workspace("design-browser");
+  t.after(scratch.remove);
+  const { withDesignContext, closeAllSessions } = await importFixture(path.join(scratch.directory, "browser.mjs"), {
+    stdin: { resolveDir: process.cwd(), contents: 'export { withDesignContext } from "./src/domains/design-browser.ts"; export { closeAllSessions } from "./src/core/sessions.ts";' },
+  });
+  t.after(closeAllSessions);
+  const viewport = { width: 100, height: 100 };
+  const use = (work, signal = new AbortController().signal) => withDesignContext(viewport, 1, signal, "session", work);
+  const url = "https://design.invalid/source/";
+  async function browserPid(browser) {
+    const cdp = await browser.newBrowserCDPSession();
+    try {
+      const { processInfo } = await cdp.send("SystemInfo.getProcessInfo");
+      const pid = processInfo.find(p => p.type === "browser")?.id;
+      assert.ok(Number.isInteger(pid) && pid > 0);
+      return pid;
+    } finally { await cdp.detach(); }
+  }
+  async function inspect(context, label) {
+    assert.deepEqual(await context.cookies(), []);
+    await context.addCookies([{ name: "design", value: label, url }]);
+    await context.route(url, route => route.fulfill({ contentType: "text/html", body: label }));
+    const page = await context.newPage();
+    await page.goto(url);
+    assert.equal(await page.locator("body").innerText(), label);
+    const previous = await page.evaluate(label => {
+      const value = localStorage.getItem("design");
+      localStorage.setItem("design", label);
+      return value;
+    }, label);
+    assert.equal(previous, null);
+    assert.equal((await context.cookies())[0].value, label);
+    return context.browser();
+  }
+  const first = await use(context => inspect(context, "first"));
+  const abort = new AbortController(), ready = Promise.withResolvers();
+  const pending = use(async context => {
+    const page = await context.newPage();
+    ready.resolve(undefined);
+    await page.waitForSelector("#never", { timeout: 0 });
+  }, abort.signal);
+  const cancellation = assert.rejects(pending, /cancel one design/);
+  await ready.promise;
+  const [second, third] = await Promise.all([
+    use(async context => { abort.abort(new Error("cancel one design")); return inspect(context, "second"); }),
+    use(context => inspect(context, "third")), cancellation,
+  ]);
+  assert.equal(second, first);
+  assert.equal(third, first);
+  assert.deepEqual(first.contexts(), []);
+
+  // Terminate Chrome through its own control connection, outside the session pool.
+  const disconnected = once(first, "disconnected", { signal: AbortSignal.timeout(5000) });
+  const cdp = await first.newBrowserCDPSession();
+  await Promise.all([disconnected, assert.rejects(cdp.send("Browser.crash"))]);
+  const replacement = await use(async context => context.browser());
+  assert.notEqual(replacement, first);
+  const idlePid = await browserPid(replacement);
+  await once(replacement, "disconnected", { signal: AbortSignal.timeout(10_000) });
+  await closeAllSessions();
+  assert.throws(() => process.kill(idlePid, 0), { code: "ESRCH" });
+  const shutdown = await use(async context => context.browser());
+  const shutdownPid = await browserPid(shutdown);
+  await closeAllSessions();
+  assert.equal(shutdown.isConnected(), false);
+  assert.throws(() => process.kill(shutdownPid, 0), { code: "ESRCH" });
+  const singlePid = await withDesignContext(viewport, 1, new AbortController().signal, "standalone",
+    async context => browserPid(await inspect(context, "alone")));
+  assert.throws(() => process.kill(singlePid, 0), { code: "ESRCH" });
+});
 
 test("reviewed ArkUI page and media import build into a HAP", async (t) => {
   const { call, raw, job, directory } = await session(t);
@@ -138,7 +213,8 @@ test("design exports compile through reviewed ArkUI import", async (t) => {
     <div id="softWrap" class="wrap">ONE   <b>TWO</b> THREE</div>
     <div id="preserveWrap" class="wrap" style="white-space:pre-wrap">ONE   TWO THREE</div>
     <div class="tile" style="height:130px"></div><p class="hidden">Hidden</p>
-    <svg viewBox="0 0 24 24" width="24" height="24"><path fill="currentColor" d="M0 0h10v10H0z"/></svg>`;
+    <svg viewBox="0 0 24 24" width="24" height="24"><path fill="currentColor" d="M0 0h10v10H0z"/></svg>
+    <img hidden src="data:image/PNG;base64,${image.toString("base64")}">`;
   fs.writeFileSync(path.join(materials, html.file), design);
   const captureArgs = exportArgs("HtmlPage", html, { component_reference: "badge.png" });
   const { result: capture } = await job("project", captureArgs);
@@ -182,6 +258,7 @@ test("design exports compile through reviewed ArkUI import", async (t) => {
   assert.equal(fs.existsSync(path.join(capture.output, "import.json")), false);
   assert.deepEqual(fs.readFileSync(capture.component_reference_image), image);
   const bitmap = capture.image_ids["badge.png"];
+  assert.equal(capture.image_ids["data_" + sha(image).slice(0, 20)], bitmap);
   const vectors = [];
   for (const theme of capture.layout) {
     const facts = JSON.parse(fs.readFileSync(path.join(capture.output, theme.facts)));
@@ -321,6 +398,14 @@ struct HostPage {
     assert.equal(rejected.error.code, expected, JSON.stringify(rejected));
     assert.equal(fs.existsSync(input.output), false);
   };
+  // The light theme validates the original bytes. The dark theme declares the same bytes as the other format.
+  for (const [bytes, ext, other] of [[image, "png", "svg"], [Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>'), "svg", "png"]]) {
+    fs.writeFileSync(path.join(materials, "light." + ext), bytes);
+    fs.writeFileSync(path.join(materials, "dark." + other), bytes);
+    fs.writeFileSync(path.join(materials, "alias.html"), `<style>body{background-image:url(light.${ext})}
+      @media(prefers-color-scheme:dark){body{background-image:url(dark.${other})}}</style><body>Asset</body>`);
+    await assertRejected(exportArgs("WrongMediaFormat", { format: "html", file: "alias.html", viewport: html.viewport }), "INVALID_INPUT");
+  }
   fs.writeFileSync(path.join(materials, "dynamic.html"), "<section><script>fetch('/anything')</script></section>");
   await assertRejected(exportArgs("DynamicPage", { ...html, file: "dynamic.html" }), "CAPABILITY_UNAVAILABLE");
   await assertRejected(exportArgs("ContentIsNotSystemUI", { ...html, system_bars: { status: "numericWeight" } }), "EVIDENCE_MISSING");

@@ -40,6 +40,7 @@ export function designSkeleton(name: string, themes: { scheme: string; facts: st
     const { width, height } = measured.viewport;
     const status = measured.systemUi.find(b => b.kind === "status");
     usesInsets ||= !!status;
+    const scrollers = new Map(measured.scrollers.map(item => [item.index, item]));
     const children = new Map<number, MeasuredElement[]>();
     for (const node of measured.nodes) {
       if (node.parent == null || node.style.display === "none" || measured.systemUi.some(b => b.index === node.index)) continue;
@@ -51,25 +52,30 @@ export function designSkeleton(name: string, themes: { scheme: string; facts: st
     if (status && !fullscreen) mark(measured.nodes[status.index]!, "The host owns the status-bar background in a non-fullscreen window");
     function emit(el: ElementFact, depth: number, placement = ""): string {
       const { style: s, rect: r } = el;
-      const kids: ElementFact[] = [...(children.get(el.index) ?? [])];
+      let kids: ElementFact[] = children.get(el.index) ?? [];
+      if (s.display !== "contents" && (!r.width || !r.height)) {
+        if (kids.some(k => k.rect.width && k.rect.height) || el.textRuns?.some(run => run.rect.width && run.rect.height))
+          mark(el, "visible descendants of zero-size box");
+        return "";
+      }
       // Flex and block layout can place bare text alongside element children as its own box.
       if (el.textRuns?.length) {
         const inherited = Object.fromEntries(Object.entries(s).filter(([key]) =>
           key.startsWith("font-") || ["color", "text-align", "line-height", "letter-spacing", "word-spacing", "direction"].includes(key)));
+        const ordered: ElementFact[] = [];
+        let child = 0;
         for (const run of el.textRuns) {
-          const before = kids.findIndex(child => child.index === run.before);
-          kids.splice(before < 0 ? kids.length : before, 0, { ...el, ...run, index: -1, sourceIndex: el.index,
+          // Browser indices follow DOM order, including siblings omitted from the native layout.
+          while (child < kids.length && (run.before === undefined || kids[child]!.index < run.before)) ordered.push(kids[child++]!);
+          ordered.push({ ...el, ...run, index: -1, sourceIndex: el.index,
             tag: "#text", id: undefined, textRuns: undefined, inlineText: undefined, wrappedLines: undefined, visibleText: run.text, before: undefined, after: undefined,
             image: undefined, attributes: {}, style: { ...inherited, display: "inline", visibility: "visible", "border-radius": "0px" } });
         }
+        kids = ordered.concat(kids.slice(child));
       }
       if (s.display === "contents") {
         mark(el, "display:contents grouping");
         return kids.map(k => emit(k, depth)).join("\n");
-      }
-      if (!r.width || !r.height) {
-        if (kids.some(k => k.rect.width && k.rect.height)) mark(el, "visible descendants of zero-size box");
-        return "";
       }
       const pad = "  ".repeat(depth);
       const reviewFeatures = ["background-image", "box-shadow", "transform", "mask-image", "clip-path", "filter"]
@@ -202,7 +208,7 @@ export function designSkeleton(name: string, themes: { scheme: string; facts: st
         return finish(text + applyPadding);
       }
       if (el.text.trim() && !el.textRuns) mark(el, "mixed block and text content");
-      const scroller = measured.scrollers.find(item => item.index === el.index);
+      const scroller = scrollers.get(el.index);
       const kidsVisible = kids.filter(k => k.rect.width && k.rect.height || k.style.display === "contents");
       const row = s.display?.includes("flex") && s["flex-direction"] === "row";
       const x = r.x + padding[3]! + borderWidth[3]!, y = r.y + padding[0]! + borderWidth[0]!;
@@ -241,7 +247,7 @@ export function designSkeleton(name: string, themes: { scheme: string; facts: st
     const background = canvasColor && canvasColor !== "#00000000" ? canvasColor :
       bodyColor && bodyColor !== "#00000000" ? bodyColor : "#ffffffff";
     backgrounds[scheme] = background;
-    const docScroll = measured.scrollers.find(s => s.index === doc.index);
+    const docScroll = scrollers.get(doc.index);
     const scrollId = docScroll && doc.id ? ".id(" + quote(doc.id) + ")" : "";
     const position = `.position({ x: ${round(body.rect.x)}, y: ${round(body.rect.y)} })`;
     const content = emit(body, docScroll ? 4 : 3, position);

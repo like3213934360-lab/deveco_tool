@@ -853,7 +853,7 @@ test("UI failure boundaries and stability", async (t) => {
   });
   await t.test("failed flows remain failed and missing variables fail before deployment", async () => {
     const flowDir = path.join(project, ".arkpilot/flows"); fs.mkdirSync(flowDir, { recursive: true });
-    const fixture = { version: 2, id: run, name: run, app: { bundleName: bundle, module: "entry", ability: "EntryAbility" }, start: { mode: "restart" }, variables: {}, steps: [{ id: "s1", action: "tap", timeoutMs: 3000, selector: { text: "missing-test-element", textMode: "exact" } }] };
+    const fixture = { version: 2, id: run, name: run, app: { bundleName: bundle, module: "entry", ability: "EntryAbility" }, start: { mode: "restart" }, variables: {}, steps: [{ id: "s1", action: "tap", timeoutMs: 3000, selector: { text: "missing-test-element", exact: true } }] };
     const file = path.join(flowDir, `${run}.json`); defer(() => fs.rmSync(file));
     fs.writeFileSync(file, JSON.stringify(fixture));
     const deploy = await job("run", { action: "build_run", project, target, then_flow: run, wait: 0 });

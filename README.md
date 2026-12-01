@@ -23,7 +23,7 @@ npm ci && npm run build
 
 宿主启动入口固定为 `bin/deveco-mcp.mjs`。源码目录启动时会核对源码指纹和全部产物；更新源码后漏构建，会先自动完成本地构建，构建失败则拒绝启动旧代码。npm 包在打包前重建，安装后发现产物不完整或版本不符会明确报错。版本号在编译时固定，启动日志和 `doctor.server.build_id` 可确认实际构建身份。
 
-构建通过不可变目录和原子切换发布新产物，保留已运行连接的分包与资源；现有指向 `dist/cli.js` 的配置也会进入同一启动校验。已运行的连接继续使用原构建，重载宿主 MCP 后才采用新构建。构建和打包按进程租约回收不再使用的旧代，保留活跃宿主及子进程使用的构建；无租约的旧宿主退出前保留其可能使用的旧代，不凭文件年龄删除。npm 包仅包含当前构建。
+构建通过不可变目录和原子切换发布新产物，保留已运行连接的分包与资源；现有指向 `dist/cli.js` 的配置也会进入同一启动校验。已运行的连接继续使用原构建，重载宿主 MCP 后才采用新构建。构建和打包只回收带现行租约协议标记的构建代，并保留活跃宿主及子进程使用的构建。npm 包仅包含当前构建。
 
 用一条命令完成 MCP 配置并导出 Skill。支持 cursor、claude、codex、opencode、trae-cn、codebuddy、qoder、pi；已有同名配置不会被覆盖，除非加 `--force`：
 
@@ -75,7 +75,7 @@ node bin/deveco-mcp.mjs init --host codex --project .      # 项目级配置（.
 | `kb_package` | 成品包 npm 名；显式自定义名称且无 kb_source 时保留 pack 来源 |
 | `npm_registry` | 更新知识包时使用的 npm 源 |
 
-MCP 运行时按文件到期时间清理；退出或电脑休眠期间不能执行删除，恢复运行后补清。电脑缓存和已登记的导出副本受此规则管理，手机图库原视频、工程基线及永久 verify 交付包保留。操作元数据写入状态库并按记录时间保留 24 小时，活跃操作的记录延至操作结束；旧 `audit/operations.jsonl` 在无活跃操作时原子迁移，已过期记录不导入。`hotpath` 内超过 24 小时且模块目录已不存在或内容损坏的状态会回收，有效基线和正在使用的状态保留。删除失败时，每轮仅输出一条精简 stderr 汇总，每个失败路径在现有状态库中保留一条记录，后续检查及重启均跳过，不自动重试；失败文件需手动处理。MCP 重新生成同一路径的文件后按新文件计时。数据库或目录访问等清理基础设施出错时停止本进程的自动清理，修复后重启恢复。无法回收的失败文件不挤占可清理文件的容量预算，磁盘实际占用可能超过上限。
+MCP 运行时按文件到期时间清理；退出或电脑休眠期间不能执行删除，恢复运行后补清。电脑缓存和已登记的导出副本受此规则管理，手机图库原视频、工程基线及永久 verify 交付包保留。操作元数据写入状态库并按记录时间保留 24 小时，活跃操作的记录延至操作结束。`hotpath` 内超过 24 小时且模块目录已不存在或内容损坏的状态会回收，有效基线和正在使用的状态保留。删除失败时，每轮仅输出一条精简 stderr 汇总，每个失败路径在现有状态库中保留一条记录，后续检查及重启均跳过，不自动重试；失败文件需手动处理。MCP 重新生成同一路径的文件后按新文件计时。数据库或目录访问等清理基础设施出错时停止本进程的自动清理，修复后重启恢复。无法回收的失败文件不挤占可清理文件的容量预算，磁盘实际占用可能超过上限。
 
 用 `node bin/deveco-mcp.mjs doctor [project]` 或 `doctor` 工具检查环境。
 
@@ -91,14 +91,14 @@ MCP 运行时按文件到期时间清理；退出或电脑休眠期间不能执�
 | `job` | `wait` / `status` / `list` / `cancel` / `resume` / `read`（按行分页读取日志，支持 `grep`） |
 | `code` | `check`（常驻的 ArkTS 静态检查，`fix` 自动修复安全的问题）/ `lint`（`config_path`、`incremental` 只查未提交文件、`output_path`）/ `api_scan`（按文件或 `modules`，`output_path`）/ `api_versions` / `lsp`：hover、definition、declaration、implementation、references、symbols、workspace_symbols、diagnostics、completion、signature、call_hierarchy（`direction` 调用者/被调用者）。用 `symbol` 加行号提示定位代码，不需要精确列号 / `lsp_restart`（`language` 只重启 ArkTS 或 C++） |
 | `device` | `list` / `info` / `log`（按应用、级别或正则过滤；`from`/`to` 取相对时间段，如 5 分钟前到 1 分钟前；`follow` 加游标持续获取新日志；`clear` 清空；带 `project` 时把报错行里的源码位置定位到工程文件）/ 只读 `shell` / `sqlite`（查询设备数据库或调试包的 RDB 数据库，返回 JSON；默认只读，传 `write` 才可写）/ `send` / `recv` |
-| `ui` | `observe`（截图加精简控件列表）/ `screenshot`（`display` 多屏、`save_path` 另存）/ `tree`（`window`、`depth`（0 不限，1 只有根节点，与 devecocli 一致）、`all_windows` 全部窗口、`node` 单个组件子树）/ `windows` / `find` (absent matches include one bounded window-context query; unknown context remains explicit) / `act`（点击；输入，支持中文和任意特殊字符，默认替换原内容；键入；滑动；滚动；按键和组合键；鼠标点击、移动、滚轮、拖拽；每次返回 `after`：新出现和消失的控件、是否换页，一般不必再 `observe`；`steps` 一次调用执行整条路径，每步自动等待控件出现，可带最终断言，`save_flow` 存成 flow；同一路径重启后又走一遍时会提示存起来）/ `assert` / `visual`（截图回归：按名称和机型保存基准，之后对比，返回变化比例、区域和红框标注图）/ `layout`（检查当前页面的布局问题：超出屏幕、可点区域重叠、文字被裁切或被挤没、点击区域过小；`forms` 在折叠屏、阔折叠、三折叠模拟器上逐个形态和折叠状态检查）/ `perf`（在当前页面滑动，按逐帧时间统计帧率、帧耗时 p50/p95/最大值、卡顿帧和内存变化） / 录屏 `record_start` / `record_stop`（`discard`、`external`、`save_path`）/ `record_status`。**UI 测试会话**由宿主 AI 驱动：`test_start` → `test_step`（执行操作或断言，记录操作前后截图、控件摘要和应用日志片段）→ `review`（宿主看截图做判断；控件断言失败时不能改判为通过）→ `test_finish`（生成 JSON 和 Markdown 报告）→ `test_log` / `test_export` |
-| `ui_flow` | 用 `ui act` 录制可复用的操作流程，以一个最终断言收尾保存，回放时支持变量替换和自动修复，`snapshot` 回放后做截图回归。保存在 `.arkpilot/flows`，兼容 v0.x |
+| `ui` | `observe`（截图加精简控件列表）/ `screenshot`（`display` 多屏、`save_path` 另存）/ `tree`（`window`、`depth`（0 不限，1 只有根节点，与 devecocli 一致）、`all_windows` 全部窗口、`node` 单个组件子树）/ `windows` / `find` （单个选择器支持等待；传 `selectors` 可用一次新快照查同一页的多个控件） / `act`（点击；输入，支持中文和任意特殊字符，默认替换原内容；键入；滑动；滚动；按键和组合键；鼠标点击、移动、滚轮、拖拽；每次返回 `after`：新出现和消失的控件、是否换页，一般不必再 `observe`；`steps` 一次调用执行整条路径，每步自动等待控件出现，可带最终断言，`save_flow` 存成 flow；同一路径重启后又走一遍时会提示存起来）/ `assert` / `visual`（截图回归：按名称和机型保存基准，之后对比，返回变化比例、区域和红框标注图）/ `layout`（检查当前页面的布局问题：超出屏幕、可点区域重叠、文字被裁切或被挤没、点击区域过小；`forms` 在折叠屏、阔折叠、三折叠模拟器上逐个形态和折叠状态检查）/ `perf`（在当前页面滑动，按逐帧时间统计帧率、帧耗时 p50/p95/最大值、卡顿帧和内存变化） / 录屏 `record_start` / `record_stop`（`discard`、`external`、`save_path`）/ `record_status`。**UI 测试会话**由宿主 AI 驱动：`test_start` → `test_step`（执行操作或断言，记录操作前后截图、控件摘要和应用日志片段）→ `review`（宿主看截图做判断；控件断言失败时不能改判为通过）→ `test_finish`（生成 JSON 和 Markdown 报告）→ `test_log` / `test_export` |
+| `ui_flow` | 用 `ui act` 录制可复用的操作流程，以一个最终断言收尾保存，回放时支持变量替换和自动修复，`snapshot` 回放后做截图回归。保存在 `.arkpilot/flows`，选择器与 `ui` 工具共用同一格式 |
 | `diagnose` | `crash`（读取设备 jscrash、cppcrash、appfreeze 日志，或通过 `file` 读取单个 UTF-8 文件、`directory` 读取本地目录，每份最大 4 MB；`hilog=true` 单独提取报告中的 HiLog；`since_minutes` 限定设备时间窗口；提取错误特征和应用调用栈，并匹配故障模式库；带 `project` 时解析已有 ArkTS 源码位置及前后代码。`report=true` 生成 HTML 诊断报告）/ `stack`（`file` 指定采样栈，`limit` 限制热点数）/ `symbolize`（`file` 指定 ELF，`build_id` 校验产物身份，`pc` 传镜像内十六进制偏移）/ `build` |
 | `knowledge` | 离线文档、ArkTS 规则、错误案例和运行时问题模式：`search` / `read`（按 `section` 读取）/ `catalog` / `status` / `update` / `rollback`；`source=cloud` 在线查询 CodeGenie，每段按正文与本地官方文档比对，标注官方 / 官方·非 ArkTS 平台 / 社区 / 未确认 |
 | `skills` | 内置的鸿蒙 Skill：`list` / `read`；`export` 导出为宿主原生的 `SKILL.md`（`path` 指定任意目录）；`install_mcp` 把本服务写入宿主配置（cursor、claude、codex、opencode、trae-cn、codebuddy、qoder、pi；重复执行不会重复写入；atomcode、dsh、deveco 只导出技能）；`init` 一次完成两者；`search` / `install` / `uninstall` 使用 OpenHarmony Skill 市场；卸载已修改或来源未验证的目录需 `force=true` |
-| `auth` | 华为账号浏览器登录支持 `cn`、`global`、`hk`、`mo`。港澳账号按华为 GRS 路由云端知识、签名及团队查询。DevEco Testing 使用其客户端独立登录。支持导入 v0.x 凭据。 |
+| `auth` | 华为账号浏览器登录支持 `cn`、`global`、`hk`、`mo`。港澳账号按华为 GRS 路由云端知识、签名及团队查询。DevEco Testing 使用其客户端独立登录。 |
 | `sign` | `auto`（工程已配置签名时拒绝执行、不做任何修改，`force` 时先准备并验证新材料，再原子切换配置；保留旧材料和证书，需要空闲证书名额；否则一键为真机生成调试签名：密钥库、证书、设备注册、Profile，ACL 权限从 `module.json5` 自动推导，并写入工程的 `signingConfigs`）/ `sign` / `verify` / AppGallery Connect 证书和设备管理 / 逐项操作 `keypair`、`csr`、`certificate_create`、`profile_create`、`profile_delete`。账号属于多个开发者团队时，会在 AGC 新建或删除东西的操作必须指定 `team`（否则列出团队让 AI 先问用户） |
-| `emulator` | `list`（`details`）/ `start`（`boot_mode`、`hdc_port`、`window`）/ `stop`（`name` 或多个 `names`；启动会核验实例、端口及开机完成）/ `create`（`screen_profile` 或自定义 `screen`、`hot_boot`、`instance_path`、`image_root`、`force`）/ `delete` / `images`（按行返回设备类型和系统版本；默认已下载，`all` 全部）/ `install_image`（`force` 重新下载；返回路径、大小、耗时）/ `remove_image` / `license`（接受）/ `license_view`（只读查看）/ `scenario`（电量和充电状态、GPS、光照/湿度/温度/步数/心率传感器、旋转、折叠、运动场景等）。启动、创建、下载镜像时，如果许可协议还没同意，会自动同意并在结果中注明（`auto_accept_license=false` 可关闭） |
+| `emulator` | `list`（`details`）/ `start`（`boot_mode`、`hdc_port`、`window`）/ `stop`（`name` 或多个 `names`；启动会核验实例、端口及开机完成）/ `create`（`screen_profile` 或自定义 `screen`、`hot_boot`、`instance_path`、`image_root`、`force`）/ `delete` / `images`（按行返回设备类型和系统版本；默认已下载，`all` 全部）/ `install_image`（`force` 重新下载；返回路径、大小、耗时）/ `remove_image` / `license`（接受）/ `license_view`（只读查看）/ `scenario`（电量和充电状态 `battery_status`、GPS、光照/湿度/温度/步数/心率传感器、旋转、折叠、运动场景等）。启动、创建、下载镜像时，如果许可协议还没同意，会自动同意并在结果中注明（`auto_accept_license=false` 可关闭） |
 | `hot_reload` | `apply` 把 ArkTS 改动以 HQF 快速修复包推送到运行中的应用，，应用不重启（`files` 指定改动文件，`restart` 打完补丁后重启应用）；`reset` 覆盖安装保存的原始基线包（停止应用、保留数据、不重新编译，校验补丁清零；旧基线须重新部署建立）；`stop_daemon` 停止工程的 hvigor 守护进程 |
 
 `ui action=displays` 枚举目标设备的显示器 ID 和分辨率，可用返回的 ID 指定截图的 `display`。`all=true` 还返回屏幕 ID、刷新率、像素比和旋转角度，设备未提供的字段为 `null`。
@@ -186,7 +186,7 @@ MCP 运行时按文件到期时间清理；退出或电脑休眠期间不能执�
 
 建项时，`device_types` 接受 `phone`、`tablet`、`2in1`、`car`、`wearable`、`tv` 的非空组合，默认 `["phone"]`；去重后写入 `entry/src/main/module.json5`，并在结果中返回。非法类型、已有文件冲突或不可用的 API 映射在写入前报错。
 
-模拟器 `start` 的 `boot_mode` 可选 `coldboot`（保留数据冷启动）、`snapshot`（恢复已保存的 Quick Boot 快照）、`reset`（**清空实例数据**），省略时使用实例默认设置。旧参数 `cold=true` 等价于 `coldboot`，与 `boot_mode` 冲突时报错。`snapshot` 需要 `hot_boot=true`、已有 VM 快照及本次恢复日志证据；无快照、SDK 恢复失败或无法证明恢复时明确报错，不改用冷启动。快照可能恢复原 HDC 端口；与请求端口不一致也会报错。
+模拟器 `start` 的 `boot_mode` 可选 `coldboot`（保留数据冷启动）、`snapshot`（恢复已保存的 Quick Boot 快照）、`reset`（**清空实例数据**），省略时使用实例默认设置。`snapshot` 需要 `hot_boot=true`、已有 VM 快照及本次恢复日志证据；无快照、SDK 恢复失败或无法证明恢复时明确报错，不改用冷启动。快照可能恢复原 HDC 端口；与请求端口不一致也会报错。
 
 `hdc_port` 是 10000–16555 的整数，仅支持单实例；占用时报错，不自动换端口。`window=false` 无窗口启动。已运行实例只接受不带启动设置的等待请求；要改变模式、端口、窗口或路径，先显式停止。启动最长等待 3 分钟，只有匹配实例真正完成开机才成功；取消、超时或失败不自动重启、重置或停止实例，保留失败诊断供检查。
 
@@ -211,11 +211,13 @@ FPS 无有效数据返回 `verdict=inconclusive` 和 `diagnostic_artifact`；`re
 
 验收以 macOS、鸿蒙真机及支持的手机、平板和折叠屏模拟器为主；Windows/Linux 以 GitHub CI 检查为准，不要求额外真实 SDK 或媒体验收。当前模拟器环境不支持有效逐帧采样，帧数据全零按环境限制处理，不再作为 MCP 缺陷追查；返回值仍保持 `inconclusive`，不伪造帧率。真机数据按实际采样判断，数据不足仍不作质量结论。性能以当前测试及既定预算为准，不再追查历史慢调用和历史帧间隔。手表卡片不纳入验收范围，其他受支持设备的卡片链路按各自实际结果验收。录屏保留现有功能与基础校验，不另设长录制、受控音画同步或麦克风来源验收门禁。
 
-宿主兼容验收以 Codex 为准，不要求 WorkBuddy 专项验证。旧凭据导入、Debug/Release 自动签名及云证书/profile 创建删除不追加重复实测门禁；既有功能、回归测试及云端失败反馈保留。
+宿主兼容验收以 Codex 为准，不要求 WorkBuddy 专项验证。Debug/Release 自动签名及云证书/profile 创建删除不追加重复实测门禁；既有功能、回归测试及云端失败反馈保留。
 
 设备平台操作统一在 `device`：`action=app` 配合 `operation=list/info/foreground/start/stop/install/uninstall/clear_cache/clear_data`，无需工程目录。安装传入 `files`（HAP 与应用内 HSP 一起传入）、`user`、`install_timeout`（SDK 秒数）；不提供应用间 HSP 安装，[平台安装说明](https://github.com/openharmony/docs/blob/master/zh-cn/application-dev/tools/bm-tool.md#安装命令install)明确未向第三方应用开放该能力。结果为后台任务，使用 `job wait` 继续等待。卸载和清数据需要 `allow_data_reset=true`。`start` 接受 bundle/ability/module 或 Want 的 URI/action，仅确认系统接受请求，不等于应用正常运行。
 
 `file operation=exists/delete remote=...` 只删除指定文件，不递归删除目录，失败不重复尝试。`clipboard operation=read/write/clear` 使用设备 testhelper。`screen` 提供 size/status/wake/sleep、rotation/rotate（value=0..3）、rotation_lock（布尔值）、sleeptime（毫秒、-1 或 restore）和 viewmode（dark/light）；`system` 提供 time/timezone 的读取与设置，以及 unlock/control_center/notification_center 手势。设备缺少权限或命令时明确失败；结果中的 `verified`、`state_verified` 和 `runtime_verified` 限定证据范围。滑动不代表成功解锁，密码锁仍需要用户解锁。旋转只发送一次设置请求，最多等待 2 秒读取实际方向；UiTest 可能同时解除旋转锁，调用方需显式恢复。viewmode 查询返回当前深浅色及数据来源。缺少旧参数时，从 AbilityManagerService 已就绪记录末尾的系统配置读取主屏颜色模式。缺少有效记录或颜色值会返回错误。此查询不判断自动切换计划；设置回执与应用实际配色需分别核实。测试修改设置后应按原值恢复；sleeptime=restore 取消 MCP 设置的息屏覆盖。安装的 install_timeout 遵循 bm 的 180–600 秒范围。剪贴板保留原始空白与特殊字符，写入/清空后读取校验；time/timezone 返回去除命令提示的值，便于恢复原设置。
+
+`ui {action:"find",selectors:[{key:"save"},{text:"取消",exact:true}]}` 在同一张新界面树上查找 1～128 个控件。结果按输入顺序返回，每项包含匹配总数、当前页和下一页位置。每项默认返回 1 个，`limit` 和 `offset` 应用于每项，总返回上限为 2000 个。一次快照里有未匹配项时只补查一次窗口上下文。
 
 例如 `device {action:"app",operation:"foreground",target:"<serial>"}` 查询前台，`device {action:"screen",operation:"viewmode",value:"dark",target:"<serial>"}` 切换深色；`ui {action:"find",window:123,selector:{text:"保存",text_match:"prefix"},timeout_ms:3000,target:"<serial>"}` 等待指定窗口的匹配控件。查找结果用 offset/limit 分页；选择器还支持 description、focused、scrollable、long_clickable、checkable、within（子树 id/key）和负 index。保留结构化选择器，支持 XPath 1.0 和正则，不解析 CLI DSL/Base64。`project clean` 可传 modules（含 name@target）、execution_mode 和 wait；不传模块保持 SDK 默认清理范围。
 
@@ -271,7 +273,7 @@ tools/          build.mjs、bench.mjs（含性能预算检查）、upstream-sync
 test/           unit / integration / e2e / model；support 与 fixtures 共用
 ```
 
-构建将 `knowledge/`、`templates/` 和 `resources/` 固化到所选构建代的 `assets/`，发布包也从该快照读取资源及第三方许可证；代次入口见 `dist/current.json`。源码工作区在 `npm run build` 时回收无活跃使用者的旧代；升级前未登记租约的旧宿主退出后，下次构建才能安全清理其候选旧代。
+构建将 `knowledge/`、`templates/` 和 `resources/` 固化到所选构建代的 `assets/`，发布包也从该快照读取资源及第三方许可证；代次入口见 `dist/current.json`。源码工作区在 `npm run build` 时清理带现行协议标记且已无使用者的旧构建。
 
 任务机制用一个小型的持久化步骤执行器代替了 LangGraph：
 
@@ -295,10 +297,10 @@ node tools/upstream-sync.mjs # 全量上游对齐检查（有未决策、未对�
 
 ### 从 v0.x 迁移
 
-v0.x 冻结在标签 `v0.4-final`，v1 不读取 v0.x 的状态目录。
+v0.x 冻结在标签 `v0.4-final`。当前版本使用独立的状态目录。
 
-- **流程：** `.arkpilot/flows` 下的文件可以直接使用。
-- **登录：** 执行 `auth action=import`（默认从 `~/.deveco-tool` 导入）。
+- **流程：** 检查 `.arkpilot/flows` 中的选择器。将 `textMode`、`node_id`、`bundle_name`、`clickableOnly` 分别改为 `text_match`、`id`、`bundle`、`clickable`，移除旧选择器附带的 `onScreenOnly`、`limit` 等额外字段。当前录制器生成的流程可以直接使用。
+- **登录：** 使用 `auth action=login` 登录所需的 provider。
 - **工具名：** 已改变，以上面的工具表为准。
 
 ## 许可证
@@ -328,7 +330,7 @@ Requires Node ≥ 22.18, plus DevEco Studio or the Command Line Tools. Devices a
 
 Hosts launch `bin/deveco-mcp.mjs`. In a source checkout it verifies the source fingerprint and all compiled outputs, builds stale/missing outputs locally before starting, and refuses to run old code if that build fails. npm packing rebuilds the package; an incomplete or mismatched installed package fails explicitly. The version is compiled into the code; startup logs and `doctor.server.build_id` identify the actual build.
 
-Builds publish immutable directories through an atomic pointer and retain lazy chunks and assets for existing connections. Existing `dist/cli.js` configurations enter the same startup gate. Running connections keep their original build until the host reloads MCP. Builds and packaging reclaim unused generations using process leases, protecting active hosts and children. Pre-lease hosts retain the older generations they may use until they exit; age alone never permits deletion. npm archives contain only the active build.
+Builds publish immutable directories through an atomic pointer and retain lazy chunks and assets for existing connections. Existing `dist/cli.js` configurations enter the same startup gate. Running connections keep their original build until the host reloads MCP. Builds and packaging reclaim generations marked with the current lease protocol and retain any used by active hosts or children. npm archives contain only the active build.
 
 Register the server and export the skills in one step (cursor, claude, codex, opencode, trae-cn, codebuddy, qoder, pi; existing entries are kept unless you pass `--force`):
 
@@ -379,7 +381,7 @@ Other config keys:
 | `kb_package` | Pack npm name; custom names without kb_source retain pack mode |
 | `npm_registry` | Registry used for knowledge pack updates |
 
-While MCP is running, cleanup follows file expiry deadlines. Deletion catches up after shutdown or sleep. Local caches and tracked export copies expire; phone gallery originals, project baselines and permanent verify bundles remain. Operation metadata lives in SQLite for 24 hours per record, retaining active operations until completion. The old `audit/operations.jsonl` is imported between operations, excluding expired rows. Hot-path state older than 24 hours is reclaimed when corrupt or its module directory is gone; valid and active baselines remain. Each sweep emits at most one short failure summary on stderr and stores one record per failed path in the existing state database. Later checks and restarts skip those files without retrying; remove them manually. Regenerating a file through MCP starts a new lifetime. Database or directory access errors stop automatic cleanup in that process until repaired and restarted. Unreclaimable files do not consume the reclaimable-file quota, so actual disk usage may exceed the limit.
+While MCP is running, cleanup follows file expiry deadlines. Deletion catches up after shutdown or sleep. Local caches and tracked export copies expire; phone gallery originals, project baselines and permanent verify bundles remain. Operation metadata lives in SQLite for 24 hours per record, retaining active operations until completion. Hot-path state older than 24 hours is reclaimed when corrupt or its module directory is gone; valid and active baselines remain. Each sweep emits at most one short failure summary on stderr and stores one record per failed path in the existing state database. Later checks and restarts skip those files without retrying; remove them manually. Regenerating a file through MCP starts a new lifetime. Database or directory access errors stop automatic cleanup in that process until repaired and restarted. Unreclaimable files do not consume the reclaimable-file quota, so actual disk usage may exceed the limit.
 
 Check the setup with `node bin/deveco-mcp.mjs doctor [project]`, or call the `doctor` tool.
 
@@ -393,14 +395,14 @@ Check the setup with `node bin/deveco-mcp.mjs doctor [project]`, or call the `do
 | `job` | `wait` / `status` / `list` / `cancel` / `resume` / `read` (line-paged logs with `grep`) |
 | `code` | `check` (warm ArkTS static checker; `fix` applies safe auto-fixes) / `lint` (`config_path`, `incremental` for uncommitted files, `output_path`) / `api_scan` (files or `modules`, `output_path`) / `api_versions` / `lsp`: hover, definition, declaration, implementation, references, symbols, workspace_symbols, diagnostics, completion, signature, call_hierarchy (`direction` callers / callees). Locate code by `symbol` plus a line hint instead of exact columns / `lsp_restart` (`language` restarts only ArkTS or C++) |
 | `device` | `list` / `info` / `log` (filter by bundle, level or regex; `from`/`to` relative ages, e.g. `from="5m", to="1m"` (omit `to` for now; do not include `ago`); `follow` + cursor streams new lines across calls; `clear`; with `project`, source locations in error lines are resolved to project files) / read-only `shell` / `sqlite` (JSON rows from an on-device database or a debuggable app's RDB store; read-only unless `write`) / `send` / `recv` |
-| `ui` | `observe` (screenshot plus compact element list) / `screenshot` (`display` for multi-screen, `save_path`) / `tree` (`window`, `depth` (0 = unlimited, 1 = root only, as in devecocli), `all_windows`, `node` for one component subtree; depth and default `interactive=true` filters compose, with `shown_nodes`, filter counts and empty-result hints) / `windows` / `find` (absent matches include one bounded window-context query; unknown context remains explicit) / `act` (click, input with Chinese and any special characters and replace-by-default, type, swipe, scroll, key and key chords, mouse click/move/scroll/drag; every act returns `after`: elements that appeared/disappeared and whether the page changed, so observe is rarely needed; `steps` runs a whole path in one call, each step waiting for its element, with an optional final assert and `save_flow`; a path walked again after a relaunch is suggested for saving) / `assert` / `visual` (screenshot regression: baselines per name and device model, change ratio, regions and a red-boxed diff image) / `layout` (layout bugs on the current screen: off screen, overlapping tap targets, clipped or collapsed text, tiny targets; `forms` checks every fold state on foldable, widefold and triplefold emulators) / `perf` (scrolls the current screen and reports fps, frame time p50/p95/max, janky frames and memory from per-frame timestamps; `reasons` names each unmet evidence condition and gesture index, without weakening `inconclusive`) / screen recording `record_start` / `record_stop` (`discard`, `external`, `save_path`) / `record_status`. **UI test sessions** driven by the host AI: `test_start` → `test_step` (actions and assertions with before/after screenshots, element summary and the app's log window) → `review` (host judges a screenshot; a failed control assertion is never overridden) → `test_finish` (JSON + Markdown report) → `test_log` / `test_export` |
-| `ui_flow` | Record reusable flows through `ui act`, save them with a final assert, and replay with variables and self-repair; `snapshot` adds a screenshot regression check. Stored in `.arkpilot/flows`, compatible with v0.x |
+| `ui` | `observe` (screenshot plus compact element list) / `screenshot` (`display` for multi-screen, `save_path`) / `tree` (`window`, `depth` (0 = unlimited, 1 = root only, as in devecocli), `all_windows`, `node` for one component subtree; depth and default `interactive=true` filters compose, with `shown_nodes`, filter counts and empty-result hints) / `windows` / `find` (one `selector` with optional polling or 1–128 `selectors` against one fresh snapshot, ordered pages, default 1 match each) (absent matches include one bounded window-context query; unknown context remains explicit) / `act` (click, input with Chinese and any special characters and replace-by-default, type, swipe, scroll, key and key chords, mouse click/move/scroll/drag; every act returns `after`: elements that appeared/disappeared and whether the page changed, so observe is rarely needed; `steps` runs a whole path in one call, each step waiting for its element, with an optional final assert and `save_flow`; a path walked again after a relaunch is suggested for saving) / `assert` / `visual` (screenshot regression: baselines per name and device model, change ratio, regions and a red-boxed diff image) / `layout` (layout bugs on the current screen: off screen, overlapping tap targets, clipped or collapsed text, tiny targets; `forms` checks every fold state on foldable, widefold and triplefold emulators) / `perf` (scrolls the current screen and reports fps, frame time p50/p95/max, janky frames and memory from per-frame timestamps; `reasons` names each unmet evidence condition and gesture index, without weakening `inconclusive`) / screen recording `record_start` / `record_stop` (`discard`, `external`, `save_path`) / `record_status`. **UI test sessions** driven by the host AI: `test_start` → `test_step` (actions and assertions with before/after screenshots, element summary and the app's log window) → `review` (host judges a screenshot; a failed control assertion is never overridden) → `test_finish` (JSON + Markdown report) → `test_log` / `test_export` |
+| `ui_flow` | Record reusable flows through `ui act`, save them with a final assert, and replay with variables and self-repair; `snapshot` adds a screenshot regression check. Stored in `.arkpilot/flows` using the same selectors as the `ui` tool |
 | `diagnose` | `crash` (reads device jscrash/cppcrash/appfreeze reports, or local UTF-8 reports via `file` or `directory`, up to 4 MB each; `hilog=true` extracts embedded HiLog; `since_minutes` filters device reports; extracts the signature and app frames, matches the fault-pattern library; with `project`, resolves existing ArkTS source locations and surrounding code. `report=true` adds an HTML report) / `stack` (local sample-stack `file`, optional hotspot `limit`) / `symbolize` (ELF `file`, report `build_id`, image-relative hex `pc` offsets) / `build` |
 | `knowledge` | Offline docs, ArkTS rules, error cases and runtime patterns: `search` / `read` (by `section`) / `catalog` / `status` / `update` / `rollback`; `source=cloud` queries CodeGenie online; official labels require matching local official text via local_doc and do not verify the webpage publisher; unmatched or failed checks remain unverified |
 | `skills` | Built-in HarmonyOS skills: `list` / `read`, `export` as native `SKILL.md` for your host (`path` for any directory), `install_mcp` registers this server in the host config (cursor, claude, codex, opencode, trae-cn, codebuddy, qoder, pi; idempotent merge; atomcode, dsh and deveco get skills only), `init` does both, `search` / `install` / `uninstall` from the OpenHarmony skill market |
-| `auth` | Huawei browser login for cloud knowledge and developer signing supports `cn`, `global`, `hk` and `mo`. Hong Kong and Macao accounts use Huawei GRS for service routing. Testing uses its own client login. Supports v0.x credential import. |
+| `auth` | Huawei browser login for cloud knowledge and developer signing supports `cn`, `global`, `hk` and `mo`. Hong Kong and Macao accounts use Huawei GRS for service routing. Testing uses its own client login. |
 | `sign` | `auto` (refuses and changes nothing when the project already has signing unless `force`; prepares and verifies a new chain before atomically switching config, keeps old material and certificates, and needs a free certificate slot; otherwise one-step debug signing for real devices: keystore, certificate, device registration, profile with ACL permissions derived from `module.json5`, and `signingConfigs` in the project) / `sign` / `verify` / AppGallery Connect certificates and devices / itemized `keypair`, `csr`, `certificate_create`, `profile_create`, `profile_delete`. For accounts in several developer teams, actions that create or delete in AGC require `team` (otherwise the teams are listed so the agent asks the user) |
-| `emulator` | `list` (`details`) / `start` (`boot_mode`, `hdc_port`, `window`) / `stop` (`name` or several `names`; start verifies identity, port and boot completion) / `create` (`screen_profile` or custom `screen`, `hot_boot`, `instance_path`, `image_root`, `force`) / `delete` / `images` (rows of device type and OS version; downloaded, `all` for every image) / `install_image` (`force` re-downloads; returns path, size, duration) / `remove_image` / `license` (accept) / `license_view` (read-only) / `scenario` (battery level and charging status, GPS, light/humidity/temperature/steps/heart-rate sensors, rotation, fold, motion scenes, …). Start, create and image download accept the license agreements automatically when needed and say so in the result (`auto_accept_license=false` to opt out) |
+| `emulator` | `list` (`details`) / `start` (`boot_mode`, `hdc_port`, `window`) / `stop` (`name` or several `names`; start verifies identity, port and boot completion) / `create` (`screen_profile` or custom `screen`, `hot_boot`, `instance_path`, `image_root`, `force`) / `delete` / `images` (rows of device type and OS version; downloaded, `all` for every image) / `install_image` (`force` re-downloads; returns path, size, duration) / `remove_image` / `license` (accept) / `license_view` (read-only) / `scenario` (battery level and charging status via `battery_status`, GPS, light/humidity/temperature/steps/heart-rate sensors, rotation, fold, motion scenes, …). Start, create and image download accept the license agreements automatically when needed and say so in the result (`auto_accept_license=false` to opt out) |
 | `hot_reload` | `apply` pushes ArkTS changes to the running app as an HQF quick fix in about 5 s with no restart (`files` limits it to given files, `restart` relaunches after patching); `reset` replacement-installs archived baseline packages (stops the app, preserves data, no rebuild, verifies zero patches; legacy baselines need a new deployment); `stop_daemon` stops the project's hvigor daemon |
 
 Use `run build_run hot_reload=true hot_reload_module=<module>` to record an explicit feature or HSP baseline. Pass the module to `hot_reload apply/reset`. An HSP can patch ArkTS, `rawfile` and `resfile`. Set `restart=true` to relaunch the ability recorded with the baseline. Entry and feature patches also track declared local HAR dependencies, including transitive assets and ArkTS source.
@@ -425,7 +427,7 @@ Test steps and reviews inherit the app, window and display selected in `test_sta
 
 `project export_page` measures local static HTML with an installed Chrome (or an absolute `DEVECO_CHROME` executable). Supply the logical design width and height in `source.viewport`. Omit `output` for a summary, or select a new directory to capture computed layout and reference frames in both color schemes. The export writes an initial native ArkUI page for that viewport to `candidate_page`. Inspect the nodes in `skeleton.review` for unsupported styling and controls, export `arkts_plan` to a second directory, and review the returned import plan. Compare the built page with the matching theme, frame and viewport on the target device. [Plan example](#工具)
 
-`emulator start` supports `boot_mode=coldboot` (preserve data), `snapshot` (restore saved Quick Boot state) and `reset` (**erase instance data**). Omission uses the instance default; legacy `cold=true` means `coldboot`, and conflicting arguments fail. Explicit `snapshot` requires Quick Boot, saved VM state and evidence from this launch's restore log. Missing snapshots, failed restores or unverifiable restores fail without a coldboot retry. A snapshot may restore its original HDC port; a mismatch with the requested port fails too.
+`emulator start` supports `boot_mode=coldboot` (preserve data), `snapshot` (restore saved Quick Boot state) and `reset` (**erase instance data**). Omission uses the instance default. Explicit `snapshot` requires Quick Boot, saved VM state and evidence from this launch's restore log. Missing snapshots, failed restores or unverifiable restores fail without a coldboot retry. A snapshot may restore its original HDC port; a mismatch with the requested port fails too.
 
 `hdc_port` is an integer from 10000 to 16555 for one instance only; an occupied port fails without choosing another. `window=false` starts without a window. Running instances accept only a plain readiness wait; stop explicitly before changing startup settings. Startup waits at most three minutes and succeeds only after identity, requested port and boot completion are verified. Cancellation, timeout and failure retain diagnostics without automatically restarting, resetting or stopping the instance.
 
@@ -433,7 +435,7 @@ These features are independently implemented, with no upstream CLI dependency. U
 
 Acceptance focuses on macOS and supported HarmonyOS devices; Windows/Linux require GitHub CI checks rather than additional SDK/media acceptance. Current simulators lack usable per-frame data and font installation services: these are environment limitations, and missing frame evidence remains `inconclusive`. Watch cards and extra long-recording, audiovisual-sync and microphone-source gates are outside scope. Performance uses current tests and existing budgets, without reopening historical slow calls or frame gaps. App installation supports HAPs and intra-app HSPs through `files`; inter-app HSP installation is unavailable to third-party applications and is not exposed.
 
-Host acceptance targets Codex; WorkBuddy-specific checks are not required. Legacy credential import, Debug/Release automatic signing and cloud certificate/profile creation/deletion do not require repeated live acceptance. Existing features, regression tests and explicit cloud error handling remain.
+Host acceptance targets Codex; WorkBuddy-specific checks are not required. Debug/Release automatic signing and cloud certificate/profile creation/deletion do not require repeated live acceptance. Existing features, regression tests and explicit cloud error handling remain.
 
 Four built-in skills:
 
@@ -486,7 +488,7 @@ tools/          build.mjs, bench.mjs (with performance budgets), upstream-sync.m
 test/           unit / integration / e2e / model; shared support and fixtures
 ```
 
-Builds snapshot `knowledge/`, `templates/` and `resources/` into the selected generation’s `assets/`; packaged installations read resources and third-party licenses from that snapshot. The entry is recorded in `dist/current.json`. In source checkouts, `npm run build` reclaims generations without active users. Candidate generations held by pre-lease hosts remain protected until those hosts exit and a subsequent build runs.
+Builds snapshot `knowledge/`, `templates/` and `resources/` into the selected generation’s `assets/`; packaged installations read resources and third-party licenses from that snapshot. The entry is recorded in `dist/current.json`. In source checkouts, `npm run build` reclaims unused generations marked with the current lease protocol.
 
 Jobs replace LangGraph with a small durable step runner:
 
@@ -510,10 +512,10 @@ node tools/upstream-sync.mjs # exhaustive upstream alignment (exit 1 on undecide
 
 #### Migrating from v0.x
 
-v0.x is frozen at tag `v0.4-final`, and v1 does not read its state directory.
+The v0.x series is available at tag `v0.4-final`. The current release uses its own state directory.
 
-- **Flows:** `.arkpilot/flows` files keep working unchanged.
-- **Logins:** run `auth action=import` (defaults to `~/.deveco-tool`).
+- **Flows:** In selectors under `.arkpilot/flows`, replace `textMode`, `node_id`, `bundle_name`, and `clickableOnly` with `text_match`, `id`, `bundle`, and `clickable`, respectively. Remove extra selector fields such as `onScreenOnly` and `limit`. Flows from the current recorder work as saved.
+- **Logins:** use `auth action=login` with the desired provider.
 - **Tool names:** these changed; the tool table above is the reference.
 
 ### License

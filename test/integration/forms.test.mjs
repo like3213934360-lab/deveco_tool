@@ -4,8 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { after, test } from 'node:test';
-import { pathToFileURL } from 'node:url';
-import { build } from 'esbuild';
+import { importFixture } from "../support/bundle.mjs";
 const root = process.cwd();
 const state = temporaryDirectory("deveco-form-job-");
 const file = path.join(state, 'forms.mjs');
@@ -68,12 +67,11 @@ function reset(extra = {}) {
   };
   return f.controller.signal;
 }
-await build({stdin:{contents:`export * from './src/domains/forms.ts';export {uiTool} from './src/tools/core.ts';export {startJob,waitJob,jobStatus,cancelJob} from './src/core/jobs.ts';export {closeDatabase} from './src/core/db.ts';export {closeCoordination} from './src/core/operations.ts';import './src/jobs.ts';`,resolveDir:root},outfile:file,bundle:true,platform:'node',format:'esm',packages:'external',logLevel:'error',plugins:[{name:'host',setup(b){
+const m = await importFixture(file, {stdin:{contents:`export * from './src/domains/forms.ts';export {uiTool} from './src/tools/core.ts';export {startJob,waitJob,jobStatus,cancelJob} from './src/core/jobs.ts';export {closeDatabase} from './src/core/db.ts';export {closeCoordination} from './src/core/operations.ts';import './src/jobs.ts';`,resolveDir:root},plugins:[{name:'host',setup(b){
   b.onResolve({filter:/device\.js$/},a=>a.importer.replaceAll('\\','/').endsWith('/core/operations.ts')?{path:'routing',namespace:'host'}:undefined);
   b.onResolve({filter:/^(?:\.\/ui\.js|\.\/device\.js|\.\/entries\.js|node:timers\/promises)$/},a=>a.importer.replaceAll('\\', '/').endsWith('/domains/forms.ts')?{path:a.path,namespace:'host'}:undefined);
   b.onLoad({filter:/.*/,namespace:'host'},a=>({resolveDir:root,contents:a.path==='routing'?`export const resolveTarget=async(t)=>t;`:a.path==='./ui.js'?`export {select,subtree,center} from ${JSON.stringify(path.join(root,'src/domains/ui.ts'))};export const invalidate=()=>{};export const dumpTree=async()=>globalThis.__forms.tree();export const act=async(t,a,s)=>globalThis.__forms.act(a,s);`:a.path==='./device.js'?`export const hilog=async()=>{if(globalThis.__forms.failInspect)throw new Error('log unavailable');return {tail:'formId=9223372036854775801 reason=application_specific',scan:{possibly_truncated:false}}};export const shell=async(t,args)=>({stdout:args[0]==='param'?'phone':JSON.stringify({hapModuleInfos:[{moduleName:'phone'}]})});`:a.path==='./entries.js'?`export const entryGraph=()=>({bundle:'com.example.cards',entries:[]});`:`export const setTimeout=async(ms,v,{signal})=>{signal.throwIfAborted();};`}));
-}}]});
-const m = await import(pathToFileURL(file));
+}}] });
 after(async()=>{await m.closeCoordination();await m.closeDatabase(); fs.rmSync(file,{force:true});fs.rmSync(state,{recursive:true,force:true}); delete globalThis.__forms; });
 const input = {target:'selected-emulator',bundle,max_pages:8};
 test('inventory scans beyond three pages, deduplicates wrapper keys and retains 64-bit IDs',async()=>{

@@ -1,3 +1,4 @@
+import type { BatchStep as WireStep } from "../tools/core.js";
 import { errorResult, ToolError } from "../core/errors.js";
 import { automaticActions, automaticResult, acceptAgreements, act, center, describe, dumpTree, invalidate, nativeScrollBudget, scrollTarget, pickMatch, select, treeSignature, waitFor, type Action, type AutomaticResult, type Selector, type UiNode } from "./ui.js";
 
@@ -117,20 +118,7 @@ export function screenDiff(before: UiNode[], after: UiNode[], limit = 10, bundle
 
 /* ------------------------------ batch steps ------------------------------ */
 
-export interface BatchStep {
-  op: Action["action"] | "wait";
-  selector?: Selector;
-  to?: Selector;
-  x?: number; y?: number; x2?: number; y2?: number;
-  text?: string; append?: boolean; key?: string; keys?: string[];
-  touch?: { scale?: number; degrees?: number; radius?: number };
-  direction?: "up" | "down" | "left" | "right"; speed?: number;
-  scroll_offset?: number;
-  duration_ms?: number;
-  button?: "left" | "right" | "middle"; ticks?: number;
-  /** wait: selector to wait for (visible); ms: fixed pause */
-  ms?: number; timeout_ms?: number;
-}
+export type BatchStep = Omit<WireStep, "op"> & { op: Action["action"] | "wait" };
 
 export const needsPoint = new Set(["click", "double_click", "long_click", "input", "clear_text", "swipe", "drag", "mouse_click", "mouse_double_click", "mouse_long_click", "mouse_move", "mouse_scroll"]);
 export const SYNC_HOLD_MS = 30000;

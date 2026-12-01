@@ -166,7 +166,8 @@ export async function measureScroll(target: string, options: PerfOptions, signal
   const watermark = previousFrames.length ? Math.max(...previousFrames) : 0;
   boundaryFailure ??= previousFrames.length ? undefined : "no_pre_run_timestamps";
   const cleared = await capture(["hidumper -s RenderService -a 'composer fpsClear'"], 10000);
-  const clearFailed = !!cleared.error || cleared.code !== 0 || /\[fail\]|\berror\b|not supported|permission denied/i.test((cleared.stdout ?? "") + (cleared.stderr ?? ""));
+  const clearFailure = perfCommandFailure(cleared);
+  const clearFailed = clearFailure !== undefined && clearFailure !== "empty_output"; // fpsClear can succeed silently.
   const series: number[][] = [], dumps: Capture[] = [];
   let composerFailure: string | undefined;
   const sampleComposer = async (commandSignal = signal) => {

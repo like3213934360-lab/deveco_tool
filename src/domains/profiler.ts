@@ -5,7 +5,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { saveArtifact } from "../core/artifacts.js";
 import { config } from "../core/config.js";
-import { errorResult, invariant, ToolError } from "../core/errors.js";
+import { invariant, ToolError } from "../core/errors.js";
 import { isFile } from "../core/files.js";
 import { killTree, run, spawnManaged } from "../core/proc.js";
 import { toolchain, toolCommand, type Toolchain } from "../core/toolchain.js";
@@ -251,6 +251,16 @@ export function extractLaunchMetrics(
     const stages: { stage: string; start_offset_ms: number; duration_ms: number; source: string; detail?: string }[] = [];
     let startAnchorTs: number | undefined;
     let startAnchorSource: string | undefined;
+    function addSlice(stage: string, source: "callstack" | "frame_slice", slice: { ts: number; dur: number; name?: string }) {
+      if (startAnchorTs === undefined) return;
+      stages.push({
+        stage,
+        start_offset_ms: nsToMs(Math.max(0, slice.ts - startAnchorTs)),
+        duration_ms: nsToMs(Math.max(0, slice.dur)),
+        source,
+        ...(slice.name !== undefined ? { detail: slice.name } : {}),
+      });
+    }
 
     // 1. Official app_startup table if populated by trace_streamer
     if (tableNames.has("app_startup") && proc) {
@@ -282,10 +292,10 @@ export function extractLaunchMetrics(
         const trigger = db.prepare(
           "SELECT ts, dur, name FROM callstack WHERE (name LIKE '%StartAbility%' OR name LIKE '%InnerStartAbility%' OR name LIKE '%AppSpawn%') AND (name LIKE ? OR ? = '%') ORDER BY ts ASC LIMIT 1",
         ).get(bundlePat, bundlePat) as { ts: number; dur: number; name: string } | undefined;
-        if (trigger && (!proc?.start_ts || trigger.ts <= proc.start_ts + 2_000_000_000)) {
+        if (trigger && (proc?.start_ts == null || trigger.ts <= proc.start_ts + 2_000_000_000)) {
           startAnchorTs = trigger.ts;
           startAnchorSource = "system_start_ability";
-          stages.push({ stage: "start_ability_trigger", start_offset_ms: 0, duration_ms: nsToMs(Math.max(0, trigger.dur)), source: "callstack", detail: trigger.name });
+          addSlice("start_ability_trigger", "callstack", trigger);
         }
       }
 
@@ -294,7 +304,7 @@ export function extractLaunchMetrics(
           "SELECT name, ts, dur, depth FROM callstack WHERE callid IN (?, ?) ORDER BY ts ASC LIMIT 4000",
         ).all(mainThread.id, mainThread.itid) as typeof mainSlices;
         if (startAnchorTs === undefined && mainSlices.length) {
-          if (proc?.start_ts && proc.start_ts < mainSlices[0]!.ts) {
+          if (proc?.start_ts != null && proc.start_ts < mainSlices[0]!.ts) {
             startAnchorTs = proc.start_ts;
             startAnchorSource = "process_start_ts";
           } else {
@@ -324,13 +334,7 @@ export function extractLaunchMetrics(
           if ((stage === "first_layout" || stage === "first_render") && slice.ts < pageGateTs) continue;
           if (!seen.has(stage) && re.test(slice.name)) {
             seen.add(stage);
-            stages.push({
-              stage,
-              start_offset_ms: nsToMs(Math.max(0, slice.ts - startAnchorTs)),
-              duration_ms: nsToMs(Math.max(0, slice.dur)),
-              source: "callstack",
-              detail: slice.name,
-            });
+            addSlice(stage, "callstack", slice);
           }
         }
       }
@@ -350,14 +354,7 @@ export function extractLaunchMetrics(
           const placeholder = db.prepare(
             "SELECT ts, dur FROM frame_slice WHERE ipid=? AND type=0 AND ts>=? AND (ts + COALESCE(dur, 0)) < ? ORDER BY ts ASC LIMIT 1",
           ).get(proc.ipid, launchFloorTs, contentGateTs) as { ts: number; dur: number } | undefined;
-          if (placeholder && startAnchorTs !== undefined) {
-            stages.push({
-              stage: "start_window_rendered",
-              start_offset_ms: nsToMs(Math.max(0, placeholder.ts - startAnchorTs)),
-              duration_ms: nsToMs(Math.max(0, placeholder.dur)),
-              source: "frame_slice",
-            });
-          }
+          if (placeholder) addSlice("start_window_rendered", "frame_slice", placeholder);
         }
         const hasDst = hasTableColumn(db, "frame_slice", "dst");
         const first = db.prepare(
@@ -368,27 +365,13 @@ export function extractLaunchMetrics(
         if (first) {
           firstFrameEndTs = first.ts + Math.max(0, first.dur);
           firstFrameSource = "frame_slice";
-          if (startAnchorTs !== undefined) {
-            stages.push({
-              stage: "first_frame_rendered",
-              start_offset_ms: nsToMs(Math.max(0, first.ts - startAnchorTs)),
-              duration_ms: nsToMs(Math.max(0, first.dur)),
-              source: "frame_slice",
-            });
-          }
+          addSlice("first_frame_rendered", "frame_slice", first);
           if (hasDst && typeof first.dst === "number" && first.dst > 0) {
             const rsFrame = db.prepare("SELECT ts, dur FROM frame_slice WHERE id=? LIMIT 1").get(first.dst) as { ts: number; dur: number } | undefined;
             if (rsFrame && rsFrame.ts + Math.max(0, rsFrame.dur) > firstFrameEndTs && rsFrame.ts <= firstFrameEndTs + 100_000_000) {
               firstFrameEndTs = rsFrame.ts + Math.max(0, rsFrame.dur);
               firstFrameSource = "frame_slice_rs";
-              if (startAnchorTs !== undefined) {
-                stages.push({
-                  stage: "first_frame_render_phase",
-                  start_offset_ms: nsToMs(Math.max(0, rsFrame.ts - startAnchorTs)),
-                  duration_ms: nsToMs(Math.max(0, rsFrame.dur)),
-                  source: "frame_slice",
-                });
-              }
+              addSlice("first_frame_render_phase", "frame_slice", rsFrame);
             }
           }
         }
@@ -404,28 +387,14 @@ export function extractLaunchMetrics(
         ).get(appRender.ts, appEnd + 80_000_000) as { ts: number; dur: number; name: string } | undefined;
         firstFrameEndTs = rs ? Math.max(appEnd, rs.ts + Math.max(0, rs.dur)) : appEnd;
         firstFrameSource = rs ? "render_service_composition" : "vsync_render_slice";
-        stages.push({
-          stage: "first_frame_rendered",
-          start_offset_ms: nsToMs(Math.max(0, appRender.ts - startAnchorTs)),
-          duration_ms: nsToMs(Math.max(0, appRender.dur)),
-          source: "callstack",
-          detail: appRender.name,
-        });
-        if (rs) {
-          stages.push({
-            stage: "first_frame_composition",
-            start_offset_ms: nsToMs(Math.max(0, rs.ts - startAnchorTs)),
-            duration_ms: nsToMs(Math.max(0, rs.dur)),
-            source: "callstack",
-            detail: rs.name,
-          });
-        }
+        addSlice("first_frame_rendered", "callstack", appRender);
+        if (rs) addSlice("first_frame_composition", "callstack", rs);
       }
     }
 
     // 4. Main-thread blockers & ArkTS execution attribution (bounded)
     const winStart = startAnchorTs ?? traceRange?.start_ts ?? 0;
-    const winEnd = firstFrameEndTs ? firstFrameEndTs + 500_000_000 : (traceRange?.end_ts ?? Number.MAX_SAFE_INTEGER);
+    const winEnd = firstFrameEndTs !== undefined ? firstFrameEndTs + 500_000_000 : (traceRange?.end_ts ?? Number.MAX_SAFE_INTEGER);
     let blockers: { name: string; duration_ms: number; offset_ms: number; depth: number; source?: unknown }[] = [];
     if (mainThread && tableNames.has("callstack")) {
       let top = db.prepare(
@@ -689,6 +658,11 @@ async function runProfilerCliAnalysis(
   return payload;
 }
 
+async function saveReport<T extends object>(report: T, jobId?: string) {
+  const artifact = await saveArtifact(JSON.stringify(report, null, 2), "application/json", jobId);
+  return { ...report, report_artifact: artifact.artifact_id };
+}
+
 export async function analyzeTraceFile(localFile: string, options: ProfileOptions, signal: AbortSignal) {
   invariant(path.isAbsolute(localFile), "INVALID_INPUT", "local trace path must be absolute");
   const stat = fs.lstatSync(localFile, { throwIfNoEntry: false });
@@ -702,15 +676,13 @@ export async function analyzeTraceFile(localFile: string, options: ProfileOption
     if (runtime.engine === "profiler_cli") {
       const isPerf = /\.(?:data|perf)$/i.test(localFile);
       const payload = await runProfilerCliAnalysis(runtime, isPerf ? undefined : localFile, isPerf ? localFile : undefined, { ...options, limit }, tempDir, signal);
-      const artifact = await saveArtifact(JSON.stringify(payload, null, 2), "application/json");
-      return { ...payload, report_artifact: artifact.artifact_id };
+      return await saveReport(payload);
     }
 
     const dbPath = path.join(tempDir, "trace.db");
     await runTraceStreamer(runtime, localFile, dbPath, signal);
     const report = extractLaunchMetrics(dbPath, { ...options, limit });
-    const artifact = await saveArtifact(JSON.stringify(report, null, 2), "application/json");
-    return { ...report, report_artifact: artifact.artifact_id };
+    return await saveReport(report);
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
@@ -783,8 +755,7 @@ export async function profileColdStart(target: string, options: ProfileOptions, 
       });
       const payload = await runProfilerCliAnalysis(runtime, outputs.htrace, outputs.perf, { ...options, bundle, ability, limit }, tempDir, signal);
       const report = { ...payload, seconds };
-      const artifact = await saveArtifact(JSON.stringify(report, null, 2), "application/json", jobId);
-      return { ...report, report_artifact: artifact.artifact_id };
+      return await saveReport(report, jobId);
     }
 
     const token = crypto.randomBytes(6).toString("hex");
@@ -958,8 +929,7 @@ export async function profileColdStart(target: string, options: ProfileOptions, 
         seconds,
         cpu_sampling: cpuSampling,
       };
-      const artifact = await saveArtifact(JSON.stringify(result, null, 2), "application/json", jobId);
-      return { ...result, report_artifact: artifact.artifact_id };
+      return await saveReport(result, jobId);
     } catch (error) {
       failure = error;
       if (hpChild) killTree(hpChild);

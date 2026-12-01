@@ -14,6 +14,7 @@ const out = temporaryDirectory("deveco-unit-");
 process.on("exit", () => { try { fs.rmSync(out, { recursive: true, force: true }); } catch { /* Windows: file still locked */ } }); // tests leave nothing behind
 const entry = path.join(out, "entry.ts");
 fs.writeFileSync(entry, [
+  `export { LspMessages } from ${JSON.stringify(path.join(root, "src/core/lsp-client.ts"))};`,
   `export { parseWindows, pngGray, blankScore, select, flatten, compactTree } from ${JSON.stringify(path.join(root, "src/domains/ui.ts"))};`,
   `export { checklist } from ${JSON.stringify(path.join(root, "src/domains/uitest.ts"))};`,
   `export { mergeCodexToml, mergeJsonConfig, installMcp } from ${JSON.stringify(path.join(root, "src/domains/hostconfig.ts"))};`,
@@ -37,6 +38,63 @@ fs.writeFileSync(entry, [
 await build({ entryPoints: [entry], outfile: path.join(out, "entry.mjs"), bundle: true, format: "esm", platform: "node", packages: "external", logLevel: "error", nodePaths: [path.join(root, "node_modules")] });
 fs.symlinkSync(path.join(root, "node_modules"), path.join(out, "node_modules"), "junction"); // junction: no admin rights needed on Windows
 const m = await import(pathToFileURL(path.join(out, "entry.mjs")).href);
+
+test("LSP framing preserves message order and content across every pair of cuts", () => {
+  const messages = [{ text: "é字🌏�" }, { id: 0 }];
+  const frames = Buffer.concat(messages.map(message => {
+    const body = Buffer.from(JSON.stringify(message));
+    return Buffer.concat([Buffer.from(`Content-Length: ${body.length}\r\n\r\n`), body]);
+  }));
+  for (let first = 0; first <= frames.length; first++) {
+    for (let last = first; last <= frames.length; last++) {
+      const reader = new m.LspMessages();
+      const decoded = [frames.subarray(0, first), frames.subarray(first, last), frames.subarray(last)]
+        .flatMap(part => [...reader.receive(part)]);
+      assert.deepEqual(decoded, messages, `cuts ${first}, ${last}`);
+    }
+  }
+});
+
+test("LSP requires one unambiguous byte count across every header split", () => {
+  const headers = ["X-A: 0", "cOnTeNt-LeNgTh:\t2 ", "X-B: 1"];
+  const cases = [headers, ...["2", "02", "10", "unknown"].flatMap(value => [
+    [`Content-Length: ${value}`, ...headers], [...headers, `Content-Length: ${value}`],
+  ])];
+  for (const fields of cases) {
+    const frame = Buffer.from(fields.join("\r\n") + "\r\n\r\n{}");
+    for (let cut = 0; cut <= frame.length; cut++) {
+      const reader = new m.LspMessages();
+      const read = () => [...reader.receive(frame.subarray(0, cut)), ...reader.receive(frame.subarray(cut))];
+      if (fields === headers) assert.deepEqual(read(), [{}]);
+      else assert.throws(read, { code: "LSP_PROTOCOL_ERROR" });
+    }
+  }
+});
+
+test("LSP rejects malformed UTF-8 inside JSON strings at every chunk boundary", () => {
+  for (const bytes of [[0xff], [0xc3, 0x28], [0xe2, 0x82], [0xc0, 0xaf], [0xed, 0xa0, 0x80]]) {
+    const body = Buffer.concat([Buffer.from('{"path":"'), Buffer.from(bytes), Buffer.from('"}')]);
+    const frame = Buffer.concat([Buffer.from(`Content-Length: ${body.length}\r\n\r\n`), body]);
+    for (let cut = 0; cut <= frame.length; cut++) {
+      const reader = new m.LspMessages();
+      assert.throws(() => [...reader.receive(frame.subarray(0, cut)), ...reader.receive(frame.subarray(cut))], { code: "LSP_PROTOCOL_ERROR" });
+    }
+  }
+});
+
+test("LSP header limit excludes every byte of the delimiter, even across reads", () => {
+  const tooLong = Buffer.alloc(8193, "a");
+  assert.throws(() => [...new m.LspMessages().receive(tooLong)], { code: "LSP_PROTOCOL_ERROR" });
+  for (const size of [8191, 8192, 8193]) {
+    const frame = Buffer.from("Content-Length: 2\r\nX-Pad: ".padEnd(size, "a") + "\r\n\r\n{}");
+    for (let cut = size; cut <= size + 4; cut++) {
+      const reader = new m.LspMessages();
+      const read = () => [...reader.receive(frame.subarray(0, cut)), ...reader.receive(frame.subarray(cut))];
+      if (size <= 8192) assert.deepEqual(read(), [{}], `header ${size}, cut ${cut}`);
+      else assert.throws(read, { code: "LSP_PROTOCOL_ERROR" });
+    }
+  }
+});
 
 test("regional service discovery validates every credential destination", () => {
   const routes = { spaceintroduce: "https://sg.devecostudio.huawei.com", agcups: "https://connect-api.cloud.huawei.com", agcsign: "https://connect-api-dra.cloud.huawei.com" };
@@ -310,6 +368,36 @@ test("emulator create arguments and license state", () => {
   assert.equal(m.agreementsAccepted(""), false);
 });
 
+test("subtrees match an ancestor walk for every four-node ordered forest and filter", () => {
+  // Induction for any finite filtered forest with unique indices and each present parent before its children.
+  // A(v) means that walking from v through present parents reaches a match, including v itself.
+  // After k nodes, keep = {v.i | v in the prefix and A(v)}, and result lists those nodes in input order.
+  // Initially both are empty. The prefix skipped by findIndex has no match, hence no chain to one.
+  // At v, its chain either matches v or continues at its present parent. By the induction hypothesis,
+  // that second case succeeds exactly when keep contains v.parent. A missing parent ends the chain.
+  // The loop adds that fresh index and appends v exactly in these cases, preserving all earlier decisions.
+  // At the end this gives the required ordered result, including an empty result when no match exists.
+  for (let p1 = -1; p1 < 1; p1++) for (let p2 = -1; p2 < 2; p2++) for (let p3 = -1; p3 < 3; p3++) {
+    const parents = [-1, p1, p2, p3];
+    for (let roots = 0; roots < 16; roots++) for (let present = 0; present < 16; present++) {
+      const nodes = parents.map((parent, i) => ({
+        i, parent: parent < 0 ? null : parent,
+        [i % 2 ? "key" : "id"]: roots & (1 << i) ? "match" : "other",
+      })).filter(n => present & (1 << n.i));
+      // The string mask can match multiple ids/keys. Numeric targets include an absent index (4).
+      for (const target of ["match", roots % 5]) {
+        const expected = nodes.filter(n => {
+          for (let i = n.i; i >= 0 && (present & (1 << i)); i = parents[i]) {
+            if (target === "match" ? roots & (1 << i) : i === target) return true;
+          }
+          return false;
+        });
+        assert.deepEqual(m.subtree(nodes, target), expected, JSON.stringify({ parents, roots, present, target }));
+      }
+    }
+  }
+});
+
 test("component subtree by id and device-side text encoding", () => {
   const n = (i, parent, id) => ({ i, parent, depth: 0, id, key: id, type: "X", text: "", rect: null });
   const nodes = [n(0, null, "root"), n(1, 0, "box"), n(2, 1, "a"), n(3, 2, "b"), n(4, 0, "other")];
@@ -342,6 +430,16 @@ test("run module selection follows the device type (phone vs watch entry)", () =
   assert.deepEqual(m.selectRunModules(project, { modules: ["watch"], deviceType: "wearable" }).modules.map((x) => x.name), ["watch"]);
   const single = { ...project, modules: [mod("phone", "entry", ["phone"])] };
   assert.equal(m.selectRunModules(single, {}).reason, "only runnable module");
+  for (const deviceType of ["phone", "wearable", "tablet"]) for (const declared of ["phone", "wearable", "tablet"]) {
+    const entry = mod("app", "entry", [declared]);
+    for (const modules of [[entry], [project.modules[2], entry], [entry, project.modules[2]]]) {
+      for (const choice of [{}, { modules: ["app"] }]) {
+        const select = () => m.selectRunModules({ ...project, modules }, { deviceType, ...choice }).modules.map(x => x.name);
+        if (deviceType === declared) assert.deepEqual(select(), ["app"]);
+        else assert.throws(select, { code: "DEVICE_MISMATCH" });
+      }
+    }
+  }
 });
 
 test("emulator CLI failures are detected from output (it exits 0)", () => {
@@ -381,6 +479,16 @@ test("ArkTS checker: braces in comments/strings and HMS containers are not error
   // Real violations are still reported.
   const bad = write("C.ets", "@Component\nstruct C {\n  @Builder\n  item() {\n    let x: number = 1\n    Text('a')\n  }\n  build() { this.item() }\n}\n");
   assert.deepEqual(rules(chk.validateBuilderBodyStatements, bad), ["builder-body-ui-only"]);
+  // Delimiters inside a literal or comment cannot open or close a builder, even before a real violation.
+  for (const braces of ["{", "}", "{{{", "}}}", "}{", "{{}}"]) {
+    for (const fragment of [`// ${braces}`, `/* ${braces} */`, `Text('${braces}')`, `Text("${braces}")`]) {
+      for (const statement of ["Text('ok')", "let count: number = 1"]) {
+        const file = write("Decorated.ets", ["@Component", "struct A {", "@Builder", "item() {", fragment, statement, "}",
+          "private later(): number {", "return 2", "}", "build() { this.item() }", "}"].join("\n"));
+        assert.deepEqual(rules(chk.validateBuilderBodyStatements, file), statement.startsWith("let") ? ["builder-body-ui-only"] : []);
+      }
+    }
+  }
   // @Entry root: an atomic component is an error; an unknown/custom component is not judged.
   const leaf = write("D.ets", "@Entry\n@Component\nstruct D {\n  build() {\n    Image('x')\n  }\n}\n");
   assert.deepEqual(rules(chk.validateEntryBuildRootNode, leaf), ["entry-build-root-node"]);
@@ -435,6 +543,31 @@ test("cloud answers: labelled by text found in official docs, not by title; offi
   assert.equal(packed.shown.has(3), false, "a second section of the same official doc is not repeated");
   assert.ok(packed.content.length <= 3100);
   assert.match(m.AUTHORITY, /SDK declarations/);
+});
+
+test("cloud excerpts include truncation marks in the available character budget", () => {
+  for (const prefix of ["", "first section\n"]) {
+    const first = prefix ? [{ n: 1, origin: "official", text: prefix }] : [];
+    for (const room of [299, 300, 301, 599, 600, 601, 602, 1200]) {
+      for (const length of [room - 1, room, room + 1]) {
+        const text = "字".repeat(length);
+        const packed = m.packCloudSections([...first, { n: 2, origin: "community", text }], prefix.length + room);
+        assert.ok(packed.content.length <= prefix.length + room);
+        if (room < 300) assert.equal(packed.shown.has(2), false);
+        else if (length <= Math.min(600, room)) {
+          assert.equal(packed.content, prefix + text);
+          assert.equal(packed.clipped.has(2), false);
+        } else {
+          assert.ok(packed.clipped.has(2));
+          assert.equal(packed.content.length - prefix.length, Math.min(room, 602));
+          assert.ok(packed.content.endsWith("…\n"));
+          assert.ok(packed.content.startsWith(prefix));
+        }
+      }
+    }
+  }
+  const capped = m.packCloudSections([{ n: 1, origin: "community", text: "x".repeat(700) }], 1000);
+  assert.equal(capped.content, "x".repeat(600) + "…\n");
 });
 
 test("cloud source hints never establish official provenance and lookup failures remain explicit", async () => {
@@ -810,14 +943,15 @@ test("profilerRuntime detects official CLT jar and extractLaunchMetrics computes
 
   const dbPath = path.join(out, "launch.db");
   const db = new DatabaseSync(dbPath);
-  db.exec(`
+  const traceSchema = `
     CREATE TABLE trace_range (start_ts INTEGER, end_ts INTEGER);
     CREATE TABLE process (id INTEGER PRIMARY KEY, ipid INTEGER, pid INTEGER, name TEXT, start_ts INTEGER, slice_count INTEGER);
     CREATE TABLE thread (id INTEGER PRIMARY KEY, itid INTEGER, tid INTEGER, name TEXT, is_main_thread INTEGER, ipid INTEGER, start_ts INTEGER, end_ts INTEGER, switch_count INTEGER);
     CREATE TABLE callstack (id INTEGER PRIMARY KEY, callid INTEGER, ts INTEGER, dur INTEGER, name TEXT, depth INTEGER);
     CREATE TABLE frame_slice (id INTEGER PRIMARY KEY, ipid INTEGER, itid INTEGER, ts INTEGER, dur INTEGER, type INTEGER, flag INTEGER, depth INTEGER);
     CREATE TABLE thread_state (id INTEGER PRIMARY KEY, itid INTEGER, ts INTEGER, dur INTEGER, state TEXT, cpu INTEGER);
-  `);
+  `;
+  db.exec(traceSchema);
   db.exec(`
     INSERT INTO trace_range VALUES (1000000000, 1500000000);
     INSERT INTO process VALUES (1, 1, 4242, 'com.example.dem', 1015000000, 6);
@@ -891,19 +1025,45 @@ test("profilerRuntime detects official CLT jar and extractLaunchMetrics computes
 
   const emptyDbPath = path.join(out, "inconclusive.db");
   const db2 = new DatabaseSync(emptyDbPath);
+  db2.exec(traceSchema);
   db2.exec(`
-    CREATE TABLE trace_range (start_ts INTEGER, end_ts INTEGER);
-    CREATE TABLE process (id INTEGER PRIMARY KEY, ipid INTEGER, pid INTEGER, name TEXT, start_ts INTEGER, slice_count INTEGER);
-    CREATE TABLE thread (id INTEGER PRIMARY KEY, itid INTEGER, tid INTEGER, name TEXT, is_main_thread INTEGER, ipid INTEGER, start_ts INTEGER, end_ts INTEGER, switch_count INTEGER);
-    CREATE TABLE callstack (id INTEGER PRIMARY KEY, callid INTEGER, ts INTEGER, dur INTEGER, name TEXT, depth INTEGER);
-    CREATE TABLE frame_slice (id INTEGER PRIMARY KEY, ipid INTEGER, itid INTEGER, ts INTEGER, dur INTEGER, type INTEGER, flag INTEGER, depth INTEGER);
-    CREATE TABLE thread_state (id INTEGER PRIMARY KEY, itid INTEGER, ts INTEGER, dur INTEGER, state TEXT, cpu INTEGER);
     INSERT INTO trace_range VALUES (1000, 2000);
     INSERT INTO process VALUES (1, 1, 9999, 'com.example.dem', NULL, 0);
     INSERT INTO thread VALUES (1, 20, 9999, 'main', 1, 1, NULL, NULL, 0);
   `);
-  db2.close();
-  const inc = await m.extractLaunchMetrics(emptyDbPath, { bundle: "com.example.demo", pid: 9999, limit: 5 });
-  assert.equal(inc.verdict, "inconclusive");
-  assert.equal(inc.cold_start_ms, null);
+  try {
+    const read = () => m.extractLaunchMetrics(emptyDbPath, { bundle: "com.example.demo", pid: 9999, limit: 5 });
+    const inc = read();
+    assert.equal(inc.verdict, "inconclusive");
+    assert.equal(inc.cold_start_ms, null);
+
+    const slice = db2.prepare("INSERT INTO callstack(callid, ts, dur, name, depth) VALUES (20, ?, 1000000, ?, 0)");
+    const frame = db2.prepare("INSERT INTO frame_slice(ipid, itid, ts, dur, type, flag) VALUES (1, 20, ?, ?, 0, 0)");
+    for (const origin of [0, 1, 50_000_000, 1_000_000_000_000]) {
+      db2.prepare("UPDATE process SET start_ts=?").run(origin);
+      db2.prepare("UPDATE trace_range SET start_ts=?, end_ts=?").run(origin, origin + 4_000_000_000);
+      for (const placeholderCount of [0, 1, 5]) {
+        db2.exec("DELETE FROM callstack; DELETE FROM frame_slice");
+        for (let i = 1; i <= placeholderCount; i++) frame.run(origin + i * 1_000_000, 100_000);
+        slice.run(origin + 10_000_000, "LoadPage pages/Index");
+        slice.run(origin + 40_000_000, "FlushLayoutTask");
+        frame.run(origin + 50_000_000, 7_000_000);
+        for (const lateStart of [false, true]) {
+          if (lateStart) slice.run(origin + 3_000_000_000, "StartAbility com.example.demo");
+          const sample = read(), context = JSON.stringify({ origin, placeholderCount, lateStart });
+          assert.equal(sample.anchors.start, "process_start_ts", context);
+          assert.equal(sample.cold_start_ms, 57, context);
+          assert.deepEqual(sample.stages.map(s => [s.stage, s.start_offset_ms, s.duration_ms]), [
+            ...(placeholderCount ? [["start_window_rendered", 1, 0.1]] : []),
+            ["load_content_and_page", 10, 1], ["first_layout", 40, 1], ["first_frame_rendered", 50, 7],
+          ], context);
+        }
+      }
+      db2.exec("DELETE FROM callstack; DELETE FROM frame_slice");
+      slice.run(origin, "FlushLayoutTask");
+      frame.run(origin, 0);
+      slice.run(origin + 700_000_000, "AfterFrameWindow");
+      assert.ok(!read().main_thread_blockers.some(s => s.name === "AfterFrameWindow"), String(origin));
+    }
+  } finally { db2.close(); }
 });

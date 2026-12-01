@@ -4,23 +4,20 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { after, test } from "node:test";
-import { pathToFileURL } from "node:url";
-import { build } from "esbuild";
+import { importFixture } from "../support/bundle.mjs";
 const root = path.resolve(import.meta.dirname, "../.."), work = temporaryDirectory("deveco-controls-");
 process.env.DEVECO_STATE_DIR = path.join(work, "state");
 process.env.DEVECO_COORDINATION_DIR = path.join(work, "coordination");
 const bundle = path.join(work, "device-controls-test.mjs");
 const f = globalThis.__controls = { calls: [], respond: () => ({ code: 0, stdout: "success", stderr: "" }) };
-await build({ stdin: { contents: `export * from './src/domains/device-controls.ts'; export { playback, locationMock } from './src/domains/device-media-location.ts'; export { networkSimulation } from './src/domains/network-simulation.ts'; export { install, validatePackages, resolveTarget, shell, deviceInfo, hilog } from './src/domains/device.ts'; export { ToolError } from './src/core/errors.ts'; export { closeDatabase } from './src/core/db.ts'; export { withOperation, withResources, closeCoordination } from './src/core/operations.ts';`, resolveDir: root }, outfile: bundle,
-  bundle: true, platform: "node", format: "esm", packages: "external", logLevel: "error", plugins: [{ name: "transport", setup(b) {
+const m = await importFixture(bundle, { stdin: { contents: `export * from './src/domains/device-controls.ts'; export { playback, locationMock } from './src/domains/device-media-location.ts'; export { networkSimulation } from './src/domains/network-simulation.ts'; export { install, validatePackages, resolveTarget, shell, deviceInfo, hilog } from './src/domains/device.ts'; export { ToolError } from './src/core/errors.ts'; export { closeDatabase } from './src/core/db.ts'; export { withOperation, withResources, closeCoordination } from './src/core/operations.ts';`, resolveDir: root }, plugins: [{ name: "transport", setup(b) {
     b.onResolve({ filter: /(?:proc|toolchain|ui)\.js$/ }, (a) => /domains\/(?:device|device-controls)\.ts$/.test(a.importer.replaceAll("\\", "/")) ? { path: path.basename(a.path, ".js"), namespace: "transport" } : undefined);
     b.onLoad({ filter: /.*/, namespace: "transport" }, (a) => ({ contents: {
       proc: `export async function run(command,options){options.signal?.throwIfAborted();const f=globalThis.__controls;f.calls.push(command.args);return f.respond(command.args,options)}`,
       toolchain: `export function toolCommand(file,args){return {file,args}}`,
       ui: `export function invalidate(){} export async function displayControl(){return {rotation:0}} export async function dumpTree(){return []} export async function listWindows(){return []} export async function blankScreen(){return {blank:false}}`,
     }[a.path] }));
-  } }] });
-const m = await import(pathToFileURL(bundle).href), signal = new AbortController().signal;
+  } }] }), signal = new AbortController().signal;
 after(async () => {
   await m.closeCoordination();
   m.closeDatabase();

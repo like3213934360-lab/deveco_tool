@@ -5,15 +5,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
-import { pathToFileURL } from "node:url";
-import { build } from "esbuild";
+import { importFixture } from "../support/bundle.mjs";
 const root = path.resolve(import.meta.dirname, "../.."), work = temporaryDirectory("deveco-lifecycle-");
 process.env.DEVECO_STATE_DIR = work;
 const box = (type, text) => { const b = Buffer.alloc(8 + text.length); b.writeUInt32BE(b.length); b.write(type, 4); b.write(text, 8); return b; };
 const fixture = globalThis.__devecoLifecycle = { active: false, recorder: 1, toggles: 0, mode: "ok", removed: [], cli: [], running: true, stopping: false, polls: 0, video: Buffer.concat([box("ftyp", "isom"), box("mdat", "samples"), box("moov", "vide")]) };
 const bundle = path.join(work, "deveco-lifecycle.mjs");
-await build({ stdin: { contents: `export * from ${JSON.stringify(path.join(root, "src/domains/ui.ts"))};export * from ${JSON.stringify(path.join(root, "src/domains/emulator.ts"))};export {closeDatabase,kvSet,kvGet} from ${JSON.stringify(path.join(root, "src/core/db.ts"))};`, resolveDir: root }, outfile: bundle,
-  bundle: true, format: "esm", platform: "node", packages: "external", logLevel: "error", plugins: [{ name: "sdk", setup(b) {
+const m = await importFixture(bundle, { stdin: { contents: `export * from ${JSON.stringify(path.join(root, "src/domains/ui.ts"))};export * from ${JSON.stringify(path.join(root, "src/domains/emulator.ts"))};export {closeDatabase,kvSet,kvGet} from ${JSON.stringify(path.join(root, "src/core/db.ts"))};`, resolveDir: root }, plugins: [{ name: "sdk", setup(b) {
     b.onResolve({ filter: /(?:device|proc|toolchain)\.js$/ }, (a) => /domains\/(?:ui|emulator)\.ts$/.test(a.importer.replaceAll("\\", "/")) ? { path: path.basename(a.path, ".js"), namespace: "fixture" } : undefined);
     b.onLoad({ filter: /.*/, namespace: "fixture" }, (a) => ({ contents: {
       toolchain: `export function toolCommand(_name,args){return {file:'fixture',args}};`,
@@ -26,7 +24,6 @@ await build({ stdin: { contents: `export * from ${JSON.stringify(path.join(root,
         if(args[0]==='mediatool'&&args[1]==='recv'){if(f().mode==='source')return {stdout:'[FAIL] open source media file failed',stderr:'',code:0};if(f().mode==='cancel'){f().controller.abort();signal.throwIfAborted()};return {stdout:args.at(-1),stderr:'',code:0}};throw new Error('unexpected shell '+args)};`,
     }[a.path] }));
   } }] });
-const m = await import(pathToFileURL(bundle).href);
 after(async () => { await m.closeDatabase(); fs.rmSync(bundle, { force: true }); fs.rmSync(work, { recursive: true, force: true }); delete globalThis.__devecoLifecycle; });
 test("force overwrite and deletion of a running instance issue no SDK mutation", async () => {
   const before = fixture.cli.length;

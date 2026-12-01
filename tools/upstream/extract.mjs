@@ -178,6 +178,21 @@ function codeContent(root) {
 
 /* ------------------------------- deveco-cli ------------------------------- */
 
+// Handlers execute after CLI registration. Keep their receiver and the chain that follows.
+function registrationText(src) {
+  const parts = [];
+  let from = 0;
+  const skipHandlers = (node) => {
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === "action") {
+      skipHandlers(node.expression);
+      parts.push(src.text.slice(from, node.arguments.pos));
+      from = node.arguments.end;
+    } else ts.forEachChild(node, skipHandlers);
+  };
+  skipHandlers(src);
+  return parts.join("") + src.text.slice(from);
+}
+
 /**
  * Parse commander definitions. Each variable bound to a Command gets a node; chains of
  * `.command('x')` create children; `.addCommand(v)` / `.addCommand(new Command(...)...)` attach.
@@ -187,6 +202,7 @@ export function cliCommands(cmdFiles, entryFile, sharedChoices = new Map()) {
   const vars = new Map(); // `${file}:${var}` or exported name -> node id
   const exportsByFile = new Map();
   const files = new Map(cmdFiles.map((file) => [path.resolve(file), file]));
+  const sources = new Map(cmdFiles.map(file => [file, ts.createSourceFile(file, read(file), ts.ScriptTarget.Latest, true)]));
   const reference = (s) => /^\s*(\w+)(?:\s*\([\s\S]*\))?\s*$/.exec(s)?.[1];
   let seq = 0;
   const node = (name) => { const id = seq++; nodes.set(id, { name, opts: new Set(), args: new Set(), choices: new Set(), children: [] }); return id; };
@@ -203,8 +219,8 @@ export function cliCommands(cmdFiles, entryFile, sharedChoices = new Map()) {
       const open = m.index + m[0].length - 1;
       const close = matchBracket(text, open);
       if (close < 0) break;
-      const inner = text.slice(open + 1, close);
       const kind = m[1];
+      const inner = text.slice(open + 1, close);
       const cur = nodes.get(current);
       if (kind === "command") {
         const spec = strings(inner)[0] ?? "";
@@ -271,8 +287,8 @@ export function cliCommands(cmdFiles, entryFile, sharedChoices = new Map()) {
     return current;
   };
 
-  for (const file of cmdFiles) {
-    const text = read(file);
+  for (const [file, src] of sources) {
+    const text = registrationText(src);
     // Exported command arrays, attached with `for (const cmd of commands) parent.addCommand(cmd)`.
     for (const m of text.matchAll(/(?:export\s+)?const\s+(\w+)\s*(?::\s*Command\[\])?\s*=\s*\[/g)) {
       const open = m.index + m[0].length - 1;
@@ -326,8 +342,7 @@ export function cliCommands(cmdFiles, entryFile, sharedChoices = new Map()) {
 
   // Follow the static registration helpers used by the newer CLI. Inspect ASTs only:
   // do not load upstream modules or inspect action callbacks as registrations.
-  for (const file of cmdFiles) {
-    const src = ts.createSourceFile(file, read(file), ts.ScriptTarget.Latest, true);
+  for (const [file, src] of sources) {
     const functions = new Map(src.statements.filter(ts.isFunctionDeclaration).filter((fn) => fn.name && fn.body).map((fn) => [fn.name.text, fn]));
     const constants = new Map(src.statements.filter(ts.isVariableStatement).flatMap((s) => [...s.declarationList.declarations]).filter((d) => ts.isIdentifier(d.name) && d.initializer).map((d) => [d.name.text, d.initializer]));
     const unwrap = (n) => n && (ts.isAsExpression(n) || ts.isParenthesizedExpression(n) || ts.isSatisfiesExpression(n) ? unwrap(n.expression) : n);
@@ -367,6 +382,7 @@ export function cliCommands(cmdFiles, entryFile, sharedChoices = new Map()) {
       const parts = [];
       for (; ts.isCallExpression(expr) && ts.isPropertyAccessExpression(expr.expression); expr = expr.expression.expression) {
         const name = expr.expression.name.text;
+        if (name === "action") continue;
         const args = [...expr.arguments].map((arg, i) => name === "command" && i === 0 && typeof literal(arg, values) === "string"
           ? JSON.stringify(literal(arg, values)) : arg.getText(src));
         if (name !== "command" || typeof literal(expr.arguments[0], values) === "string") parts.unshift(`.${name}(${args.join(",")})`);
@@ -435,7 +451,7 @@ export function cliCommands(cmdFiles, entryFile, sharedChoices = new Map()) {
     n.children = n.children.map((c) => (typeof c === "number" ? c : resolveRef(c.ref, c.file))).filter((c) => c !== undefined);
 
   // Roots: commands added to the program in the entry file.
-  const entry = read(entryFile);
+  const entry = registrationText(sources.get(entryFile) ?? ts.createSourceFile(entryFile, read(entryFile), ts.ScriptTarget.Latest, true));
   const roots = [...entry.matchAll(/program\.addCommand\(/g)].map((m) => {
     const open = m.index + m[0].length - 1, ref = reference(entry.slice(open + 1, matchBracket(entry, open)));
     return ref === undefined ? undefined : resolveRef(ref, entryFile);

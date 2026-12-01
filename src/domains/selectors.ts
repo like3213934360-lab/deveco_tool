@@ -24,3 +24,7 @@ export const selectorSchema = z.object({
   enabled: z.boolean().optional(),
   index: z.number().int().optional().describe("Zero-based; -1=last"),
 }).strict().meta({ id: "Selector" }); // emitted once per tool as $defs/Selector
+
+export type Selector = Omit<z.infer<typeof selectorSchema>, "regex"> & {
+  regex?: Partial<Record<"text" | "description" | "id" | "key" | "type" | "bundle" | "window" | "page", string>>;
+};

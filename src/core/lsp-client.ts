@@ -3,27 +3,51 @@ import { ToolError } from "./errors.js";
 import { killTree } from "./proc.js";
 
 type Pending = { resolve(v: unknown): void; reject(e: Error): void; timer: NodeJS.Timeout; cleanup(): void };
+const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 /** Shared bounded framing for SDK responses and editor notifications. */
 export class LspMessages {
-  private buffer: Buffer = Buffer.alloc(0);
-  clear() { this.buffer = Buffer.alloc(0); }
+  private readonly header = Buffer.allocUnsafe(8192 + 4);
+  private length = 0;
+  private used = 0; // Bytes of the current header or body.
+  private body?: Buffer;
+  clear() { this.used = 0; this.length = 0; this.body = undefined; }
   *receive(chunk: Buffer): Generator<any> {
-    this.buffer = this.buffer.length ? Buffer.concat([this.buffer, chunk]) : chunk;
-    for (;;) {
-      const headerEnd = this.buffer.indexOf("\r\n\r\n");
-      if (headerEnd < 0 && this.buffer.length <= 8192) return;
-      if (headerEnd < 0 || headerEnd > 8192) throw new ToolError("LSP_PROTOCOL_ERROR", "Language-server header exceeds 8 KiB");
-      const length = Number(/^Content-Length:\s*(\d+)\s*$/im.exec(this.buffer.subarray(0, headerEnd).toString("ascii"))?.[1]);
-      if (!Number.isSafeInteger(length) || length < 1 || length > 16 * 1024 * 1024)
-        throw new ToolError("LSP_PROTOCOL_ERROR", "Invalid language-server Content-Length (maximum 16 MiB)");
-      const start = headerEnd + 4;
-      if (this.buffer.length < start + length) return;
-      const body = this.buffer.subarray(start, start + length).toString("utf8");
-      this.buffer = this.buffer.subarray(start + length);
+    let at = 0;
+    while (at < chunk.length) {
+      if (!this.length) {
+        const byte = chunk[at++]!;
+        this.header[this.used++] = byte;
+        if (byte === 10 && this.used >= 4 && this.header.readUInt32BE(this.used - 4) === 0x0d0a0d0a) {
+          const header = this.header.toString("latin1", 0, this.used - 4);
+          const fields = header.includes("\r\n") ? header.split("\r\n").filter(line => /^Content-Length:/i.test(line)) : [header];
+          const size = fields.length === 1 ? Number(/^Content-Length:[ \t]*(\d+)[ \t]*$/i.exec(fields[0]!)?.[1]) : NaN;
+          if (!Number.isSafeInteger(size) || size < 1 || size > 16 * 1024 * 1024)
+            throw new ToolError("LSP_PROTOCOL_ERROR", "Invalid language-server Content-Length (maximum 16 MiB)");
+          this.length = size;
+          this.used = 0;
+        } else if (this.used > 8192) {
+          // Only an unfinished CRLFCRLF may extend past the header limit.
+          const tail = this.header.toString("latin1", this.used - 3, this.used);
+          if (!["\r", "\r\n", "\r\n\r"].some(prefix => this.used - prefix.length <= 8192 && tail.endsWith(prefix)))
+            throw new ToolError("LSP_PROTOCOL_ERROR", "Language-server header exceeds 8 KiB");
+        }
+        continue;
+      }
+      const take = Math.min(chunk.length - at, this.length - this.used);
+      let body = chunk.subarray(at, at + take);
+      at += take;
+      if (take < this.length) {
+        this.body ??= Buffer.allocUnsafe(this.length);
+        body.copy(this.body, this.used);
+        this.used += take;
+        if (this.used < this.length) return;
+        body = this.body;
+      }
+      this.clear();
       let message: any;
       try {
-        message = JSON.parse(body);
+        message = JSON.parse(utf8.decode(body));
         if (!message || typeof message !== "object" || Array.isArray(message)) throw new Error("Expected an object");
       } catch { throw new ToolError("LSP_PROTOCOL_ERROR", "Invalid language-server JSON message"); }
       yield message;

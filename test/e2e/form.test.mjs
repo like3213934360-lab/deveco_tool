@@ -49,12 +49,12 @@ test('form: owned attachment, fixture interaction, configuration page and remova
   fs.writeFileSync(file, JSON.stringify({
     version: 2, id, name: 'Dedicated form fixture assertions', app: { bundleName: bundle, module: 'entry', ability: 'EntryAbility' },
     start: { mode: 'attach' }, variables: {}, steps: [
-      { id: 'initial', action: 'assertVisible', selector: { text: 'MCP Form Probe', textMode: 'exact' } },
-      { id: 'tap', action: 'tap', selector: { text: 'Refresh', textMode: 'exact' } },
-      { id: 'message', action: 'assertVisible', selector: { text: 'Card tapped', textMode: 'exact' } },
-      { id: 'menu', action: 'longTap', selector: { text: 'MCP Form Probe', textMode: 'exact' } },
-      { id: 'configure', action: 'tap', selector: { text: '编辑', textMode: 'exact' } },
-    ], assert: { visible: { text: 'Hello World', textMode: 'exact' } },
+      { id: 'initial', action: 'assertVisible', selector: { text: 'MCP Form Probe', exact: true } },
+      { id: 'tap', action: 'tap', selector: { text: 'Refresh', exact: true } },
+      { id: 'message', action: 'assertVisible', selector: { text: 'Card tapped', exact: true } },
+      { id: 'menu', action: 'longTap', selector: { text: 'MCP Form Probe', exact: true } },
+      { id: 'configure', action: 'tap', selector: { text: '编辑', exact: true } },
+    ], assert: { visible: { text: 'Hello World', exact: true } },
   }), { flag: 'wx' });
   const ownedFlow = fs.readFileSync(file);
   defer(() => {

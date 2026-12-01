@@ -44,25 +44,46 @@ function run(dir, entry = "bin/deveco-mcp.mjs") {
   return spawnSync(process.execPath, [path.join(dir, entry), "--version"], { encoding: "utf8", timeout: 30000 });
 }
 
+test("package version alone identifies every new runtime and mixed generation manifests fail verification", async (t) => {
+  const dir = fixture(t), manifestFile = path.join(dir, "package.json"), pointer = path.join(dir, "dist/current.json");
+  const pkg = JSON.parse(fs.readFileSync(manifestFile, "utf8")), manifests = [];
+  for (const version of ["1.2.3", "10.2.3", "1.20.3", "1.2.30"]) {
+    fs.writeFileSync(manifestFile, JSON.stringify({ ...pkg, version }));
+    const manifest = await buildPackage(dir);
+    assert.equal(manifest.version, version);
+    const c = client(t, dir);
+    assert.equal((await c.initialize()).result.serverInfo.version, version);
+    await c.close();
+    manifests.push(manifest);
+  }
+  assert.equal(new Set(manifests.map((m) => m.input_hash)).size, manifests.length);
+  for (const current of manifests) {
+    fs.writeFileSync(manifestFile, JSON.stringify({ ...pkg, version: current.version }));
+    for (const other of manifests.filter((m) => m !== current)) {
+      fs.writeFileSync(pointer, JSON.stringify({ ...current, entry: other.entry }));
+      assert.throws(() => verifyBuild(dir), /does not match/);
+      fs.writeFileSync(pointer, JSON.stringify({ ...current, files: other.files }));
+      assert.throws(() => verifyBuild(dir), /Incomplete build manifest/);
+    }
+  }
+});
+
 test("upgrades bind version to code and preserve old processes' lazy chunks, including same-version edits", async (t) => {
   const dir = fixture(t), original = await buildPackage(dir);
   const old = client(t, dir);
   assert.equal((await old.initialize()).result.serverInfo.version, "1.0.0");
   for (const file of Object.keys(original.files)) fs.utimesSync(path.join(dir, "dist", file), 1, 1);
-  // A pre-lease process can still hold flat chunks; inventory protects it during migration.
-  const legacyFile = path.join(dir, "dist/legacy-cli.js");
-  fs.writeFileSync(legacyFile, "import fs from 'node:fs';if(process.platform==='linux')fs.writeFileSync('/proc/self/comm','legacy-host');process.stdout.write('ready\\n');setInterval(()=>{},1000)");
-  const legacy = spawn(process.execPath, ["dist/legacy-cli.js"], { cwd: dir, stdio: ["ignore", "pipe", "pipe"] });
-  await new Promise((resolve) => legacy.stdout.once("data", resolve));
-  t.after(() => legacy.kill("SIGKILL"));
-  fs.mkdirSync(path.join(dir, "dist/chunks"));
-  fs.writeFileSync(path.join(dir, "dist/chunks/legacy.js"), "// retained for an existing server\n");
-  fs.utimesSync(path.join(dir, "dist/chunks/legacy.js"), 1, 1);
+  const unmanaged = "0".repeat(64) + "-" + "0".repeat(12);
+  const unmanagedDir = path.join(dir, "dist/builds", unmanaged);
+  fs.mkdirSync(unmanagedDir);
+  fs.writeFileSync(path.join(unmanagedDir, "notes"), "unowned data");
+  const flat = path.join(dir, "dist/chunks");
+  fs.mkdirSync(flat);
+  fs.writeFileSync(path.join(flat, "app.js"), "// unowned data");
   setVersion(dir, "1.0.1");
   const updated = client(t, dir, "dist/cli.js");
   assert.equal((await updated.initialize()).result.serverInfo.version, "1.0.1");
   assert.match(updated.stderr, /rebuilding/);
-  assert.ok(fs.existsSync(path.join(dir, "dist/chunks/legacy.js")));
   assert.equal((await old.request("prompts/list")).result.prompts.length, 4);
   assert.equal((await old.initialize()).result.serverInfo.version, "1.0.0");
   const server = path.join(dir, "src/server.ts");
@@ -74,8 +95,8 @@ test("upgrades bind version to code and preserve old processes' lazy chunks, inc
   assert.match(edited.stderr, /rebuilding/);
   assert.notEqual(verifyBuild(dir).input_hash, original.input_hash);
   for (let i=0;i<4;i++) {fs.appendFileSync(server,`\n// iteration ${i}\n`);await buildPackage(dir);}
-  assert.equal(fs.readdirSync(path.join(dir,"dist/builds")).length,4,"a pre-lease host cannot retain unused future generations; only current and three leased builds remain");
-  legacy.kill("SIGTERM"); await new Promise((resolve) => legacy.once("close", resolve));
+  assert.equal(fs.readdirSync(path.join(dir, "dist/builds")).filter(name => name !== unmanaged).length, 4, "current and three leased builds remain");
+  fs.writeFileSync(path.join(unmanagedDir, "runtime.json"), JSON.stringify({ lease_protocol: 2 }));
   const died = new Promise((resolve) => old.child.once("close", resolve));
   old.child.kill("SIGKILL"); await died;
   await Promise.all([updated.close(), edited.close()]);
@@ -85,8 +106,9 @@ test("upgrades bind version to code and preserve old processes' lazy chunks, inc
   const concurrentExit = t.mock.method(fs,"readFileSync",(file,...args)=>{if(file===released)fs.rmSync(released,{force:true});return read(file,...args);});
   try { await buildPackage(dir); } finally {concurrentExit.mock.restore();}
   assert.equal(fs.existsSync(path.join(dir, "dist", original.entry)), false, "a dead process lease is removed and its retired generation is reclaimed");
-  assert.equal(fs.readdirSync(path.join(dir, "dist/builds")).length, 1);
-  assert.equal(fs.existsSync(path.join(dir, "dist/chunks")), false);
+  assert.deepEqual(fs.readdirSync(path.join(dir, "dist/builds")).sort(), [unmanaged, verifyBuild(dir).entry.split("/")[1]].sort());
+  assert.equal(fs.readFileSync(path.join(unmanagedDir, "notes"), "utf8"), "unowned data");
+  assert.equal(fs.readFileSync(path.join(flat, "app.js"), "utf8"), "// unowned data");
 });
 
 test("a failed compile cannot publish or silently start the last valid build", async (t) => {

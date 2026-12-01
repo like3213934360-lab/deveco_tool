@@ -2,14 +2,11 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { after, test } from "node:test";
-import { pathToFileURL } from "node:url";
-import { build } from "esbuild";
+import { importFixture } from "../support/bundle.mjs";
 import { temporaryDirectory } from "../support/workspace.mjs";
 
 const work = temporaryDirectory("deveco-sessions-"), bundle = path.join(work, "sessions.mjs");
-await build({ entryPoints: [path.resolve("src/core/sessions.ts")], outfile: bundle, bundle: true,
-  platform: "node", format: "esm", packages: "external", logLevel: "error" });
-const { SessionPool } = await import(pathToFileURL(bundle).href);
+const { SessionPool } = await importFixture(bundle, { entryPoints: [path.resolve("src/core/sessions.ts")] });
 after(() => fs.rmSync(work, { recursive: true, force: true }));
 
 test("concurrent callers share creation and a busy pool has a hard resource bound", async () => {
@@ -48,4 +45,40 @@ test("cleanup failure prevents replacement and is reported to the caller", async
   assert.equal(created, false);
   assert.equal(pool.has("one"), true, "an unclosed resource still occupies capacity");
   await assert.rejects(pool.closeAll(), /cleanup failed/);
+});
+
+test("shutdown waits for an already retiring resource even when a different cleanup fails", async () => {
+  const pool = new SessionPool(2), started = Promise.withResolvers(), release = Promise.withResolvers();
+  let fail = true;
+  await pool.use("slow", async () => ({ async close() { started.resolve(undefined); await release.promise; } }), async () => {});
+  await pool.use("fails", async () => ({ close() { if (fail) throw new Error("cleanup failed"); } }), async () => {});
+  const retiring = pool.close("slow");
+  await started.promise;
+  let returned = false;
+  const shutdown = assert.rejects(pool.closeAll(), /cleanup failed/).then(() => { returned = true; });
+  try {
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(returned, false, "report all cleanup outcomes after every outstanding close settles");
+  } finally {
+    fail = false; release.resolve(undefined);
+    await Promise.all([retiring, shutdown]);
+    await pool.closeAll();
+  }
+});
+
+test("shutdown also closes a same-key replacement queued during retirement", async () => {
+  const pool = new SessionPool(1), release = Promise.withResolvers(), events = [];
+  await pool.use("same", async () => ({ close: () => release.promise }), async () => {});
+  const retiring = pool.close("same");
+  const next = pool.use("same", async () => {
+    events.push("created");
+    return { close() { events.push("closed"); } };
+  }, async () => {});
+  const shutdown = pool.closeAll();
+  try {
+    assert.deepEqual(events, []);
+    release.resolve(undefined);
+    await Promise.all([retiring, next, shutdown]);
+    assert.deepEqual(events, ["created", "closed"]);
+  } finally { await pool.closeAll(); }
 });

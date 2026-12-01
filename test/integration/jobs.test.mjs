@@ -740,19 +740,33 @@ test("simultaneous resume claims once and cancellation retains the original runn
   assert.equal(executions, 1);
 });
 
-test("single-line JSON artifacts can be read completely with continuation offsets", async () => {
-  const original = JSON.stringify({ evidence: "x".repeat(59985) + "😀" + "尾".repeat(90000) });
-  const saved = await m.saveArtifact(original, "application/json");
-  let line = 0, offset = 0, content = "", pages = 0;
-  do {
-    const page = await m.readArtifact(saved.artifact_id, { line, offset });
-    assert.ok(page.content.length <= 60000);
-    assert.equal(page.content.includes("�"), false);
-    content += page.content; pages++;
-    line = page.next_line; offset = page.next_offset;
-  } while (line !== null && pages < 10);
-  assert.equal(line, null); assert.ok(pages >= 3);
-  assert.equal(content, original); assert.deepEqual(JSON.parse(content), JSON.parse(original));
+test("artifact cursors advance and reconstruct every selected line across Unicode page boundaries", async () => {
+  const json = JSON.stringify({ evidence: "x".repeat(59985) + "😀" + "尾".repeat(90000) });
+  const cases = [json, "", "\n", ...[59998, 59999, 60000, 60001].map(n => "\n" + "x".repeat(n) + "🌏尾\nhit\n")];
+  for (const original of cases) {
+    const saved = await m.saveArtifact(original, original === json ? "application/json" : "text/plain");
+    const lines = original.split("\n");
+    for (const grep of [undefined, "尾|hit"]) for (const limit of [1, 3]) {
+      const expected = grep ? lines.map((s, i) => `${i + 1}: ${s}`).filter(s => /尾|hit/.test(s)) : lines;
+      let line = 0, offset = 0, content = "", pages = 0;
+      do {
+        const page = await m.readArtifact(saved.artifact_id, { line, offset, limit, grep });
+        assert.equal(page.total_lines, lines.length);
+        if (grep) assert.equal(page.matched_lines, expected.length);
+        assert.ok(page.content.length <= 60000 && page.content.isWellFormed());
+        if (pages++ && offset === 0) content += "\n";
+        content += page.content;
+        assert.ok(page.next_line === null || page.next_line > line || (page.next_line === line && page.next_offset > offset));
+        line = page.next_line; offset = page.next_offset;
+        assert.ok(pages <= 10, "generated inputs need at most ten pages");
+      } while (line !== null);
+      assert.equal(content, expected.join("\n"));
+      if (original === json && !grep) {
+        assert.ok(pages >= 3);
+        assert.deepEqual(JSON.parse(content), JSON.parse(original));
+      }
+    }
+  }
 });
 
 test("actual deploy and flow workflows refuse uncertain effects even under forced resume", async () => {

@@ -171,26 +171,29 @@ export function normalizeDeviceType(type: string) {
  * made for another device class is rejected by the device, so:
  *   - explicit `modules` always win (and must be runnable),
  *   - otherwise pick the entry/feature modules whose deviceTypes include the device's type,
- *   - with exactly one runnable module, that one.
+ *   - with exactly one runnable module, use it if its declaration allows the known device type.
  * Ambiguity (several candidates and no device type) is an error listing the choices.
  */
 export function selectRunModules(project: Project, options: { modules?: string[]; deviceType?: string }) {
   const runnable = project.modules.filter((m) => m.type === "entry" || m.type === "feature");
-  if (options.modules?.length) {
-    const unknown = options.modules.filter((n) => !project.modules.some((m) => m.name === n));
-    invariant(!unknown.length, "INVALID_INPUT", `Unknown modules: ${unknown.join(", ")}`, { runnable: runnable.map((m) => m.name) });
-    const chosen = project.modules.filter((m) => options.modules!.includes(m.name) && (m.type === "entry" || m.type === "feature" || m.type === "shared"));
-    invariant(chosen.some((m) => m.type === "entry" || m.type === "feature"), "INVALID_INPUT", "modules must include an entry or feature module", { runnable: runnable.map((m) => m.name) });
+  const requested = options.modules;
+  if (requested?.length || runnable.length === 1) {
+    let chosen = runnable;
+    if (requested?.length) {
+      const unknown = requested.filter((n) => !project.modules.some((m) => m.name === n));
+      invariant(!unknown.length, "INVALID_INPUT", `Unknown modules: ${unknown.join(", ")}`, { runnable: runnable.map((m) => m.name) });
+      chosen = project.modules.filter((m) => requested.includes(m.name) && (m.type === "entry" || m.type === "feature" || m.type === "shared"));
+      invariant(chosen.some((m) => m.type === "entry" || m.type === "feature"), "INVALID_INPUT", "modules must include an entry or feature module", { runnable: runnable.map((m) => m.name) });
+    }
     // Refuse before touching the device: e.g. the watch HAP on a phone is rejected by the device anyway.
     const type = options.deviceType ? normalizeDeviceType(options.deviceType) : undefined;
     const wrong = type ? chosen.filter((m) => m.type !== "shared" && m.deviceTypes.length && !m.deviceTypes.map(normalizeDeviceType).includes(type)) : [];
     invariant(!wrong.length, "DEVICE_MISMATCH", `${wrong.map((m) => `${m.name} (${m.deviceTypes.join("/")})`).join(", ")} cannot run on this ${type} device`,
       { device_type: type, modules: runnable.map((m) => ({ name: m.name, deviceTypes: m.deviceTypes })) },
       `Choose the module for this device, or connect a matching device (target=...)`);
-    return { modules: chosen, reason: "explicit" };
+    return { modules: chosen, reason: requested?.length ? "explicit" : "only runnable module" };
   }
   invariant(runnable.length, "PROJECT_INVALID", "Project has no entry/feature module to run");
-  if (runnable.length === 1) return { modules: runnable, reason: "only runnable module" };
   const type = options.deviceType ? normalizeDeviceType(options.deviceType) : undefined;
   const byDevice = type ? runnable.filter((m) => m.deviceTypes.map(normalizeDeviceType).includes(type)) : [];
   if (byDevice.length) {

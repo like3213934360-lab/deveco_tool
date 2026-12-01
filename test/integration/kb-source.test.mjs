@@ -11,7 +11,7 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { after, before, test } from "node:test";
 import { DatabaseSync } from "node:sqlite";
-import { build } from "esbuild";
+import { importFixture } from "../support/bundle.mjs";
 import { zipFixture } from "../support/zip.mjs";
 
 const root = path.resolve(import.meta.dirname, "../..");
@@ -82,8 +82,7 @@ const code = (expected) => (e) => e.code === expected;
 
 before(async () => {
   const bundle = path.join(work, "knowledge.mjs");
-  await build({ stdin: { contents: 'export * from "./src/domains/knowledge.ts"; export * from "./src/domains/kb-build.ts"; export { config, resetConfig } from "./src/core/config.ts"; export { closeDatabase } from "./src/core/db.ts"; export { stopCleanup } from "./src/core/artifacts.ts"; export { collectStorage } from "./src/core/storage.ts";', resolveDir: root, sourcefile: "kb-test-entry.ts" },
-    outfile: bundle, bundle: true, format: "esm", platform: "node", logLevel: "error",
+  m = await importFixture(bundle, { packages: "bundle", stdin: { contents: 'export * from "./src/domains/knowledge.ts"; export * from "./src/domains/kb-build.ts"; export { config, resetConfig } from "./src/core/config.ts"; export { closeDatabase } from "./src/core/db.ts"; export { stopCleanup } from "./src/core/artifacts.ts"; export { collectStorage } from "./src/core/storage.ts";', resolveDir: root, sourcefile: "kb-test-entry.ts" },
     // Preserve package-root discovery when relocating the temporary bundle outside the repository.
     define: { "import.meta.url": JSON.stringify(pathToFileURL(path.join(root, "src/core/config.ts")).href) },
     banner: { js: `import {createRequire as testRequire} from 'node:module'; const require = testRequire(${JSON.stringify(path.join(root, "package.json"))});` },
@@ -91,7 +90,6 @@ before(async () => {
       b.onResolve({ filter: /^node:fs$/ }, (a) => /(?:files|knowledge)\.ts$/.test(a.importer) ? { path: "fs", namespace: "fault" } : undefined);
       b.onLoad({ filter: /.*/, namespace: "fault" }, () => ({ contents: "import fs from 'node:fs'; export default {...fs, renameSync:(a,b)=>{if(globalThis.__devecoKbSource.pointer&&b.endsWith('current.json'))throw new Error('injected pointer failure'); return fs.renameSync(a,b)}};" }));
     } }] });
-  m = await import(pathToFileURL(bundle).href);
   // Direct module fixtures swap state directories. Real background timers are covered by MCP tests.
   await m.stopCleanup();
   server = http.createServer((req, res) => {

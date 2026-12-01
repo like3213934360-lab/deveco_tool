@@ -69,6 +69,18 @@ test('application JSON errors are not misclassified as SDK coverage generation f
   assert.equal(await m.sdkCoverageFailure(file), undefined);
 });
 
+test('SDK coverage diagnostics survive console formatting at any text boundary', async () => {
+  const file = path.join(work, 'color.log');
+  for (const kind of ['SyntaxError', 'Error']) {
+    const message = `getInitCoverageData failed, ${kind}: bad report`;
+    for (let i = 0; i <= message.length; i++) {
+      const styled = message.slice(0, i) + '\x1b[31m' + message.slice(i) + '\x1b[0m';
+      fs.writeFileSync(file, 'starting\r\n' + styled + '\r\nBUILD SUCCESSFUL');
+      assert.equal(await m.sdkCoverageFailure(file), message, JSON.stringify(styled));
+    }
+  }
+});
+
 test('compiler failures precede missing or stale reports and retain source diagnostics', async () => {
   const source=path.join(work,'src/Probe.ets');
   for(const code of [255,0]) {

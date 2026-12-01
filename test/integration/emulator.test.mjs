@@ -4,8 +4,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { after, beforeEach, test } from "node:test";
-import { pathToFileURL } from "node:url";
-import { build } from "esbuild";
+import { importFixture } from "../support/bundle.mjs";
 
 const root = path.resolve(import.meta.dirname, "../.."), work = temporaryDirectory("deveco-emulator-");
 const bundle = path.join(work, "deveco-emulator.mjs"), cli = path.join(work, "emulator.cjs"), log = path.join(work, "calls.jsonl");
@@ -16,14 +15,12 @@ fs.writeFileSync(cli, `const fs=require('node:fs');const args=process.argv.slice
   const response=JSON.parse(process.env.CLI_RESULTS)[args[0]];if(!response)throw new Error('unexpected CLI call '+args);
   process.stdout.write(response.stdout??'');process.stderr.write(response.stderr??'');
   if(response.signal)process.kill(process.pid,response.signal);else process.exitCode=response.code??0;`);
-await build({ stdin: { contents: `export * from ${JSON.stringify(path.join(root, "src/domains/emulator.ts"))};`, resolveDir: root }, outfile: bundle,
-  bundle: true, format: "esm", platform: "node", packages: "external", logLevel: "error", plugins: [{ name: "emulator-cli", setup(b) {
+const m = await importFixture(bundle, { stdin: { contents: `export * from ${JSON.stringify(path.join(root, "src/domains/emulator.ts"))};`, resolveDir: root }, plugins: [{ name: "emulator-cli", setup(b) {
     b.onResolve({ filter: /(?:device|toolchain)\.js$/ }, (a) => a.importer.replaceAll("\\", "/").endsWith("/domains/emulator.ts") ? { path: path.basename(a.path, ".js"), namespace: "fixture" } : undefined);
     b.onLoad({ filter: /.*/, namespace: "fixture" }, (a) => ({ contents: a.path === "device"
       ? "export async function listTargets(){return []};export async function shell(){throw new Error('unexpected device call')}"
       : `export function toolCommand(_,args){return {file:process.execPath,args:[${JSON.stringify(cli)},...args],env:{...process.env,CLI_LOG:${JSON.stringify(log)},CLI_RESULTS:JSON.stringify(globalThis.__emulatorResults)}}}` }));
   } }] });
-const m = await import(pathToFileURL(bundle).href);
 const calls = () => fs.readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse);
 beforeEach(() => { fs.writeFileSync(log, ""); globalThis.__emulatorResults = { "-version": { stdout: "1.0.0" }, "-list": { stdout: "[]" } }; });
 after(() => { fs.rmSync(bundle, { force: true }); fs.rmSync(work, { recursive: true, force: true }); delete globalThis.__emulatorResults; });
@@ -57,6 +54,24 @@ test("metadata failures are not retried or ignored before stop and scenario erro
   assert.deepEqual(calls(), [["-list", "-details"], ["-list", "-details"]]);
   globalThis.__emulatorResults["-instance"] = { code: 9 };
   await assert.rejects(m.scenario("owned", { action: "battery", level: 50 }), { code: "EMULATOR_FAILED" });
+});
+
+test("battery scenario sends each selected field once and sets status before the level", async () => {
+  globalThis.__emulatorResults["-instance"] = { stdout: "success" };
+  for (const battery_status of [undefined, "charging", "discharging"]) for (const level of [undefined, 0, 50, 100]) {
+    const start = calls().length;
+    const run = () => m.scenario("owned", { action: "battery", battery_status, level });
+    const expected = [];
+    if (battery_status) expected.push(["-instance", "owned", "-batteryStatus", battery_status === "charging" ? "1" : "0"]);
+    if (level !== undefined) expected.push(["-instance", "owned", "-battery", String(level)]);
+    if (!expected.length || battery_status === "discharging" && level === 0) {
+      await assert.rejects(run(), { code: "INVALID_INPUT" });
+      assert.equal(calls().length, start);
+    } else {
+      assert.equal((await run()).accepted, true);
+      assert.deepEqual(calls().slice(start), expected);
+    }
+  }
 });
 
 test("force install only tolerates a known missing prior image, not failed removal or cancellation", async () => {

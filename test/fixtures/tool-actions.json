@@ -107,7 +107,6 @@
   "auth.status",
   "auth.logout",
   "auth.teams",
-  "auth.import",
   "sign.auto",
   "sign.sign",
   "sign.verify",

@@ -29,7 +29,7 @@ export function releaseNotes(version, changelog) {
   assert.match(version, stable, "Release version must be stable x.y.z");
   const sections = changelog.split(/^## /m).slice(1).filter((s) => new RegExp(`^v${version.replaceAll(".", "\\.")}(?:\\s|$)`).test(s));
   assert.equal(sections.length, 1, `Expected one CHANGELOG entry for v${version}`);
-  const body = sections[0].slice(sections[0].indexOf("\n") + 1).trim();
+  const body = sections[0].replace(/^[^\n]*/, "").trim();
   assert.ok(body, "Release notes must not be empty");
   return body;
 }

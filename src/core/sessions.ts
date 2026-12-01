@@ -17,6 +17,7 @@ interface Entry<T extends Closable> {
 
 export class SessionPool<T extends Closable> {
   private readonly entries = new Map<string, Entry<T>>();
+  private readonly retiring = new Map<string, Promise<void>>();
   constructor(
     private readonly limit = 4,
     private readonly idleMs = () => config().session_idle_minutes * 60000,
@@ -54,18 +55,15 @@ export class SessionPool<T extends Closable> {
 
   async close(key: string) {
     const entry = this.entries.get(key);
-    if (!entry) return;
+    if (!entry) return this.retiring.get(key);
     this.entries.delete(key);
     clearTimeout(entry.timer);
     // A failed startup was reported to its caller; a failed cleanup must remain visible.
-    const value = await entry.value.catch(() => undefined);
-    if (value) {
-      try { await value.close(); }
-      catch (error) {
-        if (!this.entries.has(key)) this.entries.set(key, entry);
-        throw error;
-      }
-    }
+    const closed = entry.value.catch(() => undefined).then(value => value?.close());
+    this.retiring.set(key, closed);
+    try { await closed; }
+    catch (error) { this.entries.set(key, entry); throw error; }
+    finally { if (this.retiring.get(key) === closed) this.retiring.delete(key); }
   }
 
   /** Close `key` only if it still holds `value` (a stale instance must not close its replacement). */
@@ -75,15 +73,24 @@ export class SessionPool<T extends Closable> {
   }
 
   async closeAll() {
-    await Promise.all(this.keys().map((key) => this.close(key)));
+    await finishClosing([...this.retiring.values(), ...this.keys().map(key => this.close(key))]);
   }
 
   private evict(): Promise<void> {
-    if (this.entries.size < this.limit) return Promise.resolve();
-    const idle = [...this.entries].find(([, e]) => e.active === 0);
-    if (idle) return this.close(idle[0]);
-    throw new ToolError("RESOURCE_BUSY", "All language-service sessions are in use", { limit: this.limit }, "Wait for an active request to finish before opening another project", true);
+    const closing = [...this.retiring.values()];
+    if (this.entries.size >= this.limit) {
+      const idle = [...this.entries].find(([, e]) => e.active === 0);
+      if (!idle) throw new ToolError("RESOURCE_BUSY", "All language-service sessions are in use", { limit: this.limit }, "Wait for an active request to finish before opening another project", true);
+      closing.push(this.close(idle[0]));
+    }
+    return closing.length ? finishClosing(closing) : Promise.resolve();
   }
+}
+
+async function finishClosing(work: Iterable<Promise<void>>) {
+  const errors = (await Promise.allSettled(work)).filter(r => r.status === "rejected").map(r => r.reason);
+  if (errors.length === 1) throw errors[0];
+  if (errors.length) throw new AggregateError(errors, "Multiple session cleanups failed");
 }
 
 function reportCleanup(error: unknown) {
@@ -97,5 +104,5 @@ export function pool<T extends Closable>(limit?: number, idleMs?: () => number) 
   return created;
 }
 export async function closeAllSessions() {
-  await Promise.all([...pools].map((p) => p.closeAll()));
+  await finishClosing([...pools].map(p => p.closeAll()));
 }

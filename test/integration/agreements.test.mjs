@@ -16,16 +16,101 @@ const dialog = (body, button, bundle) => ({ attributes: { bundleName: bundle, wi
 const app = () => ({ attributes: { bundleName: "example.application", windowId: "app", bounds: "[0,0][400,800]" }, children: [raw(`taps:${f.taps}`, "Button", 400, { id: "action", clickable: true })] });
 const reset = (frames) => { f.frames = frames; f.clicks = []; f.taps = 0; f.contextReads = 0; f.screenQueries = 0; f.metadataQueries = 0; f.removed = []; f.dumps = []; delete f.windowReply; m.invalidate("test"); };
 const bundle = path.join(work, "deveco-consent-integration.mjs");
-await build({ stdin: { contents: `export {uiTool} from ${JSON.stringify(path.join(root, "src/tools/core.ts"))};export * from ${JSON.stringify(path.join(root, "src/domains/ui.ts"))};export {runBatch} from ${JSON.stringify(path.join(root, "src/domains/uibatch.ts"))};export {replayFlow,writeFlow} from ${JSON.stringify(path.join(root, "src/domains/flows.ts"))};export {resetConfig} from ${JSON.stringify(path.join(root, "src/core/config.ts"))};export {closeDatabase} from ${JSON.stringify(path.join(root, "src/core/db.ts"))};`, resolveDir: root }, outfile: bundle, bundle: true, format: "esm", platform: "node", packages: "external", logLevel: "error", plugins: [{ name: "transport", setup(b) {
+await build({ stdin: { contents: `export {uiTool} from ${JSON.stringify(path.join(root, "src/tools/core.ts"))};export * from ${JSON.stringify(path.join(root, "src/domains/ui.ts"))};export {runBatch} from ${JSON.stringify(path.join(root, "src/domains/uibatch.ts"))};export {replayFlow,writeFlow,readFlow,startRecording as startFlowRecording,stopRecording as stopFlowRecording} from ${JSON.stringify(path.join(root, "src/domains/flows.ts"))};export {resetConfig} from ${JSON.stringify(path.join(root, "src/core/config.ts"))};export {closeDatabase} from ${JSON.stringify(path.join(root, "src/core/db.ts"))};`, resolveDir: root }, outfile: bundle, bundle: true, format: "esm", platform: "node", packages: "external", logLevel: "error", plugins: [{ name: "transport", setup(b) {
   b.onResolve({ filter: /device\.js$/ }, (a) => /(?:domains\/(?:ui|flows|uitest)\.ts|tools\/core\.ts)$/.test(a.importer.replaceAll("\\", "/")) ? { path: "device", namespace: "fixture" } : undefined);
   b.onLoad({ filter: /.*/, namespace: "fixture" }, () => ({ contents: `import fs from 'node:fs';import {setTimeout as pause} from 'node:timers/promises';const f=()=>globalThis.__devecoConsent;export async function resolveTarget(){return 'test'};export async function assertConnected(){};export async function forceStop(){};export async function launch(){};export async function launchDeepLink(){};export async function installStamp(){return '1:2'};export async function pidOf(){return undefined};export async function deviceInfo(){f().metadataQueries++;return {screen:{width:400,height:800}}};
-    export async function deviceScreen(){f().screenQueries++;return {screen:{width:400,height:800},density:2}};
+    export async function deviceScreen(){f().screenQueries++;return {screen:f().screen??{width:400,height:800},density:2}};
     export async function hdc(args){const local=args.at(-1);const screenshot=/\\.(png|jpg)$/.test(local);const bytes=local.endsWith('.png')?f().png:f().jpeg;fs.writeFileSync(local,screenshot?(f().brokenBytes??bytes):JSON.stringify(f().chosenTree?.(f().dumps.at(-1))??f().frames[0]));return screenshot&&f().badTransfer?{stdout:'',stderr:'interrupted',code:5}:{stdout:'FileTransfer finish',stderr:'',code:0}};
     export async function shell(_target,args,signal){signal?.throwIfAborted();const command=args.join(' ');if(command.includes('WindowManagerService')){f().contextReads++;if(f().contextDelay)await pause(f().contextDelay,undefined,{signal});return f().windowReply??{code:0,stderr:'',stdout:'WindowName DisplayId Pid WinId Type\\nFixture 0 7 123 1\\nFocus window: 123'}};if(command.includes('dumpLayout')){if(f().dumpFailure)throw new Error('fixture observation unavailable');(f().dumps??=[]).push(command);if(f().dumpDelay)await pause(f().dumpDelay,undefined,{signal:f().ignoreDumpAbort?undefined:signal});return {stdout:'DumpLayout saved',stderr:'',code:0}};if(args[0]==='rm'){(f().removed??=[]).push(args.at(-1));return {stdout:'',stderr:'',code:0}};if(f().scopedCommands&&/(snapshot_display|uiInput)/.test(command)){f().scopedCommands.push(command);f().onScopedCommand?.(command);return {stdout:'success',stderr:'',code:0}};if(command.includes('snapshot_display'))return {stdout:'success',stderr:'',code:0};if(command.startsWith('hilog -x'))return {stdout:'',stderr:'',code:0};if(command==='date +%s')return {stdout:String(Math.floor(Date.now()/1000)),stderr:'',code:0};if(command.includes('uiInput swipe')){f().swipes??=[];f().swipes.push(command);if(f().frames.length>1)f().frames.shift();return {stdout:'No Error',stderr:'',code:0}};const hit=/uiInput click (\\d+) (\\d+)/.exec(command);if(!hit)throw new Error('unexpected command '+command);f().clicks.push(Number(hit[2]));if(Number(hit[2])===220)f().frames.shift();else if(Number(hit[2])===420){f().taps++;f().onTap?.()};return {stdout:'No Error',stderr:'',code:0}};` }));
 } }] });
 const m = await import(pathToFileURL(bundle).href);
 const ctx = { signal: new AbortController().signal };
 after(async () => { await m.closeDatabase(); fs.rmSync(bundle, { force: true }); fs.rmSync(work, { recursive: true, force: true }); delete globalThis.__devecoConsent; });
+
+test("only recorded coordinates need a screen measurement and each new action observes resize", async () => {
+  reset([app()]);
+  const act = options => m.uiTool.handler({ action: "act", target: "test", op: "click", diff: false, ...options }, ctx);
+  await act({ x: 100, y: 200 });
+  assert.deepEqual([f.metadataQueries, f.screenQueries], [0, 0]);
+  await m.startFlowRecording(work, "test", "resized", "Resize", { bundleName: "example.application", module: "entry", ability: "EntryAbility" });
+  try {
+    await act({ selector: { id: "action" } });
+    assert.equal(f.screenQueries, 0);
+    for (const [width, height] of [[400, 800], [800, 400]]) {
+      f.screen = { width, height };
+      await act({ x: 100, y: 200 });
+    }
+    await m.stopFlowRecording("test", { assert: { visible: { id: "action" } } });
+    const steps = m.readFlow(work, "resized").steps;
+    assert.deepEqual(steps.map(s => s.point), [undefined, { xPercent: 25, yPercent: 25 }, { xPercent: 12.5, yPercent: 50 }]);
+    assert.deepEqual([f.metadataQueries, f.screenQueries], [0, 2]);
+  } finally { delete f.screen; }
+});
+
+test("batch find uses one fresh tree, keeps selector order and shares missing-window context", async () => {
+  const find = options => m.uiTool.handler({ action: "find", target: "test", ...options }, ctx);
+  const selectors = [{ clickable: true }, { key: "missing" }, { text: "taps", index: -1 }, { type: "Button" }, { text: "absent" }];
+  const page = app();
+  for (const offset of [0, 1, 4]) {
+    reset([page]);
+    const single = [];
+    for (const selector of selectors) {
+      const { count, matches, next_offset } = await find({ selector, limit: 2, offset });
+      single.push({ count, matches, next_offset });
+    }
+    reset([page]);
+    const batch = await find({ selectors, limit: 2, offset });
+    assert.deepEqual(batch.results, single);
+    assert.equal(f.dumps.length, 1);
+    assert.equal(f.contextReads, 1);
+  }
+  reset([raw("New page")]);
+  const hits = await find({ selectors: [{ text: "New" }, { text: "New" }] });
+  assert.deepEqual(hits.results.map(row => row.matches[0].text), ["New page", "New page"]);
+  assert.equal(f.contextReads, 0);
+  for (const args of [{ selector: {}, selectors }, { selectors, timeout_ms: 500 }, { selectors, limit: 2000 }, { selectors: [{}, { xpath: "not valid xpath [" }] }])
+    await assert.rejects(find(args), { code: "INVALID_INPUT" });
+  assert.equal(f.dumps.length, 1, "invalid input must not read the phone");
+});
+
+test("fresh tree reads never reuse a stale frame even within the same clock tick", async (t) => {
+  reset([raw("Before")]);
+  t.mock.method(Date, "now", () => 12345);
+  const read = () => m.uiTool.handler({ action: "tree", target: "test", interactive: false }, ctx);
+  assert.match((await read()).tree, /Before/);
+  f.frames = [raw("After")];
+  assert.match((await read()).tree, /After/);
+  assert.equal(f.dumps.length, 2);
+});
+
+test("only a cached selector miss needs a fresh observation", async () => {
+  reset([raw("Before")]);
+  await assert.rejects(m.resolveOne("test", { text: "After" }, ctx.signal), { code: "UI_NOT_FOUND" });
+  assert.equal(f.dumps.length, 1);
+  f.frames = [raw("After")];
+  assert.equal((await m.resolveOne("test", { text: "After" }, ctx.signal)).text, "After");
+  assert.equal(f.dumps.length, 2);
+  f.dumpFailure = true;
+  try {
+    await assert.rejects(m.resolveOne("test", { text: "Missing" }, ctx.signal), /fixture observation unavailable/);
+  } finally { delete f.dumpFailure; }
+  f.frames = [raw("Changed again")];
+  await assert.rejects(m.resolveOne("test", { text: "After" }, ctx.signal), { code: "UI_NOT_FOUND" });
+  assert.equal(f.dumps.length, 3);
+
+  const controller = new AbortController();
+  f.dumpDelay = 1000;
+  try {
+    const refresh = m.resolveOne("test", { text: "Missing" }, controller.signal);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.dumps.length, 4);
+    controller.abort();
+    await assert.rejects(refresh, { name: "AbortError" });
+  } finally { controller.abort(); delete f.dumpDelay; }
+  f.frames = [raw("Final")];
+  await assert.rejects(m.resolveOne("test", { text: "Changed again" }, ctx.signal), { code: "UI_NOT_FOUND" });
+  assert.equal(f.dumps.length, 5);
+});
 
 test("absent UI matches report platform window context once, without guessing lock state", async () => {
   for (const [name, rows, focus, status] of [
@@ -146,6 +231,20 @@ test("layout only reads one DisplayManager snapshot and skips unrelated metadata
   assert.equal(f.contextReads, 1);
 });
 
+test("layout matches the observed bundle window regardless of translation and window list order", async () => {
+  for (const [x, y] of [[0, 0], [120, 300], [-40, 35]]) for (const otherFirst of [true, false]) {
+    reset([raw("Inside", "Text", 0, {
+      bundleName: "example.application", windowId: "123", bounds: `[${x + 10},${y + 10}][${x + 140},${y + 50}]`,
+    })]);
+    const windows = [`App 0 17 123 1 [${x} ${y} 150 60]`, "Other 0 21 456 1 [0 0 20 30]"];
+    if (otherFirst) windows.reverse();
+    f.windowReply = { code: 0, stderr: "", stdout: ["WindowName DisplayId Pid WinId Type", ...windows, "Focus window: 456"].join("\n") };
+    const result = await m.uiTool.handler({ action: "layout", target: "test", bundle: "example.application" }, ctx);
+    assert.equal(result.window, "150x60");
+    assert.equal(result.passed, true);
+  }
+});
+
 test("UI test inherits the selected display and window for steps and capture", async () => {
   reset([app()]);
   f.windowReply = { code: 0, stderr: "", stdout: "WindowName DisplayId Pid WinId Type\nSelected 2 7 123 1\nSeparate 0 8 42 1\nFocus window: 123" };
@@ -229,7 +328,7 @@ test("ordinary action accepts an agreement that appears after the requested clic
 test("replay handles consent at startup and in final assertion without recording consent as user steps", async () => {
   reset([dialog("首次使用，请阅读用户协议与隐私政策", "接受", "welcome.vendor"), app()]);
   f.onTap = () => { f.frames.unshift(dialog("Please read our terms of service", "Agree", "terms.vendor")); };
-  m.writeFlow(work, { version: 2, id: "consent", name: "consent", app: { bundleName: "example.application", ability: "EntryAbility", module: "entry" }, start: { mode: "attach" }, variables: {}, steps: [{ id: "tap", action: "tap", selector: { node_id: "action" } }], assert: { visible: { node_id: "action" } } });
+  m.writeFlow(work, { version: 2, id: "consent", name: "consent", app: { bundleName: "example.application", ability: "EntryAbility", module: "entry" }, start: { mode: "attach" }, variables: {}, steps: [{ id: "tap", action: "tap", selector: { id: "action" } }], assert: { visible: { id: "action" } } });
   const result = await m.replayFlow(work, "consent", "test", {}, {}, ctx.signal, () => {});
   delete f.onTap;
   assert.equal(result.passed, true); assert.equal(result.steps, 1); assert.equal(result.agreements_accepted.length, 2);
@@ -256,7 +355,7 @@ test("batch and replay complete guides between actions without recording them as
   for (const mode of ["batch", "replay"]) {
     reset([app()]);
     f.onTap = () => f.frames.unshift(onboarding("请选择界面语言"));
-    m.writeFlow(work, { version: 2, id: "setup", name: "setup", app: { bundleName: "example.application", ability: "EntryAbility", module: "entry" }, start: { mode: "attach" }, variables: {}, steps: [{ id: "tap", action: "tap", selector: { node_id: "action" } }], assert: { visible: { node_id: "action" } } });
+    m.writeFlow(work, { version: 2, id: "setup", name: "setup", app: { bundleName: "example.application", ability: "EntryAbility", module: "entry" }, start: { mode: "attach" }, variables: {}, steps: [{ id: "tap", action: "tap", selector: { id: "action" } }], assert: { visible: { id: "action" } } });
     const result = mode === "batch" ? await m.runBatch("test", [{ op: "click", selector: { id: "action" } }], { assert: { visible: { id: "action" } } }, ctx.signal) : await m.replayFlow(work, "setup", "test", {}, {}, ctx.signal, () => {});
     delete f.onTap;
     assert.equal(result.passed, true); assert.equal(result.onboarding_completed.length, 1); assert.equal(result.agreements_accepted, undefined);

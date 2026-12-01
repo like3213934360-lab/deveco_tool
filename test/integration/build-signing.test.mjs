@@ -8,16 +8,14 @@ import { once } from "node:events";
 import { after, test } from "node:test";
 import { pathToFileURL } from "node:url";
 import JSON5 from "json5";
-import { build } from "esbuild";
+import { importFixture } from "../support/bundle.mjs";
 
 const root = path.resolve(import.meta.dirname, "../..");
 fs.mkdirSync(path.join(root, ".scratch"), { recursive: true });
 const work = temporaryDirectory("build-signing-test");
 process.env.DEVECO_STATE_DIR = path.join(work, "state");
 const bundle = path.join(work, "harness.mjs");
-await build({ stdin: { contents: "export * from './src/domains/build-signing.ts'; export * from './src/core/db.ts';", resolveDir: root },
-  outfile: bundle, bundle: true, platform: "node", format: "esm", packages: "external", logLevel: "error" });
-const m = await import(pathToFileURL(bundle).href);
+const m = await importFixture(bundle, { stdin: { contents: "export * from './src/domains/build-signing.ts'; export * from './src/core/db.ts';", resolveDir: root } });
 after(() => { m.closeDatabase(); fs.rmSync(work, { recursive: true }); });
 const signal = new AbortController().signal;
 function project(reference = true) {

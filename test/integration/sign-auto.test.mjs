@@ -11,7 +11,7 @@ import { after, test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { build } from "esbuild";
+import { importFixture } from "../support/bundle.mjs";
 
 const root = path.resolve(import.meta.dirname, "../..");
 const work = temporaryDirectory("deveco-auto-");
@@ -70,8 +70,12 @@ function bytes(object) {
     "debug-info": { "device-ids": [mode === "wrong-device" ? "FOREIGN" : "FIXTURE-UDID"] }, validity: { "not-before": 1, "not-after": 4102444800 } }));
 }
 const bundle = path.join(work, "deveco-auto-harness.mjs");
-await build({ stdin: { contents: `import ${JSON.stringify(path.join(root, "src/jobs.ts"))}; export * from ${JSON.stringify(path.join(root, "src/core/operations.ts"))}; export * from ${JSON.stringify(path.join(root, "src/core/jobs.ts"))}; export * from ${JSON.stringify(path.join(root, "src/core/db.ts"))};`, resolveDir: root },
-  outfile: bundle, bundle: true, platform: "node", format: "esm", packages: "external", logLevel: "error",
+const m = await importFixture(bundle, { stdin: { contents: `
+  import "./src/jobs.ts";
+  export * from "./src/core/operations.ts";
+  export * from "./src/core/jobs.ts";
+  export * from "./src/core/db.ts";
+  export { stopCleanup } from "./src/core/artifacts.ts";`, resolveDir: root },
   plugins: [{ name: "isolated-sdk", setup(b) {
     b.onResolve({ filter: /^node:os$/ }, (a) => /sign-auto\.ts$/.test(a.importer) ? { path: "os", namespace: "fixture" } : undefined);
     b.onResolve({ filter: /^node:fs$/ }, (a) => /(?:sign-auto|files)\.ts$/.test(a.importer) ? { path: "fs", namespace: "fixture" } : undefined);
@@ -101,8 +105,17 @@ await build({ stdin: { contents: `import ${JSON.stringify(path.join(root, "src/j
       return { contents: modules[a.path], loader: "js" };
     });
   } }] });
-const m = await import(pathToFileURL(bundle).href);
-after(async () => { await m.shutdownJobs(); await m.closeCoordination(); m.closeDatabase(); server.closeAllConnections(); await new Promise((r) => server.close(r)); fs.rmSync(work, { recursive: true, force: true }); fs.rmSync(bundle, { force: true }); delete globalThis.__devecoSignFixture; });
+after(async () => {
+  await m.shutdownJobs();
+  await m.stopCleanup();
+  await m.closeCoordination();
+  m.closeDatabase();
+  server.closeAllConnections();
+  await new Promise((resolve) => server.close(resolve));
+  fs.rmSync(work, { recursive: true, force: true });
+  delete globalThis.__devecoSignFixture;
+  process.once("exit", () => assert.ok(!fs.existsSync(work), "Signing workspace was recreated after shutdown"));
+});
 
 function setup(existing = true) {
   mode = "ok"; requestedType = "debug"; profileBody = undefined; deviceCalls = 0; fixture.fault = null; creates = 0; profiles = 0; deletes = []; certs = [{ id: "old-cert", certName: "business", certType: 1, certObjectId: "old" }];

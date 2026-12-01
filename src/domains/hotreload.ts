@@ -160,13 +160,15 @@ async function verifyPatch(file: string, entries: Map<string, string>, bundle: s
 
 export async function installedPatchVersion(target: string, bundle: string, signal: AbortSignal) {
   const result = await shell(target, ["bm", "quickfix", "-q", "-b", bundle], signal, 15000);
-  const output = result.stdout + result.stderr;
+  const output = [result.stdout, result.stderr].join("\n");
   const lines = output.split(/\r?\n/).map((line) => line.trim());
-  const versions = lines.flatMap((line) => /^patch version code:\s*(\d+)$/.exec(line)?.slice(1) ?? []);
-  invariant(result.code === 0 && !result.truncated && lines.includes(`bundle name: ${bundle}`)
-    && versions.length === 1 && Number.isSafeInteger(Number(versions[0])) && !lines.some((line) => /^(?:error|fail(?:ed)?)(?:\b|:)/i.test(line)),
+  const bundles = lines.filter((line) => line.startsWith("bundle name:"));
+  const versions = lines.filter((line) => line.startsWith("patch version code:"));
+  const version = Number(/^patch version code:\s*(\d+)$/.exec(versions[0] ?? "")?.[1]);
+  invariant(result.code === 0 && !result.truncated && bundles.length === 1 && bundles[0] === `bundle name: ${bundle}`
+    && versions.length === 1 && Number.isSafeInteger(version) && !lines.some((line) => /^(?:error|fail(?:ed)?)(?:\b|:)/i.test(line)),
   "EFFECT_UNCERTAIN", "The installed HQF version could not be read", { output: clip(output, 1300) });
-  return Number(versions[0]);
+  return version;
 }
 
 /**

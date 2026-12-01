@@ -4,7 +4,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { stateDir } from "../core/config.js";
 import { atomicWrite } from "../core/files.js";
-import type { UiNode } from "./ui.js";
+import type { UiNode, WindowInfo } from "./ui.js";
 
 /*
  * Layout checks over a UI tree (one per device form / fold state). Rules only flag what is almost
@@ -27,7 +27,7 @@ const area = (r: { x1: number; y1: number; x2: number; y2: number }) => Math.max
  * screen: window size in px; density: px per vp (deviceInfo VirtualPixelRatio, e.g. 3.5).
  * bundle: only the app's own elements (system bars and launcher are not the app's layout). Pure.
  */
-export function checkLayout(nodes: UiNode[], screen: { w: number; h: number }, options: { bundle?: string; density?: number; limit?: number; min_target_vp?: number; strict_targets?: boolean } = {}) {
+export function checkLayout(nodes: UiNode[], screen: { w: number; h: number; x?: number; y?: number }, options: { bundle?: string; density?: number; limit?: number; min_target_vp?: number; strict_targets?: boolean } = {}) {
   const byIndex = new Map(nodes.map((n) => [n.i, n]));
   const own = nodes.filter((n) => n.rect && n.visible !== false && (!options.bundle || n.bundle === options.bundle));
   const inScroll = (n: UiNode) => {
@@ -35,52 +35,81 @@ export function checkLayout(nodes: UiNode[], screen: { w: number; h: number }, o
     return false;
   };
   const issues: LayoutIssue[] = [];
+  const counts: Partial<Record<LayoutIssue["rule"], number>> = {};
+  const limit = options.limit ?? 20;
+  let total = 0;
+  function report(rule: LayoutIssue["rule"], node: UiNode, other?: UiNode, detail?: string) {
+    total++;
+    counts[rule] = (counts[rule] ?? 0) + 1;
+    if (issues.length < limit || limit < 0)
+      issues.push({ rule, element: label(node), bounds: box(node), ...(other && { other: label(other) }), ...(detail && { detail }) });
+  }
   const interesting = own.filter((n) => n.text || n.clickable);
   const density = options.density ?? 3;
+  const { x = 0, y = 0 } = screen;
 
   for (const n of interesting) {
     const r = n.rect!;
     const w = r.x2 - r.x1, h = r.y2 - r.y1;
-    if (n.text && (w <= 0 || h <= 0)) { issues.push({ rule: "collapsed", element: label(n), bounds: box(n) }); continue; }
-    if (w <= 0 || h <= 0) continue;
-    // Horizontal overflow is a bug anywhere outside horizontal scrollers; vertical only outside any scroller.
-    const out = r.x1 < -2 || r.x2 > screen.w + 2 || ((r.y1 < -2 || r.y2 > screen.h + 2) && !inScroll(n));
-    if (out && !inScroll(n)) issues.push({ rule: "offscreen", element: label(n), bounds: box(n), detail: `screen ${screen.w}x${screen.h}` });
+    if (w <= 0 || h <= 0) {
+      if (n.text) report("collapsed", n);
+      continue;
+    }
+    const out = r.x1 < x - 2 || r.x2 > x + screen.w + 2 || r.y1 < y - 2 || r.y2 > y + screen.h + 2;
+    if (out && !inScroll(n)) report("offscreen", n, undefined, `screen ${screen.w}x${screen.h}`);
     if (n.clickable && (w / density < (options.min_target_vp ?? 32) || h / density < (options.min_target_vp ?? 32)) && n.type !== "Text")
-      issues.push({ rule: "tiny_target", element: label(n), bounds: box(n), detail: `${Math.round(w / density)}x${Math.round(h / density)} vp` });
+      report("tiny_target", n, undefined, `${Math.round(w / density)}x${Math.round(h / density)} vp`);
   }
 
   // Overlapping tap targets: siblings-or-cousins only (a clickable child inside a clickable card is normal).
-  const clickable = interesting.filter((n) => n.clickable && area(n.rect!) > 0);
   const ancestor = (a: UiNode, b: UiNode) => {
     for (let p = b.parent; p !== null; p = byIndex.get(p)?.parent ?? null) if (p === a.i) return true;
     return false;
   };
   // Only labelled targets count: an unlabelled clickable container (gesture catcher, tab bar background
   // stack seen on HarmonyOS Tabs) legitimately underlies the real buttons.
-  const targets = clickable.filter((n) => n.text || n.key); // key "" (no id) is not a label
-  for (let i = 0; i < targets.length; i++) for (let j = i + 1; j < targets.length; j++) {
-    const a = targets[i]!, b = targets[j]!;
-    if (ancestor(a, b) || ancestor(b, a)) continue;
-    const ra = a.rect!, rb = b.rect!;
-    const inter = area({ x1: Math.max(ra.x1, rb.x1), y1: Math.max(ra.y1, rb.y1), x2: Math.min(ra.x2, rb.x2), y2: Math.min(ra.y2, rb.y2) });
-    if (inter > 0.3 * Math.min(area(ra), area(rb))) issues.push({ rule: "overlap", element: label(a), bounds: box(a), other: label(b) });
+  const targets = interesting.filter(n => n.clickable && (n.text || n.key) && area(n.rect!) > 0);
+  const distinctStarts = (axis: "x1" | "y1") => new Set(targets.map(n => n.rect![axis])).size;
+  const horizontal = distinctStarts("x1") > distinctStarts("y1");
+  const start = horizontal ? "x1" : "y1", end = horizontal ? "x2" : "y2";
+  const spans = targets.map((n, order) => ({ order, start: n.rect![start], maxEnd: n.rect![end] })).sort((a, b) => a.start - b.start);
+  for (let i = 1; i < spans.length; i++) spans[i]!.maxEnd = Math.max(spans[i - 1]!.maxEnd, spans[i]!.maxEnd);
+  for (const [order, a] of targets.entries()) {
+    const ra = a.rect!;
+    const lo = ra[start], hi = ra[end], size = area(ra);
+    // Skip every prefix ending before a, then stop at the first interval starting beyond a.
+    let left = 0, right = spans.length;
+    while (left < right) {
+      const mid = (left + right) >>> 1;
+      if (spans[mid]!.maxEnd <= lo) left = mid + 1;
+      else right = mid;
+    }
+    const matches: number[] = [];
+    for (let i = left; i < spans.length && spans[i]!.start < hi; i++) {
+      const next = spans[i]!.order;
+      if (next <= order) continue;
+      const rb = targets[next]!.rect!;
+      const inter = area({ x1: Math.max(ra.x1, rb.x1), y1: Math.max(ra.y1, rb.y1), x2: Math.min(ra.x2, rb.x2), y2: Math.min(ra.y2, rb.y2) });
+      if (inter > 0.3 * Math.min(size, area(rb)) && !ancestor(a, targets[next]!) && !ancestor(targets[next]!, a)) matches.push(next);
+    }
+    // Device tree order determines the public issue order, including which issues survive the limit.
+    if (issues.length < limit || limit < 0) matches.sort((a, b) => a - b);
+    for (const next of matches) report("overlap", a, targets[next]);
   }
 
   // Text cut by its parent: the parent does not scroll and the text sticks out by more than 2 px.
   for (const n of own) {
     if (!n.text || n.parent === null || inScroll(n)) continue;
     const p = byIndex.get(n.parent);
-    if (!p?.rect || SCROLL.test(p.type) || area(p.rect) === 0) continue;
+    if (!p?.rect || area(p.rect) === 0) continue;
     const r = n.rect!, q = p.rect;
     if (r.x1 < q.x1 - 2 || r.x2 > q.x2 + 2 || r.y1 < q.y1 - 2 || r.y2 > q.y2 + 2)
-      issues.push({ rule: "clipped", element: label(n), bounds: box(n), other: label(p) });
+      report("clipped", n, p);
   }
 
-  const counts = issues.reduce<Record<string, number>>((c, x) => ((c[x.rule] = (c[x.rule] ?? 0) + 1), c), {});
   // Nothing of the app on screen (covered by a system dialog, still starting, crashed): no verdict.
   if (!interesting.length) return { passed: false, checked: 0, counts, issues: [], error: "No elements of the app on screen (covered by a dialog, still loading, or not in front): nothing was checked" };
-  return { passed: !issues.some((x) => options.strict_targets || x.rule !== "tiny_target"), checked: interesting.length, checked_unit: "nodes", density_source: options.density ? "device" : "assumed", counts, issues: issues.slice(0, options.limit ?? 20), ...(issues.length > (options.limit ?? 20) ? { more: issues.length - (options.limit ?? 20) } : {}) };
+  return { passed: total === 0 || (!options.strict_targets && total === counts.tiny_target), checked: interesting.length, checked_unit: "nodes", density_source: options.density ? "device" : "assumed", counts, issues: issues.slice(0, limit), ...(total > limit ? { more: total - limit } : {}) };
 }
 
 /** Forms checked by default and the fold states worth a separate look (Emulator -foldedState values). */
@@ -154,7 +183,7 @@ async function checkForm(form: string, input: LayoutInput, packages: string[], a
   const spec = LAYOUT_FORMS[form]!;
   const emu = await import("./emulator.js");
   const device = await import("./device.js");
-  const { dumpTree } = await import("./ui.js");
+  const { dumpTree, listWindows } = await import("./ui.js");
   const osVersion = await newestImage(spec.device_type, signal);
   if (!osVersion) return { form, skipped: `no downloaded ${spec.device_type} image` };
   return withOwnedEmulator({ owner, purpose: form, device_type: spec.device_type, os_version: osVersion, keep_running: input.keep_running }, signal, async ({ name, target, instancePath }) => {
@@ -179,8 +208,9 @@ async function checkForm(form: string, input: LayoutInput, packages: string[], a
           .catch((e: Error) => ({ passed: false, error: e.message }));
         if (!(flow as { passed?: boolean }).passed) results.push({ state, passed: false, checked: 0, flow });
       }
-      const size = await windowSize(target, app.bundle, signal) ?? (info.screen ? { w: info.screen.width, h: info.screen.height } : { w: 1080, h: 2400 });
-      const nodes = await dumpTree(target, signal, 0);
+      const [nodes, windows] = await Promise.all([dumpTree(target, signal, 0), listWindows(target, false, signal).catch(() => [])]);
+      signal.throwIfAborted();
+      const size = layoutViewport(nodes, app.bundle, windows, info.screen);
       const density = await pixelRatio(target, signal);
       const check = checkLayout(nodes, size, { bundle: app.bundle, density, min_target_vp: input.min_target_vp, strict_targets: input.strict_targets });
       const { saveTree } = await import("./ui.js");
@@ -209,11 +239,15 @@ async function settleApp(target: string, bundle: string, signal: AbortSignal, lo
   }
 }
 
-/** The app window's size (fold states change it); falls back to the display size. */
-async function windowSize(target: string, bundle: string, signal: AbortSignal) {
-  const { listWindows } = await import("./ui.js");
-  const w = (await listWindows(target, false, signal).catch(() => [])).find((x) => x.type === 1 && x.visible && x.bounds && x.name.length > 0);
-  return w?.bounds ? { w: w.bounds[2]!, h: w.bounds[3]! } : undefined;
+/** Window bounds apply only if the observed app content identifies one visible window. */
+export function layoutViewport(nodes: UiNode[], bundle: string | undefined, windows: WindowInfo[], screen?: { width: number; height: number }) {
+  const ids = new Set(nodes.filter(n => n.bundle === bundle && n.visible !== false && n.rect && (n.text || n.clickable)).map(n => n.window));
+  const win = ids.size === 1 && windows.find(w => w.visible && ids.has(String(w.id)));
+  if (win && win.bounds) {
+    const [x, y, w, h] = win.bounds;
+    return { x: x!, y: y!, w: w!, h: h! };
+  }
+  return screen ? { w: screen.width, h: screen.height } : { w: 1080, h: 2400 };
 }
 async function pixelRatio(target: string, signal: AbortSignal) {
   const { shell } = await import("./device.js");

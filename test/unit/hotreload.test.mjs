@@ -5,8 +5,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { after, test } from "node:test";
-import { pathToFileURL } from "node:url";
-import { build } from "esbuild";
+import { importFixture } from "../support/bundle.mjs";
 import { bundleInputScan } from "../support/input-scan.mjs";
 
 const root = path.resolve(import.meta.dirname, "../.."), work = temporaryDirectory("deveco-hot-");
@@ -14,8 +13,7 @@ process.env.DEVECO_STATE_DIR = path.join(work, "state");
 const fixture = globalThis.__devecoHot = { stamp: "1:2", patch: 3000001, calls: [], fail: false, compile: 0 };
 const output = path.join(work, "deveco-hot.mjs");
 await bundleInputScan(work);
-await build({ stdin: { contents: 'export * from "./src/domains/hotreload.ts"; export { hotIdentity, packageBuildReceipt, scanHotProject } from "./src/domains/hotpath.ts"; export { closeAllSessions } from "./src/core/sessions.ts";', resolveDir: root },
-  outfile: output, bundle: true, format: "esm", platform: "node", packages: "external", logLevel: "error", plugins: [{ name: "sdk", setup(b) {
+const m = await importFixture(output, { stdin: { contents: 'export * from "./src/domains/hotreload.ts"; export { hotIdentity, packageBuildReceipt, scanHotProject } from "./src/domains/hotpath.ts"; export { closeAllSessions } from "./src/core/sessions.ts";', resolveDir: root }, plugins: [{ name: "sdk", setup(b) {
   b.onResolve({ filter: /(?:device|proc|toolchain)\.js$/ }, (a) => a.importer.replaceAll("\\", "/").endsWith("/domains/hotreload.ts") ? { path: path.basename(a.path, ".js"), namespace: "fixture" } : undefined);
   b.onLoad({ filter: /.*/, namespace: "fixture" }, (a) => ({ contents: {
     toolchain: `export const toolCommand=()=>({});`,
@@ -26,7 +24,6 @@ await build({ stdin: { contents: 'export * from "./src/domains/hotreload.ts"; ex
       export async function shell(target,args){f().calls.push({target,args});return {code:0,stdout:f().query??('bundle name: com.test.hot\\npatch version code: '+f().patch+'\\n'),stderr:''}};`,
   }[a.path] }));
 } }] });
-const m = await import(pathToFileURL(output).href);
 after(async () => { await m.closeAllSessions(); fs.rmSync(work, { recursive: true, force: true }); delete globalThis.__devecoHot; });
 const signal = new AbortController().signal;
 async function baseline({ extraSource = false } = {}) {
@@ -58,6 +55,46 @@ test("reset restores immutable original HAP/HSP bytes, verifies patch zero and n
   assert.equal(result.reset, true); assert.equal(result.method, "restore_baseline_packages"); assert.equal(result.patch_version, 0);
   assert.deepEqual(fixture.calls, [{ target: "owned", packages: ["original entry.hap", "original shared.hsp"], replace: true }, { target: "owned", args: ["bm", "quickfix", "-q", "-b", "com.test.hot"] }]);
   assert.equal(fixture.compile, 1); assert.equal(fs.readFileSync(b.source, "utf8"), "edited source"); assert.equal(fs.existsSync(b.state), false);
+});
+
+test("build identity follows same-size source, resource and HAR edits across a read boundary and reverts with the bytes", async () => {
+  const { project, source } = await baseline();
+  const files = [source, path.join(project.root, "entry/src/main/resources/rawfile/layout.txt"), path.join(project.root, "dep.har")];
+  const bytes = Buffer.alloc(65539, 97), stamp = new Date("2001-01-01T00:00:00Z");
+  const write = (file) => { fs.writeFileSync(file, bytes); fs.utimesSync(file, stamp, stamp); };
+  for (const file of files) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    write(file);
+  }
+  const original = await m.scanHotProject(project, signal), identity = m.hotIdentity(original);
+  const reorder = (entries) => Object.fromEntries(Object.entries(entries).reverse());
+  assert.equal(m.hotIdentity({ sources: reorder(original.sources), inputs: reorder(original.inputs) }), identity);
+  for (const file of files) {
+    for (const offset of [0, 65535, 65536, bytes.length - 1]) {
+      bytes[offset] = 98;
+      write(file);
+      assert.notEqual(m.hotIdentity(await m.scanHotProject(project, signal)), identity, `${path.basename(file)} at ${offset}`);
+      bytes[offset] = 97;
+    }
+    write(file);
+    assert.equal(m.hotIdentity(await m.scanHotProject(project, signal)), identity);
+  }
+});
+
+test("an installed patch version belongs to exactly one unambiguous bundle report", async () => {
+  const bundle = "com.test.hot", name = `bundle name: ${bundle}`, version = "patch version code: 0";
+  for (const newline of ["\n", "\r\n"]) {
+    for (const fields of [[name, version], [version, name]]) {
+      fixture.query = fields.join(newline);
+      assert.equal(await m.installedPatchVersion("owned", bundle, signal), 0);
+      for (const extra of ["bundle name: com.other", name, "patch version code: unknown", "patch version code: 3"]) {
+        for (let at = 0; at <= fields.length; at++) {
+          fixture.query = fields.toSpliced(at, 0, extra).join(newline);
+          await assert.rejects(m.installedPatchVersion("owned", bundle, signal), { code: "EFFECT_UNCERTAIN" });
+        }
+      }
+    }
+  }
 });
 
 test("legacy, wrong-target, replaced-app, changed and missing packages fail before installation", async () => {

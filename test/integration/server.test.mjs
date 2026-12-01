@@ -11,6 +11,13 @@ const state = temporaryDirectory("deveco-test-");
 process.on("exit", () => { try { fs.rmSync(state, { recursive: true, force: true }); } catch { /* Windows: file still locked */ } }); // tests leave nothing behind
 const env = { DEVECO_STATE_DIR: state, DEVECO_CONFIG: path.join(state, "none.json") };
 
+async function clientFor(t) {
+  const client = connect(env);
+  t.after(() => client.close());
+  await client.initialize();
+  return client;
+}
+
 test("handshake, tools/list and schema validation", async (t) => {
   const client = connect(env);
   t.after(() => client.close());
@@ -50,9 +57,7 @@ test("handshake, tools/list and schema validation", async (t) => {
 });
 
 test("tools/list annotations cover every action and external interaction", async (t) => {
-  const client = connect(env);
-  t.after(() => client.close());
-  await client.initialize();
+  const client = await clientFor(t);
   const list = await client.request("tools/list");
   const readOnly = new Set(["doctor", "diagnose"]);
   const closedWorld = new Set(["code", "diagnose"]);
@@ -62,9 +67,8 @@ test("tools/list annotations cover every action and external interaction", async
   }
 });
 
-test("arguments: unknown/misplaced parameters are refused, long waits are capped", async () => {
-  const client = connect(env);
-  await client.initialize();
+test("arguments: unknown/misplaced parameters are refused, long waits are capped", async (t) => {
+  const client = await clientFor(t);
   const typo = await client.call("job", { action: "list", limit: 1, wiat: 5 });
   assert.equal(typo.data.error.code, "INVALID_INPUT");
   assert.equal(typo.data.error.details.did_you_mean.wiat, "wait");
@@ -81,13 +85,10 @@ test("arguments: unknown/misplaced parameters are refused, long waits are capped
   // wait above the cap is clamped (not rejected) and noted; job_id missing is the only error here
   const waited = await client.call("job", { action: "wait", job_id: "j_none", wait: 600000 });
   assert.equal(waited.data.error.code, "NOT_FOUND");
-  await client.close();
 });
 
 test("retired form size selection is absent and rejected before any form job", async (t) => {
-  const client = connect(env);
-  t.after(() => client.close());
-  await client.initialize();
+  const client = await clientFor(t);
   const list = await client.request("tools/list");
   const ui = list.result.tools.find((tool) => tool.name === "ui");
   assert.equal(JSON.stringify(ui.inputSchema).includes("form_size"), false, "Retired size selection must be absent from both form schemas");
@@ -102,9 +103,8 @@ test("retired form size selection is absent and rejected before any form job", a
   }
 });
 
-test("skills are exposed as tools, resources and prompts", async () => {
-  const client = connect(env);
-  await client.initialize();
+test("skills are exposed as tools, resources and prompts", async (t) => {
+  const client = await clientFor(t);
   const skills = await client.call("skills", { action: "list" });
   assert.deepEqual(skills.data.skills.map((s) => s.name).sort(), ["deveco-mcp-workflow", "hmos-arkui-develop-skill", "hmos-runtime-fix-skill", "hmos-test-design"]);
   const card = await client.call("skills", { action: "read", name: "hmos-arkui-develop-skill", reference: "quick-apis/_index.md" });
@@ -127,11 +127,10 @@ test("skills are exposed as tools, resources and prompts", async () => {
   const analyze = await client.request("prompts/get", { name: "analyze", arguments: { request: "Review /faults" } });
   assert.match(analyze.result.messages[0].content.text, /Review \/faults/);
   assert.match(analyze.result.messages[0].content.text, /diagnose action=crash report=true hilog=true/);
-  await client.close();
 });
 
 test("Skill removal protects local edits and unlinks copies without deleting their targets", async (t) => {
-  const client = connect(env); t.after(() => client.close()); await client.initialize();
+  const client = await clientFor(t);
   const directory = fs.mkdtempSync(path.join(state, "skill-removal-"));
   const name = "deveco-mcp-workflow", target = path.join(directory, name);
   const exportSkill = () => client.call("skills", { action: "export", names: [name], path: directory });
@@ -158,9 +157,7 @@ test("Skill removal protects local edits and unlinks copies without deleting the
 });
 
 test("documented action boundaries reject cross-action fields before execution", async (t) => {
-  const client = connect(env);
-  t.after(() => client.close());
-  await client.initialize();
+  const client = await clientFor(t);
   for (const [name, args, rejected, accepted] of [
     ["project", { action: "info", project: state, wait: 1000 }, "wait", "product"],
     ["run", { action: "launch", project: state, wait: 1000 }, "wait", "ability"],
@@ -185,9 +182,7 @@ test("documented action boundaries reject cross-action fields before execution",
 });
 
 test("invalid source and device operations fail before SDK or device resolution", async (t) => {
-  const client = connect(env);
-  t.after(() => client.close());
-  await client.initialize();
+  const client = await clientFor(t);
   const mixed = await client.call("code", { action: "check", project: state, files: ["Native.cpp", "Index.ets"], fix: true });
   assert.equal(mixed.isError, true);
   assert.equal(mixed.data.error.code, "INVALID_INPUT");
@@ -206,9 +201,7 @@ test("invalid source and device operations fail before SDK or device resolution"
 });
 
 test("assertion combinations fail before device resolution or job creation", async (t) => {
-  const client = connect(env);
-  t.after(() => client.close());
-  await client.initialize();
+  const client = await clientFor(t);
   const visible = { text: "Ready" }, hidden = { text: "Error" };
   for (const [name, args] of [
     ["run", { action: "build_run", project: state, assert: {} }],
@@ -227,19 +220,16 @@ test("assertion combinations fail before device resolution or job creation", asy
   assert.deepEqual((await client.call("job", { action: "list" })).data.jobs, []);
 });
 
-test("project info and create errors are structured", async () => {
-  const client = connect(env);
-  await client.initialize();
+test("project info and create errors are structured", async (t) => {
+  const client = await clientFor(t);
   const missing = await client.call("project", { action: "info", project: state });
   assert.equal(missing.isError, true);
   assert.equal(missing.data.error.code, "PROJECT_INVALID");
   assert.ok(missing.data.error.hint);
-  await client.close();
 });
 
-test("diagnose crash from pasted jscrash text matches the pattern library", async () => {
-  const client = connect(env);
-  await client.initialize();
+test("diagnose crash from pasted jscrash text matches the pattern library", async (t) => {
+  const client = await clientFor(t);
   const log = [
     "Module name:com.example.demo",
     "Error name:TypeError",
@@ -254,11 +244,10 @@ test("diagnose crash from pasted jscrash text matches the pattern library", asyn
   assert.equal(report.bundle, "com.example.demo");
   assert.ok(report.app_frames[0].includes("Index.ets"));
   assert.ok(report.candidates.length > 0, "should match Cannot read property pattern");
-  await client.close();
 });
 
 test("diagnose a local fault log without a device, rejecting invalid inputs", async (t) => {
-  const client = connect(env); t.after(() => client.close()); await client.initialize();
+  const client = await clientFor(t);
   for (const [name, text, type, kind] of [
     ["jscrash-com.example.app-123.log", "Module name:com.example.app\nError name:TypeError\nError message:bad\nStacktrace:\n    at click (entry/src/main/ets/pages/Index.ets:25:13)", "jscrash", "TypeError"],
     ["cppcrash-com.example.app-123.log", "Signal: SIGSEGV\nFault thread info:\nTid:1\n#00 pc 123 /app/libentry.so", "cppcrash", "SIGSEGV"],
@@ -313,7 +302,7 @@ test("diagnose a local fault log without a device, rejecting invalid inputs", as
 });
 
 test("diagnose groups sampled stacks without counting submitter or system frames", async (t) => {
-  const client = connect(env); t.after(() => client.close()); await client.initialize();
+  const client = await clientFor(t);
   const file = path.join(state, "sample-stacks.log");
   fs.writeFileSync(file, [
     "#Basic Statistical", "StaticsDuration: 10000 ms", "CpuTime: 5000 ms", "#CpuFreq Usage", "cpu0 Usage 12.34%",
@@ -335,7 +324,7 @@ test("diagnose groups sampled stacks without counting submitter or system frames
 });
 
 test("recording receipt tools are offline and preserve legacy bytes", async (t) => {
-  const client = connect(env); t.after(() => client.close()); await client.initialize();
+  const client = await clientFor(t);
   const listed = await client.call("ui", { action: "record_receipts", target: "offline:5555" });
   assert.equal(listed.isError, false); assert.deepEqual(listed.data.pending, []);
   const { DatabaseSync } = await import("node:sqlite");
@@ -355,7 +344,7 @@ test("recording receipt tools are offline and preserve legacy bytes", async (t) 
 });
 
 test("an MCP request still responds while another request is waiting for a state writer", async (t) => {
-  const client = connect(env); t.after(() => client.close()); await client.initialize();
+  const client = await clientFor(t);
   assert.equal((await client.call("ui", { action: "record_receipts" })).isError, false);
   const { DatabaseSync } = await import("node:sqlite");
   const db = new DatabaseSync(path.join(state, "state.db"));
@@ -383,7 +372,7 @@ test("an MCP request still responds while another request is waiting for a state
 });
 
 test("MCP cancellation before durable enqueue never starts project cleanup", async (t) => {
-  const client = connect(env); t.after(() => client.close()); await client.initialize();
+  const client = await clientFor(t);
   assert.equal((await client.call("job", { action: "list" })).isError, false);
   const { DatabaseSync } = await import("node:sqlite");
   const db = new DatabaseSync(path.join(state, "state.db"));
@@ -644,4 +633,21 @@ if (cmd[0] === "performance" && cmd[1] === "scene-reconstruction") {
     assert.equal(report.isError, false);
     assert.equal(JSON.parse(report.data.content).engine, "profiler_cli");
   }
+});
+
+test("ui_flow rejects retired selectors before replay resolves a device", async (t) => {
+  const client = await clientFor(t);
+  const project = path.join(state, "flow-format"), id = "saved", dir = path.join(project, ".arkpilot/flows");
+  fs.mkdirSync(dir, { recursive: true });
+  const raw = JSON.stringify({ id, name: id, app: { bundleName: "demo", module: "entry", ability: "Main" },
+    steps: [{ id: "s1", action: "tap", selector: { node_id: "submit" } }] });
+  const file = path.join(dir, id + ".json");
+  fs.writeFileSync(file, raw);
+  const shown = await client.call("ui_flow", { action: "show", project, id });
+  assert.equal(shown.data.error.code, "FLOW_INVALID");
+  const replay = await client.call("ui_flow", { action: "replay", project, id, target: "absent-target", wait: 0 });
+  assert.equal(replay.data.error.code, "FLOW_INVALID");
+  assert.match(replay.data.error.message, /node_id/);
+  assert.equal(replay.data.job_id, undefined);
+  assert.equal(fs.readFileSync(file, "utf8"), raw);
 });

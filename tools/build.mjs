@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { atomicWrite, digest, packageInfo, sourceFingerprint, verifyBuild, withBuildLock, collectBuilds } from "../bin/runtime.mjs";
+import { atomicWrite, digest, packageInfo, leaseMarker, sourceFingerprint, verifyBuild, withBuildLock, collectBuilds } from "../bin/runtime.mjs";
 
 function ensureBridge(dist) {
   const bridge = path.join(dist, "cli.js"), text = '#!/usr/bin/env node\nimport "../bin/deveco-mcp.mjs";\n';
@@ -45,7 +45,7 @@ async function compilePackage(root, dist) {
       packages: "external", sourcemap: "linked", chunkNames: "chunks/[name]-[hash]", logLevel: "warning",
       define: { __DEVECO_BUILD__: JSON.stringify({ version, input_hash, generation }) },
     });
-    fs.writeFileSync(path.join(staging, "runtime.json"), JSON.stringify({ lease_protocol: 1 }));
+    fs.writeFileSync(path.join(staging, "runtime.json"), leaseMarker);
     for (const dir of ["resources", "templates", "knowledge"]) fs.cpSync(path.join(root, dir), path.join(staging, "assets", dir), { recursive: true, dereference: true, filter: (file) => ![".DS_Store", "Thumbs.db"].includes(path.basename(file)) });
     if (sourceFingerprint(root) !== input_hash) throw new Error("Source changed during build; no build was published");
     const files = {};

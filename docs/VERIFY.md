@@ -79,4 +79,4 @@ CLI 仅 passed 返回 0，包括基线录制在内的其他结果均非零。MCP
 
 `request_key` 对应任务的实际参数，`wait` 只改变本次响应等待时长。取消尚未入队的请求会阻止创建任务。已有 `job_id` 的任务通过 `job cancel` 取消。
 
-操作审计在 state/audit/operations.jsonl，含会话、PID、工程/设备资源、job、build_id、阶段。DEVECO_CALLER 只是声明，不冒充认证身份；不记录 SQL/凭据参数。verify 只导出本次 owner 的审计快照，job 完成回执仍在任务日志中。新 UI test_step/review 使用 checklist_item（1 起），覆盖完整计划才可通过；有操作没有断言不能覆盖条目。
+操作审计保存在状态库的 audit_events 表，含会话、PID、工程/设备资源、job、build_id、阶段。DEVECO_CALLER 只是声明，不冒充认证身份；不记录 SQL/凭据参数。verify 只导出本次 owner 的审计快照，job 完成回执仍在任务日志中。新 UI test_step/review 使用 checklist_item（1 起），覆盖完整计划才可通过；有操作没有断言不能覆盖条目。

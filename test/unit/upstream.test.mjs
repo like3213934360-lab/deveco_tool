@@ -5,6 +5,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { extract } from "../../tools/upstream/extract.mjs";
+import { workspace } from "../support/workspace.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const fixtures = path.join(root, "test/fixtures/upstream");
@@ -48,8 +49,38 @@ test("extracts every commander / zod / effect-schema construct from upstream-sha
   assert.ok(!items.has("cli:cmd:ui wake:arg:timezone"));
   assert.ok(!items.has("cli:cmd:skills read:opt:--out"));
   assert.ok(!items.has("cli:cmd:skills list"));
-  assert.ok(!items.has("cli:cmd:device playback not-a-registration"));
+  assert.ok([...items].every(item => !item.includes("not-a-registration")));
   assert.ok(!items.has("code:command:unused-default"));
+});
+
+test("changing either upstream checkout changes only the capabilities introduced by that revision", (t) => {
+  const updated = workspace("upstream-revisions");
+  t.after(updated.remove);
+  fs.cpSync(fixtures, updated.directory, { recursive: true });
+  const codeFile = path.join(updated.directory, "code/packages/opencode/src/tool/demo.ts");
+  const cliFile = path.join(updated.directory, "cli/packages/cli/src/commands/device.ts");
+  fs.writeFileSync(codeFile, fs.readFileSync(codeFile, "utf8").replace('"incomingCalls"', '"incomingCalls", "outgoingCalls"'));
+  fs.appendFileSync(cliFile, `
+export const callbackOnly = new Command('callback-only');
+playbackCommand.command('rewind').option('--device <target>').action(() => {
+  const label = () => ')';
+playbackCommand.command('not-a-registration').option('--ignored');
+  return [label].map(fn => fn());
+}).option('--speed <scale>');
+`);
+  fs.appendFileSync(path.join(updated.directory, "cli/packages/cli/src/cli.ts"), `
+import { callbackOnly } from './commands/device.js';
+program.action(() => program.addCommand(callbackOnly));
+`);
+  const baseline = extract({ code: path.join(fixtures, "code"), cli: path.join(fixtures, "cli") });
+  for (const code of [fixtures, updated.directory]) {
+    for (const cli of [fixtures, updated.directory]) {
+      const expected = [...baseline];
+      if (code === updated.directory) expected.push("code:tool:demo_tool:enum:operation=outgoingCalls");
+      if (cli === updated.directory) expected.push("cli:cmd:device playback rewind", "cli:cmd:device playback rewind:opt:--device", "cli:cmd:device playback rewind:opt:--speed");
+      assert.deepEqual(extract({ code: path.join(code, "code"), cli: path.join(cli, "cli") }), expected.sort());
+    }
+  }
 });
 
 test("every decision rule and item is well-formed", () => {

@@ -13,6 +13,7 @@
     "strict": true
   },
   "include": [
+    "support/bundle.mjs",
     "support/mcp.mjs",
     "support/workspace.mjs",
     "support/recording.mjs",

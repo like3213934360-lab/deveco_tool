@@ -59,7 +59,6 @@
   {"id":"auth-status","goal":"检查华为开发者签名服务当前登录状态，不重新登录。","expect":[{"tool":"auth","arguments":{"action":"status","provider":"developer"}}]},
   {"id":"auth-logout","goal":"用户要求退出华为 CodeGenie 登录并删除其保存的凭据，不动签名服务登录。","expect":[{"tool":"auth","arguments":{"action":"logout","provider":"codegenie"}}]},
   {"id":"auth-teams","goal":"列出当前华为开发者账号的团队，尚未指定要用哪一个。","expect":[{"tool":"auth","arguments":{"action":"teams"}}]},
-  {"id":"auth-import","goal":"用户授权从 /workspace/legacy-state 迁移旧 v0.x 登录凭据。","expect":[{"tool":"auth","arguments":{"action":"import","legacy_state_dir":"/workspace/legacy-state"}}]},
   {"id":"sign-package","goal":"用 /workspace/Demo 已有的签名配置对 /workspace/unsigned.hap 签名，输出 /workspace/signed.hap。","expect":[{"tool":"sign","arguments":{"action":"sign","project":"/workspace/Demo","file":"/workspace/unsigned.hap","out":"/workspace/signed.hap"}}]},
   {"id":"sign-verify","goal":"验证 /workspace/signed.hap 的签名，不重签。","expect":[{"tool":"sign","arguments":{"action":"verify","file":"/workspace/signed.hap"}}]},
   {"id":"sign-certificates","goal":"列出明确指定的团队 team-1 的云端签名证书，不创建或删除。","expect":[{"tool":"sign","arguments":{"action":"certificates","team":"team-1"}}]},

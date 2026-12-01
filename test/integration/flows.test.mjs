@@ -13,8 +13,7 @@ await build({ stdin: { contents: `export * from ${JSON.stringify(path.resolve("s
 const flows = await import(`${pathToFileURL(bundle).href}?t=${Date.now()}`);
 after(async () => { await flows.stopCleanup(); flows.closeDatabase(); temporary.remove(); });
 
-// A v0.x (version 2) flow as written by the previous implementation.
-const legacy = {
+const loginFlow = {
   version: 2,
   id: "login-flow",
   name: "Login",
@@ -22,19 +21,19 @@ const legacy = {
   start: { mode: "restart" },
   variables: { user: { required: true, secret: false }, password: { required: true, secret: true } },
   steps: [
-    { id: "s1", action: "tap", timeoutMs: 30000, selector: { text: "登录", textMode: "exact", clickableOnly: true, onScreenOnly: true, limit: 20 } },
+    { id: "s1", action: "tap", timeoutMs: 30000, selector: { text: "登录", text_match: "exact", clickable: true } },
     { id: "s2", action: "input", selector: { key: "username" }, value: "${user}" },
     { id: "s3", action: "input", selector: { key: "password" }, value: "${password}", fragile: false },
     { id: "s4", action: "dircFling", direction: 3, velocity: 600, scope: { display_id: 0, window_type: "app" } },
     { id: "s5", action: "waitVisible", selector: { text: "欢迎" } },
   ],
-  assert: { visible: { text: "首页", textMode: "contains" }, timeoutMs: 5000 },
+  assert: { visible: { text: "首页", text_match: "contains" }, timeoutMs: 5000 },
 };
 
-test("v0.x flow files load, list and round-trip", () => {
+test("native flow files load, list and preserve selectors and step metadata", () => {
   const project = fs.mkdtempSync(path.join(out, "proj-"));
   fs.mkdirSync(path.join(project, ".arkpilot/flows"), { recursive: true });
-  fs.writeFileSync(path.join(project, ".arkpilot/flows/login-flow.json"), JSON.stringify(legacy));
+  fs.writeFileSync(path.join(project, ".arkpilot/flows/login-flow.json"), JSON.stringify(loginFlow));
   fs.writeFileSync(path.join(project, ".arkpilot/flows/broken.json"), "{not json");
   const list = flows.listFlows(project);
   const login = list.find((f) => f.id === "login-flow");
@@ -45,27 +44,46 @@ test("v0.x flow files load, list and round-trip", () => {
   const flow = flows.readFlow(project, "login-flow");
   flows.writeFlow(project, flow);
   const again = JSON.parse(fs.readFileSync(path.join(project, ".arkpilot/flows/login-flow.json"), "utf8"));
-  assert.equal(again.steps[3].scope.window_type, "app", "unknown fields are preserved");
-  assert.equal(again.steps[0].selector.onScreenOnly, true);
+  assert.deepEqual(again, loginFlow);
 });
 
-test("selector conversion keeps meaning", () => {
-  const s = flows.toSelector({ text: "登录", textMode: "exact", clickableOnly: true, key: "k", bundle_name: "b" });
-  assert.equal(s.text, "登录"); assert.equal(s.exact, true); assert.equal(s.clickable, true); assert.equal(s.bundle, "b");
-  assert.deepEqual(flows.toSelector(flows.fromSelector(s)), s);
-  const advanced = { xpath: "//Button", regex: { text: "S.*" }, regex_flags: "i", text_match: "prefix", within: "form", index: -1, description: "Save", focused: true };
-  assert.deepEqual(flows.toSelector(flows.fromSelector(advanced)), advanced);
+test("all persisted selector positions enforce the native UI contract before replay", async () => {
   const project = path.join(out, "selectors");
-  fs.mkdirSync(project, { recursive: true });
-  flows.writeFlow(project, { ...legacy, id: "selectors", steps: [{ id: "s1", action: "tap", selector: flows.fromSelector(advanced) }] });
-  assert.deepEqual(flows.toSelector(flows.readFlow(project, "selectors").steps[0].selector), flows.toSelector(advanced));
+  const file = path.join(project, ".arkpilot/flows/selectors.json");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const advanced = { xpath: "//Button", regex: { text: "S.*" }, regex_flags: "i", text_match: "prefix", within: "form", index: -1, description: "Save", focused: true };
+  const slots = [
+    s => ({ steps: [{ id: "s1", action: "tap", selector: s }] }),
+    s => ({ steps: [{ id: "s1", action: "drag", endSelector: s }] }),
+    s => ({ steps: [{ id: "s1", action: "tap", alternates: [s] }] }),
+    s => ({ assert: { visible: s } }), s => ({ assert: { hidden: s } }), s => ({ assert: { alternates: [s] } }),
+  ];
+  for (const slot of slots) {
+    const flow = { ...loginFlow, id: "selectors", ...slot(advanced) };
+    flows.writeFlow(project, flow);
+    assert.deepEqual(await flows.showFlow(project, flow.id), flow);
+    for (const [key, value] of Object.entries({ textMode: "exact", node_id: "go", bundle_name: "b", clickableOnly: true, onScreenOnly: true, limit: 2 })) {
+      const raw = JSON.stringify({ ...flow, ...slot({ ...advanced, [key]: value }) });
+      fs.writeFileSync(file, raw);
+      assert.ok(flows.listFlows(project)[0].invalid.includes(key), key);
+      await assert.rejects(flows.replayFlow(project, flow.id, "missing-device", {}, {}, AbortSignal.timeout(1000), () => {}),
+        error => error.code === "FLOW_INVALID" && error.message.includes(key));
+      assert.equal(fs.readFileSync(file, "utf8"), raw);
+    }
+  }
 });
 
 test("draft discovery survives reconnect, isolates project/target and hides input secrets", async () => {
   const project = path.join(out, "draft-project"), other = path.join(out, "other-project");
-  const app = legacy.app;
+  const app = loginFlow.app;
   await flows.startRecording(project, "offline-target", "draft", "Draft", app);
-  await flows.recordStep("offline-target", { action: "input", x: 10, y: 10, text: "secret-input" }, { id: "field" }, { w: 100, h: 100 });
+  await flows.recordStep("offline-target", { action: "input", x: 10, y: 10, text: "secret-input" }, { id: "field" }, async () => assert.fail("selector recording needs no display size"));
+  const click = { action: "click", x: 5, y: 10 };
+  await assert.rejects(flows.recordStep("offline-target", click, undefined, async () => {
+    throw new DOMException("Cancelled", "AbortError");
+  }), { name: "AbortError" });
+  const scoped = await flows.recordStep("offline-target", { ...click, window: 18, display: 2 }, undefined, async () => assert.fail("window-scoped input cannot be replayed"));
+  assert.equal(scoped.recorded_step, null);
   assert.equal((await flows.listDrafts(other)).length, 0);
   const list = await flows.listDrafts(project); assert.equal(list[0].target, "offline-target");
   const shown = await flows.showFlow(project, "draft"); assert.equal(shown.status, "draft"); assert.doesNotMatch(JSON.stringify(shown), /secret-input/);
@@ -81,11 +99,24 @@ test("draft discovery survives reconnect, isolates project/target and hides inpu
 });
 
 test("recorded focus typing uses required secret variables and never stores literal input in a saved flow", () => {
-  const flow = structuredClone(legacy), values = {};
+  const flow = structuredClone(loginFlow), values = {};
   const step = flows.makeStep(flow, values, { action: "type", text: "private-password" });
   assert.equal(step.action, "focusInput");
   const name = step.value.slice(2, -1);
   assert.deepEqual(flow.variables[name], { required: true, secret: true });
   assert.equal(values[name], "private-password");
   assert.doesNotMatch(JSON.stringify({ ...flow, steps: [step] }), /private-password/);
+});
+
+test("recording never saves an unlocatable coordinate action when the display is unavailable", () => {
+  for (const action of ["click", "double_click", "long_click", "input", "clear_text", "swipe", "drag", "fling"]) {
+    const flow = structuredClone(loginFlow), before = structuredClone(flow), values = {};
+    const input = { action, x: 20, y: 30, x2: 70, y2: 80, text: "private" };
+    assert.equal(flows.makeStep(flow, values, input, undefined, undefined), undefined, action);
+    assert.deepEqual(flow, before);
+    assert.deepEqual(values, {});
+  }
+  const drag = { action: "drag", x: 20, y: 30, x2: 70, y2: 80, to: { id: "end" } };
+  const step = flows.makeStep(structuredClone(loginFlow), {}, drag, { id: "start" }, undefined);
+  assert.deepEqual([step.selector, step.endSelector], [{ id: "start" }, { id: "end" }]);
 });

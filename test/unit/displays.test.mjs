@@ -2,14 +2,12 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { after, test } from "node:test";
-import { pathToFileURL } from "node:url";
-import { build } from "esbuild";
+import { importFixture } from "../support/bundle.mjs";
 import { temporaryDirectory } from "../support/workspace.mjs";
 
 const work = temporaryDirectory("displays"), bundle = path.join(work, "displays.mjs");
 after(() => fs.rmSync(work, { recursive: true, force: true }));
-await build({ entryPoints: ["src/domains/displays.ts"], outfile: bundle, bundle: true, platform: "node", format: "esm", packages: "external" });
-const { parseDisplays } = await import(pathToFileURL(bundle).href);
+const { parseDisplays } = await importFixture(bundle, { logLevel: "warning", entryPoints: ["src/domains/displays.ts"] });
 
 const dump = `
 ---------------- Screen ID: 7 ----------------

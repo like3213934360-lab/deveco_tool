@@ -7,8 +7,7 @@ import path from "node:path";
 import net from "node:net";
 import JSON5 from "json5";
 import { after, beforeEach, test } from "node:test";
-import { pathToFileURL } from "node:url";
-import { build } from "esbuild";
+import { importFixture } from "../support/bundle.mjs";
 import { zipFixture } from "../support/zip.mjs";
 
 const root = path.resolve(import.meta.dirname, "../.."), work = temporaryDirectory("deveco-start-create-");
@@ -18,7 +17,7 @@ fs.mkdirSync(path.join(work, "Emulator1.0"));
 fs.writeFileSync(path.join(work, "Emulator1.0/.emu_config"), "HarmonyOS_Software_Service_Agreement: agree\nHarmonyOS_SDK_Agreement: agree\n");
 const bundle = path.join(work, "deveco-start-create.mjs");
 const entry = ["domains/emulator", "domains/emulator-snapshot", "domains/project", "tools/extra", "tools/core", "core/errors", "core/db"].map((p) => `export * from ${JSON.stringify(path.join(root, `src/${p}.ts`))};`).join("\n");
-await build({ stdin: { contents: entry, resolveDir: root }, outfile: bundle, bundle: true, format: "esm", platform: "node", packages: "external", logLevel: "error",
+const m = await importFixture(bundle, { stdin: { contents: entry, resolveDir: root },
   plugins: [{ name: "sdk", setup(b) {
     b.onResolve({ filter: /(?:device|proc|toolchain)\.js$|^node:timers\/promises$/ }, (a) => {
       const importer = a.importer.replaceAll("\\", "/");
@@ -44,7 +43,6 @@ await build({ stdin: { contents: entry, resolveDir: root }, outfile: bundle, bun
       timers: `export async function setTimeout(_,v,{signal}){signal.throwIfAborted();const f=globalThis.__startCreate;await new Promise(r=>setImmediate(r));await f.tick(++f.polls);signal.throwIfAborted();return v}`,
     }[a.path] }));
   } }] });
-const m = await import(pathToFileURL(bundle).href);
 let f;
 beforeEach(() => {
   f = globalThis.__startCreate = { commands: [], starts: [], queries: [], logs: [], launched: false, running: false, polls: 0,
@@ -168,13 +166,12 @@ test("merge preserves user files; template conflicts are refused before any writ
   assert.equal(fs.readFileSync(path.join(conflict, "entry/src/main/module.json5"), "utf8"), "owned by user");
 });
 
-test("start modes, legacy cold and port arguments are explicit, without a retry candidate", () => {
+test("start modes and port arguments are explicit, without a retry candidate", () => {
   assert.deepEqual(m.startArgs("owned", {}), ["-hvd", "owned"]);
   for (const boot_mode of ["coldboot", "snapshot", "reset"]) assert.deepEqual(m.startArgs("owned", { boot_mode }), ["-hvd", "owned", "-bootMode", boot_mode]);
-  assert.deepEqual(m.startArgs("owned", { cold: true, boot_mode: "coldboot", window: false, hdc_port: 10000, instance_path: "/instances", image_root: "/images" }),
+  assert.deepEqual(m.startArgs("owned", { boot_mode: "coldboot", window: false, hdc_port: 10000, instance_path: "/instances", image_root: "/images" }),
     ["-hvd", "owned", "-bootMode", "coldboot", "-hdcPort", "10000", "-noWindow", "-instancePath", "/instances", "-imageRoot", "/images"]);
-  assert.deepEqual(m.startArgs("owned", { cold: false }), ["-hvd", "owned"]);
-  for (const opts of [{ cold: true, boot_mode: "reset" }, { cold: false, boot_mode: "coldboot" }, { boot_mode: "bad" }, ...[9999, 16556, 12000.5, NaN].map((hdc_port) => ({ hdc_port }))])
+  for (const opts of [{ boot_mode: "bad" }, ...[9999, 16556, 12000.5, NaN].map((hdc_port) => ({ hdc_port }))])
     assert.throws(() => m.startArgs("owned", opts), rejected("INVALID_INPUT"));
   assert.doesNotThrow(() => m.startArgs("owned", { hdc_port: 16555 }));
 });
@@ -200,7 +197,7 @@ test("only the named device counts; boot must complete, including an existing in
 
 test("a running instance refuses settings, and ambiguous identities are never picked", async () => {
   f.running = true;
-  for (const opts of [{ cold: true }, { boot_mode: "reset" }, { hdc_port: 15541 }, { window: false }, { window: true }, { instance_path: "/x" }, { image_root: "/x" }])
+  for (const opts of [{ boot_mode: "coldboot" }, { boot_mode: "reset" }, { hdc_port: 15541 }, { window: false }, { window: true }, { instance_path: "/x" }, { image_root: "/x" }])
     await assert.rejects(start(opts), rejected("CONFLICT"));
   f.targets["127.0.0.1:15542"] = "owned";
   await assert.rejects(start(), rejected("CONFLICT"));assert.equal(f.starts.length, 0);

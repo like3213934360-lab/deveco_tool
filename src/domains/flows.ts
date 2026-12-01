@@ -8,22 +8,15 @@ import { atomicWrite } from "../core/files.js";
 import { forceStop, launch } from "./device.js";
 import { automaticActions, automaticResult, acceptAgreements, act, center, describe, dumpTree, pickMatch, select, waitFor, type Action, type Selector } from "./ui.js";
 
-/* Flows are stored in <project>/.arkpilot/flows/<id>.json (compatible with v0.x files). */
-
-// Retain historic flow metadata, while every current selector field shares the tool contract.
-const legacySelector = selectorSchema.extend({
-  textMode: z.enum(["contains", "exact"]).optional(), node_id: z.string().optional(),
-  bundle_name: z.string().optional(), clickableOnly: z.boolean().optional(),
-}).passthrough();
 const pct = z.object({ xPercent: z.number(), yPercent: z.number() });
 const stepSchema = z.object({
   id: z.string(),
   action: z.string(),
   timeoutMs: z.number().optional(),
   durationMs: z.number().int().min(500).max(60000).optional(),
-  selector: legacySelector.optional(),
-  endSelector: legacySelector.optional(),
-  alternates: z.array(legacySelector).optional(),
+  selector: selectorSchema.optional(),
+  endSelector: selectorSchema.optional(),
+  alternates: z.array(selectorSchema).optional(),
   point: pct.optional(),
   value: z.string().optional(),
   key: z.string().optional(),
@@ -39,23 +32,10 @@ export const flowSchema = z.object({
   start: z.object({ mode: z.enum(["restart", "attach"]).default("restart") }).default({ mode: "restart" }),
   variables: z.record(z.string(), z.object({ required: z.boolean().default(true), secret: z.boolean().default(true) }).passthrough()).default({}),
   steps: z.array(stepSchema).max(200),
-  assert: z.object({ visible: legacySelector.optional(), hidden: legacySelector.optional(), timeoutMs: z.number().optional(), alternates: z.array(legacySelector).optional() }).optional(),
+  assert: z.object({ visible: selectorSchema.optional(), hidden: selectorSchema.optional(), timeoutMs: z.number().optional(), alternates: z.array(selectorSchema).optional() }).optional(),
 }).passthrough();
 export type Flow = z.infer<typeof flowSchema>;
 type Step = Flow["steps"][number];
-type LegacySelector = z.infer<typeof legacySelector>;
-
-export function toSelector(s: LegacySelector): Selector {
-  const current = Object.fromEntries(Object.keys(selectorSchema.shape).filter((key) => s[key] !== undefined).map((key) => [key, s[key]]));
-  return selectorSchema.parse(Object.fromEntries(Object.entries({ ...current,
-    exact: s.exact ?? (s.textMode === undefined ? undefined : s.textMode === "exact"),
-    id: s.id ?? s.node_id, bundle: s.bundle ?? s.bundle_name, clickable: s.clickable ?? s.clickableOnly,
-  }).filter(([, value]) => value !== undefined)));
-}
-export function fromSelector(s: Selector): LegacySelector {
-  return selectorSchema.parse(s);
-}
-
 function flowDir(project: string) {
   return path.join(path.resolve(project), ".arkpilot", "flows");
 }
@@ -72,7 +52,7 @@ export function readFlow(project: string, id: string): Flow {
     // A hand-edited or truncated file: say which one and what to do, not a raw parser message.
     const detail = error instanceof z.ZodError ? z.prettifyError(error) : (error as Error).message;
     throw new ToolError("FLOW_INVALID", `Flow ${id} cannot be read: ${detail.slice(0, 300)}`, { file },
-      "Fix the JSON in that file, or delete it (ui_flow action=delete) and record the path again (ui act steps + save_flow)");
+      "Fix the reported JSON or field. Flow selectors use the ui schema, including text_match, id, bundle and clickable. You can also record a new flow.");
   }
 }
 export function writeFlow(project: string, flow: Flow) {
@@ -133,7 +113,7 @@ export async function startRecording(project: string, target: string, id: string
  */
 export function makeStep(flow: Flow, values: Record<string, string>, action: Action, selector: Selector | undefined, screen: { w: number; h: number } | undefined): Step | undefined {
   // Window IDs are assigned by the device and can change across launches.
-  if ("window" in action && action.window !== undefined) return undefined;
+  if (action.window !== undefined || !screen && !selector && recordsCoordinates(action)) return undefined;
   const step: Step = { id: `s${flow.steps.length + 1}`, action: "tap", timeoutMs: 10000 };
   const pctOf = (x: number, y: number) => screen ? { xPercent: +(x * 100 / screen.w).toFixed(2), yPercent: +(y * 100 / screen.h).toFixed(2) } : undefined;
   switch (action.action) {
@@ -158,22 +138,29 @@ export function makeStep(flow: Flow, values: Record<string, string>, action: Act
     case "key": step.action = "key"; step.key = action.key; break;
     case "swipe": case "drag": case "fling":
       step.action = action.action;
-      if (action.to) step.endSelector = fromSelector(action.to);
+      if (action.to) step.endSelector = selectorSchema.parse(action.to);
       if (screen) step.gesture = { fromXPercent: +(action.x * 100 / screen.w).toFixed(2), fromYPercent: +(action.y * 100 / screen.h).toFixed(2), toXPercent: +(action.x2 * 100 / screen.w).toFixed(2), toYPercent: +(action.y2 * 100 / screen.h).toFixed(2), velocity: action.speed };
       else if (!selector || !action.to) return undefined;
       break;
     case "scroll": step.action = "dircFling"; step.direction = { left: 0, right: 1, up: 2, down: 3 }[action.direction]; break;
     default: return undefined;
   }
-  if (selector) step.selector = fromSelector(selector);
+  if (selector) step.selector = selectorSchema.parse(selector);
   else if ("x" in action && action.x !== undefined && action.y !== undefined && ["tap", "doubleTap", "longTap", "input", "clearText"].includes(step.action)) step.point = pctOf(action.x, action.y);
   return step;
 }
 
+export function recordsCoordinates(action: Action, selector?: Selector) {
+  if (action.window !== undefined || !("x" in action) || action.x === undefined) return false;
+  return ["swipe", "drag", "fling"].includes(action.action) ||
+    !selector && ["click", "double_click", "long_click", "input", "clear_text"].includes(action.action);
+}
+
 /** Called by ui act: append a replayable step when a recording is active. */
-export async function recordStep(target: string, action: Action, selector: Selector | undefined, screen: { w: number; h: number } | undefined) {
+export async function recordStep(target: string, action: Action, selector: Selector | undefined, readScreen: () => Promise<{ w: number; h: number } | undefined>) {
   const current = await draft(target);
   if (!current) return undefined;
+  const screen = recordsCoordinates(action, selector) ? await readScreen() : undefined;
   const step = makeStep(current.flow, current.values, action, selector, screen);
   if (!step) return { recorded_step: null, note: `${action.action} is not recorded in flows (not replayable across devices)` };
   current.flow.steps.push(step);
@@ -197,7 +184,7 @@ export function saveExecutedFlow(project: string, id: string, name: string, app:
   }
   invariant(flow.steps.length > 0, "INVALID_INPUT", "None of the steps can be saved as a flow", { skipped });
   flow.assert = {
-    ...(assert.visible ? { visible: fromSelector(assert.visible) } : { hidden: fromSelector(assert.hidden!) }),
+    ...(assert.visible ? { visible: assert.visible } : { hidden: assert.hidden! }),
     timeoutMs: assert.timeout_ms ?? 5000,
   };
   writeFlow(project, flow);
@@ -224,7 +211,7 @@ export async function stopRecording(target: string, options: { project?: string;
   invariant(verdict.passed, "ASSERTION_FAILED", "Final assert failed on the current screen; the flow was not saved", { matches: verdict.matches },
     "Reach the goal state first, or fix the assert selector");
   current.flow.assert = {
-    ...(options.assert.visible ? { visible: fromSelector(options.assert.visible) } : { hidden: fromSelector(options.assert.hidden!) }),
+    ...(options.assert.visible ? { visible: options.assert.visible } : { hidden: options.assert.hidden! }),
     timeoutMs: options.assert.timeout_ms ?? 5000,
   };
   writeFlow(current.project, current.flow);
@@ -271,19 +258,19 @@ export async function replayFlow(project: string, id: string, target: string, va
       await ready();
       if (["waitVisible", "assertVisible", "waitHidden", "assertHidden"].includes(step.action)) {
         invariant(step.selector, "FLOW_INVALID", `${step.id} needs a selector`);
-        const verdict = await wait(toSelector(step.selector), /Visible/.test(step.action) ? "visible" : "hidden", timeout);
+        const verdict = await wait(step.selector, /Visible/.test(step.action) ? "visible" : "hidden", timeout);
         invariant(verdict.passed, "ASSERTION_FAILED", `${step.id} ${step.action} failed`, { matches: verdict.matches });
         results.push({ step: step.id, ok: true });
         continue;
       }
       let xy: { x: number; y: number } | undefined, end: { x: number; y: number } | undefined;
-      const endSelector = step.endSelector ? toSelector(step.endSelector) : undefined;
+      const endSelector = step.endSelector;
       if (step.selector || endSelector) {
         const candidates = step.selector ? [step.selector, ...(step.alternates ?? [])] : [];
         const deadline = Date.now() + timeout;
         for (;;) {
           const nodes = await ready(await dumpTree(target, signal)) ?? await dumpTree(target, signal);
-          const hit = candidates.map((c, i) => ({ i, m: select(nodes, toSelector(c)) })).find((c) => c.m.length > 0);
+          const hit = candidates.map((c, i) => ({ i, m: select(nodes, c) })).find((c) => c.m.length > 0);
           const ends = endSelector ? select(nodes, endSelector) : [];
           const endHit = endSelector && pickMatch(ends, endSelector);
           if ((!step.selector || hit) && (!endSelector || endHit)) {
@@ -324,7 +311,7 @@ export async function replayFlow(project: string, id: string, target: string, va
         swipe: () => gesture("swipe"),
         drag: () => gesture("drag"),
         fling: () => gesture("fling"),
-        dircFling: () => ({ action: "scroll", direction: (["left", "right", "up", "down"] as const)[step.direction ?? 3]!, ...(step.selector ? { selector: toSelector(step.selector) } : {}) }),
+        dircFling: () => ({ action: "scroll", direction: (["left", "right", "up", "down"] as const)[step.direction ?? 3]!, ...(step.selector ? { selector: step.selector } : {}) }),
       };
       const build = map[step.action];
       invariant(build, "FLOW_UNSUPPORTED", `${step.id}: action ${step.action} is not supported by this version`);
@@ -349,7 +336,7 @@ export async function replayFlow(project: string, id: string, target: string, va
   let assertion: unknown = null;
   if (flow.assert) {
     const selector = flow.assert.visible ?? flow.assert.hidden;
-    const verdict = await wait(toSelector(selector!), flow.assert.visible ? "visible" : "hidden", flow.assert.timeoutMs ?? 5000);
+    const verdict = await wait(selector!, flow.assert.visible ? "visible" : "hidden", flow.assert.timeoutMs ?? 5000);
     assertion = verdict;
     invariant(verdict.passed, "ASSERTION_FAILED", `Flow ${id} final assert failed`, { results, matches: verdict.matches });
   }

@@ -6,16 +6,13 @@ import { after, test } from "node:test";
 import { connect } from "../support/mcp.mjs";
 import { once } from "node:events";
 import { spawn } from "node:child_process";
-import { pathToFileURL } from "node:url";
-import { build } from "esbuild";
+import { importFixture } from "../support/bundle.mjs";
 import { workspace, temporaryDirectory } from "../support/workspace.mjs";
 
 const fixture = temporaryDirectory("deveco-export-identity-");
 const bundle = path.join(fixture, "identity.mjs");
 after(() => fs.rmSync(fixture, { recursive: true, force: true }));
-await build({ stdin: { contents: "export { exportIdentity } from './src/core/artifacts.ts';", resolveDir: path.resolve(import.meta.dirname, "../..") },
-  outfile: bundle, bundle: true, format: "esm", platform: "node", packages: "external", logLevel: "error" });
-const { exportIdentity } = await import(pathToFileURL(bundle).href);
+const { exportIdentity } = await importFixture(bundle, { stdin: { contents: "export { exportIdentity } from './src/core/artifacts.ts';", resolveDir: path.resolve(import.meta.dirname, "../..") } });
 const exportSchema = "CREATE TABLE exported_files(path TEXT PRIMARY KEY,created INTEGER NOT NULL,identity TEXT NOT NULL)";
 function seedExport(db, file, created) {
   db.prepare("INSERT INTO exported_files VALUES(?,?,?)").run(file, created, exportIdentity(file));
@@ -46,19 +43,22 @@ test("startup removes expired invalid hot states, preserving valid, fresh and pi
   } finally { await client.close(); const end = once(held, "close"); held.kill(); await end; fs.rmSync(state, { recursive: true, force: true }); }
 });
 
-test("legacy audit migration expires old rows and schedules retained rows without new operations", async () => {
-  const state = temporaryDirectory("deveco-retention-audit-"), dir = path.join(state, "audit");
-  fs.mkdirSync(dir); const file = path.join(dir, "operations.jsonl"), deadline = Date.now() + 2500;
-  const row = (id, at) => ({ id, owner_id: id, pid: 1, phase: "returned", at: new Date(at).toISOString() });
-  fs.writeFileSync(file, [row("expired", 0), row("soon", deadline - 86400000), row("fresh", Date.now())].map((v) => JSON.stringify(v)).join("\n") + "\n");
+test("startup expires audit rows at their deadlines without new operations", async () => {
+  const state = temporaryDirectory("deveco-retention-audit-");
+  const deadline = Date.now() + 2500;
+  const seed = new DatabaseSync(path.join(state, "state.db"));
+  try {
+    seed.exec("CREATE TABLE audit_events(id TEXT PRIMARY KEY, owner TEXT NOT NULL, created INTEGER NOT NULL, data TEXT NOT NULL)");
+    for (const [id, created] of [["expired", 0], ["soon", deadline - 86400000], ["fresh", Date.now()]])
+      seed.prepare("INSERT INTO audit_events VALUES(?,?,?,?)").run(id, id, created, JSON.stringify({ id }));
+  } finally { seed.close(); }
   const client = connect({ DEVECO_STATE_DIR: state, DEVECO_CONFIG: path.join(state, "none.json"), DEVECO_COORDINATION_DIR: path.join(state, "coordination") });
   try {
-    await client.initialize(); const started = Date.now();
-    while (fs.existsSync(file) && Date.now() - started < 3000) await new Promise((r) => setTimeout(r, 20));
-    assert.equal(fs.existsSync(file), false, "migrate the old append-only file instead of keeping two audit implementations");
+    await client.initialize();
     const db = new DatabaseSync(path.join(state, "state.db"), { readOnly: true });
     try {
       const ids = () => db.prepare("SELECT data FROM audit_events ORDER BY created").all().map((r) => JSON.parse(r.data).id);
+      while (Date.now() < deadline && ids().includes("expired")) await new Promise(r => setTimeout(r, 20));
       assert.deepEqual(ids(), ["soon", "fresh"]);
       while (Date.now() < deadline + 1500 && ids().includes("soon")) { await client.request("ping", {}); await new Promise((r) => setTimeout(r, 20)); }
       assert.deepEqual(ids(), ["fresh"]); assert.doesNotMatch(client.stderr, /\[retention\]/);

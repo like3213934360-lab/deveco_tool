@@ -25,7 +25,7 @@ export function parseSourceRefs(text: string, limit = 20): SourceRef[] {
   const out: SourceRef[] = [];
   const seen = new Set<string>();
   for (const m of text.matchAll(LOC)) {
-    let p = m[1]!.replaceAll("\\", "/").replace(/^(File|at|in):?/i, "");
+    let p = m[1]!.replaceAll("\\", "/").replace(/^(File|at|in):/i, "");
     // OHM url: @normalized:N&<bundle>&<module>/src/main/ets/pages/Index&1.0.0  or  @bundle:<bundle>/<module>/ets/...
     // N&<module-or-empty>&<bundle-or-empty>&<path>&<version>: keep only the path.
     p = p.replace(/^.*@normalized:[^&]*&[^&]*&[^&]*&/, "").replace(/^.*@bundle:[^/]+\//, "").replace(/&[\d.]+$/, "");
@@ -113,15 +113,18 @@ export function mapPosition(map: { sources: string[]; mappings: string }, line: 
   // resets on every line.
   let source = 0, origLine = 0, origCol = 0;
   const lines = map.mappings.split(";");
-  let best: { source: number; line: number; column: number } | undefined;
-  let first: typeof best;
+  let first: { source: number; line: number; column: number } | undefined;
+  let best: typeof first | null;
   for (let l = 0; l < lines.length && l < line; l++) {
     let genCol = 0;
     for (const seg of lines[l]!.split(",")) {
       if (!seg) continue;
       const v = vlq(seg);
       genCol += v[0] ?? 0;
-      if (v.length < 4) continue;
+      if (v.length < 4) {
+        if (v.length === 1 && l === line - 1 && genCol <= column - 1) best = null;
+        continue;
+      }
       source += v[1]!; origLine += v[2]!; origCol += v[3]!;
       if (l !== line - 1) continue;
       const here = { source, line: origLine + 1, column: origCol + 1 };
@@ -130,7 +133,7 @@ export function mapPosition(map: { sources: string[]; mappings: string }, line: 
     }
   }
   // No segment at/before the column: the line's first mapped segment is the closest statement.
-  const hit = best ?? first;
+  const hit = best === undefined ? first : best;
   return hit && map.sources[hit.source] !== undefined ? { source: map.sources[hit.source]!, line: hit.line, column: hit.column } : undefined;
 }
 

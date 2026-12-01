@@ -48,8 +48,9 @@ export async function sdkCoverageFailure(logFile: string): Promise<string | unde
   const stream = fs.createReadStream(logFile, { encoding: "utf8" });
   const lines = createInterface({ input: stream, crlfDelay: Infinity });
   try {
-    for await (const line of lines) {
-      if (/getInitCoverageData failed,\s*(?:SyntaxError|Error):/.test(line)) return line.replace(/\x1b\[[0-9;]*m/g, "").slice(0, 1200);
+    for await (const raw of lines) {
+      const line = raw.replace(/\x1b\[[0-9;]*m/g, "");
+      if (/getInitCoverageData failed,\s*(?:SyntaxError|Error):/.test(line)) return line.slice(0, 1200);
     }
   } finally { lines.close(); stream.destroy(); }
   return undefined;

@@ -744,7 +744,8 @@ export function packCloudSections(sections: { n: number; origin: CloudOrigin; te
     const room = budget - used;
     if (room < 300) break;
     const max = Math.min(cap, room);
-    const text = s.text.length > max ? `${s.text.slice(0, max)}…\n` : s.text;
+    const marker = "…\n";
+    const text = s.text.length > max ? s.text.slice(0, Math.min(cap, room - marker.length)) + marker : s.text;
     if (s.text.length > max) clipped.add(s.n);
     shown.add(s.n);
     out.push(text);

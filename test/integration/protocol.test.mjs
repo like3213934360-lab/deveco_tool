@@ -195,6 +195,12 @@ test("the audited entrypoint set exactly matches discovery and rejects unknown f
       assert.deepEqual(response.data.error.details.unknown, ["audit_unknown_field"], entry);
       assert.match(response.data.error.hint, /Nothing was executed/, entry);
     }
+    for (const [name, args] of [["auth", { action: "import" }], ["emulator", { action: "start", name: "fixture", cold: true }],
+      ["emulator", { action: "scenario", name: "fixture", scenario: "battery", charging: true }]]) {
+      const retired = await c.call(name, args);
+      assert.equal(retired.isError, true);
+      assert.equal(retired.data.error.code, "INVALID_INPUT");
+    }
     const jobs = await c.call("job", { action: "list" });
     assert.equal(jobs.isError, false, JSON.stringify(jobs.data));
     assert.deepEqual(jobs.data.jobs, [], "no invalid call created a job");

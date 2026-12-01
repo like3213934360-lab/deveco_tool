@@ -61,6 +61,17 @@ test("release notes must identify one stable version; comparisons are numeric", 
   assert.equal(newer("1.4.0", "2.0.0"), false);
 });
 
+test("empty release sections fail with or without a trailing newline", () => {
+  for (const title of ["## v1.4.0", "## v1.4.0 (2026-10-10)"]) {
+    for (const newline of ["\n", "\r\n"]) {
+      for (const ending of ["", newline, newline + "  ", newline + "## v1.3.0" + newline + "Earlier fix"]) {
+        assert.throws(() => releaseNotes("1.4.0", title + ending), /must not be empty/);
+        assert.equal(releaseNotes("1.4.0", title + newline + "Current fix" + ending), "Current fix");
+      }
+    }
+  }
+});
+
 test("release publishes exactly the tested SHA and verifies Latest", async () => {
   const f = fixture(), result = await f.execute();
   assert.equal(f.writes.length, 1);

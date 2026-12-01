@@ -6,7 +6,7 @@ import http from "node:http";
 import { execFileSync } from "node:child_process";
 import { after, test } from "node:test";
 import { pathToFileURL } from "node:url";
-import { build } from "esbuild";
+import { importFixture } from "../support/bundle.mjs";
 import { DatabaseSync } from "node:sqlite";
 import { zipFixture } from "../support/zip.mjs";
 
@@ -14,14 +14,13 @@ const root = path.resolve(import.meta.dirname, "../.."), work = temporaryDirecto
 process.env.DEVECO_STATE_DIR = path.join(work, "state"); process.env.DEVECO_CONFIG = path.join(work, "config.json"); fs.writeFileSync(process.env.DEVECO_CONFIG, "{}");
 const fixture = globalThis.__devecoKbAtomic = { fail: false };
 const bundle = path.join(work, "knowledge.mjs");
-await build({ stdin: { contents: 'export * from "./src/domains/knowledge.ts"; export { closeDatabase } from "./src/core/db.ts"; export { stopCleanup } from "./src/core/artifacts.ts";', resolveDir: root }, outfile: bundle, bundle: true, format: "esm", platform: "node", logLevel: "error",
+const m = await importFixture(bundle, { packages: "bundle", stdin: { contents: 'export * from "./src/domains/knowledge.ts"; export { closeDatabase } from "./src/core/db.ts"; export { stopCleanup } from "./src/core/artifacts.ts";', resolveDir: root },
   define: { "import.meta.url": JSON.stringify(pathToFileURL(path.join(root, "src/core/config.ts")).href) },
   banner: { js: `import {createRequire as testRequire} from "node:module"; const require = testRequire(${JSON.stringify(path.join(root, "package.json"))});` },
   plugins: [{ name: "rename-fault", setup(b) {
   b.onResolve({ filter: /^node:fs$/ }, (a) => /(?:files|knowledge)\.ts$/.test(a.importer) ? { path: "fs", namespace: "fault" } : undefined);
   b.onLoad({ filter: /.*/, namespace: "fault" }, () => ({ contents: `import fs from 'node:fs';export default {...fs,renameSync:(a,b)=>{if(globalThis.__devecoKbAtomic.fail&&b.endsWith('current.json'))throw new Error('injected pointer failure');return fs.renameSync(a,b)}};` }));
 } }] });
-const m = await import(pathToFileURL(bundle).href);
 after(async () => { await m.closeKnowledge(); await m.stopCleanup(); m.closeDatabase(); fs.rmSync(bundle, { force: true }); fs.rmSync(work, { recursive: true, force: true }); delete globalThis.__devecoKbAtomic; });
 function pack(version, marker) {
   const dir = path.join(work, `src-${marker}`, "package"); fs.mkdirSync(dir, { recursive: true });

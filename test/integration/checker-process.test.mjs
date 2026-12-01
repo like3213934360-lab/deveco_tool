@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { getEventListeners } from "node:events";
 import { after, test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { pathToFileURL } from "node:url";
-import { build } from "esbuild";
+import { importFixture } from "../support/bundle.mjs";
 import { temporaryDirectory } from "../support/workspace.mjs";
 import { bundleInputScan } from "../support/input-scan.mjs";
 
@@ -13,6 +13,7 @@ const work = temporaryDirectory("deveco-checker-process-"), bundle = path.join(w
 const mode = path.join(work, "mode"), started = path.join(work, "started"), requests = path.join(work, "requests");
 fs.writeFileSync(requests, "");
 const project = path.join(work, "project"), sdk = path.join(work, "sdk");
+const scanner = path.join(sdk, "apiscan.cjs");
 fs.mkdirSync(project);
 const loader = path.join(sdk, "default/openharmony/ets/build-tools/ets-loader/lib/ets_checker.js");
 fs.mkdirSync(path.dirname(loader), { recursive: true });
@@ -33,17 +34,74 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
  console.log(JSON.stringify({id:request.id,result:{checkedFiles,errors,summary:{errorCount:errors.length,warnCount:0,fileCount:checkedFiles.length}}}));
 });`);
 await bundleInputScan(work);
-await build({ stdin: { contents: `export {arktsCheck} from './src/domains/code.ts';export {scanInputs} from './src/domains/input-scan.ts';export {closeAllSessions} from './src/core/sessions.ts';export {stopCleanup} from './src/core/artifacts.ts';export {closeDatabase} from './src/core/db.ts';`, resolveDir: process.cwd() },
-  outfile: bundle, bundle: true, format: "esm", platform: "node", packages: "external", logLevel: "error",
+const m = await importFixture(bundle, { stdin: { contents: `export {apiScan,arktsCheck} from './src/domains/code.ts';export {scanInputs} from './src/domains/input-scan.ts';export {closeAllSessions} from './src/core/sessions.ts';export {stopCleanup} from './src/core/artifacts.ts';export {closeDatabase} from './src/core/db.ts';`, resolveDir: process.cwd() },
   plugins: [{ name: "checker-sdk-boundary", setup(b) {
     b.onResolve({ filter: /toolchain\.js$/ }, () => ({ path: "toolchain", namespace: "fixture" }));
     b.onResolve({ filter: /core\/config\.js$/ }, (a) => a.importer.replaceAll("\\", "/").endsWith("/domains/code.ts") ? { path: "config", namespace: "fixture" } : undefined);
     b.onLoad({ filter: /.*/, namespace: "fixture" }, (a) => ({ contents: a.path === "config"
       ? `export const assetRoot=${JSON.stringify(work)};export const stateDir=()=>${JSON.stringify(path.join(work, "state"))};export const config=()=>({session_idle_minutes:10});`
-      : `export const toolchain=()=>({root:${JSON.stringify(work)},content:${JSON.stringify(work)},sdk:${JSON.stringify(sdk)},components:{etsLoader:${JSON.stringify(loader)}}});export const component=()=>${JSON.stringify(process.execPath)};export const toolCommand=()=>{throw new Error('unexpected SDK call')};export const sdkInfo=()=>({});` }));
+      : `export const toolchain=()=>({root:${JSON.stringify(work)},content:${JSON.stringify(work)},sdk:${JSON.stringify(sdk)},components:{etsLoader:${JSON.stringify(loader)}}});
+        export const component=(name)=>name==='apiscan'?${JSON.stringify(scanner)}:process.execPath;
+        export function toolCommand(name,args,cwd,env){if(name!=='apiscan')throw Error('unexpected SDK call');return {file:process.execPath,args:[component(name),...args],cwd,env}}
+        export const sdkInfo=()=>({});` }));
   } }] });
-const m = await import(pathToFileURL(bundle).href);
 after(async () => { await m.closeAllSessions(); await m.stopCleanup(); m.closeDatabase(); fs.rmSync(work, { recursive: true, force: true }); });
+
+test("API scans remove only their own SDK scratch after success, failure and cancellation", async (t) => {
+  const temp = path.join(work, "scan-tmp"), callerDir = path.join(temp, "deveco-apiscan-existing");
+  fs.mkdirSync(callerDir, { recursive: true });
+  fs.writeFileSync(path.join(callerDir, "data"), "caller data");
+  t.mock.method(os, "tmpdir", () => temp);
+  const versions = path.join(sdk, "resources/apiChange");
+  fs.mkdirSync(versions, { recursive: true });
+  fs.writeFileSync(path.join(versions, "HarmonyOS_6.0.0(20)_Release.json"), "{}");
+  fs.writeFileSync(scanner, `const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
+    const arg = (key) => process.argv[process.argv.indexOf(key) + 1];
+    const source = arg('--arkTsFiles'), out = arg('--outputPath');
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'api-scan-'));
+    fs.writeFileSync(source + '.started', JSON.stringify({ out, scratch }));
+    switch (path.basename(source, '.ets')) {
+      case 'success': fs.writeFileSync(path.join(out, 'result.csv'), 'api,change\\na,added\\n'); break;
+      case 'failure': process.exitCode = 1; break;
+      default: setInterval(() => {}, 1000);
+    }`);
+  const start = (name) => {
+    const source = path.join(project, name + ".ets"), controller = new AbortController();
+    fs.writeFileSync(source, "export const value = 0");
+    const result = m.apiScan(project, { files: [source] }, controller.signal);
+    return { source, controller, result };
+  };
+  const paths = async ({ source }) => {
+    const marker = source + ".started";
+    for (let i = 0; !fs.existsSync(marker) && i < 250; i++) await delay(20);
+    return JSON.parse(fs.readFileSync(marker, "utf8"));
+  };
+  const peer = start("peer");
+  try {
+    const active = await paths(peer);
+    for (const mode of ["success", "failure", "cancel"]) {
+      const scan = start(mode);
+      try {
+        if (mode === "success") assert.equal((await scan.result).findings, 1);
+        else {
+          const rejected = assert.rejects(scan.result, { code: mode === "cancel" ? "CANCELLED" : "CHECK_FAILED" });
+          if (mode === "cancel") { await paths(scan); scan.controller.abort(); }
+          await rejected;
+        }
+        const { out, scratch } = await paths(scan);
+        assert.equal(path.dirname(out), temp);
+        assert.equal(path.dirname(path.dirname(scratch)), out);
+        assert.equal(fs.existsSync(out), false);
+        assert.ok(fs.existsSync(active.scratch));
+      } finally { scan.controller.abort(); }
+    }
+  } finally {
+    peer.controller.abort();
+    await assert.rejects(peer.result, { code: "CANCELLED" });
+  }
+  assert.deepEqual(fs.readdirSync(temp), [path.basename(callerDir)]);
+  assert.equal(fs.readFileSync(path.join(callerDir, "data"), "utf8"), "caller data");
+});
 
 test("warm checker requests release abort listeners after every result", async () => {
   fs.writeFileSync(mode, "ready");

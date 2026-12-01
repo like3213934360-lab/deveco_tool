@@ -111,7 +111,7 @@ export async function ensureLicense(auto: boolean, signal?: AbortSignal) {
 }
 
 export interface StartInput {
-  cold?: boolean; boot_mode?: "coldboot" | "snapshot" | "reset"; hdc_port?: number; window?: boolean;
+  boot_mode?: "coldboot" | "snapshot" | "reset"; hdc_port?: number; window?: boolean;
   instance_path?: string; image_root?: string; auto_accept_license?: boolean;
 }
 
@@ -119,12 +119,9 @@ export interface StartInput {
 export function startArgs(name: string, options: StartInput) {
   invariant(name.trim(), "INVALID_INPUT", "Emulator name must not be empty");
   invariant(options.boot_mode === undefined || ["coldboot", "snapshot", "reset"].includes(options.boot_mode), "INVALID_INPUT", "Invalid boot_mode");
-  invariant(options.cold === undefined || options.boot_mode === undefined || options.cold === (options.boot_mode === "coldboot"),
-    "INVALID_INPUT", "cold and boot_mode conflict; use boot_mode alone");
   invariant(options.hdc_port === undefined || Number.isInteger(options.hdc_port) && options.hdc_port >= 10000 && options.hdc_port <= 16555,
     "INVALID_INPUT", "hdc_port must be an integer from 10000 to 16555");
-  const mode = options.boot_mode ?? (options.cold ? "coldboot" : undefined);
-  return ["-hvd", name, ...(mode ? ["-bootMode", mode] : []),
+  return ["-hvd", name, ...(options.boot_mode ? ["-bootMode", options.boot_mode] : []),
     ...(options.hdc_port !== undefined ? ["-hdcPort", String(options.hdc_port)] : []), ...(options.window === false ? ["-noWindow"] : []),
     ...(options.instance_path ? ["-instancePath", options.instance_path] : []), ...(options.image_root ? ["-imageRoot", options.image_root] : [])];
 }
@@ -193,7 +190,7 @@ export async function startEmulator(name: string, options: StartInput, signal: A
     const instances = rows.filter((e) => e.name === name);
     invariant(instances.length === 1, instances.length ? "CONFLICT" : "NOT_FOUND", `Expected one emulator named ${name}`, { matches: instances.length });
     const instance = instances[0]!;
-    const mode = options.boot_mode ?? (options.cold ? "coldboot" : undefined);
+    const mode = options.boot_mode;
     const targetBefore = await matchingTargets(name, pending);
     const alreadyRunning = instance.isRunning === "true" || !!targetBefore;
     const explicit = mode !== undefined || options.hdc_port !== undefined || options.window !== undefined || options.instance_path !== undefined || options.image_root !== undefined;
@@ -382,7 +379,7 @@ export type Scenario =
   | { action: "rotate"; direction: "left" | "right" }
   | { action: "volume"; direction: "up" | "down" }
   | { action: "fold"; state: string }
-  | { action: "battery"; level?: number; charging?: boolean }
+  | { action: "battery"; level?: number; battery_status?: "charging" | "discharging" }
   | { action: "gps"; latitude?: number; longitude?: number; altitude?: number; bearing?: number; city?: string }
   | { action: "sensor"; light?: number; steps?: number; heartrate?: number; humidity?: number; temperature?: number };
 
@@ -400,8 +397,8 @@ export async function scenario(name: string, s: Scenario, signal?: AbortSignal) 
     case "fold": calls.push([...base, "-foldedState", s.state]); break;
     case "battery":
       // Status first so level 0 is accepted while charging (upstream ordering).
-      invariant(!(s.level === 0 && s.charging === false), "INVALID_INPUT", "Battery level 0 is only allowed while charging");
-      if (s.charging !== undefined) calls.push([...base, "-batteryStatus", s.charging ? "1" : "0"]);
+      invariant(!(s.level === 0 && s.battery_status === "discharging"), "INVALID_INPUT", "Battery level 0 is only allowed while charging");
+      if (s.battery_status !== undefined) calls.push([...base, "-batteryStatus", s.battery_status === "charging" ? "1" : "0"]);
       if (s.level !== undefined) calls.push([...base, "-battery", String(s.level)]);
       break;
     case "gps":

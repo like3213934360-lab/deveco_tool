@@ -3,16 +3,14 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { after, test } from "node:test";
-import { pathToFileURL } from "node:url";
-import { build } from "esbuild";
+import { importFixture } from "../support/bundle.mjs";
 import { temporaryDirectory } from "../support/workspace.mjs";
 
 const root = path.resolve(import.meta.dirname, "../..");
 const work = temporaryDirectory("device"), bundle = path.join(work, "device.mjs");
 const fixture = globalThis.__devecoDevice = { calls: [], result: { code: 0, signal: null, stdout: '[{"ok":1}]', stderr: "" } };
-await build({ stdin: { contents: `export { recvFile, sendFile, clearLog, sqlite, appDatabasePath, launchAndCheck, selectLogLines, hilog } from './src/domains/device.ts';
-  export { grepMatcher } from './src/core/grep.ts';`, resolveDir: root }, outfile: bundle,
-  bundle: true, format: "esm", platform: "node", packages: "external", logLevel: "error", plugins: [{ name: "device-process", setup(b) {
+const m = await importFixture(bundle, { stdin: { contents: `export { recvFile, sendFile, clearLog, sqlite, appDatabasePath, launchAndCheck, selectLogLines, hilog } from './src/domains/device.ts';
+  export { grepMatcher } from './src/core/grep.ts';`, resolveDir: root }, plugins: [{ name: "device-process", setup(b) {
     b.onResolve({ filter: /(?:proc|toolchain|ui|repeat)\.js$/ }, (a) => a.importer.replaceAll("\\", "/").endsWith("/domains/device.ts") ? { path: path.basename(a.path, ".js"), namespace: "fixture" } : undefined);
     b.onLoad({ filter: /.*/, namespace: "fixture" }, (a) => ({ contents: {
       toolchain: `export function toolCommand(name,args){if(name!=='hdc')throw new Error('unexpected tool '+name);return {file:name,args}}`,
@@ -22,7 +20,6 @@ await build({ stdin: { contents: `export { recvFile, sendFile, clearLog, sqlite,
       repeat: `export function noteLaunch(){}`,
     }[a.path] }));
   } }] });
-const m = await import(pathToFileURL(bundle).href);
 
 test("log grep rejects malformed and pathological expressions without blocking later reads", async () => {
   const before = fixture.calls.length;

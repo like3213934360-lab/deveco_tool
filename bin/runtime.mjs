@@ -7,6 +7,7 @@ import { createRequire } from "node:module";
 
 export const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
 export const packageInfo = (root) => JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
+export const leaseMarker = JSON.stringify({ lease_protocol: 1 });
 
 // Reuse a bounded buffer: verifying source maps must not leave megabytes of dead Buffers
 // resident in a long-lived server before its first GC. No timers or explicit GC are needed.
@@ -117,7 +118,7 @@ export async function useGeneration(root, entry) {
 /** Called only under the build gate. PID reuse retains an extra generation rather than removing a live one. */
 export function collectBuilds(root, current) {
   const dist = path.join(root, "dist"), users = path.join(dist, ".build-users");
-  const keep = new Set([current.entry.split("/")[1]]), owners = new Set([process.pid]);
+  const keep = new Set([current.entry.split("/")[1]]);
   if (fs.existsSync(users)) for (const name of fs.readdirSync(users)) {
     const file = path.join(users, name);
     let lease;
@@ -125,41 +126,24 @@ export function collectBuilds(root, current) {
     catch (error) { if (error.code === "ENOENT") continue; throw error; } // The owner may exit after enumeration.
     if (!Number.isSafeInteger(lease.pid) || lease.pid <= 0 || !/^[a-f0-9]{64}-[a-f0-9]{12}$/.test(lease.generation))
       throw new Error(`Invalid build lease: ${file}`);
-    try { process.kill(lease.pid, 0); keep.add(lease.generation); owners.add(lease.pid); }
+    try { process.kill(lease.pid, 0); keep.add(lease.generation); }
     catch (error) { if (error.code === "ESRCH") fs.rmSync(file, { force: true }); else throw error; }
   }
-  // Pre-lease hosts can still lazily import any old generation. Retain them until those exact
-  // package processes stop; file age and open file descriptors cannot prove JS is no longer used.
+  const builds = path.join(dist, "builds");
+  const candidates = fs.readdirSync(builds, { withFileTypes: true }).filter(entry => {
+    if (!entry.isDirectory() || !/^[a-f0-9]{64}-[a-f0-9]{12}$/.test(entry.name) || keep.has(entry.name)) return false;
+    const marker = path.join(builds, entry.name, "runtime.json");
+    const stat = fs.lstatSync(marker, { throwIfNoEntry: false });
+    return stat?.isFile() && stat.size === leaseMarker.length && fs.readFileSync(marker, "utf8") === leaseMarker;
+  });
+  if (!candidates.length) return;
+
+  // Orphaned workers can still read generation assets. Their command contains the build ID
+  // even if the executable path is relative or the checkout is reached through another name.
   const { execFileSync } = createRequire(import.meta.url)("node:child_process");
-  const processes = process.platform === "win32"
-    ? [].concat(JSON.parse(execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "Get-CimInstance Win32_Process | Select-Object ProcessId,Name,CommandLine | ConvertTo-Json -Compress"], { encoding: "utf8" })) ?? [])
-        .map((p) => ({ pid: p.ProcessId, command: p.CommandLine ?? "", node: /^node(?:js)?\.exe$/i.test(p.Name) }))
-    : execFileSync("ps", ["-axo", "pid=,command="], { encoding: "utf8" }).split("\n").map((line) => {
-        const match = /^\s*(\d+)\s+(.*)$/.exec(line); return { pid: Number(match?.[1]), command: match?.[2] ?? "" };
-      });
-  const nodeProcesses = ["win32", "linux"].includes(process.platform) ? undefined : new Set(execFileSync("ps", ["-axo", "pid=,comm="], { encoding: "utf8" }).split("\n").flatMap((line) => {
-    const match = /^\s*(\d+)\s+(.*)$/.exec(line); return match && /(?:^|[/\\])node(?:js)?$/.test(match[2]) ? [Number(match[1])] : [];
-  }));
-  const isNode = (p) => {
-    if (process.platform === "win32") return p.node;
-    if (process.platform !== "linux") return nodeProcesses.has(p.pid);
-    // Linux comm is a mutable thread name (including Node's MainThread), not an executable.
-    try { return /(?:^|\/)node(?:js)?(?: \(deleted\))?$/.test(fs.readlinkSync(`/proc/${p.pid}/exe`)); }
-    catch (error) { if (["ENOENT", "ESRCH"].includes(error.code)) return false; throw error; }
-  };
-  const roots = new Set([root, fs.realpathSync(root)]);
-  if (process.platform === "darwin") for (const dir of [...roots]) roots.add(dir.replace(/^\/private(?=\/var\/)/, ""));
-  const legacy = processes.some((p) => !owners.has(p.pid) && ([...roots].some((dir) => p.command.includes(dir)) || /(?:^|\s)(?:\.\/)?(?:bin[/\\]deveco-mcp\.mjs|dist[/\\].*cli\.js)(?:\s|$)/.test(p.command)) && /(?:deveco-mcp\.mjs|dist[/\\].*cli\.js)/.test(p.command) && isNode(p));
-  // A managed child may outlive its host after an abrupt exit and still read generation assets.
-  for (const p of processes) if ([...roots].some((dir) => p.command.includes(dir)))
-    for (const match of p.command.matchAll(/[/\\]dist[/\\]builds[/\\]([a-f0-9]{64}-[a-f0-9]{12})(?:[/\\]|\s|$)/g)) keep.add(match[1]);
-  for (const name of fs.readdirSync(path.join(dist, "builds"))) {
-    if (!/^[a-f0-9]{64}-[a-f0-9]{12}$/.test(name) || keep.has(name)) continue;
-    const directory = path.join(dist, "builds", name), protocol = path.join(directory, "runtime.json");
-    // Pre-lease hosts can only retain pre-lease code. New generations claim a lease before any
-    // lazy import, so legacy migration cannot cause every future build to accumulate forever.
-    if (legacy && (!fs.existsSync(protocol) || JSON.parse(fs.readFileSync(protocol, "utf8")).lease_protocol !== 1)) continue;
-    fs.rmSync(directory, { recursive: true });
-  }
-  if (!legacy) fs.rmSync(path.join(dist, "chunks"), { recursive: true, force: true });
+  const commands = process.platform === "win32"
+    ? execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "Get-CimInstance Win32_Process -ErrorAction Stop | Select-Object -ExpandProperty CommandLine"], { encoding: "utf8" })
+    : execFileSync("ps", ["-axww", "-o", "command="], { encoding: "utf8" });
+  const referenced = new Set(commands.match(/[a-f0-9]{64}-[a-f0-9]{12}/g));
+  for (const { name } of candidates) if (!referenced.has(name)) fs.rmSync(path.join(builds, name), { recursive: true });
 }

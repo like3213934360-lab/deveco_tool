@@ -23,15 +23,15 @@ export interface CrashSignature {
 
 /** Parse HarmonyOS faultlogger reports (jscrash / cppcrash / appfreeze) and hilog crash output. */
 export function parseCrash(text: string, source?: string): CrashSignature {
-  const type: CrashSignature["type"] = source?.startsWith("jscrash") || /Error name:|Error message:/i.test(text)
+  // Faultlogger appends historical HiLog after the current report.
+  const primary = text.split(/^HiLog:\s*$/m, 1)[0]!;
+  const type: CrashSignature["type"] = source?.startsWith("jscrash") || /Error name:|Error message:/i.test(primary)
     ? "jscrash"
-    : source?.startsWith("cppcrash") || /Signal:SIG|Reason:Signal/i.test(text)
+    : source?.startsWith("cppcrash") || /Signal:SIG|Reason:Signal/i.test(primary)
       ? "cppcrash"
-      : source?.startsWith("appfreeze") || /THREAD_BLOCK|APP_INPUT_BLOCK|LIFECYCLE_TIMEOUT/i.test(text)
+      : source?.startsWith("appfreeze") || /THREAD_BLOCK|APP_INPUT_BLOCK|LIFECYCLE_TIMEOUT/i.test(primary)
         ? "appfreeze"
         : "unknown";
-  // Only the primary report section; faultlogger appends historical HiLog after it.
-  const primary = text.split(/^HiLog:\s*$/m)[0] ?? text;
   const field = (name: string) => new RegExp(`^\\s*${name}\\s*:\\s*(.+)$`, "mi").exec(primary)?.[1]?.trim();
   const bundle = field("Module name") ?? field("Process name") ?? (source ? /-([A-Za-z][\w]*(?:\.[\w]+)+)-/.exec(source)?.[1] : undefined);
   let kind = field("Error name");

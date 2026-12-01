@@ -34,21 +34,6 @@ test('audit expiry preserves active operation evidence and captures only the cur
   assert.deepEqual(await m.currentAudit(), []);
 });
 
-test('legacy audit import waits for writers, is idempotent and preserves malformed input', async () => {
-  const dir = path.join(work, 'state/audit'), file = path.join(dir, 'operations.jsonl'); fs.mkdirSync(dir, { recursive: true });
-  const line = JSON.stringify({ id: 'legacy', owner_id: 'legacy-owner', at: new Date().toISOString(), phase: 'returned' }) + '\n';
-  fs.writeFileSync(file, line);
-  await m.withResources(['audit-fixture'], 'legacy-writer', async () => {
-    await m.cleanupAudit(Date.now() - 86400000); assert.equal(fs.readFileSync(file, 'utf8'), line);
-  });
-  await m.cleanupAudit(Date.now() - 86400000); assert.equal(fs.existsSync(file), false);
-  fs.writeFileSync(file, line); await m.cleanupAudit(Date.now() - 86400000);
-  const db = await m.database();
-  assert.equal(db.prepare("SELECT count(*) AS n FROM audit_events WHERE owner='legacy-owner'").get().n, 1);
-  fs.writeFileSync(file, '{interrupted log');
-  try { await assert.rejects(m.cleanupAudit(0), SyntaxError); assert.equal(fs.readFileSync(file, 'utf8'), '{interrupted log'); }
-  finally { fs.rmSync(file); }
-});
 const report = (outcome, summary) => `class=Suite\ntest=one\nresult=${outcome}\nTests run: ${summary}\n`;
 
 test('AppAnalyzer success requires a report for the requested bundle and every requested category', () => {
@@ -125,6 +110,23 @@ test('SDK exit zero never substitutes for complete test accounting', () => {
   assert.equal(m.parseTestReport('Tests run: 0, Failure: 0, Error: 0, Pass: 0, Ignore: 0').verdict, 'inconclusive');
   for (const raw of ['', report('Success', '2, Failure: 0, Error: 0, Pass: 2, Ignore: 0'), report('Unknown', '1, Failure: 0, Error: 0, Pass: 1, Ignore: 0')]) assert.throws(() => m.parseTestReport(raw), { code: 'TEST_REPORT_INVALID' });
 });
+test('SDK summaries accept exactly the outcome multiset in their case records', () => {
+  const outcomes = ['Failure', 'Error', 'Success', 'Ignore'];
+  const pairs = outcomes.flatMap(first => outcomes.map(second => [first, second]));
+  for (const actual of pairs) for (const claimed of pairs) {
+    const cases = actual.map((result, i) => `test=case${i}\nresult=${result}`);
+    const counts = Object.fromEntries(outcomes.map(kind => [kind, claimed.filter(result => result === kind).length]));
+    const summary = `Tests run: 2, Failure: ${counts.Failure}, Error: ${counts.Error}, Pass: ${counts.Success}, Ignore: ${counts.Ignore}`;
+    const raw = ['class=Suite', ...cases, summary].join('\n');
+    if (actual.toSorted().join() !== claimed.toSorted().join()) {
+      assert.throws(() => m.parseTestReport(raw), { code: 'TEST_REPORT_INVALID' }, raw);
+    } else {
+      const parsed = m.parseTestReport(raw);
+      assert.equal(parsed.verdict === 'passed', actual.every(kind => kind === 'Success'), raw);
+      assert.equal(parsed.verdict === 'failed', actual.some(kind => ['Failure', 'Error'].includes(kind)), raw);
+    }
+  }
+});
 test('required incomplete work and recording cannot be aggregated green', () => {
   for (const verdict of ['failed', 'blocked', 'inconclusive', 'not_run', 'recorded']) {
     assert.equal(m.aggregate([{ required: true, verdict: 'passed' }, { required: true, verdict }]), verdict);
@@ -132,6 +134,17 @@ test('required incomplete work and recording cannot be aggregated green', () => 
   }
   assert.equal(m.aggregate([]), 'inconclusive');
   assert.equal(m.aggregate([{ required: true, verdict: 'passed' }, { required: false, verdict: 'failed' }]), 'passed');
+});
+test('acceptance passes exactly when at least one check is required and all required checks pass', () => {
+  const checks = ['passed','failed','blocked','inconclusive','not_run','recorded']
+    .flatMap(verdict => [true, false].map(required => ({ verdict, required })));
+  for (const left of checks) for (const right of checks) {
+    const pair = [left, right], verdict = m.aggregate(pair);
+    const mayPass = (left.required || right.required) && pair.every(check => !check.required || check.verdict === 'passed');
+    assert.equal(verdict === 'passed', mayPass, JSON.stringify(pair));
+    assert.equal(m.aggregate([right, left]), verdict);
+    assert.equal(m.aggregate([...pair, left, right]), verdict);
+  }
 });
 test('changed-only maps prefixes explicitly and reports unknown shared files', () => {
   const checks = m.planSchema.parse({ schema: 1, checks: [{ id: 'entry', type: 'test', affects: ['entry'] }] }).checks;

@@ -5,13 +5,15 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import zlib from "node:zlib";
 import { StringDecoder } from "node:string_decoder";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate as yieldToLoop, setTimeout as delay } from "node:timers/promises";
 import { artifactDir, commitArtifact, saveArtifact, writeExport } from "../core/artifacts.js";
 import { config, assetRoot } from "../core/config.js";
 import { errorResult, invariant, ToolError } from "../core/errors.js";
 import { clip, fileTransferCompleted } from "../core/files.js";
 import { assertConnected, deviceInfo, hdc, shell } from "./device.js";
 
+import type { Selector } from "./selectors.js";
+export type { Selector } from "./selectors.js";
 import { queryNodes } from "./ui-query.js";
 import { automaticResult } from "./agreements.js";
 export { automaticActions, automaticResult, type AutomaticAction, type AutomaticResult } from "./agreements.js";
@@ -43,30 +45,6 @@ export interface UiNode {
   window: string | null;
   page: string | null;
 }
-export interface Selector {
-  xpath?: string;
-  regex?: Partial<Record<"text" | "description" | "id" | "key" | "type" | "bundle" | "window" | "page", string>>;
-  regex_flags?: string;
-  text?: string;
-  exact?: boolean;
-  text_match?: "contains" | "exact" | "prefix" | "suffix";
-  description?: string;
-  focused?: boolean;
-  scrollable?: boolean;
-  long_clickable?: boolean;
-  checkable?: boolean;
-  within?: string;
-  key?: string;
-  type?: string;
-  id?: string;
-  bundle?: string;
-  clickable?: boolean;
-  checked?: boolean;
-  selected?: boolean;
-  enabled?: boolean;
-  index?: number;
-}
-
 function parseRect(value: unknown): Rect | null {
   if (typeof value !== "string") return null;
   const n = value.match(/-?\d+(?:\.\d+)?/g)?.map(Number);
@@ -147,16 +125,21 @@ export function center(node: UiNode) {
   return { x: Math.round((node.rect.x1 + node.rect.x2) / 2), y: Math.round((node.rect.y1 + node.rect.y2) / 2) };
 }
 
-/** Compact line-per-node view: far fewer tokens than raw JSON. */
 /** Nodes whose component id/key equals `id`, each with its whole subtree (upstream `layout --id`). */
 export function subtree(nodes: UiNode[], id: string | number) {
-  const roots = nodes.filter((n) => typeof id === "number" ? n.i === id : n.id === id || n.key === id);
-  const keep = new Set<number>();
-  for (const r of roots) {
-    keep.add(r.i);
-    for (const n of nodes) if (n.i > r.i && n.parent !== null && keep.has(n.parent)) keep.add(n.i);
+  const matches = (n: UiNode) => typeof id === "number" ? n.i === id : n.id === id || n.key === id;
+  const first = nodes.findIndex(matches);
+  if (first < 0) return [];
+  const result = [nodes[first]!];
+  const keep = new Set([nodes[first]!.i]);
+  // flatten emits every parent before its children, including after window or bundle filtering.
+  for (let i = first + 1; i < nodes.length; i++) {
+    const n = nodes[i]!;
+    if (!matches(n) && (n.parent === null || !keep.has(n.parent))) continue;
+    keep.add(n.i);
+    result.push(n);
   }
-  return nodes.filter((n) => keep.has(n.i));
+  return result;
 }
 
 interface TreeOptions { interactive?: boolean; limit?: number; bundle?: string; depth?: number }
@@ -403,6 +386,7 @@ const cache = new Map<string, { at: number; nodes: UiNode[] }>();
 const nativeSizes = new Map<string, { w: number; h: number }>();
 
 export async function dumpTree(target: string, signal?: AbortSignal, maxAgeMs = 0, scope: { window?: number; bundle?: string; display?: number; all_windows?: boolean } = {}): Promise<UiNode[]> {
+  signal?.throwIfAborted();
   if (scope.all_windows) {
     // Every window on every display (upstream --all-windows): one unmerged dump per display.
     invariant(scope.window === undefined && scope.display === undefined, "INVALID_INPUT", "all_windows excludes window and display");
@@ -416,7 +400,7 @@ export async function dumpTree(target: string, signal?: AbortSignal, maxAgeMs = 
   }
   const scoped = scope.window !== undefined || scope.bundle !== undefined || scope.display !== undefined;
   const hit = cache.get(target);
-  if (!scoped && hit && Date.now() - hit.at <= maxAgeMs) return hit.nodes;
+  if (!scoped && maxAgeMs > 0 && hit && Date.now() - hit.at <= maxAgeMs) return hit.nodes;
   const extra: string[] = [];
   if (scope.window !== undefined) extra.push("-w", String(scope.window));
   else if (scope.bundle && /^[\w.]+$/.test(scope.bundle)) extra.push("-b", scope.bundle);
@@ -1271,12 +1255,29 @@ export async function waitFor(target: string, selector: Selector, state: "visibl
   return { passed: satisfied(matches), state, matches: matches.slice(0, 3).map(describe), ...automaticResult(accepted), ...context };
 }
 
-export async function findElements(target: string, selector: Selector, options: { window?: number; bundle?: string; display?: number; timeout_ms?: number; limit?: number; offset?: number }, signal: AbortSignal) {
-  const { matches, context } = await observeUntil(target, selector, (matches) => matches.length > 0, options.timeout_ms ?? 0, signal, options);
-  const offset = options.offset ?? 0, limit = options.limit ?? 20;
+interface FindOptions { window?: number; bundle?: string; display?: number; timeout_ms?: number; limit?: number; offset?: number }
+
+function matchPage(matches: UiNode[], offset: number, limit: number) {
   return { count: matches.length, matches: matches.slice(offset, offset + limit).map(describe),
-    next_offset: offset + limit < matches.length ? offset + limit : null, timed_out: !matches.length && !!options.timeout_ms,
+    next_offset: offset + limit < matches.length ? offset + limit : null };
+}
+
+export async function findElements(target: string, selector: Selector, options: FindOptions, signal: AbortSignal) {
+  const { matches, context } = await observeUntil(target, selector, (matches) => matches.length > 0, options.timeout_ms ?? 0, signal, options);
+  return { ...matchPage(matches, options.offset ?? 0, options.limit ?? 20), timed_out: !matches.length && !!options.timeout_ms,
     scope: { window: options.window, bundle: options.bundle, display: options.display }, ...context };
+}
+
+export async function findOnSnapshot(target: string, selectors: Selector[], options: FindOptions, signal: AbortSignal) {
+  const scope = { window: options.window, bundle: options.bundle, display: options.display };
+  const nodes = await dumpTree(target, signal, 0, scope);
+  const results = [];
+  for (const selector of selectors) {
+    await yieldToLoop(undefined, { signal });
+    results.push(matchPage(select(nodes, selector), options.offset ?? 0, options.limit ?? 1));
+  }
+  const context = results.some(row => !row.count) ? await missingUiContext(target, scope, signal) : {};
+  return { results, scope, ...context };
 }
 
 export function describe(n: UiNode) {
@@ -1299,9 +1300,13 @@ export function pickMatch(matches: UiNode[], selector: Selector) {
 
 /** Resolve a selector to exactly one node (or explain ambiguity). */
 export async function resolveOne(target: string, selector: Selector, signal?: AbortSignal) {
-  let matches = select(await dumpTree(target, signal, 1500), selector);
-  // A cached tree can predate a transition: never fail on it without one fresh look.
-  if (!matches.length && cache.has(target)) { invalidate(target); matches = select(await dumpTree(target, signal), selector); }
+  const cached = cache.get(target)?.nodes;
+  const nodes = await dumpTree(target, signal, 1500);
+  let matches = select(nodes, selector);
+  if (!matches.length && nodes === cached) {
+    if (cache.get(target)?.nodes === cached) invalidate(target);
+    matches = select(await dumpTree(target, signal), selector);
+  }
   return requireMatch(matches, selector);
 }
 

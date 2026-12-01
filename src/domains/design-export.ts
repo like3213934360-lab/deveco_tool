@@ -5,7 +5,7 @@ import { DOMParser } from "@xmldom/xmldom";
 import { invariant, ToolError } from "../core/errors.js";
 import { fileSnapshot, inside, sha256 } from "../core/files.js";
 import { apiOf } from "./doctor.js";
-import type { captureHtml } from "./design-browser.js";
+import type { BrowserLifetime, captureHtml } from "./design-browser.js";
 import type { Project } from "./project.js";
 
 const bytesPerImage = 4_194_304;
@@ -74,7 +74,8 @@ function validateSvg(buffer: Buffer, file: string) {
   }
 }
 
-export async function exportDesign(project: Project, plan: string, output: string | undefined, signal: AbortSignal) {
+export async function exportDesign(project: Project, plan: string, output: string | undefined, signal: AbortSignal,
+  browserLifetime: BrowserLifetime = "standalone") {
   const root = fs.realpathSync(project.root), planFile = path.resolve(root, plan), base = path.dirname(planFile);
   const spec = options.parse(json(text(read(planFile, 65536), planFile), planFile));
   invariant(project.modules.some((candidate) => candidate.name === spec.module && ["entry", "feature"].includes(candidate.type)),
@@ -94,17 +95,19 @@ export async function exportDesign(project: Project, plan: string, output: strin
   function addMedia(buffer: Buffer, id: string, ext = ".png", name?: string) {
     invariant(buffer.length <= bytesPerImage, "INVALID_INPUT", "Design image exceeds 4 MiB", { asset: id });
     invariant(ext === ".png" || ext === ".svg", "CAPABILITY_UNAVAILABLE", "Export media accepts PNG or SVG", { asset: id });
-    if (ext === ".svg") validateSvg(buffer, id);
-    else png(buffer, id);
     const sha = sha256(buffer), key = name ?? "asset_" + sha.slice(0, 20);
-    imageIds.set(id, key + ext);
     const old = media.get(key);
+    if (!old || old.ext !== ext || !old.bytes.equals(buffer)) {
+      if (ext === ".svg") validateSvg(buffer, id);
+      else png(buffer, id);
+    }
     invariant(!old || old.sha256 === sha, "CONFLICT", "Exported media name conflicts", { name: key });
     if (!old) {
       bytes += buffer.length;
       invariant(bytes <= totalImageBytes && media.size < 32, "INVALID_INPUT", "Export exceeds 32 media files or 24 MiB of media");
       media.set(key, { bytes: buffer, sha256: sha, ext });
     }
+    imageIds.set(id, key + ext);
     return key;
   }
   const input = spec.source;
@@ -139,7 +142,7 @@ export async function exportDesign(project: Project, plan: string, output: strin
         "CAPABILITY_UNAVAILABLE", "Use local CSS stylesheets and WOFF/WOFF2 fonts", { file: id });
       return { bytes: read(file, kind === "stylesheet" ? 512_000 : bytesPerImage),
         contentType: kind === "stylesheet" ? "text/css;charset=utf-8" : "font/" + ext.slice(1) };
-    }, recordImage, input.system_bars);
+    }, recordImage, input.system_bars, browserLifetime);
     invariant([...localAssets.keys()].every(id => used.has(id)), "INVALID_INPUT", "Asset map includes an unused entry");
     if (output !== undefined) {
       const { designSkeleton } = await import("./design-skeleton.js");

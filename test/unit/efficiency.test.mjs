@@ -29,6 +29,7 @@ fs.writeFileSync(entry, [
   `export { encodePng, decodeGray, compareGray, annotate, baselinePath } from ${src("domains/visual.ts")};`,
   `export { pngGray } from ${src("domains/ui.ts")};`,
   `export { checkLayout } from ${src("domains/layout.ts")};`,
+  `export { designSkeleton } from ${src("domains/design-skeleton.ts")};`,
   `export { parseComposerFps, mergeFrames, frameStats, perfVerdict, parseSpFps, parsePss, composerCoverage } from ${src("domains/perf.ts")};`,
   `export { buildFailureHints, parseCrash } from ${src("domains/diagnose.ts")};`,
   `export { artifactHint, artifactIds, validateTool } from ${src("server.ts")};`,
@@ -40,14 +41,22 @@ const m = await import(pathToFileURL(path.join(out, "entry.mjs")).href);
 after(() => m.closeAllSessions());
 
 test("task deadlines survive shared validation while synchronous UI waits stay bounded", async () => {
-  const input = { action: "test", project: "/fixture", kind: "instrument", timeout_ms: 600000, wait: 1000 };
-  assert.equal((await m.validateTool("project", input)).data.timeout_ms, 600000);
-  assert.equal((await m.validateTool("project", { ...input, timeout_ms: 1800000 })).data.timeout_ms, 1800000);
-  await assert.rejects(() => m.validateTool("project", { ...input, timeout_ms: 1800001 }));
-  assert.equal((await m.validateTool("ui", { action: "assert", visible: { text: "ready" }, timeout_ms: 70000 })).data.timeout_ms, 52000);
-  const run = await m.validateTool("run", { action: "build_run", project: "/fixture", assert: { visible: { text: "ready" }, timeout_ms: 70000 } });
-  assert.equal(run.data.assert.timeout_ms, 70000);
-  assert.equal(input.timeout_ms, 600000, "validation must not mutate the caller's task deadline");
+  const task = { action: "test", project: "/fixture", kind: "instrument" };
+  for (const deadline of [1000, 51999, 52000, 52001, 70000, 120000, 600000, 1800000]) {
+    for (const wait of [1000, 55000, 60000]) {
+      const input = Object.freeze({ ...task, timeout_ms: deadline, wait });
+      const { data } = await m.validateTool("project", input);
+      assert.equal(data.timeout_ms, deadline);
+      assert.equal(data.wait, Math.min(wait, 55000));
+    }
+    if (deadline > 120000) continue;
+    const assertion = Object.freeze({ visible: { text: "ready" }, timeout_ms: deadline });
+    const ui = await m.validateTool("ui", { action: "assert", ...assertion });
+    assert.equal(ui.data.timeout_ms, Math.min(deadline, 52000));
+    const run = await m.validateTool("run", { action: "build_run", project: "/fixture", assert: assertion });
+    assert.equal(run.data.assert.timeout_ms, deadline);
+  }
+  for (const timeout_ms of [999, 1800001]) await assert.rejects(m.validateTool("project", { ...task, timeout_ms }), { code: "INVALID_INPUT" });
 });
 
 test("checker explicit file scopes reject invalid and mixed inputs before check or fix", () => {
@@ -215,6 +224,35 @@ test("locate: module names map to module folders, .ts frames find .ets sources, 
   assert.deepEqual(m.locate("x.ets:1:1", undefined), []);
 });
 
+test("stack-frame syntax preserves module names that start with a location label", () => {
+  for (const module of ["entry", "interface", "Atlas", "FilePicker"]) {
+    const rel = `${module}/src/main/ets/Page.ets`;
+    for (const frame of [rel, rel.replaceAll("/", "\\"), `${module}|${module}|1.0|src/main/ets/Page.ets`, `@normalized:N&&&${rel}&1.0`]) {
+      for (const label of ["", "File:", "at:", "in:"]) {
+        const [ref] = m.parseSourceRefs(`at open (${label}${frame}:2:3)`);
+        assert.deepEqual([ref?.rel, ref?.line, ref?.column], [rel, 2, 3], label + frame);
+      }
+    }
+  }
+});
+
+test("each explicit unmapped source-map interval ends the previous original location", () => {
+  assert.deepEqual(m.mapPosition({ sources: ["Page.ets"], mappings: "EAAA" }, 1, 1),
+    { source: "Page.ets", line: 1, column: 1 }, "before the first segment, retain the nearest statement hint");
+  // Three generated segments at columns 1, 3 and 5. Each mapped one advances the source line.
+  for (let mask = 0; mask < 8; mask++) {
+    const mapped = [0, 1, 2].map(i => Boolean(mask & (1 << i)));
+    const segments = mapped.map((hasSource, i) => (i === 0 ? "A" : "E") + (hasSource ? "ACA" : ""));
+    const map = { sources: ["Page.ets"], mappings: segments.join(",") };
+    for (let column = 1; column <= 6; column++) {
+      const slot = Math.floor((column - 1) / 2);
+      const line = 1 + mapped.slice(0, slot + 1).filter(Boolean).length;
+      const expected = mapped[slot] ? { source: "Page.ets", line, column: 1 } : undefined;
+      assert.deepEqual(m.mapPosition(map, 1, column), expected, `mapping ${map.mappings}, column ${column}`);
+    }
+  }
+});
+
 test("source maps: compiled .ts frames map back to the .ets line (release-bundle stacks)", () => {
   // Generated line 1 -> source line 1; line 2 empty; line 3: col 0 -> src line 5 col 4, col 10 -> src line 6 col 2.
   // VLQ: "AAAA" = [0,0,0,0]; "AAIJ" = [0,0,+4,-? ]... build it explicitly.
@@ -366,6 +404,20 @@ test("composer coverage requires overlapping histories and exposes empty or disj
   assert.deepEqual(m.composerCoverage([[3, 2, 1, 1], [4, 3]]).windows[0], { poll: 0, frames: 3, first_ns: 1, last_ns: 3 });
 });
 
+test("frame order and duplicate timestamps cannot create or remove evidence of overlap", () => {
+  const stamps = [100, 200, 300];
+  const members = mask => stamps.filter((_, i) => mask & (1 << i));
+  for (let left = 0; left < 8; left++) for (let right = 0; right < 8; right++) {
+    const windows = [members(left), members(right)];
+    const reordered = windows.map(frames => [...frames, ...frames].reverse());
+    const coverage = m.composerCoverage(windows);
+    const status = left === 0 ? "insufficient" : left & right ? "overlapping" : "gaps";
+    assert.equal(coverage.status, status, JSON.stringify(windows));
+    assert.deepEqual(m.composerCoverage(reordered), coverage);
+    assert.deepEqual(m.mergeFrames(...reordered), members(left | right));
+  }
+});
+
 test("visual: PNG round trip, unchanged screen = same, a moved card = one boxed region; bars ignored", () => {
   const W = 120, H = 240;
   const screen = (card = { x: 20, y: 60 }, clock = 0) => {
@@ -439,6 +491,37 @@ test("layout rules: off-screen, overlapping targets, clipped/collapsed text; scr
   // tiny targets alone are advice, not a failure; other bundles are ignored.
   assert.equal(m.checkLayout([root, nodes.at(-1)], screen, { density: 3 }).passed, true);
   assert.equal(m.checkLayout(nodes, screen, { bundle: "com.other" }).issues.length, 0);
+});
+
+test("layout overlap agrees with occupied pixels and preserves the ordered issue prefix", () => {
+  const screen = { w: 40, h: 40 };
+  // Move one box through exact contact, the 30% boundary, and containment on both sweep axes.
+  for (let dx = 0; dx <= 10; dx++) for (let dy = 0; dy <= 6; dy++) {
+    const boxes = [[0, 0, 10, 6], [dx, dy, dx + 10, dy + 6], [2, 3, 7, 7], [1, 1, 10, 6], [2, 0, 3, 16]];
+    const targets = boxes.map((r, i) => node("Button", "", r, { key: String(i), clickable: true }));
+    targets[3].parent = targets[0].i;
+    const pixels = boxes.map(([x1, y1, x2, y2]) => {
+      const cells = new Set();
+      for (let x = x1; x < x2; x++) for (let y = y1; y < y2; y++) cells.add(x + y * screen.w);
+      return cells;
+    });
+    for (const ordered of [targets, [...targets].reverse()]) {
+      const expected = [];
+      for (const [i, a] of ordered.entries()) for (const b of ordered.slice(i + 1)) {
+        if (a.parent === b.i || b.parent === a.i) continue;
+        const p = pixels[Number(a.key)], q = pixels[Number(b.key)];
+        const shared = [...p].filter(cell => q.has(cell)).length;
+        if (10 * shared > 3 * Math.min(p.size, q.size)) expected.push([`Button key=${a.key}`, `Button key=${b.key}`]);
+      }
+      for (const limit of [0, 1, 3, expected.length]) {
+        const result = m.checkLayout(ordered, screen, { min_target_vp: 0, limit });
+        assert.equal(result.passed, expected.length === 0);
+        assert.equal(result.counts.overlap ?? 0, expected.length);
+        assert.equal(result.more ?? 0, Math.max(0, expected.length - limit));
+        assert.deepEqual(result.issues.map(issue => [issue.element, issue.other]), expected.slice(0, limit));
+      }
+    }
+  }
 });
 
 test("hot path inputs: resources compared by content", () => {
@@ -537,6 +620,18 @@ test("cppcrash: only the faulting thread's frames, also with 'Fault thread info:
   assert.equal(bare.frames.length, 2, "stack starting directly with Tid:");
 });
 
+test("appending historical HiLog leaves the current crash signature unchanged", () => {
+  const reports = ["Error name:TypeError", "Reason:Signal:SIGSEGV", "Reason:THREAD_BLOCK_6S", "unclassified fault"];
+  for (const newline of ["\n", "\r\n"]) for (const primary of reports) {
+    const report = [primary, "Stacktrace:", "at main (entry/src/main/ets/Main.ets:2:3)"].join(newline);
+    const signature = m.parseCrash(report);
+    for (const old of reports) {
+      const appended = [report, "HiLog:", old, "Error code:42", "Cannot get SourceMap", "at previous (Old.ets:1:2)"].join(newline);
+      assert.deepEqual(m.parseCrash(appended), signature, JSON.stringify({ primary, old, newline }));
+    }
+  }
+});
+
 test("state database: a corrupted file is moved aside and recreated, with a one-time note", async () => {
   const dir = fs.mkdtempSync(path.join(out, "db-"));
   fs.writeFileSync(path.join(dir, "state.db"), "this is not a sqlite database".repeat(100));
@@ -624,4 +719,32 @@ test('source mapping stays within selected product/target and detects only its o
   assert.match(m.locate(stack,{...project,product:undefined})[0].mapping_note,/unverified/);
   put('watch','watchTarget','AACA',{'entry|entry|2|src/main/ets/A.ts':{sources:['entry/src/main/ets/A.ets'],mappings:'AAAA'}});
   assert.equal(m.locate(stack,project)[0].mapped_from,undefined);
+});
+
+test("ArkUI synthesis preserves the DOM reading order of text around hidden and visible children", () => {
+  const rect = { x: 0, y: 0, width: 300, height: 20 };
+  const node = (tag, index, parent, text = "") => ({
+    tag, index, parent, text, rect, style: { display: "block", visibility: "visible" }, attributes: {}, lines: [],
+  });
+  const themes = ["light", "dark"].map(scheme => ({ scheme, facts: scheme }));
+  for (let hidden = 0; hidden < 8; hidden++) {
+    const nodes = [node("html", 0, null), node("body", 1, 0)], expected = [], textRuns = [];
+    for (let i = 0; i < 4; i++) {
+      const child = node("div", i + 2, 1, "child" + i);
+      for (const text of ["first" + i, "second" + i]) {
+        textRuns.push({ before: child.index, text, lines: [], rect });
+        expected.push(text);
+      }
+      if (hidden & (1 << i)) child.style.display = "none";
+      else expected.push(child.text);
+      nodes.push(child);
+    }
+    textRuns.push({ text: "end", lines: [], rect });
+    expected.push("end");
+    nodes[1].textRuns = textRuns;
+    const facts = Buffer.from(JSON.stringify({ nodes, viewport: { width: 300, height: 20 }, systemUi: [], scrollers: [] }));
+    const { code } = m.designSkeleton("ReadingOrder", themes, new Map(themes.map(t => [t.facts, facts])), 23, false);
+    const actual = [...code.matchAll(/Text\("(\w+)"\)/g)].map(hit => hit[1]);
+    assert.deepEqual(actual, [...expected, ...expected], `hidden mask ${hidden}`);
+  }
 });

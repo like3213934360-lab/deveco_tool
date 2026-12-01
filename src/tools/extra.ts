@@ -102,7 +102,6 @@ export const emulatorTool = tool({
     name: z.string().optional().describe("Instance (create: no hyphens)"),
     names: z.array(z.string()).min(1).max(8).optional().describe("start/stop: name or names, not both"),
     details: z.boolean().optional().describe("list: raw fields"),
-    cold: z.boolean().optional().describe("start: legacy coldboot flag"),
     boot_mode: z.enum(["coldboot", "snapshot", "reset"]).optional().describe("start: coldboot/snapshot/reset"),
     hdc_port: z.number().int().min(10000).max(16555).optional().describe("start: integer 10000-16555, one instance; invalid: ask, never call/substitute; occupied: fail"),
     window: z.boolean().optional().describe("start: false for no window"),
@@ -122,14 +121,13 @@ export const emulatorTool = tool({
     state: z.string().optional().describe("fold state: open, half-open, close, ..."),
     level: z.number().int().min(0).max(100).optional(),
     battery_status: z.enum(["charging", "discharging"]).optional(),
-    charging: z.boolean().optional().describe("deprecated alias of battery_status"),
     latitude: z.number().optional(), longitude: z.number().optional(), altitude: z.number().optional(), bearing: z.number().optional(), city: z.string().optional(),
     light: z.number().optional(), humidity: z.number().min(0).max(100).optional(), temperature: z.number().min(-273.1).max(100).optional(),
     steps: z.number().int().optional(), heartrate: z.number().int().optional(),
   }),
   params: {
     list: ["details", "instance_path"],
-    start: ["name", "names", "cold", "boot_mode", "hdc_port", "window", "instance_path", "image_root", "auto_accept_license"],
+    start: ["name", "names", "boot_mode", "hdc_port", "window", "instance_path", "image_root", "auto_accept_license"],
     stop: ["name", "names", "instance_path"],
     create: ["name", "device_type", "os_version", "memory", "storage", "instance_path", "image_root", "screen_profile", "screen", "hot_boot", "force", "auto_accept_license"],
     delete: ["name", "instance_path"],
@@ -137,7 +135,7 @@ export const emulatorTool = tool({
     install_image: ["device_type", "os_version", "force", "auto_accept_license"],
     remove_image: ["device_type", "os_version"],
     license: [], license_view: [],
-    scenario: ["name", "scenario", "direction", "state", "level", "battery_status", "charging", "latitude", "longitude", "altitude", "bearing", "city", "light", "humidity", "temperature", "steps", "heartrate"],
+    scenario: ["name", "scenario", "direction", "state", "level", "battery_status", "latitude", "longitude", "altitude", "bearing", "city", "light", "humidity", "temperature", "steps", "heartrate"],
   },
   async handler(input, ctx) {
     const emu = await import("../domains/emulator.js");
@@ -175,11 +173,10 @@ export const emulatorTool = tool({
       case "scenario": {
         invariant(input.scenario, "INVALID_INPUT", "scenario is required");
         const s = input.scenario;
-        const charging = input.battery_status ? input.battery_status === "charging" : input.charging;
         const spec = s === "rotate" ? { action: s, direction: input.direction as "left" | "right" }
           : s === "volume" ? { action: s, direction: input.direction as "up" | "down" }
           : s === "fold" ? { action: s, state: input.state ?? "open" }
-          : s === "battery" ? { action: s, level: input.level, charging }
+          : s === "battery" ? { action: s, level: input.level, battery_status: input.battery_status }
           : s === "gps" ? { action: s, latitude: input.latitude, longitude: input.longitude, altitude: input.altitude, bearing: input.bearing, city: input.city }
           : s === "sensor" ? { action: s, light: input.light, steps: input.steps, heartrate: input.heartrate, humidity: input.humidity, temperature: input.temperature }
           : { action: s };

@@ -183,6 +183,8 @@ const batchStepSchema = z.object({
   timeout_ms: z.number().int().min(1).optional().describe("selector wait or scroll deadline"),
 }).strict();
 
+export type BatchStep = z.infer<typeof batchStepSchema>;
+
 export const runTool = tool({
   name: "run",
   title: "Deploy and launch",
@@ -605,7 +607,7 @@ export const uiTool = tool({
   name: "ui",
   title: "Device UI",
   description: [
-    "observe: screenshot+elements; tree/find/windows; displays: IDs; diagnose: bundle/window/display.",
+    "observe: screenshot+elements; tree/windows; find: selector or selectors on one fresh snapshot; displays: IDs; diagnose: bundle/window/display.",
     "selector/visible/hidden: objects, e.g. {\"text\":\"Hi\"}. XPath/regex intersect filters.",
     "act: swipe/drag to=end; scroll_find to=selector; pinch touch.scale; rotate touch.degrees; keys=chord; long_click duration_ms.",
     "act after={changed,kind,added,removed}: app's on-screen elements; no extra observe.",
@@ -653,6 +655,7 @@ export const uiTool = tool({
     grep: z.string().optional().describe("Log regex"),
     offset: z.number().int().min(0).optional(),
     selector: selectorSchema.optional(),
+    selectors: z.array(selectorSchema).min(1).max(128).optional().describe("find: one snapshot, ordered results, default limit 1 per selector"),
     to: selectorSchema.optional(),
     touch: touchSchema.optional(),
     scroll_offset: z.number().int().min(0).optional().describe("scroll_find: edge offset px"),
@@ -713,7 +716,7 @@ export const uiTool = tool({
       form: ["target", "project", "product", "bundle", "form_action", "form_index", "max_pages", "form_cases", "then_flow", "wait", "request_key"],
       screenshot: ["target", "window", "display", "save_path", "format", "width"],
       tree: ["target", "window", "display", "all_windows", "node", "depth", "interactive", "limit", "bundle"],
-      find: ["target", "selector", "limit", "offset", "timeout_ms", "window", "display", "bundle"],
+      find: ["target", "selector", "selectors", "limit", "offset", "timeout_ms", "window", "display", "bundle"],
       assert: ["target", "visible", "hidden", "timeout_ms", "window", "display", "bundle"],
       windows: ["target", "all"],
       displays: ["target", "all"],
@@ -732,7 +735,14 @@ export const uiTool = tool({
   async handler(input, ctx) {
     // Validate queries before automatic UI interactions or any explicit action.
     const { validateSelector } = await import("../domains/ui-query.js");
-    for (const selector of [input.selector, input.to, input.visible, input.hidden, input.assert?.visible, input.assert?.hidden, ...(input.steps?.flatMap((step) => [step.selector, step.to]) ?? [])])
+    if (input.action === "find") {
+      invariant(!!input.selector !== !!input.selectors, "INVALID_INPUT", "Pass exactly one of selector or selectors");
+      if (input.selectors) {
+        invariant(input.timeout_ms === undefined, "INVALID_INPUT", "Use selector for polling or selectors for one fresh snapshot");
+        invariant(input.selectors.length * (input.limit ?? 1) <= 2000, "INVALID_INPUT", "A batch can request up to 2000 returned nodes in total");
+      }
+    }
+    for (const selector of [input.selector, ...(input.selectors ?? []), input.to, input.visible, input.hidden, input.assert?.visible, input.assert?.hidden, ...(input.steps?.flatMap((step) => [step.selector, step.to]) ?? [])])
       if (selector) validateSelector(selector);
     // Domain callers also use this handler without the MCP schema boundary.
     invariant(!(input.visible && input.hidden), "INVALID_INPUT", "Pass exactly one visible or hidden selector");
@@ -788,7 +798,7 @@ export const uiTool = tool({
         "INVALID_INPUT", "Offline visual comparison requires reference_image and candidate_image with no device or baseline fields");
       return (await import("../domains/visual.js")).visualFiles(input.reference_image, input.candidate_image, input, ctx.signal);
     }
-    const { resolveTarget } = await import("../domains/device.js");
+    const { resolveTarget, deviceScreen } = await import("../domains/device.js");
     const uitest = () => import("../domains/uitest.js");
     if (input.action === "record_receipts") return ui.recordingReceipts(input.target);
     if (input.action === "record_archive") {
@@ -832,6 +842,10 @@ export const uiTool = tool({
       invariant(screen, "EVIDENCE_MISSING", `Display ${id} is not available`);
       return screen;
     };
+    const screenSize = async () => {
+      const { screen } = await deviceScreen(target, ctx.signal);
+      return screen && { w: screen.width, h: screen.height };
+    };
     switch (input.action) {
       case "windows": return { windows: await ui.listWindows(target, input.all, ctx.signal) };
       case "displays": return (await import("../domains/displays.js")).listDisplays(target, input.all ?? false, ctx.signal);
@@ -839,7 +853,7 @@ export const uiTool = tool({
         invariant(input.bundle, "INVALID_INPUT", "diagnose requires bundle");
         return ui.diagnoseScreen(target, input.bundle, scope, ctx.signal);
       case "layout": {
-        const { checkLayout } = await import("../domains/layout.js");
+        const { checkLayout, layoutViewport } = await import("../domains/layout.js");
         const selected = await inputWindow();
         const display = selected?.display ?? input.display;
         if (display !== undefined) {
@@ -850,13 +864,11 @@ export const uiTool = tool({
           const density = "vpr" in screen && typeof screen.vpr === "number" ? screen.vpr : undefined;
           return { window: selected?.id, display, ...checkLayout(scopedNodes, { w: w!, h: h! }, { bundle: input.bundle, density, min_target_vp: input.min_target_vp, strict_targets: input.strict_targets }) };
         }
-        const { deviceScreen } = await import("../domains/device.js");
         const [nodes, { screen, density }, windows] = await Promise.all([ui.dumpTree(target, ctx.signal), deviceScreen(target, ctx.signal),
           ui.listWindows(target, false, ctx.signal).catch(() => [])]);
         ctx.signal.throwIfAborted();
-        const win = windows.find((w) => w.focused && w.bounds);
-        const size = win?.bounds ? { w: win.bounds[2]!, h: win.bounds[3]! } : screen ? { w: screen.width, h: screen.height } : { w: 1080, h: 2400 };
         const bundle = input.bundle ?? nodes.find((n) => n.bundle && !/systemui|sceneboard|launcher/.test(n.bundle) && n.text)?.bundle ?? undefined;
+        const size = layoutViewport(nodes, bundle, windows, screen);
         return { window: `${size.w}x${size.h}`, ...(bundle ? { bundle } : {}), ...checkLayout(nodes, size, { bundle, density, min_target_vp: input.min_target_vp, strict_targets: input.strict_targets }) };
       }
       case "visual": {
@@ -875,13 +887,12 @@ export const uiTool = tool({
       case "perf": {
         const { measureScroll } = await import("../domains/perf.js");
         const { stepAction } = await import("../domains/uibatch.js");
-        const { deviceInfo } = await import("../domains/device.js");
         const gestures = input.steps?.map((s) => {
           invariant(["swipe", "fling", "drag", "scroll"].includes(s.op), "INVALID_INPUT", `perf steps take gestures (swipe/fling/drag/scroll), not ${s.op}`);
           invariant(!s.to && (!s.selector || s.op === "scroll"), "INVALID_INPUT", "perf swipe/fling/drag require coordinates; scroll accepts selector");
           return stepAction(s);
         });
-        const screen = await screenSize(target, deviceInfo, ctx.signal).catch(() => undefined);
+        const screen = gestures ? undefined : await screenSize().catch(() => undefined);
         return measureScroll(target, { gestures, repeat: input.repeat, bundle: input.bundle, screen }, ctx.signal);
       }
       case "record_start": return ui.startRecording(target, ctx.signal);
@@ -931,8 +942,7 @@ export const uiTool = tool({
         return { elements: tree, nodes: nodes.length, ...summary, ...(display === undefined ? {} : { display }), screenshot: shot.artifact_id, _image: { data: shot.data, mime: shot.mime } };
       }
       case "find": {
-        invariant(input.selector, "INVALID_INPUT", "selector is required");
-        return ui.findElements(target, input.selector, input, ctx.signal);
+        return input.selectors ? ui.findOnSnapshot(target, input.selectors, input, ctx.signal) : ui.findElements(target, input.selector!, input, ctx.signal);
       }
       case "assert": {
         invariant(input.visible || input.hidden, "INVALID_INPUT", "Pass visible or hidden selector");
@@ -954,19 +964,20 @@ export const uiTool = tool({
         }
         const display = await inputDisplay();
         const consent = await ui.acceptAgreements(target, ctx.signal, undefined, 0, display);
-        const { deviceInfo } = await import("../domains/device.js");
+        let size: ReturnType<typeof screenSize> | undefined;
+        const readScreen = () => size ??= screenSize().catch(() => { ctx.signal.throwIfAborted(); return undefined; });
         const flows = await import("../domains/flows.js");
         if (input.steps) {
           const result = await batch.runBatch(target, input.steps, { assert: input.assert, budgetMs: SYNC_WAIT_MS }, ctx.signal);
-          const screen = await screenSize(target, deviceInfo, ctx.signal).catch(() => undefined);
           // An active ui_flow recording captures batch steps too.
-          for (const e of result.executed) await flows.recordStep(target, e.action, e.selector, screen).catch(() => undefined);
+          for (const e of result.executed) await flows.recordStep(target, e.action, e.selector, readScreen).catch(() => { ctx.signal.throwIfAborted(); });
           let saved: unknown;
           if (result.passed && input.save_flow) {
             const { inspectProject, mainAbility } = await import("../domains/project.js");
             const project = inspectProject(input.save_flow.project);
             invariant(project.bundleName, "PROJECT_INVALID", "bundleName missing");
             const main = mainAbility(project);
+            const screen = result.executed.some(e => flows.recordsCoordinates(e.action, e.selector)) ? await readScreen() : undefined;
             saved = flows.saveExecutedFlow(input.save_flow.project, input.save_flow.id, input.save_flow.name ?? input.save_flow.id,
               { bundleName: project.bundleName, module: main.module, ability: main.ability }, result.executed, input.assert!, screen);
           }
@@ -1004,7 +1015,7 @@ export const uiTool = tool({
             await new Promise((r) => setTimeout(r, 300));
           }
         }
-        const recorded = await flows.recordStep(target, action, input.selector, await screenSize(target, deviceInfo, ctx.signal).catch(() => undefined)).catch(() => undefined);
+        const recorded = await flows.recordStep(target, action, input.selector, readScreen).catch(() => { ctx.signal.throwIfAborted(); });
         const repeat = recorded ? undefined : repeatHint(target, [{ action, selector: input.selector }]);
         return {
           ...result, ...ui.automaticResult(consent.accepted, result), ...(resolved ? { element: resolved } : {}), ...(recorded ?? {}), ...(repeat ? { suggest: repeat } : {}),
@@ -1017,7 +1028,7 @@ export const uiTool = tool({
   },
 });
 
-type UiInput = Omit<import("../domains/uibatch.js").BatchStep, "op"> & { op?: z.infer<typeof uiOpSchema>; window?: number; display?: number; bundle?: string };
+type UiInput = Omit<BatchStep, "op"> & { op?: z.infer<typeof uiOpSchema>; window?: number; display?: number; bundle?: string };
 
 /** Resolve both gesture endpoints on the same layout snapshot. */
 async function buildAction(input: UiInput, target: string, ui: typeof import("../domains/ui.js"), signal: AbortSignal) {
@@ -1050,15 +1061,6 @@ function repeatHint(target: string, executed: { action: import("../domains/ui.js
   } catch {
     return undefined;
   }
-}
-
-const sizes = new Map<string, { w: number; h: number }>();
-async function screenSize(target: string, info: (t: string, s?: AbortSignal) => Promise<{ screen?: { width: number; height: number } }>, signal: AbortSignal) {
-  if (!sizes.has(target)) {
-    const screen = (await info(target, signal)).screen;
-    if (screen) sizes.set(target, { w: screen.width, h: screen.height });
-  }
-  return sizes.get(target);
 }
 
 export const uiFlowTool = tool({
@@ -1119,6 +1121,7 @@ export const uiFlowTool = tool({
       }
       case "replay":
         invariant(input.id, "INVALID_INPUT", "id is required");
+        flows.readFlow(input.project, input.id);
         return startAndWait("flow_replay", { project: input.project, target: input.target, id: input.id, variables: input.variables ?? {}, repair: input.repair ?? false, snapshot: input.snapshot ?? false }, input.request_key, input.wait ?? 5000, ctx.signal);
     }
   },
@@ -1278,17 +1281,16 @@ export const skillsTool = tool({
 export const authTool = tool({
   name: "auth",
   title: "Huawei login",
-  description: "provider=codegenie: cloud knowledge; developer: signing (certificates/profiles/devices). login opens/returns Huawei URL; after browser completion poll status: login_pending=false, logged_in=true, no error. logged_in alone may be an old session. logout cancels login and deletes credentials. teams lists developer teams; import migrates v0.x credentials from legacy_state_dir.",
+  description: "provider=codegenie: cloud knowledge; developer: signing (certificates/profiles/devices). login opens/returns Huawei URL; after browser completion poll status: login_pending=false, logged_in=true, no error. logged_in alone may be an old session. logout cancels login and deletes credentials. teams lists developer teams.",
   schema: z.object({
-    action: z.enum(["login", "status", "logout", "teams", "import"]),
+    action: z.enum(["login", "status", "logout", "teams"]),
     provider: z.enum(["developer", "codegenie"]).optional().describe("login/logout: default codegenie; status: omitted=both; teams: no parameters"),
     region: z.enum(["cn", "global", "hk", "mo"]).optional().describe("Login region (default cn)"),
     open_browser: z.boolean().optional(),
-    legacy_state_dir: z.string().optional(),
   }),
   params: {
     login: ["provider", "region", "open_browser"], status: ["provider"], logout: ["provider"],
-    teams: [], import: ["legacy_state_dir"],
+    teams: [],
   },
   async handler(input) {
     const auth = await import("../domains/auth.js");
@@ -1298,11 +1300,6 @@ export const authTool = tool({
       case "status": return input.provider ? auth.status(provider) : { providers: await Promise.all((["developer", "codegenie"] as const).map((p) => auth.status(p))) };
       case "logout": return auth.logout(provider);
       case "teams": return auth.teams();
-      case "import": {
-        const os = await import("node:os");
-        const path = await import("node:path");
-        return auth.migrateLegacy(input.legacy_state_dir ?? path.join(os.homedir(), ".deveco-tool"));
-      }
     }
   },
 });

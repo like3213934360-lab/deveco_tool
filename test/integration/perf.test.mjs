@@ -89,11 +89,15 @@ test("permission/exit failures remain explicit and their raw streams are retaine
   assert.ok(r.reasons.some(r=>r.code==='frame_data_insufficient'));
   assert.ok(f.artifact.captures.some(c => c.code === 127 && c.stderr.includes('not found')));
 });
-test("failed clear prevents using stale composer timestamps as a successful measurement", async () => {
+test("incomplete or failed clear evidence cannot certify stale composer timestamps", async () => {
   const stdout = Array.from({ length: 61 }, (_, i) => String(Math.round(1e12 + i * 1e9 / 60))).join('\n');
-  const r = await m.measureScroll('fixture', { repeat: 1 }, reset({ clear: { code: 1 }, composer: { stdout } }));
-  assert.equal(r.verdict, 'inconclusive'); assert.equal(r.diagnostics.composer.reason, 'clear_failed');
-  assert.ok(r.reasons.some(r=>r.code==='clear_failed'));
+  for (const clear of [{ code: 1 }, { truncated: true, stdout: "Done" }, { stdout: "unknown command" }, { stderr: "Access denied" }]) {
+    const r = await m.measureScroll('fixture', { repeat: 1 }, reset({ clear, composer: { stdout } }));
+    assert.equal(r.verdict, 'inconclusive', JSON.stringify(clear));
+    assert.equal(r.diagnostics.composer.reason, 'clear_failed');
+    assert.ok(r.reasons.some(r=>r.code==='clear_failed'));
+    assert.equal(f.composerCalls, 0);
+  }
 });
 test("gesture failure cancels the concurrent sampler and is not swallowed", async () => {
   const signal = reset({ failGesture: true, waitSampler: true });

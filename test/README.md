@@ -4,7 +4,7 @@
 
 验收范围与环境限制遵循 [README](../README.md)：macOS 为主，Windows/Linux 以 GitHub CI 为准；模拟器缺少有效帧数据和字体服务、手表卡片不列为阻塞项，不再追查历史慢调用或帧间隔。保留现有录屏和媒体测试，不增加长录制、受控音画同步或麦克风来源门禁。环境不支持仍明确失败或 inconclusive，不改成通过。
 
-宿主以 Codex 为验收目标，不要求 WorkBuddy 专项验证；旧凭据导入、Debug/Release 自动签名及云证书/profile 创建删除不追加重复实测门禁，保留既有回归测试入口。
+宿主以 Codex 为验收目标，不要求 WorkBuddy 专项验证；Debug/Release 自动签名及云证书/profile 创建删除不追加重复实测门禁，保留既有回归测试入口。
 
 ## 分层与入口
 
@@ -30,7 +30,7 @@
 | `npm run test:device-controls` | 专用应用安装/启停/清缓存/清数据/卸载、独占文件、私有剪贴板恢复、屏幕/时间只读查询；E2E_DIR/PROJECT/TARGET 和明确设备类型；不写真机系统设置 |
 | `npm run test:device-simulation` | 在明确授权的设备上验证预置与自定义弱网、坐标和 GPX 定位及恢复；E2E_DIR、E2E_TARGET、E2E_NET_ID（选该设备网络支持的预置场景）、E2E_ALLOW_SYSTEM_WRITE=1；设备初始弱网须关闭、未开启模拟定位 |
 | `npm run test:emulator-controls` | 仅本轮新建可销毁模拟器；E2E_DIR/TARGET、E2E_DEVICE_KIND=emulator、E2E_ALLOW_SYSTEM_WRITE=1；休眠、旋转、主题、系统面板、时间/时区写入与恢复，禁止用于真机 |
-| `npm run test:e2e` | 现有 SDK 的模板、Chrome 采集静态 HTML 深浅色设计数据、直接生成的首版 ArkTS 编译、宿主候选 ArkTS 页面导出、ArkUI 页面与资源审查导入、HDS 候选修订、离线 PNG 比对、Native C++ HAP、混合诊断、语言服务重同步、ELF 符号化、外部 HAR、编译失败后修复并恢复任务、Kit、增量 HAR/HSP 构建；仅在专用证据目录创建工程 |
+| `npm run test:e2e` | 现有 SDK 的模板、Chrome 采集静态 HTML 深浅色设计数据、浏览器复用时的请求与存储隔离、取消、崩溃和回收、直接生成的首版 ArkTS 编译、宿主候选 ArkTS 页面导出、ArkUI 页面与资源审查导入、HDS 候选修订、离线 PNG 比对、Native C++ HAP、混合诊断、语言服务重同步、ELF 符号化、外部 HAR、编译失败后修复并恢复任务、Kit、增量 HAR/HSP 构建；仅在专用证据目录创建工程 |
 | `npm run test:sdk` | 指定现有专用工程的 ArkTS/C++、编译、lint、API 扫描、30 模块 × 6 设备类型解析；独立知识示例编译仅需 SDK 与 E2E_DIR |
 | `npm run test:device` | 显式设备及专用应用（默认 USB，模拟器须 E2E_DEVICE_KIND=emulator）：设备、手势、清空输入、流程、任务、引导、崩溃、生命周期；手势工程入口页使用 `test/fixtures/gesture-page.ets`，等价性场景会重新安装 |
 | `npm run test:resource-patch` | E2E_DIR、E2E_TARGET（临时模拟器）、E2E_PROJECT（默认产品的单入口专用工程）。验证功能模块和 HSP、同批 HQF、连续补丁、安装时间、包摘要与恢复，并通过页面内容核验间接外部 HAR 的等长编辑触发完整部署。 |

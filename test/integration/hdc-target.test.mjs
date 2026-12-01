@@ -6,13 +6,11 @@ import path from 'node:path';
 import net from 'node:net';
 import { once } from 'node:events';
 import { test, after } from 'node:test';
-import { pathToFileURL } from 'node:url';
-import { build } from 'esbuild';
+import { importFixture } from "../support/bundle.mjs";
 
 const work = temporaryDirectory("deveco-hdc-target-");
 const bundle = path.join(work, 'target.mjs');
-await build({ entryPoints: [path.resolve('src/core/hdc-target.ts')], outfile: bundle, bundle: true, format: 'esm', platform: 'node', logLevel: 'error' });
-const { openHdcTarget } = await import(pathToFileURL(bundle));
+const { openHdcTarget } = await importFixture(bundle, { packages: "bundle", entryPoints: [path.resolve('src/core/hdc-target.ts')] });
 after(() => fs.rmSync(work, { recursive: true, force: true }));
 const frame = (data) => { const bytes = Buffer.from(data), result = Buffer.alloc(4 + bytes.length); result.writeUInt32BE(bytes.length); bytes.copy(result, 4); return result; };
 function hello(key = 'any', versioned = false) {

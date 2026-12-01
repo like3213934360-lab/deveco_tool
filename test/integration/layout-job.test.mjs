@@ -27,7 +27,7 @@ await build({ stdin: { contents: `export { uiTool } from ${JSON.stringify(path.j
         export async function stopEmulator(name,signal){if(signal.aborted)throw new Error('cleanup signal aborted');f().mutations.push(['stop',name]);f().instances.find(e=>e.name===name).running=false};export async function deleteEmulator(name){f().mutations.push(['delete',name]);if(f().rejectDelete)throw new Error('delete blocked');f().instances=f().instances.filter(e=>e.name!==name)};
         export async function scenario(_name,s){if(f().rejectFold&&s.state==='close')throw new Error('unsupported fold')};`,
       device: `export async function install(){};export async function forceStop(){};export async function launch(){};export async function deviceInfo(){return {model:'fixture',screen:{width:1000,height:2000}}};export async function shell(){return {stdout:'VirtualPixelRatio: 3'}};`,
-      ui: `export async function dumpTree(){return globalThis.__devecoLayoutFixture.nodes??[{i:0,parent:null,type:'Text',text:'app',bundle:'com.test.layout',rect:{x1:0,y1:0,x2:300,y2:100}}]};export async function acceptAgreements(_t,_s,nodes){return {nodes,accepted:[]}};export function select(){return []};export function center(){return {x:1,y:1}};export async function act(){};export function invalidate(){};export async function listWindows(){return [{type:1,visible:true,name:'app',bounds:[0,0,1000,2000]}]};export async function saveTree(){return {artifact_id:'fixture'}};export async function screenshot(){return undefined};`,
+      ui: `export async function dumpTree(){return globalThis.__devecoLayoutFixture.nodes??[{i:0,parent:null,type:'Text',text:'app',bundle:'com.test.layout',rect:{x1:0,y1:0,x2:300,y2:100}}]};export async function acceptAgreements(_t,_s,nodes){return {nodes,accepted:[]}};export function select(){return []};export function center(){return {x:1,y:1}};export async function act(){};export function invalidate(){};export async function listWindows(){return globalThis.__devecoLayoutFixture.windows??[{type:1,visible:true,name:'app',bounds:[0,0,1000,2000]}]};export async function saveTree(){return {artifact_id:'fixture'}};export async function screenshot(){return undefined};`,
     }[a.path], loader: "js" }));
   } }] });
 const m = await import(pathToFileURL(bundle).href);
@@ -42,7 +42,16 @@ test("forms routing bypasses unrelated target ambiguity while ordinary UI preser
 
 test("forms use only their owned instance and an unapplied fold cannot pass", async () => {
   fixture.rejectFold = true;
-  const r = await m.layoutCheck({ project: "/p", forms: ["foldable"] }, new AbortController().signal, () => {}, "j_owned");
+  fixture.nodes = [{ i: 0, parent: null, type: "Text", text: "app", bundle: "com.test.layout", window: "17", rect: { x1: 200, y1: 150, x2: 340, y2: 208 } }];
+  fixture.windows = [
+    { id: 2, type: 1, visible: true, name: "other", bounds: [0, 0, 70, 80] },
+    { id: 17, type: 1, visible: true, name: "app", bounds: [100, 100, 300, 150] },
+  ];
+  let r;
+  try {
+    r = await m.layoutCheck({ project: "/p", forms: ["foldable"] }, new AbortController().signal, () => {}, "j_owned");
+  } finally { delete fixture.nodes; delete fixture.windows; }
+  assert.equal(r.forms[0].results[0].window, "300x150");
   assert.equal(r.passed, false); assert.deepEqual(r.failed, ["foldable/close"]); assert.equal(r.checked_states, 1);
   assert.deepEqual(fixture.instances, [{ name: "deveco_layout_foldable", running: true }]);
   assert.ok(fixture.mutations.every((entry) => (typeof entry[1] === "string" ? entry[1] : entry[1].name) !== "deveco_layout_foldable"));

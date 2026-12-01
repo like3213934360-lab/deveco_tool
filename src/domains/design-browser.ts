@@ -1,8 +1,9 @@
 import path from "node:path";
 import { parse, type DefaultTreeAdapterTypes as Tree } from "parse5";
-import { chromium, type Page } from "playwright-core";
+import { chromium, type Browser, type BrowserContext, type Page } from "playwright-core";
 import { invariant, ToolError } from "../core/errors.js";
 import { sha256 } from "../core/files.js";
+import { pool } from "../core/sessions.js";
 
 const origin = "https://design.invalid";
 const entry = origin + "/source/";
@@ -66,7 +67,7 @@ function softWrappedLines(expected: string, boxes: TextFragment[]) {
 type SystemBars = { status?: string; gesture?: string };
 
 async function measure(page: Page, systemBars?: SystemBars) {
-  const measured = await page.evaluate(async (bars) => {
+  const layout = await page.evaluateHandle(async (bars) => {
     const elements = [document.documentElement, ...document.querySelectorAll("body, body *")];
     if (elements.length > 3000) throw new Error("Rendered design exceeds 3000 elements");
     for (const img of document.images) img.loading = "eager";
@@ -198,6 +199,11 @@ async function measure(page: Page, systemBars?: SystemBars) {
     return { nodes, vectors, scrollers, systemUi, scheme: matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light",
       horizontal_overflow: Math.max(0, document.documentElement.scrollWidth - innerWidth) };
   }, systemBars);
+  // Transfer the layout as one JSON string. Playwright otherwise wraps each CSS property and
+  // text coordinate in its cross-process value format; the capture already uses plain JSON.
+  let measured: Awaited<ReturnType<typeof layout.jsonValue>>;
+  try { measured = JSON.parse(await layout.evaluate(value => JSON.stringify(value))); }
+  finally { await layout.dispose(); }
   // Computed font-family names the requested stack. Chromium reports the faces used for real glyphs.
   const cdp = await page.context().newCDPSession(page);
   try {
@@ -267,23 +273,54 @@ async function measure(page: Page, systemBars?: SystemBars) {
 
 export type MeasuredElement = Awaited<ReturnType<typeof measure>>["nodes"][number];
 
-export async function captureHtml(source: string, sourceHash: string, viewport: Viewport, scale: number, signal: AbortSignal,
-  resource: (file: string, kind: string) => Resource, media: (id: string, bytes: Buffer, ext: string) => string, systemBars?: SystemBars) {
-  checkStaticHtml(source);
-  const width = Math.round(viewport.width * scale), height = Math.round(viewport.height * scale);
-  invariant(width * height <= 4_000_000, "INVALID_INPUT", "Reference viewport exceeds four million pixels");
+export type BrowserLifetime = "standalone" | "session";
+const browsers = pool<Browser>(1, () => 3000);
+
+export async function withDesignContext<T>(viewport: Viewport, scale: number, signal: AbortSignal, lifetime: BrowserLifetime,
+  work: (context: BrowserContext) => Promise<T>) {
   signal.throwIfAborted();
   const executablePath = process.env.DEVECO_CHROME;
   invariant(!executablePath || path.isAbsolute(executablePath), "INVALID_INPUT", "DEVECO_CHROME must be an absolute browser path");
-  let browser;
-  try { browser = await chromium.launch({ channel: executablePath ? undefined : "chrome", executablePath, chromiumSandbox: true, timeout: 15000 }); }
-  catch (error) { throw new ToolError("TOOLCHAIN_MISSING", "Cannot launch Chrome for HTML measurement", { cause: String(error) },
-    "Use an installed Google Chrome or set DEVECO_CHROME to a Chromium executable."); }
-  const deadline = AbortSignal.any([signal, AbortSignal.timeout(60_000)]);
-  const close = () => { void browser.close().catch(() => {}); };
-  deadline.addEventListener("abort", close, { once: true });
+  const key = executablePath || "chrome";
+  async function launch() {
+    try { return await chromium.launch({ channel: executablePath ? undefined : "chrome", executablePath, chromiumSandbox: true, timeout: 15000 }); }
+    catch (error) { throw new ToolError("TOOLCHAIN_MISSING", "Cannot launch Chrome for HTML measurement", { cause: String(error) },
+      "Use an installed Google Chrome or set DEVECO_CHROME to a Chromium executable."); }
+  }
+  async function run(browser: Browser) {
+    signal.throwIfAborted();
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(60_000)]);
+    const context = await browser.newContext({ viewport, deviceScaleFactor: scale, javaScriptEnabled: false, serviceWorkers: "block" });
+    let closing: Promise<void> | undefined;
+    const close = () => closing ??= context.close();
+    const abort = () => { void close().catch(() => {}); }; // finally awaits the same close, including any failure.
+    deadline.addEventListener("abort", abort, { once: true });
+    try {
+      deadline.throwIfAborted();
+      const result = await work(context);
+      deadline.throwIfAborted();
+      return result;
+    } catch (error) { deadline.throwIfAborted(); throw error; }
+    finally { deadline.removeEventListener("abort", abort); await close(); }
+  }
+  if (lifetime === "session") {
+    return browsers.use(key, async () => {
+      const browser = await launch();
+      browser.once("disconnected", () => { void browsers.closeIf(key, browser); });
+      return browser;
+    }, run);
+  }
+  const browser = await launch();
+  try { return await run(browser); } finally { await browser.close(); }
+}
+
+export async function captureHtml(source: string, sourceHash: string, viewport: Viewport, scale: number, signal: AbortSignal,
+  resource: (file: string, kind: string) => Resource, media: (id: string, bytes: Buffer, ext: string) => string,
+  systemBars?: SystemBars, lifetime: BrowserLifetime = "standalone") {
+  checkStaticHtml(source);
+  const width = Math.round(viewport.width * scale), height = Math.round(viewport.height * scale);
+  invariant(width * height <= 4_000_000, "INVALID_INPUT", "Reference viewport exceeds four million pixels");
   const files = new Map<string, Buffer>();
-  const themes = [];
   let total = 0;
   function save(name: string, bytes: Buffer) {
     total += bytes.length;
@@ -293,7 +330,7 @@ export async function captureHtml(source: string, sourceHash: string, viewport: 
   // Freeze each local input once across both renderings. No request leaves this browser context.
   const inputs = new Map<string, Resource>();
   let inputBytes = 0;
-  const resourceHashes = () => Object.fromEntries([...inputs].map(([name, item]) => [name, sha256(item.bytes)]));
+  const resourceHashes: Record<string, string> = Object.create(null);
   function localResource(file: string, kind: string) {
     let item = inputs.get(file);
     if (!item) {
@@ -301,12 +338,12 @@ export async function captureHtml(source: string, sourceHash: string, viewport: 
       inputBytes += item.bytes.length;
       invariant(inputs.size < 64 && inputBytes <= maxBytes, "INVALID_INPUT", "HTML resources exceed 64 files or 24 MiB");
       inputs.set(file, item);
+      resourceHashes[file] = sha256(item.bytes);
     }
     return item;
   }
-  try {
-    deadline.throwIfAborted();
-    const context = await browser.newContext({ viewport, deviceScaleFactor: scale, javaScriptEnabled: false, serviceWorkers: "block" });
+  return withDesignContext(viewport, scale, signal, lifetime, async context => {
+    const themes = [];
     let failure: unknown;
     await context.route("**/*", async route => {
       try {
@@ -352,7 +389,7 @@ export async function captureHtml(source: string, sourceHash: string, viewport: 
           const m = /^data:image\/(png|svg\+xml)(;base64)?,([\s\S]*)$/i.exec(url);
           invariant(m, "CAPABILITY_UNAVAILABLE", "Embedded images must be PNG or SVG");
           const b = m[2] ? Buffer.from(m[3]!, "base64") : Buffer.from(decodeURIComponent(m[3]!));
-          return media("data_" + sha256(b).slice(0, 20), b, m[1] === "png" ? ".png" : ".svg");
+          return media("data_" + sha256(b).slice(0, 20), b, m[1]!.toLowerCase() === "png" ? ".png" : ".svg");
         }
         return url;
       }
@@ -368,14 +405,15 @@ export async function captureHtml(source: string, sourceHash: string, viewport: 
       const frames: Frame[] = [], scroller = scrollers[0];
       const count = scroller ? 1 + Math.ceil(scroller.delta / scroller.height) : 1;
       invariant(count <= 32, "INVALID_INPUT", "Design exceeds 32 reference frames per theme");
+      const scrollElement = scroller && await page.evaluateHandle(index =>
+        [document.documentElement, ...document.querySelectorAll("body, body *")][index]!, scroller.index);
       for (let i = 0; i < count; i++) {
         const offset = scroller ? Math.min(i * scroller.height, scroller.delta) : 0;
-        if (scroller) {
-          const actualOffset = await page.evaluate(({ index, offset }) => {
-            const el = [document.documentElement, ...document.querySelectorAll("body, body *")][index]!;
-            el.scrollTo({ top: offset, behavior: "instant" });
+        if (scrollElement) {
+          const actualOffset = await scrollElement.evaluate((el, top) => {
+            el.scrollTo({ top, behavior: "instant" });
             return el.scrollTop;
-          }, { index: scroller.index, offset });
+          }, offset);
           invariant(Math.abs(actualOffset - offset) <= 1, "EVIDENCE_MISSING", "Design did not reach the requested scroll offset");
         }
         const png = await page.screenshot({ type: "png" });
@@ -391,9 +429,8 @@ export async function captureHtml(source: string, sourceHash: string, viewport: 
         invariant(width * height * frames.length <= 16_000_000 && height * frames.length <= 32767,
           "INVALID_INPUT", "Reference overview exceeds capture limits. Split the design or reduce the pixel ratio.");
         // Keep viewport frames as the comparison targets. The stacked view is for human inspection.
-        const sheet = await context.newPage();
         const pixels = frames.map(frame => files.get(frame.file)!.toString("base64"));
-        const data = await sheet.evaluate(async ({ width, height, pixels }) => {
+        const data = await page.evaluate(async ({ width, height, pixels }) => {
           const canvas = document.createElement("canvas");
           canvas.width = width; canvas.height = pixels.length * height;
           const ctx = canvas.getContext("2d")!;
@@ -408,16 +445,13 @@ export async function captureHtml(source: string, sourceHash: string, viewport: 
         invariant(data, "EVIDENCE_MISSING", "Could not assemble the reference overview");
         overview = scheme + "-overview.png";
         save(overview, Buffer.from(data, "base64"));
-        await sheet.close();
       }
       const facts = scheme + "-layout.json";
       save(facts, Buffer.from(JSON.stringify({ source_sha256: sourceHash, viewport, scale, scheme, nodes, systemUi,
-        resource_sha256: resourceHashes(), overview, scrollers, captured_scroller: scroller?.index ?? null, horizontal_overflow, frames })));
+        resource_sha256: resourceHashes, overview, scrollers, captured_scroller: scroller?.index ?? null, horizontal_overflow, frames })));
       themes.push({ scheme, facts, overview, nodes: nodes.length, frames, horizontal_overflow, additional_scrollers: Math.max(0, scrollers.length - 1) });
       await page.close();
     }
-    deadline.throwIfAborted();
-    return { themes, files, browser: browser.version(), resources: resourceHashes() };
-  } catch (error) { deadline.throwIfAborted(); throw error; }
-  finally { deadline.removeEventListener("abort", close); await browser.close(); }
+    return { themes, files, browser: context.browser()!.version(), resources: { ...resourceHashes } };
+  });
 }

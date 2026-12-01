@@ -4,13 +4,11 @@ import net from "node:net";
 import path from "node:path";
 import { once } from "node:events";
 import { after, test } from "node:test";
-import { pathToFileURL } from "node:url";
-import { build } from "esbuild";
+import { importFixture } from "../support/bundle.mjs";
 import { temporaryDirectory } from "../support/workspace.mjs";
 
 const work = temporaryDirectory("ui-agent"), bundle = path.join(work, "agent.mjs");
-await build({ entryPoints: [path.resolve("src/domains/ui.ts")], outfile: bundle, bundle: true, format: "esm", platform: "node", packages: "external", logLevel: "error" });
-const { agentRpc, mp4Video, settledRotation } = await import(pathToFileURL(bundle).href);
+const { agentRpc, mp4Video, settledRotation } = await importFixture(bundle, { entryPoints: [path.resolve("src/domains/ui.ts")] });
 after(() => fs.rmSync(work, { recursive: true, force: true }));
 async function connection(t, onRequest) {
   const sockets = new Set();

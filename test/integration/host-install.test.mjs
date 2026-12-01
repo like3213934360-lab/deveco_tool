@@ -4,18 +4,16 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { after, test } from "node:test";
-import { pathToFileURL } from "node:url";
 import crypto from "node:crypto";
 import { zipFixture } from "../support/zip.mjs";
-import { build } from "esbuild";
+import { importFixture } from "../support/bundle.mjs";
 const root = path.resolve(import.meta.dirname, "../.."), work = temporaryDirectory("deveco-hosts-");
 process.env.APPDATA = path.join(work, "AppData");
 const bundle = path.join(work, "deveco-host-install.mjs");
-await build({ stdin: { contents: `export * from ${JSON.stringify(path.join(root, "src/domains/hostconfig.ts"))};export {initHost,listSkills,marketInstall} from ${JSON.stringify(path.join(root, "src/domains/skills.ts"))};`, resolveDir: root }, outfile: bundle, bundle: true, format: "esm", platform: "node", packages: "external", logLevel: "error", plugins: [{ name: "home", setup(b) {
+const m = await importFixture(bundle, { stdin: { contents: `export * from ${JSON.stringify(path.join(root, "src/domains/hostconfig.ts"))};export {initHost,listSkills,marketInstall} from ${JSON.stringify(path.join(root, "src/domains/skills.ts"))};`, resolveDir: root }, plugins: [{ name: "home", setup(b) {
   b.onResolve({ filter: /^node:os$/ }, (a) => /domains\/(?:hostconfig|skills)\.ts$/.test(a.importer.replaceAll("\\", "/")) ? { path: "os", namespace: "fixture" } : undefined);
   b.onLoad({ filter: /.*/, namespace: "fixture" }, () => ({ contents: `export default {homedir:()=>${JSON.stringify(work)}};` }));
 } }] });
-const m = await import(pathToFileURL(bundle).href);
 after(() => { fs.rmSync(bundle, { force: true }); fs.rmSync(work, { recursive: true, force: true }); });
 test("all eleven hosts export real skills in both scopes; eight MCP writers preserve peers and are idempotent", async () => {
   const all = ["cursor", "claude", "codex", "opencode", "deveco", "trae-cn", "codebuddy", "qoder", "pi", "atomcode", "dsh"];
