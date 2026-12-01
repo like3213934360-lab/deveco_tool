@@ -41,7 +41,7 @@ export const projectTool = tool({
   description: [
     "info/templates/clean/sync/create(app_name,bundle_name). build restores signing_config. Build already checks edited files: no code check first.",
     "test: instrument erases data, requires allow_data_reset. testing: vendor operation. verify: JSON plan. entries: static graph.",
-    "export_page: HTML needs source.viewport; read light/dark facts, write candidate_page, export arkts_plan. import_page previews the returned plan; apply with review_sha256. request_key/wait: sync/build/clean/test/verify/export_page/testing start/install/update only.",
+    "export_page: HTML needs source.viewport. For edge-to-edge pages set source.fullscreen, identify design status/gesture elements in source.system_bars by ID, and apply window_setup in UIAbility before loadContent. Review generated candidate_page and flagged nodes with light/dark facts, export arkts_plan. import_page previews the returned plan; apply with review_sha256. request_key/wait: sync/build/clean/test/verify/export_page/testing start/install/update only.",
   ].join(" "),
   schema: z.object({
     action: z.enum(["info", "templates", "create", "sync", "build", "clean", "test", "testing", "verify", "entries", "export_page", "import_page"]),
@@ -686,6 +686,7 @@ export const uiTool = tool({
     name: z.string().optional().describe("Baseline or recording"),
     reference_image: z.string().min(1).optional(),
     candidate_image: z.string().min(1).optional(),
+    score_layout: z.string().min(1).optional().describe("HTML first-frame layout JSON with measured system bands for the pinned scorer"),
     score_script: z.string().min(1).optional().describe("Offline color/structure score: pinned ui_score.py, Python + Pillow"),
     update: z.boolean().optional().describe("Replace baseline"),
     context: z.string().max(256).optional().describe("Scene/theme/locale"),
@@ -718,7 +719,7 @@ export const uiTool = tool({
       displays: ["target", "all"],
       diagnose: ["target", "bundle", "window", "display"],
       perf: ["target", "steps", "repeat", "bundle"],
-      visual: ["target", "window", "display", "project", "name", "update", "threshold", "require_baseline", "context", "reference_image", "candidate_image", "score_script"],
+      visual: ["target", "window", "display", "project", "name", "update", "threshold", "require_baseline", "context", "reference_image", "candidate_image", "score_script", "score_layout"],
       layout: ["target", "window", "display", "project", "product", "bundle", "forms", "then_flow", "keep_running", "min_target_vp", "strict_targets", "request_key", "wait"],
       record_start: ["target"], record_status: ["target"], record_stop: ["target", "discard", "external", "save_path"],
       record_receipts: ["target"], record_archive: ["target", "name", "reason"], record_restore: ["receipt_id"],
@@ -780,6 +781,7 @@ export const uiTool = tool({
       const { wait, request_key, ...jobInput } = input;
       return startAndWait(kind, jobInput, request_key, wait ?? 1500, ctx.signal);
     }
+    if (input.score_layout !== undefined) invariant(input.score_script, "INVALID_INPUT", "score_layout requires score_script");
     if (input.action === "visual" && input.score_script !== undefined) invariant(input.candidate_image && input.reference_image, "INVALID_INPUT", "score_script needs two local PNGs");
     if (input.action === "visual" && input.candidate_image !== undefined) {
       invariant(input.reference_image && input.target === undefined && input.window === undefined && input.display === undefined && input.name === undefined && input.update === undefined && input.require_baseline === undefined,

@@ -39,13 +39,13 @@ fs.symlinkSync(path.join(root, "node_modules"), path.join(out, "node_modules"), 
 const m = await import(pathToFileURL(path.join(out, "entry.mjs")).href);
 after(() => m.closeAllSessions());
 
-test("task deadlines survive shared validation while synchronous UI waits stay bounded", () => {
+test("task deadlines survive shared validation while synchronous UI waits stay bounded", async () => {
   const input = { action: "test", project: "/fixture", kind: "instrument", timeout_ms: 600000, wait: 1000 };
-  assert.equal(m.validateTool("project", input).data.timeout_ms, 600000);
-  assert.equal(m.validateTool("project", { ...input, timeout_ms: 1800000 }).data.timeout_ms, 1800000);
-  assert.throws(() => m.validateTool("project", { ...input, timeout_ms: 1800001 }));
-  assert.equal(m.validateTool("ui", { action: "assert", visible: { text: "ready" }, timeout_ms: 70000 }).data.timeout_ms, 52000);
-  const run = m.validateTool("run", { action: "build_run", project: "/fixture", assert: { visible: { text: "ready" }, timeout_ms: 70000 } });
+  assert.equal((await m.validateTool("project", input)).data.timeout_ms, 600000);
+  assert.equal((await m.validateTool("project", { ...input, timeout_ms: 1800000 })).data.timeout_ms, 1800000);
+  await assert.rejects(() => m.validateTool("project", { ...input, timeout_ms: 1800001 }));
+  assert.equal((await m.validateTool("ui", { action: "assert", visible: { text: "ready" }, timeout_ms: 70000 })).data.timeout_ms, 52000);
+  const run = await m.validateTool("run", { action: "build_run", project: "/fixture", assert: { visible: { text: "ready" }, timeout_ms: 70000 } });
   assert.equal(run.data.assert.timeout_ms, 70000);
   assert.equal(input.timeout_ms, 600000, "validation must not mutate the caller's task deadline");
 });
@@ -577,13 +577,13 @@ test("saveExecutedFlow: executed batch becomes a replayable flow with secret inp
   assert.throws(() => m.saveExecutedFlow(proj, "Bad Id", "x", { bundleName: "a", module: "b", ability: "c" }, [], { visible: { text: "x" } }), /Flow id/);
 });
 
-test("nested selector and assertion typos reject before any UI action", () => {
+test("nested selector and assertion typos reject before any UI action", async () => {
   for (const input of [
     { action: "assert", visible: { texxt: "never-visible" } },
     { action: "act", steps: [{ op: "click", selector: { texxt: "never-visible" } }] },
     { action: "assert", visible: { regex: { texxt: "wrong" } } },
-  ]) assert.throws(() => m.validateTool("ui", input));
-  assert.throws(() => m.validateTool("run", { action: "build_run", project: "/fixture", assert: { visble: { text: "ready" } } }));
+  ]) await assert.rejects(() => m.validateTool("ui", input));
+  await assert.rejects(() => m.validateTool("run", { action: "build_run", project: "/fixture", assert: { visble: { text: "ready" } } }));
 });
 
 test("PNG decoders reject truncated pixels, invalid filters, CRCs and missing end markers", async () => {

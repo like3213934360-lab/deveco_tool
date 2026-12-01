@@ -155,6 +155,54 @@ const STAGE_MATCHERS: [string, RegExp][] = [
   ["first_render", /FlushRenderTask|FlushVsync|ReceiveVsync|MarshRSTransactionData|SendCommands/i],
 ];
 
+function hasTableColumn(db: DatabaseSync, table: string, column: string): boolean {
+  try {
+    const cols = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+    return cols.some((c) => c.name === column);
+  } catch { return false; }
+}
+
+type ProjectModel = { root: string; product?: string; modules: { name: string; root: string; target?: string }[] };
+
+function resolveArkTsRef(sliceName: string, projModel?: ProjectModel) {
+  let entry: string | undefined;
+  let lazy: boolean | undefined;
+  const ep = /entryPoint:\s*(?:&([^&\s]+)&|([^\s,|]+))/i.exec(sliceName);
+  if (ep) {
+    entry = ep[1] ?? ep[2]!;
+    const lz = /isLazy:\s*(true|false)/i.exec(sliceName);
+    if (lz) lazy = lz[1]!.toLowerCase() === "true";
+  } else {
+    const abc = /(?:ExecuteFromAbcFile|ExecuteModuleBuffer(?:Secure)?|LoadJSPandaFile(?:Secure)?)\s*:?\s*([^\s|,]+?\.abc)/i.exec(sliceName);
+    if (abc) {
+      entry = abc[1]!.replace(/^\/data\/storage\/el\d+\/bundle\//i, "");
+    } else {
+      const page = /load\s*page:\s*([A-Za-z0-9_/-]+)/i.exec(sliceName);
+      if (page) entry = `src/main/ets/${page[1]!.replace(/\.ets$/i, "")}`;
+    }
+  }
+  if (!entry) return undefined;
+  let file: string | undefined;
+  if (projModel) {
+    const candidates: string[] = [];
+    const clean = entry.replace(/\.abc$/i, ".ets");
+    const parts = clean.split("/");
+    const modIdx = parts.findIndex((p) => projModel.modules.some((m) => m.name === p));
+    if (modIdx >= 0 && parts.length > modIdx + 1) {
+      const mod = projModel.modules.find((m) => m.name === parts[modIdx])!;
+      const relative = parts.slice(modIdx + 1).join("/").replace(/^ets\//, "src/main/ets/");
+      candidates.push(path.join(mod.root, relative));
+    }
+    if (clean.startsWith("src/main/ets/")) for (const m of projModel.modules) candidates.push(path.join(m.root, clean));
+    candidates.push(path.join(projModel.root, clean.endsWith(".ets") ? clean : `${clean}.ets`));
+    for (const c of candidates) {
+      const target = c.endsWith(".ets") ? c : `${c}.ets`;
+      if (isFile(target)) { file = target; break; }
+    }
+  }
+  return { entry, ...(file ? { file } : {}), ...(lazy !== undefined ? { lazy } : {}) };
+}
+
 export function extractLaunchMetrics(
   traceDbPath: string,
   opts: { bundle?: string; ability?: string; pid?: number; project?: string; product?: string; limit: number },
@@ -162,6 +210,14 @@ export function extractLaunchMetrics(
 ) {
   const db = new DatabaseSync(traceDbPath, { readOnly: true });
   try {
+    let projModel: ProjectModel | undefined;
+    if (opts.project) {
+      try {
+        const p = inspectProject(opts.project, opts.product);
+        projModel = { root: p.root, product: p.product, modules: p.modules.map((m) => ({ name: m.name, root: m.root, target: m.target })) };
+      } catch { /* non-fatal */ }
+    }
+
     const tableNames = new Set(
       (db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[]).map((r) => r.name),
     );
@@ -218,7 +274,7 @@ export function extractLaunchMetrics(
       }
     }
 
-    // 2. Callstack launch milestones + blockers
+    // 2. Callstack launch milestones + page/layout content gate
     let mainSlices: { name: string; ts: number; dur: number; depth: number }[] = [];
     if (tableNames.has("callstack")) {
       if (startAnchorTs === undefined) {
@@ -246,27 +302,41 @@ export function extractLaunchMetrics(
             startAnchorSource = /AppSpawn/i.test(mainSlices[0]!.name) ? "appspawn_fork" : "app_main_thread_init";
           }
         }
-        if (startAnchorTs !== undefined && !stages.some((s) => s.source === "app_startup")) {
-          const seen = new Set<string>();
-          for (const slice of mainSlices) {
-            for (const [stage, re] of STAGE_MATCHERS) {
-              if (!seen.has(stage) && re.test(slice.name)) {
-                seen.add(stage);
-                stages.push({
-                  stage,
-                  start_offset_ms: nsToMs(Math.max(0, slice.ts - startAnchorTs)),
-                  duration_ms: nsToMs(Math.max(0, slice.dur)),
-                  source: "callstack",
-                  detail: slice.name,
-                });
-              }
-            }
+      }
+    }
+
+    const launchFloorTs = startAnchorTs ?? 0;
+    const launchHorizonTs = startAnchorTs !== undefined ? startAnchorTs + 15_000_000_000 : Number.MAX_SAFE_INTEGER;
+    const windowSlices = mainSlices.filter((s) => s.ts >= launchFloorTs && s.ts <= launchHorizonTs);
+    const pageLoadSlice = windowSlices.find((s) => /load\s*page:|LoadContent|LoadPage|CreateView/i.test(s.name));
+    const pageGateTs = pageLoadSlice?.ts ?? launchFloorTs;
+    const firstLayoutSlice = windowSlices.find((s) => s.ts >= pageGateTs && /FlushLayoutTask|FlushBuild/i.test(s.name));
+    const contentGateTs = firstLayoutSlice
+      ? firstLayoutSlice.ts
+      : pageLoadSlice
+        ? pageLoadSlice.ts + Math.max(0, pageLoadSlice.dur)
+        : launchFloorTs;
+
+    if (startAnchorTs !== undefined && !stages.some((s) => s.source === "app_startup")) {
+      const seen = new Set<string>();
+      for (const slice of windowSlices) {
+        for (const [stage, re] of STAGE_MATCHERS) {
+          if ((stage === "first_layout" || stage === "first_render") && slice.ts < pageGateTs) continue;
+          if (!seen.has(stage) && re.test(slice.name)) {
+            seen.add(stage);
+            stages.push({
+              stage,
+              start_offset_ms: nsToMs(Math.max(0, slice.ts - startAnchorTs)),
+              duration_ms: nsToMs(Math.max(0, slice.dur)),
+              source: "callstack",
+              detail: slice.name,
+            });
           }
         }
       }
     }
 
-    // 3. First frame completion anchor & frame stats
+    // 3. First content frame completion anchor (ignoring pre-page StartWindow placeholder frames)
     let firstFrameEndTs: number | undefined;
     let firstFrameSource: string | undefined;
     let framesSummary: { total: number; jank: number; max_frame_ms: number } | undefined;
@@ -276,9 +346,25 @@ export function extractLaunchMetrics(
       ).get(proc.ipid) as { total: number; jank: number; max_dur: number };
       if (fStats.total > 0) {
         framesSummary = { total: fStats.total, jank: fStats.jank, max_frame_ms: nsToMs(fStats.max_dur) };
+        if (contentGateTs > launchFloorTs) {
+          const placeholder = db.prepare(
+            "SELECT ts, dur FROM frame_slice WHERE ipid=? AND type=0 AND ts>=? AND (ts + COALESCE(dur, 0)) < ? ORDER BY ts ASC LIMIT 1",
+          ).get(proc.ipid, launchFloorTs, contentGateTs) as { ts: number; dur: number } | undefined;
+          if (placeholder && startAnchorTs !== undefined) {
+            stages.push({
+              stage: "start_window_rendered",
+              start_offset_ms: nsToMs(Math.max(0, placeholder.ts - startAnchorTs)),
+              duration_ms: nsToMs(Math.max(0, placeholder.dur)),
+              source: "frame_slice",
+            });
+          }
+        }
+        const hasDst = hasTableColumn(db, "frame_slice", "dst");
         const first = db.prepare(
-          "SELECT ts, dur FROM frame_slice WHERE ipid=? AND type=0 AND ts>=? ORDER BY ts ASC LIMIT 1",
-        ).get(proc.ipid, startAnchorTs ?? 0) as { ts: number; dur: number } | undefined;
+          hasDst
+            ? "SELECT id, ts, dur, dst FROM frame_slice WHERE ipid=? AND type=0 AND (ts + COALESCE(dur, 0))>=? AND ts>=? ORDER BY ts ASC LIMIT 1"
+            : "SELECT id, ts, dur FROM frame_slice WHERE ipid=? AND type=0 AND (ts + COALESCE(dur, 0))>=? AND ts>=? ORDER BY ts ASC LIMIT 1",
+        ).get(proc.ipid, contentGateTs, pageGateTs) as { id: number; ts: number; dur: number; dst?: number } | undefined;
         if (first) {
           firstFrameEndTs = first.ts + Math.max(0, first.dur);
           firstFrameSource = "frame_slice";
@@ -290,18 +376,42 @@ export function extractLaunchMetrics(
               source: "frame_slice",
             });
           }
+          if (hasDst && typeof first.dst === "number" && first.dst > 0) {
+            const rsFrame = db.prepare("SELECT ts, dur FROM frame_slice WHERE id=? LIMIT 1").get(first.dst) as { ts: number; dur: number } | undefined;
+            if (rsFrame && rsFrame.ts + Math.max(0, rsFrame.dur) > firstFrameEndTs && rsFrame.ts <= firstFrameEndTs + 100_000_000) {
+              firstFrameEndTs = rsFrame.ts + Math.max(0, rsFrame.dur);
+              firstFrameSource = "frame_slice_rs";
+              if (startAnchorTs !== undefined) {
+                stages.push({
+                  stage: "first_frame_render_phase",
+                  start_offset_ms: nsToMs(Math.max(0, rsFrame.ts - startAnchorTs)),
+                  duration_ms: nsToMs(Math.max(0, rsFrame.dur)),
+                  source: "frame_slice",
+                });
+              }
+            }
+          }
         }
       }
     }
     if (firstFrameEndTs === undefined && startAnchorTs !== undefined && tableNames.has("callstack")) {
-      const sendCmd = mainSlices.find((s) => /SendCommands|FlushVsync|FlushRenderTask/i.test(s.name));
-      if (sendCmd) {
+      const appRender = windowSlices.find((s) => s.ts >= contentGateTs && /ReceiveVsync|UIVsyncTask|FlushRenderTask|FlushVsync|MarshRSTransactionData|SendCommands/i.test(s.name))
+        ?? windowSlices.find((s) => s.ts >= pageGateTs && pageGateTs > startAnchorTs && /ReceiveVsync|UIVsyncTask|FlushRenderTask|FlushVsync|MarshRSTransactionData|SendCommands/i.test(s.name));
+      if (appRender) {
+        const appEnd = appRender.ts + Math.max(0, appRender.dur);
         const rs = db.prepare(
-          "SELECT ts, dur, name FROM callstack WHERE ts>=? AND (name LIKE '%DoComposition%' OR name LIKE '%RSMainThread::Process%') ORDER BY ts ASC LIMIT 1",
-        ).get(sendCmd.ts) as { ts: number; dur: number; name: string } | undefined;
+          "SELECT ts, dur, name FROM callstack WHERE ts>=? AND ts<=? AND (name LIKE '%RSMainThread::ProcessCommandUni%' OR name LIKE '%DoComposition%') ORDER BY ts ASC LIMIT 1",
+        ).get(appRender.ts, appEnd + 80_000_000) as { ts: number; dur: number; name: string } | undefined;
+        firstFrameEndTs = rs ? Math.max(appEnd, rs.ts + Math.max(0, rs.dur)) : appEnd;
+        firstFrameSource = rs ? "render_service_composition" : "vsync_render_slice";
+        stages.push({
+          stage: "first_frame_rendered",
+          start_offset_ms: nsToMs(Math.max(0, appRender.ts - startAnchorTs)),
+          duration_ms: nsToMs(Math.max(0, appRender.dur)),
+          source: "callstack",
+          detail: appRender.name,
+        });
         if (rs) {
-          firstFrameEndTs = rs.ts + Math.max(0, rs.dur);
-          firstFrameSource = "render_service_composition";
           stages.push({
             stage: "first_frame_composition",
             start_offset_ms: nsToMs(Math.max(0, rs.ts - startAnchorTs)),
@@ -313,11 +423,11 @@ export function extractLaunchMetrics(
       }
     }
 
-    // 4. Main-thread blockers (bounded)
+    // 4. Main-thread blockers & ArkTS execution attribution (bounded)
+    const winStart = startAnchorTs ?? traceRange?.start_ts ?? 0;
+    const winEnd = firstFrameEndTs ? firstFrameEndTs + 500_000_000 : (traceRange?.end_ts ?? Number.MAX_SAFE_INTEGER);
     let blockers: { name: string; duration_ms: number; offset_ms: number; depth: number; source?: unknown }[] = [];
     if (mainThread && tableNames.has("callstack")) {
-      const winStart = startAnchorTs ?? traceRange?.start_ts ?? 0;
-      const winEnd = firstFrameEndTs ? firstFrameEndTs + 500_000_000 : (traceRange?.end_ts ?? Number.MAX_SAFE_INTEGER);
       let top = db.prepare(
         "SELECT name, ts, dur, depth FROM callstack WHERE callid IN (?, ?) AND ts>=? AND ts<=? AND dur>=1000000 ORDER BY dur DESC LIMIT ?",
       ).all(mainThread.id, mainThread.itid, winStart, winEnd, opts.limit) as { name: string; ts: number; dur: number; depth: number }[];
@@ -326,33 +436,42 @@ export function extractLaunchMetrics(
           "SELECT name, ts, dur, depth FROM callstack WHERE callid IN (?, ?) AND ts>=? AND ts<=? AND dur>0 ORDER BY dur DESC LIMIT ?",
         ).all(mainThread.id, mainThread.itid, winStart, winEnd, opts.limit) as typeof top;
       }
-      let projModel: { root: string; product?: string; modules: { name: string; root: string; target?: string }[] } | undefined;
-      if (opts.project) {
-        try {
-          const p = inspectProject(opts.project, opts.product);
-          projModel = { root: p.root, product: p.product, modules: p.modules.map((m) => ({ name: m.name, root: m.root, target: m.target })) };
-        } catch { /* non-fatal */ }
-      }
       blockers = top.map((b) => {
-        const refs = projModel ? locate(b.name, projModel, 1) : [];
+        const arkRef = resolveArkTsRef(b.name, projModel);
+        const source = arkRef?.file
+          ? { file: arkRef.file, kind: "arkts_trace" as const, entry: arkRef.entry }
+          : projModel ? locate(b.name, projModel, 1)[0] : undefined;
         return {
           name: b.name,
           duration_ms: nsToMs(b.dur),
           offset_ms: startAnchorTs !== undefined ? nsToMs(Math.max(0, b.ts - startAnchorTs)) : 0,
           depth: b.depth,
-          ...(refs.length ? { source: refs[0] } : {}),
+          ...(source ? { source } : {}),
         };
       });
     }
 
+    const arktsExecution = windowSlices
+      .filter((s) => s.ts >= winStart && s.ts <= winEnd && s.dur > 0 && /JSPandaFileExecutor::Execute|LoadJSPandaFile|SourceTextModule::Evaluate|load\s*page:|CustomNode|aboutToAppear/i.test(s.name))
+      .sort((a, b) => b.dur - a.dur)
+      .slice(0, opts.limit)
+      .map((s) => {
+        const ref = resolveArkTsRef(s.name, projModel);
+        return {
+          name: s.name,
+          ...(ref ?? {}),
+          duration_ms: nsToMs(s.dur),
+          offset_ms: startAnchorTs !== undefined ? nsToMs(Math.max(0, s.ts - startAnchorTs)) : 0,
+        };
+      });
+
     // 5. Main-thread scheduling states
     let scheduling: { running_ms: number; runnable_ms: number; io_wait_ms: number; sleep_ms: number; other_ms: number } | undefined;
     if (mainThread && tableNames.has("thread_state")) {
-      const winStart = startAnchorTs ?? traceRange?.start_ts ?? 0;
-      const winEnd = firstFrameEndTs ?? traceRange?.end_ts ?? Number.MAX_SAFE_INTEGER;
+      const schedEnd = firstFrameEndTs ?? traceRange?.end_ts ?? Number.MAX_SAFE_INTEGER;
       const rows = db.prepare(
         "SELECT state, COALESCE(SUM(dur), 0) AS total_ns FROM thread_state WHERE itid=? AND ts>=? AND ts<=? GROUP BY state",
-      ).all(mainThread.itid, winStart, winEnd) as { state: string; total_ns: number }[];
+      ).all(mainThread.itid, winStart, schedEnd) as { state: string; total_ns: number }[];
       if (rows.length) {
         let running = 0, runnable = 0, io = 0, sleep = 0, other = 0;
         for (const r of rows) {
@@ -404,6 +523,7 @@ export function extractLaunchMetrics(
       ...(scheduling ? { scheduling } : {}),
       ...(framesSummary ? { frames: framesSummary } : {}),
       main_thread_blockers: blockers,
+      ...(arktsExecution.length ? { arkts_execution: arktsExecution } : {}),
       ...(cpuHotspots ? { cpu_hotspots: cpuHotspots } : {}),
       trace_window_ms: traceRange && traceRange.end_ts > traceRange.start_ts ? nsToMs(traceRange.end_ts - traceRange.start_ts) : null,
     };
@@ -470,6 +590,105 @@ export function parseHiperfReport(output: string, limit: number) {
   return hotspots;
 }
 
+function findTraceOutputs(rootPath: string): { htrace?: string; perf?: string } {
+  if (isFile(rootPath)) {
+    return /\.(?:data|perf)$/i.test(rootPath) ? { perf: rootPath } : { htrace: rootPath };
+  }
+  if (!fs.existsSync(rootPath)) return {};
+  const found: { htrace?: string; perf?: string } = {};
+  const walk = (dir: string) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.isFile()) {
+        if (!found.htrace && /\.(?:htrace|trace|ftrace)$/i.test(entry.name)) found.htrace = full;
+        else if (!found.perf && /(?:^perf.*\.data$|\.data$)/i.test(entry.name)) found.perf = full;
+      }
+    }
+  };
+  walk(rootPath);
+  return found;
+}
+
+async function runProfilerCliAnalysis(
+  runtime: Extract<ProfilerRuntime, { engine: "profiler_cli" }>,
+  htraceFile: string | undefined,
+  perfFile: string | undefined,
+  options: ProfileOptions,
+  tempDir: string,
+  signal: AbortSignal,
+) {
+  const limit = options.limit ?? 10;
+  let scenePid: number | undefined;
+  let sceneStart: number | undefined;
+  let sceneEnd: number | undefined;
+  let sceneColdStartMs: number | undefined;
+  let sceneReconstruction: unknown;
+  let launchPhases: unknown;
+
+  if (htraceFile) {
+    const sceneRes = await invokeProfilerCli(runtime, ["performance", "scene-reconstruction", "--input", htraceFile], signal);
+    if (sceneRes.code === 0) {
+      sceneReconstruction = parseJsonOrText(sceneRes.stdout);
+      const scenes = (sceneReconstruction as { data?: { scenes?: { bundle?: string; pid?: number; start?: number; end?: number }[] } })?.data?.scenes;
+      if (Array.isArray(scenes) && scenes.length) {
+        const picked = (options.bundle ? scenes.find((s) => s.bundle === options.bundle) : undefined) ?? scenes[0]!;
+        if (typeof picked.pid === "number") scenePid = picked.pid;
+        if (typeof picked.start === "number") sceneStart = picked.start;
+        if (typeof picked.end === "number") sceneEnd = picked.end;
+        if (sceneStart !== undefined && sceneEnd !== undefined && sceneEnd > sceneStart) {
+          sceneColdStartMs = nsToMs(sceneEnd - sceneStart);
+        }
+      }
+    }
+  }
+
+  const windowArgs = [
+    ...(scenePid !== undefined ? ["--pid", String(scenePid)] : []),
+    ...(sceneStart !== undefined && sceneEnd !== undefined ? ["--start", String(sceneStart), "--end", String(sceneEnd)] : []),
+  ];
+  const frameWindowArgs = sceneStart !== undefined && sceneEnd !== undefined ? ["--start", String(sceneStart), "--end", String(sceneEnd)] : [];
+
+  const hotInput = perfFile ?? htraceFile!;
+  const [phaseRes, frameRes, hotRes] = await Promise.all([
+    htraceFile && options.bundle
+      ? invokeProfilerCli(runtime, ["performance", "launch-phases", "--bundle", options.bundle, ...windowArgs, "--input", htraceFile], signal)
+      : Promise.resolve(undefined),
+    htraceFile
+      ? invokeProfilerCli(runtime, ["performance", "lost-frames", "--input", htraceFile, ...frameWindowArgs], signal)
+      : Promise.resolve(undefined),
+    invokeProfilerCli(runtime, ["analyze", "high-cost-function", "--input", hotInput, ...windowArgs, "--top", String(limit)], signal),
+  ]);
+  invariant(hotRes.code === 0, "PROFILER_FAILED", "profiler-cli analyze failed", { exit_code: hotRes.code, stderr: hotRes.stderr.slice(0, 1000) });
+  if (phaseRes && phaseRes.code === 0) launchPhases = parseJsonOrText(phaseRes.stdout);
+
+  const payload: Record<string, unknown> = {
+    verdict: "captured",
+    engine: "profiler_cli",
+    ...(options.bundle ? { bundle: options.bundle } : {}),
+    ...(options.ability ? { ability: options.ability } : {}),
+    ...(scenePid !== undefined ? { pid: scenePid } : {}),
+    ...(sceneColdStartMs !== undefined ? { cold_start_ms: sceneColdStartMs } : {}),
+    ...(sceneReconstruction !== undefined ? { scene_reconstruction: sceneReconstruction } : {}),
+    ...(launchPhases !== undefined ? { launch_phases: launchPhases } : {}),
+    high_cost_functions: parseJsonOrText(hotRes.stdout),
+    ...(frameRes ? { lost_frames: frameRes.code === 0 ? parseJsonOrText(frameRes.stdout) : { exit_code: frameRes.code, stderr: frameRes.stderr.slice(0, 500) } } : {}),
+  };
+
+  const ts = traceStreamerBinary(runtime);
+  if (ts && htraceFile) {
+    try {
+      const dbPath = path.join(tempDir, "trace.db");
+      await runTraceStreamer(ts, htraceFile, dbPath, signal);
+      Object.assign(payload, extractLaunchMetrics(dbPath, { ...options, pid: scenePid, limit }), {
+        engine: "profiler_cli",
+        ...(sceneColdStartMs !== undefined ? { cold_start_ms: sceneColdStartMs } : {}),
+      });
+    } catch { /* preserve profiler_cli output */ }
+  }
+  return payload;
+}
+
 export async function analyzeTraceFile(localFile: string, options: ProfileOptions, signal: AbortSignal) {
   invariant(path.isAbsolute(localFile), "INVALID_INPUT", "local trace path must be absolute");
   const stat = fs.lstatSync(localFile, { throwIfNoEntry: false });
@@ -478,34 +697,15 @@ export async function analyzeTraceFile(localFile: string, options: ProfileOption
   invariant(runtime, "CAPABILITY_UNAVAILABLE", "No profiler runtime found", undefined, "Install Studio (with trace_streamer) or set profiler_clt to a CLT with profiler-cli-*.jar");
 
   const limit = options.limit ?? 10;
-  if (runtime.engine === "profiler_cli") {
-    const [hotRes, frameRes] = await Promise.all([
-      invokeProfilerCli(runtime, ["analyze", "high-cost-function", "--input", localFile], signal),
-      invokeProfilerCli(runtime, ["performance", "lost-frames", "--input", localFile], signal),
-    ]);
-    invariant(hotRes.code === 0, "PROFILER_FAILED", "profiler-cli analyze failed", { exit_code: hotRes.code, stderr: hotRes.stderr.slice(0, 1000) });
-    const payload: Record<string, unknown> = {
-      verdict: "captured",
-      engine: "profiler_cli",
-      high_cost_functions: parseJsonOrText(hotRes.stdout),
-      lost_frames: frameRes.code === 0 ? parseJsonOrText(frameRes.stdout) : { exit_code: frameRes.code, stderr: frameRes.stderr.slice(0, 500) },
-    };
-    const ts = traceStreamerBinary(runtime);
-    if (ts) {
-      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "deveco-prof-"));
-      try {
-        const dbPath = path.join(tempDir, "trace.db");
-        await runTraceStreamer(ts, localFile, dbPath, signal);
-        Object.assign(payload, extractLaunchMetrics(dbPath, { ...options, limit }), { engine: "profiler_cli" });
-      } catch { /* keep profiler_cli output if trace_streamer fails on non-ftrace file */ }
-      finally { fs.rmSync(tempDir, { recursive: true, force: true }); }
-    }
-    const artifact = await saveArtifact(JSON.stringify(payload, null, 2), "application/json");
-    return { ...payload, report_artifact: artifact.artifact_id };
-  }
-
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "deveco-prof-"));
   try {
+    if (runtime.engine === "profiler_cli") {
+      const isPerf = /\.(?:data|perf)$/i.test(localFile);
+      const payload = await runProfilerCliAnalysis(runtime, isPerf ? undefined : localFile, isPerf ? localFile : undefined, { ...options, limit }, tempDir, signal);
+      const artifact = await saveArtifact(JSON.stringify(payload, null, 2), "application/json");
+      return { ...payload, report_artifact: artifact.artifact_id };
+    }
+
     const dbPath = path.join(tempDir, "trace.db");
     await runTraceStreamer(runtime, localFile, dbPath, signal);
     const report = extractLaunchMetrics(dbPath, { ...options, limit });
@@ -573,33 +773,16 @@ export async function profileColdStart(target: string, options: ProfileOptions, 
     }
 
     if (runtime.engine === "profiler_cli") {
-      const traceFile = path.join(tempDir, "launch.htrace");
-      const rec = await invokeProfilerCli(runtime, ["record", "app-launch", "--device", target, "--bundle", bundle, "-t", String(seconds), "--output", traceFile], signal);
-      invariant(rec.code === 0 && isFile(traceFile), "PROFILER_FAILED", "profiler-cli record app-launch failed", {
+      const outDir = path.join(tempDir, "launch-data");
+      fs.mkdirSync(outDir, { recursive: true });
+      const rec = await invokeProfilerCli(runtime, ["record", "app-launch", "--device", target, "--bundle", bundle, "-t", String(seconds), "--output", outDir], signal);
+      const outputs = findTraceOutputs(outDir);
+      invariant(rec.code === 0 && (!!outputs.htrace || !!outputs.perf), "PROFILER_FAILED", "profiler-cli record app-launch failed", {
         exit_code: rec.code,
         stderr: rec.stderr.slice(-1500),
       });
-      const [hotRes, frameRes] = await Promise.all([
-        invokeProfilerCli(runtime, ["analyze", "high-cost-function", "--input", traceFile], signal),
-        invokeProfilerCli(runtime, ["performance", "lost-frames", "--input", traceFile], signal),
-      ]);
-      const report: Record<string, unknown> = {
-        verdict: hotRes.code === 0 ? "captured" : "inconclusive",
-        engine: "profiler_cli",
-        bundle,
-        ability,
-        seconds,
-        high_cost_functions: parseJsonOrText(hotRes.stdout),
-        lost_frames: frameRes.code === 0 ? parseJsonOrText(frameRes.stdout) : { exit_code: frameRes.code, stderr: frameRes.stderr.slice(0, 500) },
-      };
-      const ts = traceStreamerBinary(runtime);
-      if (ts) {
-        try {
-          const dbPath = path.join(tempDir, "trace.db");
-          await runTraceStreamer(ts, traceFile, dbPath, signal);
-          Object.assign(report, extractLaunchMetrics(dbPath, { bundle, ability, project: options.project, product: options.product, limit }), { engine: "profiler_cli" });
-        } catch { /* preserve profiler_cli output */ }
-      }
+      const payload = await runProfilerCliAnalysis(runtime, outputs.htrace, outputs.perf, { ...options, bundle, ability, limit }, tempDir, signal);
+      const report = { ...payload, seconds };
       const artifact = await saveArtifact(JSON.stringify(report, null, 2), "application/json", jobId);
       return { ...report, report_artifact: artifact.artifact_id };
     }

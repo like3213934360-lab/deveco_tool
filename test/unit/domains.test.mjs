@@ -827,9 +827,11 @@ test("profilerRuntime detects official CLT jar and extractLaunchMetrics computes
       (2, 10, 1025000000, 30000000, 'AbilityStage::OnCreate', 0),
       (3, 10, 1060000000, 18000000, 'UIContent::Initialize', 0),
       (4, 10, 1090000000, 24000000, 'LoadPage pages/Index', 0),
-      (5, 10, 1110000000, 35000000, 'HeavySyncInit', 1),
-      (6, 10, 1150000000, 10000000, 'FlushVsync', 0);
-    INSERT INTO frame_slice VALUES (1, 1, 10, 1160000000, 16000000, 0, 0, 0);
+      (5, 10, 1092000000, 20000000, 'H:SourceTextModule::Evaluate, entryPoint:&entry/src/main/ets/pages/Index&,isLazy:false|M47', 1),
+      (6, 10, 1110000000, 35000000, 'HeavySyncInit', 1),
+      (7, 10, 1120000000, 8000000, 'H:FlushLayoutTask|M0539', 0),
+      (8, 10, 1150000000, 10000000, 'FlushVsync', 0);
+    INSERT INTO frame_slice VALUES (1, 1, 10, 1050000000, 4000000, 0, 0, 0), (2, 1, 10, 1160000000, 16000000, 0, 0, 0);
     INSERT INTO thread_state VALUES
       (1, 10, 1010000000, 100000000, 'Running', 0),
       (2, 10, 1110000000, 30000000, 'R', 0),
@@ -853,10 +855,21 @@ test("profilerRuntime detects official CLT jar and extractLaunchMetrics computes
   `);
   perfDb.close();
 
-  const metrics = await m.extractLaunchMetrics(dbPath, { bundle: "com.example.demo", pid: 4242, limit: 5 }, perfDbPath);
+  const projRoot = fs.mkdtempSync(path.join(out, "prof-proj-"));
+  const pageFile = path.join(projRoot, "entry/src/main/ets/pages/Index.ets");
+  fs.mkdirSync(path.dirname(pageFile), { recursive: true });
+  fs.writeFileSync(path.join(projRoot, "build-profile.json5"), JSON.stringify({ app: { products: [{ name: "default" }] }, modules: [{ name: "entry", srcPath: "./entry" }] }));
+  fs.writeFileSync(path.join(projRoot, "AppScope/app.json5"), (() => { fs.mkdirSync(path.join(projRoot, "AppScope"), { recursive: true }); return JSON.stringify({ app: { bundleName: "com.example.demo" } }); })());
+  fs.mkdirSync(path.join(projRoot, "entry/src/main/resources/base/profile"), { recursive: true });
+  fs.writeFileSync(path.join(projRoot, "entry/src/main/module.json5"), JSON.stringify({ module: { name: "entry", type: "entry" } }));
+  fs.writeFileSync(pageFile, "@Entry @Component struct Index { build() { Text('hi') } }\n");
+
+  const metrics = await m.extractLaunchMetrics(dbPath, { bundle: "com.example.demo", pid: 4242, project: projRoot, limit: 5 }, perfDbPath);
   assert.equal(metrics.verdict, "captured");
   assert.equal(metrics.pid, 4242);
-  assert.equal(metrics.cold_start_ms, 166); // (1160M + 16M - 1010M) / 1e6 = 166ms
+  assert.equal(metrics.cold_start_ms, 166); // ignores StartWindow frame at 1050M; uses post-layout frame (1160M + 16M - 1010M) = 166ms
+  assert.ok(metrics.stages.some((s) => s.stage === "start_window_rendered"));
+  assert.ok(metrics.arkts_execution?.some((a) => a.file === pageFile && a.lazy === false));
   assert.equal(metrics.scheduling.running_ms, 100);
   assert.equal(metrics.scheduling.runnable_ms, 30);
   assert.equal(metrics.scheduling.io_wait_ms, 25);

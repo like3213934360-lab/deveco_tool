@@ -14,6 +14,9 @@ test("guidance covers discovery, standalone tools, safe continuation and evidenc
     const { instructions } = (await client.initialize()).result;
     const { tools } = (await client.request("tools/list")).result;
     const byName = Object.fromEntries(tools.map((t) => [t.name, t]));
+    assert.match(instructions, /onWindowStageCreate before loadContent/);
+    assert.ok(instructions.includes("@Env(SystemProperties.WINDOW_AVOID_AREA)"));
+    assert.match(byName.project.description, /window_setup/);
     const uiOps = byName.ui.inputSchema.properties.op;
     assert.equal(uiOps.$ref, undefined);
     assert.ok(uiOps.enum.includes("click") && uiOps.enum.includes("key"));

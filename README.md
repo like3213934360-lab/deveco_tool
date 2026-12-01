@@ -137,9 +137,9 @@ MCP 运行时按文件到期时间清理；退出或电脑休眠期间不能执�
 
 `project action=templates` 列出 `empty-ability`（默认）和 `native-cpp`。创建 Native C++ 模板会加入 CMake、NAPI 示例和 ArkTS 调用页。`code action=check` 可同时检查 `.ets` 与 C/C++ 文件，返回合计及分语言诊断。`fix=true` 只用于纯 ArkTS/TypeScript 文件。
 
-`project action=export_page` 接收本地 JSON 计划。HTML 设计稿按上游 DevEco Code 的流程先由 Chromium 排版，再由宿主模型依据测量结果编写原生 ArkUI。需要已有 Google Chrome，或在 MCP 的环境变量 `DEVECO_CHROME` 中指定 Chromium 可执行文件的绝对路径。浏览器只读取本地静态设计及其资源；缺少浏览器或资源时，任务会报告失败。
+`project action=export_page` 接收本地 JSON 计划。HTML 设计稿沿用上游 DevEco Code 的 Chromium 排版和双主题参考帧。导出时会按浏览器实测结果生成指定视口的原生 ArkUI 首稿。需要已有 Google Chrome，或在 MCP 的环境变量 `DEVECO_CHROME` 中指定 Chromium 可执行文件的绝对路径。浏览器只读取本地静态设计及其资源；缺少浏览器或资源时，任务会报告失败。
 
-例如，将以下片段保存为 `design.html`，与 `plan.json` 放在同一目录。按实际设计画布填写 `viewport` 的逻辑宽高，可用 `source.scale` 选择参考图像素比 1（默认）或 2。
+例如，将以下片段保存为 `design.html`，与 `plan.json` 放在同一目录。按实际画布填写 `viewport` 的逻辑宽高。真机验收时，先用 `ui action=displays` 读取目标显示屏的 `vpr`，再填入 `source.scale`（默认 1，支持 1 到 4 及其中的小数）。真机视觉验收使用同密度参考图与原始整屏截图，按上游 HTML 完整模式的首帧 80 分门槛评估。
 
 ```html
 <style>
@@ -153,9 +153,10 @@ MCP 运行时按文件到期时间清理；退出或电脑休眠期间不能执�
 {"module":"entry","page":"DesignPage","source":{"format":"html","file":"design.html","viewport":{"width":360,"height":640}}}
 ```
 
-1. 将计划传给 `export_page`。省略 `output` 可只读检查摘要；提供新的绝对目录可保存原稿、媒体、浅色和深色各自的布局 JSON、逐屏 PNG 和长页总览。两种模式分别记录实际坐标、计算样式、文字行框和资源。滚动时以主要纵向滚动区为准；横向溢出及其他滚动区会列入结果。本地 CSS、PNG、SVG、WOFF/WOFF2 资源按 HTML 目录解析，也可通过计划里的 `assets` 映射到计划目录内的文件。
-2. 宿主读取两份布局和对应参考帧，选择原生组件，按设计的两套样式处理主题，把 ArkUI 写到返回的 `candidate_page`。将 `arkts_plan` 作为 `plan` 第二次调用 `export_page`，使用新的输出目录，即可得到 `import_page` 使用的导入计划。已有 ArkTS 也可直接使用 `source.format="arkts"`；其 `assets` 键是媒体资源名。修订现有页面时填写当前页面的 `replace_sha256`。
-3. 预览导入并应用后，构建并运行到目标设备。在相同设计宽度、主题、滚动位置和内容区域下，用 `ui visual` 比较参考帧和真机截图，再根据差异修正页面。ArkTS 暂存计划默认携带浅色首帧；深色与后续各帧在 HTML 输出的 `layout[].frames` 中。已知的独立组件参考图可用 `component_reference` 指定。
+1. 将计划传给 `export_page`。省略 `output` 可只读检查摘要；提供新的绝对目录可保存原稿、媒体、浅色和深色各自的布局 JSON、逐屏 PNG 和长页总览。两种模式分别记录实际坐标、计算样式、文字行框和资源。生成的 ArkUI 文字使用系统字体。`rendered_fonts` 记录 Chromium 实际使用的字体及字形数量，便于排查两端渲染差异。单帧上限为 400 万物理像素。滚动时以主要纵向滚动区为准；横向溢出及其他滚动区会列入结果。本地 CSS、PNG、SVG、WOFF/WOFF2 资源按 HTML 目录解析，也可通过计划里的 `assets` 映射到计划目录内的文件。
+2. `candidate_page` 已包含可审查的 ArkTS。常规行列、间距、滚动、图片和文字采用浏览器实测尺寸，同一段落里的强调文字可保留各自的字号、颜色、字重和斜体。适用的中英文段落使用浏览器实测的行宽和行距，按设备字宽有限调整字距。系统字体按可用宽度自然换行，原文显式换行和空格保留。按 `skeleton.review` 的主题和节点检查复杂布局、特殊字体与控件，结合参考帧补全交互并验证视觉效果。将 `arkts_plan` 作为 `plan` 第二次调用 `export_page`，使用新的输出目录，即可得到 `import_page` 使用的导入计划。已有 ArkTS 也可直接使用 `source.format="arkts"`；其 `assets` 键是媒体资源名。修订现有页面时填写当前页面的 `replace_sha256`。
+3. 全屏页面使用 `source.fullscreen: true`。如果设计稿画了系统栏，按元素 ID 填写 `source.system_bars`，例如 `{"status":"osStatus","gesture":"osGesture"}`。在目标 Ability 的 `onWindowStageCreate` 中按返回的 `window_setup.before_load_content` 配置主窗口，再执行原有的 `loadContent`。API 23 及以上的 V2 页面使用 `@Env(SystemProperties.WINDOW_AVOID_AREA)` 读取当前窗口的 vp，背景铺满，前景按状态栏、挖孔和导航条避让一次。普通窗口由宿主消费安全区。预览导入并应用后，实际构建、部署，分别验证控件状态和页面外观。[上游 HTML 转 ArkUI 的布局与安全区规则](https://gitcode.com/openharmony-sig/deveco-code/blob/d93b90ebeac05d35a3bf607ae692d5f5c28c1a60/packages/opencode/resources/skills/hmos-design-to-arkts/references/others-html/full/stages/02-convert-html-to-arkui.md)
+4. 每个主题用 `ui visual` 将 `layout[].frames[0]` 的浏览器原图与当轮真机整屏原图送入固定版本的 `score_script`，传入该主题的 `score_layout` 以使用实测系统栏区域，默认 80/100 达标。评估首次生成时保留该次成绩，修订后的成绩另计。滚动帧用于检查后续内容。ArkTS 暂存计划默认携带浅色首帧，独立组件参考图可用 `component_reference` 指定。[上游 HTML 视觉校准](https://gitcode.com/openharmony-sig/deveco-code/blob/d93b90ebeac05d35a3bf607ae692d5f5c28c1a60/packages/opencode/resources/skills/hmos-design-to-arkts/references/others-html/full/stages/05-visual-calibration.md)
 
 `project action=import_page` 将已导出的本地 ArkUI 页面和媒体导入所选的 `entry` 或 `feature` 模块。`plan` 指向本地 JSON，暂存文件路径以该 JSON 所在目录为准。
 
@@ -422,7 +423,7 @@ Test steps and reviews inherit the app, window and display selected in `test_sta
 
 `project create` accepts a nonempty `device_types` array containing `phone`, `tablet`, `2in1`, `car`, `wearable` and/or `tv` (default `["phone"]`). It deduplicates the array, writes `entry/src/main/module.json5` and returns the chosen types. Invalid types, existing-file conflicts and unavailable API mappings fail before writing.
 
-`project export_page` measures local static HTML with an installed Chrome (or an absolute `DEVECO_CHROME` executable). Supply the logical design width and height in `source.viewport`. Omit `output` for a summary, or select a new directory to capture computed layout and reference frames in both color schemes. The host writes native ArkUI to `candidate_page` using those measurements, then exports `arkts_plan` to a second directory and reviews the returned import plan. Compare the built page with the matching theme, frame and viewport on the target device. [Plan example](#工具)
+`project export_page` measures local static HTML with an installed Chrome (or an absolute `DEVECO_CHROME` executable). Supply the logical design width and height in `source.viewport`. Omit `output` for a summary, or select a new directory to capture computed layout and reference frames in both color schemes. The export writes an initial native ArkUI page for that viewport to `candidate_page`. Inspect the nodes in `skeleton.review` for unsupported styling and controls, export `arkts_plan` to a second directory, and review the returned import plan. Compare the built page with the matching theme, frame and viewport on the target device. [Plan example](#工具)
 
 `emulator start` supports `boot_mode=coldboot` (preserve data), `snapshot` (restore saved Quick Boot state) and `reset` (**erase instance data**). Omission uses the instance default; legacy `cold=true` means `coldboot`, and conflicting arguments fail. Explicit `snapshot` requires Quick Boot, saved VM state and evidence from this launch's restore log. Missing snapshots, failed restores or unverifiable restores fail without a coldboot retry. A snapshot may restore its original HDC port; a mismatch with the requested port fails too.
 

@@ -2,8 +2,8 @@
 // as the identity of compiled code. Source checkouts also bind the build to its exact inputs.
 import fs from "node:fs";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
+import { createRequire } from "node:module";
 
 export const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
 export const packageInfo = (root) => JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
@@ -13,8 +13,12 @@ export const packageInfo = (root) => JSON.parse(fs.readFileSync(path.join(root, 
 function hashFile(hash, file, buffer) {
   const fd = fs.openSync(file, "r");
   try {
-    let length;
-    while ((length = fs.readSync(fd, buffer, 0, buffer.length, null)) > 0) hash.update(buffer.subarray(0, length));
+    for (;;) {
+      const length = fs.readSync(fd, buffer, 0, buffer.length, null);
+      if (length <= 0) break;
+      hash.update(buffer.subarray(0, length));
+      if (length < buffer.length) break;
+    }
   } finally {
     fs.closeSync(fd);
   }
@@ -126,6 +130,7 @@ export function collectBuilds(root, current) {
   }
   // Pre-lease hosts can still lazily import any old generation. Retain them until those exact
   // package processes stop; file age and open file descriptors cannot prove JS is no longer used.
+  const { execFileSync } = createRequire(import.meta.url)("node:child_process");
   const processes = process.platform === "win32"
     ? [].concat(JSON.parse(execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", "Get-CimInstance Win32_Process | Select-Object ProcessId,Name,CommandLine | ConvertTo-Json -Compress"], { encoding: "utf8" })) ?? [])
         .map((p) => ({ pid: p.ProcessId, command: p.CommandLine ?? "", node: /^node(?:js)?\.exe$/i.test(p.Name) }))

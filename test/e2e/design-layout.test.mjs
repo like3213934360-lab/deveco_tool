@@ -1,35 +1,83 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 import { test } from "node:test";
-import { chromium } from "playwright-core";
 import { app, sha } from "../support/acceptance.mjs";
 
-test("browser design measurements match the reviewed native candidate on the selected display", async t => {
+const candidate = process.env.E2E_DESIGN_CANDIDATE ?? "generated";
+assert.ok(["generated", "reviewed"].includes(candidate), "E2E_DESIGN_CANDIDATE must be generated or reviewed");
+const fixtures = [
+  { name: "design-layout", width: 320, height: 420 },
+  { name: "screen-time", width: 360, height: 650 }
+];
+if (candidate === "generated") fixtures.push(
+  { name: "inline-typography", width: 320, height: 200 },
+  { name: "multiline-text", width: 300, height: 500 },
+  { name: "density-reference", width: 320, height: 200 }
+);
+for (const { name, width, height } of fixtures) test(name + " " + candidate + " HTML and native visual fidelity", async t => {
+  const densityControl = name === "density-reference";
+  const script = process.env.E2E_SCORE_SCRIPT;
+  if (!densityControl) {
+    assert.ok(script && path.isAbsolute(script), "E2E_SCORE_SCRIPT must point to the DevEco Code HTML ui_score.py");
+    assert.equal(sha(fs.readFileSync(script)), "e77c9b9ba5dbedfaf0b721dc093a9efd619e90e0fe12c8c810419581a449eddd",
+      "Select the DevEco Code revision documented in test/README.md");
+  }
   const { call, job, ui, directory, project, target, bundle, file, installed, defer } = await app(t);
   assert.equal(await installed(), false, "Select a dedicated signed project whose app is not installed");
   const screen = (await ui({ action: "displays", all: true })).displays.find(d => d.id === 0);
-  const viewport = { width: 320, height: 420 };
-  assert.ok(screen?.vpr > 0 && screen.width / screen.vpr >= viewport.width);
+  const viewport = { width, height };
+  assert.ok(screen?.vpr > 0 && screen.width / screen.vpr >= width && screen.height / screen.vpr >= height);
   const mode = value => call("device", { action: "screen", operation: "viewmode", target, value });
   const baseline = (await mode()).value;
   assert.ok(["light", "dark"].includes(baseline));
 
-  fs.copyFileSync(new URL("../fixtures/design-layout.html", import.meta.url), path.join(directory, "layout.html"));
+  fs.copyFileSync(new URL(`../fixtures/${name}.html`, import.meta.url), path.join(directory, "layout.html"));
   const index = path.join(project, file), original = fs.readFileSync(index);
   const routes = path.join(project, "entry/src/main/resources/base/profile/main_pages.json"), oldRoutes = fs.readFileSync(routes);
   const plan = path.join(directory, "design.json");
   fs.writeFileSync(plan, JSON.stringify({ module: "entry", page: "Index", replace_sha256: sha(original),
-    source: { format: "html", file: "layout.html", viewport } }));
+    source: { format: "html", file: "layout.html", viewport, scale: screen.vpr } }));
+  const exportStart = performance.now();
   const capture = (await job("project", { action: "export_page", project, plan, output: path.join(directory, "capture"), wait: 0 })).result;
-  // This independently authored native fixture fills the host's part of the upstream workflow.
-  fs.copyFileSync(new URL("../fixtures/design-layout.ets", import.meta.url), capture.candidate_page);
+  const exportMs = Math.round(performance.now() - exportStart);
+  const generatedHash = sha(fs.readFileSync(capture.candidate_page));
+  const staged = JSON.parse(fs.readFileSync(capture.arkts_plan));
+  if (candidate === "reviewed") {
+    fs.copyFileSync(new URL(`../fixtures/${name}.ets`, import.meta.url), capture.candidate_page);
+    // The reviewed fixtures use stable names for the theme-specific SVG resources.
+    const assetNames = {};
+    for (const theme of capture.layout) {
+      const facts = JSON.parse(fs.readFileSync(path.join(capture.output, theme.facts)));
+      for (const node of facts.nodes.filter(n => n.id?.startsWith("icon_"))) {
+        assetNames[theme.scheme + "_" + node.id.slice(5)] = staged.assets[path.parse(node.image).name];
+      }
+    }
+    if (Object.keys(assetNames).length) {
+      staged.assets = assetNames;
+      fs.writeFileSync(capture.arkts_plan, JSON.stringify(staged));
+    }
+  }
   const exported = await job("project", { action: "export_page", project, plan: capture.arkts_plan, output: path.join(directory, "arkts"), wait: 0 });
+  if (candidate === "generated") assert.equal(exported.result.sha256, generatedHash);
   const args = { action: "import_page", project, plan: exported.result.plan };
   const review = await call("project", args);
   defer(() => fs.writeFileSync(index, original));
   defer(() => fs.writeFileSync(routes, oldRoutes));
+  const media = path.join(project, "entry/src/main/resources/base/media");
+  for (const [filename, source] of Object.entries(staged.assets)) {
+    const dest = path.join(media, filename + path.extname(source));
+    const expected = sha(fs.readFileSync(path.join(capture.output, source)));
+    assert.ok(!fs.existsSync(dest), "Fixture media already exists: " + dest);
+    defer(() => {
+      if (!fs.existsSync(dest)) return;
+      assert.equal(sha(fs.readFileSync(dest)), expected, "Fixture media changed: " + dest);
+      fs.unlinkSync(dest);
+    });
+  }
   assert.equal((await call("project", { ...args, review_sha256: review.review_sha256 })).applied, true);
+  if (candidate === "generated") assert.equal(sha(fs.readFileSync(index)), generatedHash, "Imported source must be the first candidate");
   defer(async () => {
     if (await installed()) await call("run", { action: "uninstall", project, target });
     assert.equal(await installed(), false);
@@ -38,10 +86,10 @@ test("browser design measurements match the reviewed native candidate on the sel
     if ((await mode()).value !== baseline) await mode(baseline);
     assert.equal((await mode()).value, baseline);
   });
-  const browser = await chromium.launch({ channel: process.env.DEVECO_CHROME ? undefined : "chrome", executablePath: process.env.DEVECO_CHROME, chromiumSandbox: true });
-  defer(() => browser.close());
-  const canvas = await browser.newPage();
+  const buildStart = performance.now();
   await job("run", { action: "build_run", project, target, run_mode: "full", wait: 0, assert: { visible: { key: "layoutRoot" } } });
+  t.diagnostic(`HTML export ${exportMs} ms; ${candidate} build, deploy and first visible layout ${Math.round(performance.now() - buildStart)} ms`);
+  const problems = [];
   for (const theme of capture.layout) {
     if ((await mode()).value !== theme.scheme) await mode(theme.scheme);
     assert.equal((await mode()).value, theme.scheme);
@@ -49,62 +97,74 @@ test("browser design measurements match the reviewed native candidate on the sel
     await call("run", { action: "launch", project, target });
     await ui({ action: "assert", visible: { key: "layoutRoot" }, timeout_ms: 5000 });
     const facts = JSON.parse(fs.readFileSync(path.join(capture.output, theme.facts)));
-    const tree = await ui({ action: "find", display: 0, bundle, selector: { regex: { key: ".+" } }, limit: 200 });
-    const bounds = key => {
-      const nodes = tree.matches.filter(node => node.key === key);
-      assert.equal(nodes.length, 1, key);
-      return nodes[0].bounds;
-    };
-    const crop = bounds("layoutRoot");
-    const elements = facts.nodes.filter(n => n.id);
-    for (const { id, rect } of elements) {
-      const actual = bounds(id);
-      for (const [side, css] of [rect.x, rect.y, rect.x + rect.width, rect.y + rect.height].entries()) {
-        const pixel = crop[side % 2] + css * screen.vpr;
-        assert.ok(Math.abs(actual[side] - pixel) <= 1, `${id} edge ${side}: actual ${actual[side]} px, Chrome predicts ${pixel} px`);
+    assert.equal(facts.scale, screen.vpr);
+    const scroll = facts.nodes[facts.captured_scroller];
+    assert.equal(facts.frames.length, name === "screen-time" ? 2 : 1);
+    for (const [index, frame] of facts.frames.entries()) {
+      if (index) {
+        assert.equal(frame.scroll_top, facts.scrollers.find(s => s.index === scroll.index).delta);
+        await ui({ action: "act", op: "scroll_end", selector: { key: scroll.id }, speed: 3000, timeout_ms: 22000 });
       }
-    }
-    const shot = path.join(directory, theme.scheme + "-device.png");
-    await ui({ action: "screenshot", display: 0, width: screen.width, format: "png", save_path: shot });
-    const png = fs.readFileSync(shot);
-    assert.equal(png.readUInt32BE(16), screen.width);
-    const ref = fs.readFileSync(path.join(capture.output, facts.frames[0].file));
-    const diff = await canvas.evaluate(async ({ reference, screenshot, crop, width, height, buttons }) => {
-      async function pixels(base64, box) {
-        const img = new Image();
-        img.src = "data:image/png;base64," + base64;
-        await img.decode();
-        const canvas = document.createElement("canvas");
-        canvas.width = width; canvas.height = height;
-        const ctx = canvas.getContext("2d");
-        ctx.drawImage(img, box[0], box[1], box[2] - box[0], box[3] - box[1], 0, 0, width, height);
-        return ctx.getImageData(0, 0, width, height).data;
-      }
-      const a = await pixels(reference, [0, 0, width, height]), b = await pixels(screenshot, crop);
-      let changed = 0;
-      const delta = i => Math.max(...[0, 1, 2].map(c => Math.abs(a[i+c] - b[i+c])));
-      for (let i = 0; i < a.length; i += 4) if (delta(i) > 16) changed++;
-      const probes = [[4, 4], [4, 108], [26, 180], [100, 180], [28, 330], [102, 330], [290, 200]];
-      // Check the visible label ink separately: a native button can ellipsize while its box still matches.
-      function labelWidth(pixels, rect) {
-        let first = width, last = -1;
-        for (let y = rect.y + 3; y < rect.y + rect.height - 3; y++) {
-          for (let x = rect.x + 4; x < rect.x + rect.width - 4; x++) {
-            const i = 4 * (y * width + x);
-            if (Math.max(pixels[i], pixels[i+1], pixels[i+2]) < 140) {
-              first = Math.min(first, x);
-              last = Math.max(last, x);
-            }
-          }
+      const tree = await ui({ action: "find", display: 0, bundle, selector: { regex: { key: ".+" } }, limit: 200 });
+      const actual = new Map(tree.matches.map(n => [n.key, n]));
+      assert.equal(actual.size, tree.matches.length, "Duplicate native IDs");
+      const visible = facts.nodes.filter(n => {
+        let y = n.rect.y;
+        for (let ancestor = n; ancestor; ancestor = facts.nodes[ancestor.parent]) {
+          if (facts.systemUi.some(b => b.index === ancestor.index)) return false;
+          if (ancestor === n) continue;
+          if (ancestor === scroll) y -= frame.scroll_top;
+          if (["hidden", "clip", "auto", "scroll"].includes(ancestor.style["overflow-y"]) &&
+            (y < ancestor.rect.y || y + n.rect.height > ancestor.rect.y + ancestor.rect.height)) return false;
         }
-        return last < first ? 0 : last - first + 1;
+        return y >= 0 && y + n.rect.height <= height;
+      });
+      const elements = visible.filter(n => n.id);
+      const label = theme.scheme + "-" + index, issues = [];
+      if (name === "screen-time") {
+        const toggle = elements.find(n => n.attributes.role === "switch");
+        if (toggle) {
+          const checked = toggle.attributes["aria-checked"] === "true";
+          const state = await ui({ action: "find", display: 0, bundle, selector: { key: toggle.id, checked } });
+          if (state.count !== 1) issues.push(toggle.id + " checked state differs");
+        }
+        const labels = await ui({ action: "find", display: 0, bundle, selector: { regex: { text: ".+" } }, limit: 200 });
+        const values = labels.matches.map(n => n.text);
+        for (const n of visible.filter(n => n.lines.length && n.text.trim())) {
+          const found = values.indexOf(n.text.trim());
+          if (found < 0) issues.push("missing text: " + n.text.trim());
+          else values.splice(found, 1);
+        }
       }
-      return { labels: buttons.map(rect => [labelWidth(a, rect), labelWidth(b, rect)]),
-        percent: 100 * changed / (width * height), probes: probes.map(([x,y]) => delta(4 * (y*width+x))) };
-    }, { reference: ref.toString("base64"), screenshot: png.toString("base64"), crop, ...viewport,
-      buttons: ["fixedAction", "sizedStretch"].map(key => elements.find(el => el.id === key).rect) });
-    assert.ok(diff.probes.every(delta => delta <= 2), JSON.stringify(diff));
-    for (const [expected, actual] of diff.labels) assert.ok(expected > 0 && Math.abs(actual - expected) <= 2, JSON.stringify(diff.labels));
-    t.diagnostic(`${theme.scheme}: ${elements.length} boxes within 1 physical px; 7 color samples matched; ${diff.percent.toFixed(2)}% of pixels differ by >16/255 in any channel`);
+      for (const {id, text} of elements) {
+        const node = actual.get(id);
+        if (!node) { issues.push(id + " missing"); continue; }
+        if (name === "screen-time" && text.trim() && node.text !== text) issues.push(id + " text: " + node.text);
+      }
+      const shot = path.join(directory, label + "-device.png");
+      await ui({ action: "screenshot", display: 0, width: screen.width, format: "png", save_path: shot });
+      const png = fs.readFileSync(shot);
+      assert.equal(png.readUInt32BE(16), screen.width);
+      assert.equal(png.readUInt32BE(20), screen.height);
+      if (densityControl) {
+        // Compare single-color areas from the same screenshot to verify the CSS media query and canvas propagation.
+        const box = actual.get("layoutRoot").bounds, expected = actual.get("expectedDensityColor").bounds;
+        const points = [[box[0]+10, box[1]+10], [box[2]-10, box[3]-10], [box[0]+10, box[3]+10], [expected[0]+10, expected[1]+10]];
+        const read = "from PIL import Image; import sys,json; im=Image.open(sys.argv[1]).convert('RGB'); print(json.dumps([im.getpixel(tuple(p)) for p in json.loads(sys.argv[2])]))";
+        const [canvas, background, outside, densitySwatch] = JSON.parse(execFileSync("python3", ["-c", read, shot, JSON.stringify(points)], { encoding: "utf8" }));
+        assert.deepEqual(background, densitySwatch, "The root must use the device-density media rule");
+        assert.deepEqual(outside, canvas, "The outer native canvas must use the HTML canvas color");
+        assert.notDeepEqual(canvas, background);
+      } else if (index === 0) {
+        const result = await call("ui", { action: "visual", reference_image: path.join(capture.output, frame.file),
+          candidate_image: shot, score_script: script, score_layout: path.join(capture.output, theme.facts) });
+        assert.equal(result.reference_sha256, frame.sha256);
+        assert.equal(result.candidate_sha256, sha(png));
+        t.diagnostic(`${label}: upstream first-frame score ${result.score}/100 (system bands ${result.ignored_top_px}/${result.ignored_bottom_px} px)`);
+        if (result.score < 80) issues.push("upstream first-frame score " + result.score + " < 80");
+      }
+      if (issues.length) problems.push(label + ": " + issues.join(", "));
+    }
   }
+  assert.deepEqual(problems, [], "Visual acceptance");
 });

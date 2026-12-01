@@ -115,19 +115,28 @@ test("design exports compile through reviewed ArkUI import", async (t) => {
     return result;
   };
   const reference = { reference: "badge.png", reference_scale: 2, component_reference: "badge.png" };
-  const html = { format: "html", file: "mockup.html", viewport: { width: 320, height: 100 }, scale: 2 };
+  const html = { format: "html", file: "mockup.html", viewport: { width: 319, height: 101 }, scale: 3.5, fullscreen: true, system_bars: { status: "osBar" } };
   fs.writeFileSync(path.join(materials, "card.css"), `
-    :root { --brand: #123456; } body { margin:0; color:var(--brand); }
+    :root { --brand: #123456; } body { margin:0; color:var(--brand); background:#f1f2f3; }
     @media (max-width:350px) { main { display:grid; grid-template-columns:1fr 2fr; } }
-    @media (prefers-color-scheme:dark) { :root { --brand: #abcdef; } }
+    @media (prefers-color-scheme:dark) { :root { --brand: #abcdef; background:#101214; } }
     p { margin:0; padding:2px; } main > p:first-child { margin-top:4px; padding-left:6px; }
     p::after { content:"!"; } .row {display:flex;flex-wrap:wrap} .tile { border-radius:8px 4px; box-shadow:0 2px 6px #1234; }
     section { background:linear-gradient(90deg,white,silver); } .hidden {display:none}
+    #price { line-height:32px; } .wrap { width:6ch; font:16px monospace; }
   `);
   const design = `\uFEFF<!doctype html><link rel="stylesheet" href="card.css"><main><p>任务 <strong>清单</strong></p>
     <img alt="未读" src="badge.png" width="24" height="24"></main>
-    <section class="row"><input type="search" placeholder="Find"><input type="checkbox" checked><button>Go</button>
+    <section class="row"><input type="search" placeholder="Find"><input type="checkbox" checked role="switch" aria-checked="true"><button>Go</button>
     <textarea placeholder="Notes"></textarea><hr><progress value="40" max="100"></progress></section>
+    <div id="osBar" style="position:fixed;top:0;height:3px;width:100%"></div><strong id="numericWeight" style="font-weight:650">49.7</strong><div id="gapProof" style="display:flex;gap:9px;padding:2px"><i style="width:10px;height:10px"></i>Queue label<i style="width:10px;height:10px"></i></div>
+    <div style="display:flex;flex-direction:column"><span id="offsetProof" style="margin-top:11px">Margin</span></div>
+    <div id="price"><span style="color:var(--brand)">Total <strong style="font-size:22px;color:rgb(195,30,50)"> 98</strong></span> <em>GB</em><br><span style="text-transform:uppercase">ready</span></div>
+    <div style="user-select:none"><b>Quota</b> <em>used</em></div>
+    <div>Send to <span id="accessibleLabel">Address</span></div>
+    <div><span id="singleUnit" style="display:inline-block;font:650 14px/20px system-ui;letter-spacing:0.25px">3h 42m</span></div>
+    <div id="softWrap" class="wrap">ONE   <b>TWO</b> THREE</div>
+    <div id="preserveWrap" class="wrap" style="white-space:pre-wrap">ONE   TWO THREE</div>
     <div class="tile" style="height:130px"></div><p class="hidden">Hidden</p>
     <svg viewBox="0 0 24 24" width="24" height="24"><path fill="currentColor" d="M0 0h10v10H0z"/></svg>`;
   fs.writeFileSync(path.join(materials, html.file), design);
@@ -136,22 +145,66 @@ test("design exports compile through reviewed ArkUI import", async (t) => {
   assert.equal(capture.producer, "chromium");
   assert.equal(capture.source_sha256, sha(design));
   assert.equal(capture.plan, undefined);
-  assert.equal(fs.existsSync(capture.candidate_page), false);
+  const candidate = fs.readFileSync(capture.candidate_page, "utf8");
+  const unit = candidate.split('Text("3h 42m")')[1].split('.id("singleUnit")')[0];
+  assert.match(unit, /\.fontWeight\(650, \{ enableVariableFontWeight: true \}\)/);
+  assert.match(unit, /\.letterSpacing\(0\.25\)\.minFontSize\(12\.6\)\.maxFontSize\(14\)/);
+  assert.doesNotMatch(unit, /this\.tracking/);
+  assert.deepEqual(capture.skeleton.viewport, html.viewport);
+  assert.match(candidate, /@ComponentV2/);
+  assert.match(candidate, /@Env\(SystemProperties.WINDOW_AVOID_AREA\)/);
+  assert.match(candidate, /fontWeight\(650, \{ enableVariableFontWeight: true \}\)/);
+  assert.doesNotMatch(candidate, /\.id\("osBar"\)/);
+  assert.ok(capture.window_setup.before_load_content.includes("await mainWindow.setWindowLayoutFullScreen(true);"));
+  assert.match(candidate, /\.width\('100%'\)\.height\('100%'\)\s*\.backgroundColor\(this.dark \? "#ff101214" : "#fff1f2f3"\)/);
+  assert.ok(capture.skeleton.review.some(item => item.reason.includes("pseudo-element")));
+  assert.ok(capture.skeleton.review.some(item => item.reason.includes("native control")));
+  assert.ok(candidate.includes("Toggle({ type: ToggleType.Switch, isOn: true })"));
+  assert.ok(candidate.includes('TextInput({ text: "", placeholder: "Find" })'));
+  assert.match(candidate, /Scroll\(\)/);
+  assert.match(candidate, /Span\("任务 "\)\s+Span\("清单"\)\.fontWeight\(700\)/);
+  for (const scheme of ["light", "dark"]) {
+    const part = candidate.split(scheme + "Layout() {")[1].split("@Builder")[0];
+    const receipt = part.split('.id("price")')[0].split("Text() {").at(-1);
+    assert.deepEqual([...receipt.matchAll(/Span\((".*?")\)/g)].map(match => JSON.parse(match[1])), ["Total ", "98", " ", "GB", "\n", "READY"]);
+    assert.match(receipt, /Span\("98"\)\.fontSize\(22\)\.fontWeight\(700\)\.fontColor\("#ffc31e32"\)/);
+    assert.match(receipt, /Span\("GB"\)\.fontStyle\(FontStyle.Italic\)/);
+    assert.match(receipt, /\.lineHeight\(32\)\.halfLeading\(true\)/);
+  }
+  assert.match(candidate, /Span\("Quota"\)\.fontWeight\(700\)\s+Span\(" "\)\s+Span\("used"\)\.fontStyle\(FontStyle.Italic\)/);
+  assert.ok(candidate.includes('Text("Send to")'));
+  assert.ok(candidate.includes('.id("accessibleLabel")'));
+  assert.ok(candidate.includes("Row({ space: 9 })"));
+  assert.ok(candidate.includes('Text("Queue label")'));
+  assert.match(candidate, /wordBreak\(WordBreak.BREAK_ALL\)/);
+  assert.match(candidate, /\.id\("offsetProof"\)[^\n]*\.margin\(\{ left: 0, top: 11 \}\)/);
+  assert.doesNotMatch(candidate, /Text\("Hidden"\)/);
+  assert.equal(fs.existsSync(path.join(capture.output, "import.json")), false);
   assert.deepEqual(fs.readFileSync(capture.component_reference_image), image);
   const bitmap = capture.image_ids["badge.png"];
   const vectors = [];
   for (const theme of capture.layout) {
     const facts = JSON.parse(fs.readFileSync(path.join(capture.output, theme.facts)));
     assert.equal(facts.source_sha256, sha(design));
+    assert.deepEqual(facts.systemUi, [{ index: facts.nodes.find(n => n.id === "osBar").index, kind: "status", height: 3 }]);
     assert.equal(facts.scheme, theme.scheme);
     assert.ok(facts.frames.length >= 2);
     for (const frame of facts.frames) {
       const png = fs.readFileSync(path.join(capture.output, frame.file));
       assert.equal(sha(png), frame.sha256);
-      assert.equal(png.readUInt32BE(16), 640);
-      assert.equal(png.readUInt32BE(20), 200);
+      assert.equal(png.readUInt32BE(16), 1117);
+      assert.equal(png.readUInt32BE(20), 354);
     }
     const node = tag => facts.nodes.find(n => n.tag === tag);
+    const wrapped = facts.nodes.find(n => n.id === "softWrap").wrappedLines;
+    assert.deepEqual(wrapped.map(line => line.fragments.map(run => run.text).join("")), ["ONE", "TWO", "THREE"]);
+    assert.deepEqual(wrapped.map(line => line.separator), ["", " ", " "]);
+    assert.ok(wrapped[1].y > wrapped[0].y && wrapped[2].y > wrapped[1].y);
+    assert.equal(facts.nodes.find(n => n.id === "preserveWrap").wrappedLines, undefined);
+    assert.match(candidate, /Span\("TWO"\)\.fontWeight\(700\)\.letterSpacing\(this.tracking/);
+    const softParagraph = candidate.split('.id("softWrap")')[0].split("Text() {").at(-1);
+    assert.deepEqual([...softParagraph.matchAll(/Span\((".*?")\)/g)].map(match => JSON.parse(match[1])).join(""), "ONE TWO THREE");
+    assert.ok(candidate.includes('.accessibilityText("ONE TWO THREE")'));
     assert.equal(node("main").style.display, "grid");
     assert.equal(node("img").image, bitmap);
     assert.equal(facts.resource_sha256["badge.png"], sha(image));
@@ -161,16 +214,17 @@ test("design exports compile through reviewed ArkUI import", async (t) => {
     assert.equal(node("p").style["padding-left"], "6px");
     assert.equal(node("p").after.content, '"!"');
     assert.equal(node("strong").text, "清单");
+    assert.ok(node("strong").rendered_fonts.some(f => f.familyName && f.postScriptName && f.glyphCount > 0));
     assert.equal(node("section").style["flex-wrap"], "wrap");
     assert.match(node("section").style["background-image"], /linear-gradient/);
     assert.equal(node("input").attributes.placeholder, "Find");
-    assert.ok(facts.nodes.some(n => n.attributes.type === "checkbox" && n.attributes.checked === ""));
+    assert.ok(facts.nodes.some(n => n.attributes.type === "checkbox" && n.attributes.checked === "" && n.attributes["aria-checked"] === "true"));
     assert.equal(node("progress").attributes.value, "40");
     assert.equal(node("textarea").attributes.placeholder, "Notes");
     assert.equal(node("button").text, "Go");
     assert.ok(node("hr"));
     assert.equal(facts.nodes.find(n => n.text === "Hidden").rect.width, 0);
-    assert.match(node("div").style["box-shadow"], /6px/);
+    assert.match(facts.nodes.find(n => n.attributes.class === "tile").style["box-shadow"], /6px/);
     vectors.push(node("svg").image);
   }
   assert.notEqual(vectors[0], vectors[1]);
@@ -179,12 +233,12 @@ test("design exports compile through reviewed ArkUI import", async (t) => {
   assert.deepEqual(selected.report.media, capture.media);
   const staged = JSON.parse(fs.readFileSync(capture.arkts_plan));
   assert.deepEqual(Object.keys(staged.assets).sort(), [bitmap, ...vectors].map(n => path.parse(n).name).sort());
-  fs.writeFileSync(capture.candidate_page, `@Entry @Component struct HtmlPage {
-    build() { Column() { Text('任务清单'); Image($r('app.media.${path.parse(bitmap).name}')) } }
-  }`);
-  const htmlPage = await stageAndImport({ ...captureArgs, plan:capture.arkts_plan, output:path.join(directory, "staged-html") }, /任务清单/);
+  assert.ok(candidate.includes("app.media." + path.parse(bitmap).name));
+  for (const vector of vectors) assert.ok(candidate.includes("app.media." + path.parse(vector).name));
+  const htmlPage = await stageAndImport({ ...captureArgs, plan:capture.arkts_plan, output:path.join(directory, "staged-html") }, /Span\("清单"\)/);
+  assert.equal(sha(candidate), htmlPage.sha256);
   assert.ok(pages().includes("pages/HtmlPage"));
-  assert.equal(htmlPage.reference_scale, 2);
+  assert.equal(htmlPage.reference_scale, 3.5);
   assert.equal(sha(fs.readFileSync(htmlPage.reference_image)), capture.layout[0].frames[0].sha256);
 
   fs.writeFileSync(path.join(materials, "host.ets"), `@Entry
@@ -269,6 +323,8 @@ struct HostPage {
   };
   fs.writeFileSync(path.join(materials, "dynamic.html"), "<section><script>fetch('/anything')</script></section>");
   await assertRejected(exportArgs("DynamicPage", { ...html, file: "dynamic.html" }), "CAPABILITY_UNAVAILABLE");
+  await assertRejected(exportArgs("ContentIsNotSystemUI", { ...html, system_bars: { status: "numericWeight" } }), "EVIDENCE_MISSING");
+  await assertRejected(exportArgs("MissingSystemUI", { ...html, system_bars: { gesture: "absent" } }), "EVIDENCE_MISSING");
   await assertRejected(exportArgs("MissingViewport", { format: "html", file: html.file }), "INVALID_INPUT");
   fs.writeFileSync(path.join(materials, "external-css.html"), '<link rel="stylesheet" href="https://example.org/app.css"><p>Hi</p>');
   await assertRejected(exportArgs("ExternalCssPage", { ...html, file: "external-css.html" }), "CAPABILITY_UNAVAILABLE");

@@ -615,7 +615,13 @@ const args = process.argv.slice(2);
 if (!args.includes("--sun-misc-unsafe-memory-access=allow") || !args.includes("--enable-native-access=ALL-UNNAMED")) process.exit(2);
 if (!args.some((a) => a.startsWith("-Dcli.config="))) process.exit(3);
 const cmd = args.slice(args.indexOf("-jar") + 2);
-if (cmd[0] === "analyze" && cmd[1] === "high-cost-function") {
+if (cmd[0] === "performance" && cmd[1] === "scene-reconstruction") {
+  console.log(JSON.stringify({ code: 0, message: "ok", data: { scenes: [{ bundle: "com.example.app", pid: 4321, start: 1000000000, end: 1185000000 }] } }));
+} else if (cmd[0] === "performance" && cmd[1] === "launch-phases") {
+  if (!cmd.includes("--start") || !cmd.includes("--end")) process.exit(5);
+  console.log(JSON.stringify({ code: 0, message: "ok", data: { phases: [{ name: "Application Launching", duration_ms: 40 }] } }));
+} else if (cmd[0] === "analyze" && cmd[1] === "high-cost-function") {
+  if (!cmd.includes("--pid") || !cmd.includes("--top")) process.exit(6);
   console.log(JSON.stringify({ hotspots: [{ symbol: "initApp", self_ms: 42.5 }] }));
 } else if (cmd[0] === "performance" && cmd[1] === "lost-frames") {
   console.log(JSON.stringify({ lost_frames: 1 }));
@@ -628,8 +634,11 @@ if (cmd[0] === "analyze" && cmd[1] === "high-cost-function") {
     assert.equal(prof.isError, false, JSON.stringify(prof.data));
     assert.equal(prof.data.engine, "profiler_cli");
     assert.equal(prof.data.verdict, "captured");
+    assert.equal(prof.data.pid, 4321);
+    assert.equal(prof.data.cold_start_ms, 185);
     assert.deepEqual(prof.data.high_cost_functions, { hotspots: [{ symbol: "initApp", self_ms: 42.5 }] });
     assert.deepEqual(prof.data.lost_frames, { lost_frames: 1 });
+    assert.ok(prof.data.launch_phases);
     assert.ok(prof.data.report_artifact);
     const report = await client.call("job", { action: "read", artifact_id: prof.data.report_artifact });
     assert.equal(report.isError, false);

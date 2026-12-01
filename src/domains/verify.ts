@@ -174,7 +174,7 @@ export async function runVerification(input: VerifyInput, signal: AbortSignal, j
   for (const c of plan.checks) {
     if (c.type === "appanalyzer") analyzerOptions.parse(c.options);
     else if (c.type === "deeplink") readRoutes(c.options);
-    else if (c.type !== "command") { const call = callInput(c, input, project.bundleName); validateTool(call.tool, call.args); }
+    else if (c.type !== "command") { const call = callInput(c, input, project.bundleName); await validateTool(call.tool, call.args); }
   }
   const identity = await sourceIdentity(project.root), sdk = sdkInfo();
   const outputRelative = path.relative(project.root, input.output);

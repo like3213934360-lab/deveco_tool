@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
-import { invariant } from "../core/errors.js";
+import { invariant, ToolError } from "../core/errors.js";
 import { artifactDir, commitArtifact, saveArtifact } from "../core/artifacts.js";
 import { atomicWrite, fileSnapshot, sha256 } from "../core/files.js";
 import { assertConnected, hdc, shell } from "./device.js";
@@ -172,23 +172,50 @@ async function compareReference({ bytes, image: reference }: ReturnType<typeof v
   };
 }
 
-export async function visualFiles(reference: string, candidate: string, options: VisualOptions & { score_script?: string }, signal: AbortSignal) {
+export async function visualFiles(reference: string, candidate: string, options: VisualOptions & { score_script?: string; score_layout?: string }, signal: AbortSignal) {
   signal.throwIfAborted();
   const current = visualInput(candidate, "candidate_image"), expected = visualInput(reference, "reference_image");
   if (options.score_script === undefined) return compareReference(expected, current.image, options, current.bytes);
   invariant(!options.context && options.threshold === undefined && path.isAbsolute(options.score_script), "INVALID_INPUT", "Scoring needs an absolute upstream ui_score.py path and no gray-diff options");
   const script = fileSnapshot(options.score_script, 128 * 1024);
-  const digest = "70862380c9b6e94404144046d78064cb98d12d86f51c9bb7978102c66f6143d4";
-  invariant(script && sha256(script.bytes) === digest, "CAPABILITY_UNAVAILABLE", "Supply the pinned DevEco UI scorer", { sha256: digest });
+  const trusted = [
+    "e77c9b9ba5dbedfaf0b721dc093a9efd619e90e0fe12c8c810419581a449eddd", // DevEco Code HTML full
+    "70862380c9b6e94404144046d78064cb98d12d86f51c9bb7978102c66f6143d4", // DevEco CLI offline scorer
+  ];
+  const digest = script && sha256(script.bytes);
+  invariant(script && digest && trusted.includes(digest), "CAPABILITY_UNAVAILABLE", "Supply a pinned DevEco UI scorer", { accepted_sha256: trusted });
   const normalizedHeight = Math.round(current.bytes.readUInt32BE(20) * expected.bytes.readUInt32BE(16) / current.bytes.readUInt32BE(16));
   invariant(normalizedHeight * expected.bytes.readUInt32BE(16) <= 4000000, "INVALID_INPUT", "Resized candidate exceeds four million pixels");
+  const bands: string[] = [];
+  if (options.score_layout !== undefined) {
+    const factsFile = path.isAbsolute(options.score_layout) && fileSnapshot(options.score_layout, 24 * 1024 * 1024);
+    invariant(factsFile, "INVALID_INPUT", "score_layout must be an absolute exported HTML layout JSON file");
+    let facts;
+    try { facts = JSON.parse(factsFile.bytes.toString("utf8")); }
+    catch { throw new ToolError("INVALID_INPUT", "score_layout must contain valid JSON"); }
+    const height = expected.bytes.readUInt32BE(20);
+    invariant(facts?.frames?.[0]?.sha256 === sha256(expected.bytes) && Number.isFinite(facts.scale) &&
+      Math.round(facts.viewport?.height * facts.scale) === height &&
+      Math.round(facts.viewport?.width * facts.scale) === expected.bytes.readUInt32BE(16) && Array.isArray(facts.systemUi) &&
+      facts.systemUi.length <= 2 && new Set(facts.systemUi.map((bar: { kind?: string } | null) => bar?.kind)).size === facts.systemUi.length,
+      "INVALID_INPUT", "The reference must be the first frame of the specified HTML layout");
+    for (const bar of facts.systemUi) {
+      invariant(bar && Number.isInteger(bar.index) && Number.isFinite(bar.height), "INVALID_INPUT", "Invalid measured system band");
+      const top = bar.kind === "status", rect = facts.nodes?.[bar.index]?.rect, px = bar.height * facts.scale;
+      invariant((top || bar.kind === "gesture") && rect && rect.width > 0 && rect.height === bar.height &&
+        Math.abs(top ? rect.y : rect.y + rect.height - facts.viewport.height) <= 1 &&
+        px > 0 && px <= Math.max((top ? 44 : 36) * 2, Math.round(height * 0.1)),
+        "INVALID_INPUT", "The measured system band exceeds the upstream bounds or does not match its node");
+      bands.push(top ? "--ignore-top-px" : "--ignore-bottom-px", String(Math.round(px)));
+    }
+  }
   const dir = fs.mkdtempSync(path.join(artifactDir(), "visual-score-"));
   try {
     const scripts = path.join(dir, "engine/references/capabilities/score/scripts");
     fs.mkdirSync(scripts, { recursive: true });
     const scorer = path.join(scripts, "ui_score.py"), ref = path.join(dir, "reference.png"), actual = path.join(dir, "candidate.png"), out = path.join(dir, "out");
     fs.writeFileSync(scorer, script.bytes); fs.writeFileSync(ref, expected.bytes); fs.writeFileSync(actual, current.bytes);
-    await run({ file: process.platform === "win32" ? "python" : "python3", args: ["-I", scorer, ref, actual, "--out", out], cwd: dir }, { signal, timeoutMs: 45000 });
+    await run({ file: process.platform === "win32" ? "python" : "python3", args: ["-I", scorer, ref, actual, "--out", out, ...bands], cwd: dir }, { signal, timeoutMs: 45000 });
     const result = fileSnapshot(path.join(out, "score.json"), 1024 * 1024);
     invariant(result, "EVIDENCE_MISSING", "Scorer did not create score.json");
     const data = JSON.parse(result.bytes.toString("utf8")), score = data.aggregate?.final_baseline_score;

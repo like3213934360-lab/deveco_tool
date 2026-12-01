@@ -1,16 +1,24 @@
-import { z } from "zod";
 import { isArtifactReference } from "./core/artifact-refs.js";
-import { version } from "./core/config.js";
 import { errorResult, ToolError } from "./core/errors.js";
+import { MAX_WAIT_MS, SYNC_WAIT_MS, version } from "./core/limits.js";
 import { McpServer } from "./mcp.js";
-import { MAX_WAIT_MS, SYNC_WAIT_MS, type ToolDef } from "./registry.js";
-import { allTools } from "./tools/index.js";
+import type { ToolDef } from "./registry.js";
+
+let loadedTools: Promise<{ z: typeof import("zod").z; tools: ToolDef[]; byName: Map<string, ToolDef> }> | undefined;
+function loadTools() {
+  return loadedTools ??= Promise.all([import("zod"), import("./tools/index.js")]).then(([zodMod, toolsMod]) => ({
+    z: zodMod.z,
+    tools: toolsMod.allTools,
+    byName: new Map(toolsMod.allTools.map((tool) => [tool.name, tool])),
+  }));
+}
 
 // Some hosts defer tool definitions; others repeat these instructions for every tool. Keep a
 // discoverable capability index here, with call details on each tool and shared rules in both places.
 const instructions = [
   "HarmonyOS/ArkTS development tools. Discover by task: doctor environment; project create/sync/build; run deploy/launch; code SDK APIs/checks/LSP; knowledge docs; device logs/files/SQLite; ui interaction/tests/layout/scroll performance/recording; ui_flow record/replay; diagnose crashes; emulator lifecycle/boot modes/sensors; hot_reload patches; auth logins/teams; sign packages/certificates; skills user-managed skills/host setup; job wait/resume/read full artifacts.",
   "Use doctor for unknown/failing environments. Pass absolute project paths. Before answering ArkTS/ArkUI/@kit API questions, use knowledge action=search/read; exact signatures: code action=lsp op=hover/definition against the project SDK. Conflicts: project SDK declarations and a successful build > official docs > community hints, never an API contract.",
+  "Fullscreen: await setWindowLayoutFullScreen(true) in UIAbility.onWindowStageCreate before loadContent. V2 API 23+: @Env(SystemProperties.WINDOW_AVOID_AREA) in vp. Inset foreground once.",
   "project build and run build_run already check edited files; no code check first. For running jobs use job action=wait, never repeat the operation. Inspect needs_input before resume; DEVICE_AMBIGUOUS/TEAM_AMBIGUOUS: ask the user, never choose silently. Invalid parameters execute nothing; follow the error.",
   "UI actions handle recognizable consent and setup/tours automatically, preserving selected defaults. If blocked, observe current controls before continuing, never retry blindly. Repeated page visits: ui_flow list/show first, reuse a matching flow. For new paths use ui act steps=[...]; after reports changes. Verify with ui assert, not screenshots alone. Save reusable paths with save_flow+assert; run then_flow replays after deploy; inspect flow.passed.",
   "Responses are summaries. Read any returned artifact id with job action=read artifact_id=<id>; line/limit page, grep filters. Artifacts and tracked local exports expire after 24h. Skill placement and updates are user-managed; no automatic distribution or synchronization.",
@@ -128,8 +136,9 @@ export function checkArguments(tool: ToolDef, raw: unknown) {
 }
 
 /** Shared validated dispatch for MCP and the headless verifier; no transport or shell indirection. */
-export function validateTool(name: string, input: Record<string, unknown>) {
-  const definition = allTools.find((t) => t.name === name);
+export async function validateTool(name: string, input: Record<string, unknown>) {
+  const { z, byName } = await loadTools();
+  const definition = byName.get(name);
   if (!definition) throw new ToolError("INVALID_INPUT", `Unknown tool: ${name}`);
   const { args } = checkArguments(definition, input);
   const parsed = definition.schema.safeParse(args);
@@ -137,7 +146,7 @@ export function validateTool(name: string, input: Record<string, unknown>) {
   return { definition, data: parsed.data as Record<string, unknown> };
 }
 export async function invokeTool(name: string, input: Record<string, unknown>, signal: AbortSignal) {
-  const { definition, data } = validateTool(name, input);
+  const { definition, data } = await validateTool(name, input);
   const { withOperation } = await import("./core/operations.js");
   return withOperation(name, data, signal, () => definition.handler(data, { signal }));
 }
@@ -174,12 +183,11 @@ async function recoveryNote() {
 }
 
 export async function serve() {
-  const tools = allTools;
-  const byName = new Map<string, ToolDef>(tools.map((tool) => [tool.name, tool]));
   let listed: unknown[] | undefined; // JSON Schemas are built on first tools/list, not at startup
 
   const server = new McpServer({ name: "deveco-mcp", version }, { tools: {}, resources: {}, prompts: {} }, instructions);
   server.on("tools/list", async () => {
+    const { z, tools } = await loadTools();
     listed ??= tools.map((tool) => {
       const { $schema: _s, ...schema } = z.toJSONSchema(tool.schema, { io: "input" }) as Record<string, unknown>;
       return {
@@ -196,6 +204,7 @@ export async function serve() {
     if (typeof params.name !== "string" || !params.name.trim()
       || (params.arguments !== undefined && !object(params.arguments)))
       throw new ToolError("INVALID_INPUT", "tools/call requires a nonempty name and object arguments");
+    const { z, byName } = await loadTools();
     const name = params.name;
     const tool = byName.get(name);
     if (!tool) throw new ToolError("INVALID_INPUT", `Unknown tool: ${name}`);
@@ -261,10 +270,9 @@ export async function serve() {
   process.once("SIGINT", shutdown);
   process.once("SIGTERM", shutdown);
   server.start(() => void shutdown());
-  // Mark jobs from dead processes as interrupted, off the handshake path.
+  // Mark jobs from dead processes as interrupted, and schedule retention off the handshake path.
   setTimeout(() => void import("./core/jobs.js").then((m) => m.recoverJobs())
     .catch((error) => process.stderr.write(`[jobs] Recovery failed: ${error.message}\n`)), 2000).unref();
-  // Retention also applies to sessions that never run a job (screenshots, cloud answers, UI tests).
-  void import("./core/artifacts.js").then((m) => { if (!stopping) m.scheduleCleanup(); })
-    .catch((error) => process.stderr.write(`[retention] Startup failed: ${error.message}\n`));
+  setImmediate(() => void import("./core/artifacts.js").then((m) => { if (!stopping) m.scheduleCleanup(); })
+    .catch((error) => process.stderr.write(`[retention] Startup failed: ${error.message}\n`))).unref();
 }

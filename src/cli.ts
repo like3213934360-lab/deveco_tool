@@ -3,7 +3,8 @@
 
 // Direct generation entry points lease too, before any lazy import can observe a retired build.
 declare const __DEVECO_BUILD__: { generation?: string };
-if (typeof __DEVECO_BUILD__ !== "undefined" && __DEVECO_BUILD__.generation) {
+if (typeof __DEVECO_BUILD__ !== "undefined" && __DEVECO_BUILD__.generation
+  && `builds/${(globalThis as { __devecoGeneration?: string }).__devecoGeneration}` !== __DEVECO_BUILD__.generation) {
   const { fileURLToPath } = await import("node:url");
   const runtime = await import(new URL("../../../bin/runtime.mjs", import.meta.url).href);
   await runtime.useGeneration(fileURLToPath(new URL("../../../", import.meta.url)), `${__DEVECO_BUILD__.generation}/cli.js`);
@@ -105,7 +106,8 @@ async function main() {
         project = findProjectRoot(process.cwd());
         if (!project) throw new Error("serve-lsp --auto-detect: no HarmonyOS project (build-profile.json5 + AppScope) under the current directory");
       }
-      const cmd = lspCommand(project ?? process.cwd(), args.includes("--cpp") ? "cpp" : "arkts");
+      const language = args.includes("--cpp") ? "cpp" : "arkts";
+      const cmd = lspCommand(project ?? process.cwd(), language);
       const child = spawn(cmd.file, cmd.args, { detached: process.platform !== "win32", cwd: cmd.cwd, env: cmd.env as NodeJS.ProcessEnv, stdio: ["pipe", "inherit", "inherit"] });
       const { killTree } = await import("./core/proc.js");
       const { LspMessages } = await import("./core/lsp-client.js");
@@ -114,12 +116,18 @@ async function main() {
       const stop = () => { if (!stopping) { stopping = true; setTimeout(() => killTree(child, "SIGKILL"), 1000).unref(); } };
       for (const sig of ["SIGINT", "SIGTERM"] as const) process.on(sig, () => { killTree(child, sig); stop(); });
       // pipe supplies backpressure; framing observes whole notifications, including split exit messages.
-      process.stdin.pipe(child.stdin!);
+      process.stdin.pipe(child.stdin!, { end: false });
       process.stdin.on("data", (chunk: Buffer) => {
         try { for (const message of messages.receive(chunk)) if (message.method === "exit" && message.id === undefined) stop(); }
         catch (error) { failed = true; process.stderr.write(String(error) + "\n"); killTree(child, "SIGKILL"); }
       });
-      process.stdin.on("end", stop);
+      process.stdin.on("end", () => {
+        // The ArkTS server treats an unexpected pipe close as a protocol failure.
+        // Forward editor disconnect as termination before closing its input.
+        if (language === "arkts" && !stopping && process.platform !== "win32") killTree(child, "SIGTERM");
+        child.stdin!.end();
+        stop();
+      });
       child.stdin!.on("error", stop);
       child.on("error", (error) => { process.stderr.write(String(error) + "\n"); process.exit(1); });
       child.on("exit", (code) => { killTree(child, "SIGKILL"); process.exit(failed ? 1 : code ?? (stopping ? 0 : 1)); }); // owned descendants must not outlive the SDK parent

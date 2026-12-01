@@ -1,4 +1,7 @@
 import { z } from "zod";
+import { MAX_WAIT_MS, SYNC_WAIT_MS } from "./core/limits.js";
+
+export { MAX_WAIT_MS, SYNC_WAIT_MS };
 
 export interface ToolContext {
   signal: AbortSignal;
@@ -28,16 +31,6 @@ export interface ToolDef<S extends z.ZodType = z.ZodType> {
 export function tool<S extends z.ZodType>(def: ToolDef<S>): ToolDef<S> {
   return def.params ? { ...def, description: `Required: action=<operation>. ${def.description}` } : def;
 }
-
-/**
- * Longest a single call blocks; longer waits are capped (never rejected) and continue with job wait.
- * Kept under the MCP SDK default client request timeout (60s, used e.g. by opencode when no timeout is
- * configured) so a still-running job returns its job_id instead of the client timing out with an empty
- * result. Measured server-side overhead outside the wait is ~10ms; 5s margin covers cold starts.
- */
-export const MAX_WAIT_MS = 55000;
-/** Budget of one synchronous UI call (assert, act steps): MAX_WAIT_MS minus room for the final dump/response. */
-export const SYNC_WAIT_MS = MAX_WAIT_MS - 3000;
 
 /** Shared field helpers keep descriptions consistent across tools. */
 export const fields = {

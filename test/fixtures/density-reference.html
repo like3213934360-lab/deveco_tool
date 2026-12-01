@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; }
+  html { --canvas: #287197; background: var(--canvas); }
+  #layoutRoot { width: 320px; height: 200px; background: #edb717; }
+  #block { width: 160px; height: 100px; background: var(--canvas); }
+  #expectedDensityColor { width: 16px; height: 16px; background: #284759; }
+  @media (prefers-color-scheme: dark) {
+    #expectedDensityColor { background: #293849; }
+    html { --canvas: #294338; }
+  }
+  @media (min-resolution: 2dppx) {
+    #layoutRoot { background: #284759; }
+  }
+  @media (prefers-color-scheme: dark) and (min-resolution: 2dppx) {
+    #layoutRoot { background: #293849; }
+  }
+</style>
+<main id="layoutRoot"><div id="block"></div><div id="expectedDensityColor"></div></main>
+</html>

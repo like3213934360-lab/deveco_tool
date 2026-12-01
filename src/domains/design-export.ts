@@ -4,12 +4,14 @@ import { z } from "zod";
 import { DOMParser } from "@xmldom/xmldom";
 import { invariant, ToolError } from "../core/errors.js";
 import { fileSnapshot, inside, sha256 } from "../core/files.js";
+import { apiOf } from "./doctor.js";
 import type { captureHtml } from "./design-browser.js";
 import type { Project } from "./project.js";
 
 const bytesPerImage = 4_194_304;
 const totalImageBytes = 24 * 1024 * 1024;
 const local = z.string().min(1).max(4096);
+const pixelRatio = z.number().min(1).max(4);
 const options = z.object({
   module: z.string().min(1),
   page: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,79}$/),
@@ -17,12 +19,13 @@ const options = z.object({
   source: z.discriminatedUnion("format", [
     z.object({ format: z.literal("html"), file: local, viewport: z.object({
       width: z.number().int().min(1).max(4096), height: z.number().int().min(1).max(4096),
-    }).strict(), scale: z.union([z.literal(1), z.literal(2)]).default(1) }).strict(),
+    }).strict(), scale: pixelRatio.default(1), fullscreen: z.boolean().optional(),
+      system_bars: z.object({ status: z.string().min(1).optional(), gesture: z.string().min(1).optional() }).strict().optional() }).strict(),
     z.object({ format: z.literal("arkts"), file: local }).strict(),
   ]),
   assets: z.record(z.string().min(1), local).optional(),
   reference: local.optional(),
-  reference_scale: z.union([z.literal(1), z.literal(2)]).optional(),
+  reference_scale: pixelRatio.optional(),
   component_reference: local.optional(),
   section: z.enum(["all", "input", "assets", "layout", "risks", "fallbacks"]).optional(),
 }).strict();
@@ -108,10 +111,11 @@ export async function exportDesign(project: Project, plan: string, output: strin
   const filename = relative(base, input.file), source = read(filename, 512_000), data = text(source, input.file);
   let capture: Awaited<ReturnType<typeof captureHtml>> | undefined;
   let page: string | undefined;
+  let skeleton: ReturnType<typeof import("./design-skeleton.js").designSkeleton> | undefined;
   if (input.format === "arkts") {
     const escaped = new RegExp("\\bstruct\\s+" + spec.page + "\\b");
-    invariant(/@Entry\b/.test(data) && /@Component\b/.test(data) && escaped.test(data),
-      "INVALID_INPUT", "The staged ArkTS page must declare @Entry, @Component and the requested struct");
+    invariant(/@Entry\b/.test(data) && /@Component(?:V2)?\b/.test(data) && escaped.test(data),
+      "INVALID_INPUT", "The staged ArkTS page must declare @Entry, @Component or @ComponentV2, and the requested struct");
     for (const [name, file] of localAssets) {
       invariant(/^[a-z][a-z0-9_]{0,79}$/.test(name), "INVALID_INPUT", "ArkTS assets must use resource identifiers", { name });
       addMedia(read(relative(base, file), bytesPerImage), name, path.extname(file).toLowerCase(), name);
@@ -135,11 +139,18 @@ export async function exportDesign(project: Project, plan: string, output: strin
         "CAPABILITY_UNAVAILABLE", "Use local CSS stylesheets and WOFF/WOFF2 fonts", { file: id });
       return { bytes: read(file, kind === "stylesheet" ? 512_000 : bytesPerImage),
         contentType: kind === "stylesheet" ? "text/css;charset=utf-8" : "font/" + ext.slice(1) };
-    }, recordImage);
+    }, recordImage, input.system_bars);
     invariant([...localAssets.keys()].every(id => used.has(id)), "INVALID_INPUT", "Asset map includes an unused entry");
+    if (output !== undefined) {
+      const { designSkeleton } = await import("./design-skeleton.js");
+      const api = Math.min(apiOf(project.compileSdk ?? project.compatibleSdk) ?? 0, apiOf(project.compatibleSdk) ?? 0);
+      invariant(api >= 23 || !(input.fullscreen || input.system_bars), "CAPABILITY_UNAVAILABLE",
+        "V2 window avoid areas require compile and compatible API 23 or later");
+      skeleton = designSkeleton(spec.page, capture.themes, capture.files, api, !!input.fullscreen);
+    }
   }
-  if (page !== undefined) {
-    const pageBytes = Buffer.byteLength(page);
+  if (page !== undefined || skeleton) {
+    const pageBytes = Buffer.byteLength(page ?? skeleton!.code);
     invariant(pageBytes <= 256_000 && pageBytes + bytes <= totalImageBytes, "INVALID_INPUT", "The page and media exceed the import size limit");
   }
   const reference = spec.reference ? png(read(relative(base, spec.reference), 16 * 1024 * 1024), spec.reference) : undefined;
@@ -152,7 +163,15 @@ export async function exportDesign(project: Project, plan: string, output: strin
   const inspection = { format: input.format, producer: capture ? "chromium" : "provided",
     source_sha256: sha256(source), ...(page !== undefined && { sha256: sha256(page) }), media: files,
     ...(capture && { browser: capture.browser, resources: capture.resources }),
-    ...(capture && output && { next: "Read both layout files and matching reference frames, author the ArkUI page, then export the supplied ArkTS plan and review import_page. Build and compare each device theme at the same viewport." }),
+    ...(skeleton && { skeleton: { viewport: input.format === "html" ? input.viewport : undefined, review: skeleton.review },
+      ...(input.format === "html" && input.fullscreen && { window_setup: {
+        lifecycle: "UIAbility.onWindowStageCreate", before_load_content: [
+          "const mainWindow = windowStage.getMainWindowSync();",
+          "await mainWindow.setWindowLayoutFullScreen(true);",
+          "await mainWindow.setWindowSystemBarProperties({ statusBarColor: '#00000000', navigationBarColor: '#00000000' });"
+        ], note: "Integrate before the existing loadContent, retaining its route, window setup and error handling."
+      } }),
+      next: "Apply window_setup in the host Ability when requested. Use the measured node IDs, geometry and first-frame references to review both native layouts. Check system bars and required interactions in the target project, export arkts_plan, review import_page, then build and run on the device. For each theme score the original first reference and the raw full-screen capture with ui visual and the pinned DevEco Code scorer (default pass: 80/100). Keep first-generation and revised scores separate." }),
     image_ids: Object.fromEntries(imageIds), layout: capture?.themes ?? null, risks: reference || capture ? [] : ["NO_REFERENCE_SCREENSHOT"],
     semantic_reviewed: false, ...(reference && { reference_sha256: sha256(reference), reference_scale: spec.reference_scale ?? 1 }),
     ...(componentReference && { component_reference_sha256: sha256(componentReference) }) };
@@ -190,7 +209,8 @@ export async function exportDesign(project: Project, plan: string, output: strin
       signal.throwIfAborted();
       write("media/" + key + image.ext, image.bytes);
     }
-    if (capture) {
+    if (capture && skeleton) {
+      write(pageFile, skeleton.code);
       write("source.html", source);
       for (const [name, bytes] of capture.files) { signal.throwIfAborted(); write(name, bytes); }
       write("arkts-plan.json", JSON.stringify({ module: spec.module, page: spec.page, replace_sha256: spec.replace_sha256,

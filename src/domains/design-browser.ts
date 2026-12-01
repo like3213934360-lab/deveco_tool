@@ -9,6 +9,8 @@ const entry = origin + "/source/";
 const maxBytes = 24 * 1024 * 1024;
 type Viewport = { width: number; height: number };
 type Resource = { bytes: Buffer; contentType: string; mediaName?: string };
+type TextFragment = { node: number; text: string; x: number; y: number; width: number; height: number };
+type TextLine = { fragments: TextFragment[]; separator: string; y: number };
 type Frame = { file: string; scroll_top: number; sha256: string };
 
 // Reject active documents before opening a browser. Real CSS parsing and cascade belong to Chromium.
@@ -33,8 +35,38 @@ export function checkStaticHtml(source: string) {
   visit(document, 0);
 }
 
-async function measure(page: Page) {
-  return page.evaluate(async () => {
+// A line can contain several styled runs. Only constrain wraps when every displayed character is accounted for.
+function softWrappedLines(expected: string, boxes: TextFragment[]) {
+  if (!/^[\p{Script=Latin}\p{Script=Han}\p{N}\p{P}\p{Zs}\n]+$/u.test(expected)) return;
+  boxes.sort((a, b) => a.y - b.y || a.x - b.x);
+  const lines: TextLine[] = [];
+  for (const box of boxes) {
+    let line = lines.at(-1);
+    if (!line || box.y + box.height / 2 >= line.y + line.fragments[0]!.height) {
+      line = { fragments: [], separator: "", y: box.y };
+      lines.push(line);
+    }
+    line.fragments.push(box);
+  }
+  if (lines.length < 2) return;
+  let offset = 0, soft = false;
+  for (const [i, line] of lines.entries()) {
+    line.fragments.sort((a, b) => a.x - b.x);
+    const value = line.fragments.map(f => f.text).join("");
+    if (i) {
+      if (!expected.startsWith(value, offset) && [" ", "\n"].includes(expected[offset]!)) line.separator = expected[offset++]!;
+      if (line.separator !== "\n") soft = true;
+    }
+    if (!expected.startsWith(value, offset)) return;
+    offset += value.length;
+  }
+  if (soft && offset === expected.length) return lines;
+}
+
+type SystemBars = { status?: string; gesture?: string };
+
+async function measure(page: Page, systemBars?: SystemBars) {
+  const measured = await page.evaluate(async (bars) => {
     const elements = [document.documentElement, ...document.querySelectorAll("body, body *")];
     if (elements.length > 3000) throw new Error("Rendered design exceeds 3000 elements");
     for (const img of document.images) img.loading = "eager";
@@ -45,27 +77,82 @@ async function measure(page: Page) {
     const properties = ("display visibility opacity position z-index box-sizing width height min-width max-width min-height max-height " +
       "margin margin-top margin-right margin-bottom margin-left padding padding-top padding-right padding-bottom padding-left " +
       "border border-top border-right border-bottom border-left border-radius background-color background-image background-size background-position background-repeat " +
-      "box-shadow color font-family font-size font-weight font-style line-height letter-spacing text-align white-space text-transform text-decoration text-overflow word-break " +
-      "flex-direction flex-grow flex-shrink flex-basis flex-wrap gap justify-content align-items align-self grid-template-columns " +
+      "box-shadow color font-family font-size font-weight font-style line-height letter-spacing word-spacing font-variation-settings font-feature-settings font-optical-sizing direction writing-mode text-indent text-align vertical-align white-space text-transform text-decoration text-decoration-line text-overflow word-break " +
+      "flex-direction flex-grow flex-shrink flex-basis flex-wrap gap row-gap column-gap justify-content align-items align-self grid-template-columns " +
       "grid-template-rows grid-column grid-row overflow-x overflow-y object-fit transform mask-image clip-path top left bottom right filter").split(" ");
     const styles = (s: CSSStyleDeclaration) => Object.fromEntries(properties.map(key => [key, s.getPropertyValue(key)]));
     const indices = new Map(elements.map((element, index) => [element, index]));
+    const grouped = new Set<Element>();
+    const inlineTags = new Set(["span", "strong", "b", "em", "i", "small", "big", "u", "s", "del", "code", "kbd", "mark", "sup", "sub", "br"]);
+    function inlineText(el: Element, display: string) {
+      if (!(el instanceof HTMLElement) || grouped.has(el) || !el.childElementCount ||
+        !["block", "inline", "inline-block", "flow-root", "list-item"].includes(display)) return;
+      const leaves: (Text | HTMLBRElement)[] = [], members: Element[] = [];
+      function visit(parent: Element): boolean {
+        for (const child of parent.childNodes) {
+          if (child instanceof Text) leaves.push(child);
+          if (!(child instanceof Element)) continue;
+          const style = getComputedStyle(child);
+          if (style.display === "none") continue;
+          if (style.display !== "inline" || !inlineTags.has(child.localName) || child.id || child.hasAttribute("role") ||
+              child.hasAttribute("aria-label") || child.hasAttribute("tabindex")) return false;
+          members.push(child);
+          if (child instanceof HTMLBRElement) leaves.push(child);
+          else if (!visit(child)) return false;
+        }
+        return true;
+      }
+      if (!visit(el) || !members.some(child => !(child instanceof HTMLBRElement))) return;
+      const displayed = el.innerText;
+      const runs = leaves.map(leaf => ({ node: indices.get(leaf.parentElement!)!,
+        text: leaf instanceof Text ? leaf.data : "\n" }));
+      if (!displayed) return;
+      if (runs.map(run => run.text).join("") !== displayed) {
+        // Chromium supplies collapsed whitespace and transformed text with the real inline boundaries.
+        const selection = window.getSelection()!, range = document.createRange();
+        try {
+          for (const [i, leaf] of leaves.entries()) {
+            if (!(leaf instanceof Text)) continue;
+            range.selectNodeContents(leaf);
+            selection.removeAllRanges();
+            selection.addRange(range);
+            runs[i]!.text = selection.toString();
+          }
+        } finally { selection.removeAllRanges(); }
+        if (runs.map(run => run.text).join("") !== displayed) return;
+      }
+      for (const child of members) grouped.add(child);
+      return runs.filter(run => run.text);
+    }
     const nodes = elements.map((el, index) => {
       const rect = el.getBoundingClientRect(), style = getComputedStyle(el);
       const pseudo = (selector: string) => {
         const p = getComputedStyle(el, selector);
         return ["none", "normal"].includes(p.content) ? undefined : { content: p.content, style: styles(p) };
       };
+      const box = (r: DOMRect) => ({ x: r.x, y: r.y, width: r.width, height: r.height });
+      const direct = [...el.childNodes].filter(node => node.nodeType === Node.TEXT_NODE);
+      const runs = direct.filter(node => node.textContent?.trim()).map(node => {
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        let next = node.nextSibling;
+        while (next && !(next instanceof Element)) next = next.nextSibling;
+        const value = node.textContent!;
+        return { before: next ? indices.get(next as Element) : undefined,
+          text: ["normal", "nowrap"].includes(style.whiteSpace) ? value.replace(/[\t\n\f\r ]+/g, " ").trim() : value,
+          rect: box(range.getBoundingClientRect()), lines: [...range.getClientRects()].map(box) };
+      });
+      const inline = inlineText(el, style.display);
+      // Keep box geometry and native IDs for embedded controls and other non-text children.
+      const mixed = !inline && runs.length > 0 && [...el.children].some(child =>
+        getComputedStyle(child).display !== "none" && child.localName !== "br");
       return { index, parent: el.parentElement ? indices.get(el.parentElement) : null, tag: el.localName,
-        id: el.id || undefined, text: [...el.childNodes].filter(n => n.nodeType === Node.TEXT_NODE).map(n => n.textContent).join(""),
-        rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height }, style: styles(style),
-        attributes: Object.fromEntries(["class", "role", "aria-label", "alt", "placeholder", "type", "value", "max", "checked"]
+        id: el.id || undefined, visibleText: el instanceof HTMLElement && runs.length && !mixed ? el.innerText : undefined,
+        text: direct.map(node => node.textContent).join(""), textRuns: mixed ? runs : undefined, inlineText: inline,
+        rect: box(rect), style: styles(style),
+        attributes: Object.fromEntries(["class", "role", "aria-label", "aria-checked", "aria-selected", "alt", "placeholder", "type", "value", "max", "checked"]
           .filter(name => el.hasAttribute(name)).map(name => [name, el.getAttribute(name)])),
-        lines: [...el.childNodes].filter(n => n.nodeType === Node.TEXT_NODE && n.textContent?.trim()).flatMap(text => {
-          const range = document.createRange();
-          range.selectNodeContents(text);
-          return [...range.getClientRects()].map(r => ({ x: r.x, y: r.y, width: r.width, height: r.height }));
-        }),
+        lines: runs.flatMap(run => run.lines),
         image: el instanceof HTMLImageElement ? el.currentSrc : undefined,
         before: pseudo("::before"), after: pseudo("::after") };
     });
@@ -90,15 +177,101 @@ async function measure(page: Page) {
       const delta = el.scrollHeight - el.clientHeight;
       return delta > 1 && el.clientHeight > 0 ? [{ index, height: el.clientHeight, delta }] : [];
     }).sort((a, b) => b.delta - a.delta);
-    return { nodes, vectors, scrollers, scheme: matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light",
+    const systemUi: { index: number; kind: "status" | "gesture"; height: number }[] = [];
+    for (const kind of ["status", "gesture"] as const) {
+      const id = bars?.[kind];
+      if (!id) continue;
+      const matches = elements.filter(el => el.id === id);
+      const el = matches[0];
+      if (!el || matches.length !== 1 || el === document.body || el === document.documentElement)
+        throw new Error("System bar must identify one dedicated element: " + id);
+      const r = el.getBoundingClientRect();
+      const interactive = 'button, a[href], input, textarea, select, [role=button], [role=switch], [tabindex], [contenteditable=true]';
+      if (el.matches(interactive) || el.querySelector(interactive) || [...el.querySelectorAll("*"), el].some(n =>
+        [...n.childNodes].some(c => c.nodeType === Node.TEXT_NODE && c.textContent?.trim() && !/^\d{1,2}:\d{2}$/.test(c.textContent.trim()))))
+        throw new Error("System bar contains content or controls: " + id);
+      if (r.width <= 0 || r.height <= 0 || Math.abs(kind === "status" ? r.top : r.bottom - innerHeight) > 1 ||
+          r.left < -1 || r.right > innerWidth + 1 || systemUi.some(b => b.index === indices.get(el)))
+        throw new Error("System bar must be visible at its designated viewport edge: " + id);
+      systemUi.push({ index: indices.get(el)!, kind, height: r.height });
+    }
+    return { nodes, vectors, scrollers, systemUi, scheme: matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light",
       horizontal_overflow: Math.max(0, document.documentElement.scrollWidth - innerWidth) };
-  });
+  }, systemBars);
+  // Computed font-family names the requested stack. Chromium reports the faces used for real glyphs.
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    await cdp.send("DOM.enable");
+    await cdp.send("CSS.enable");
+    const { root } = await cdp.send("DOM.getDocument", { depth: 0 });
+    const { nodeIds } = await cdp.send("DOM.querySelectorAll", { nodeId: root.nodeId, selector: "html, body, body *" });
+    invariant(nodeIds.length === measured.nodes.length, "EVIDENCE_MISSING", "DOM changed before measuring fonts");
+    const textNodes = measured.nodes.filter(n => n.rect.width && n.rect.height &&
+      (n.text.trim() || n.attributes.placeholder || n.attributes.value || n.before || n.after));
+    const faces = new Map<number, { familyName: string; postScriptName: string; isCustomFont: boolean; glyphCount: number }[]>();
+    for (let i = 0; i < textNodes.length; i += 24) {
+      await Promise.all(textNodes.slice(i, i + 24).map(async n => {
+        const { fonts } = await cdp.send("CSS.getPlatformFontsForNode", { nodeId: nodeIds[n.index]! });
+        faces.set(n.index, fonts);
+      }));
+    }
+    // Blink's post-layout text boxes carry UTF-16 offsets after shaping, including CSS soft wraps.
+    const paragraphs = measured.nodes.filter(n => n.style.direction === "ltr" && n.style["writing-mode"] === "horizontal-tb" &&
+      n.style["text-indent"] === "0px" && n.style["white-space"] === "normal" &&
+      ["left", "start", "center", "right", "end", "-webkit-auto"].includes(n.style["text-align"]!) &&
+      !n.textRuns && (n.inlineText || n.visibleText && n.lines.length > 1));
+    const wrapped = new Map<number, TextLine[]>();
+    if (paragraphs.length) {
+      const { documents: [doc], strings } = await cdp.send("DOMSnapshot.captureSnapshot", { computedStyles: [] });
+      invariant(doc, "EVIDENCE_MISSING", "Missing browser layout snapshot");
+      const { nodes, layout, textBoxes } = doc;
+      const { nodeType, parentIndex, backendNodeId } = nodes;
+      invariant(nodeType && parentIndex && backendNodeId, "EVIDENCE_MISSING", "Incomplete browser layout tree");
+      const owners = new Set<number>();
+      for (const li of textBoxes.layoutIndex) {
+        const ni = layout.nodeIndex[li]!;
+        if (nodeType[ni] === 3) owners.add(parentIndex[ni]!);
+      }
+      const parents = [...owners];
+      const frontend = parents.length ? (await cdp.send("DOM.pushNodesByBackendIdsToFrontend", {
+        backendNodeIds: parents.map(i => backendNodeId[i]!)
+      })).nodeIds : [];
+      const indices = new Map(nodeIds.map((id, i) => [id, i]));
+      const owner = new Map(parents.map((parent, i) => [parent, indices.get(frontend[i]!)]));
+      const fragments = new Map<number, TextFragment[]>();
+      for (const [i, li] of textBoxes.layoutIndex.entries()) {
+        const ni = layout.nodeIndex[li]!;
+        if (nodeType[ni] !== 3) continue;
+        const node = owner.get(parentIndex[ni]!);
+        if (node === undefined) continue;
+        const [x, y, width, height] = textBoxes.bounds[i]! as [number, number, number, number];
+        if (!width || !height) continue;
+        const start = textBoxes.start[i]!, raw = strings[layout.text[li]!]!;
+        const text = raw.slice(start, start + textBoxes.length[i]!).replace(/[\t\n\f\r ]+/g, " ");
+        const list = fragments.get(node) ?? [];
+        list.push({ node, text, x, y, width, height });
+        fragments.set(node, list);
+      }
+      for (const p of paragraphs) {
+        const expected = p.inlineText?.map(r => r.text).join("") ?? p.visibleText!;
+        const owners = new Set(p.inlineText?.map(r => r.node) ?? [p.index]);
+        const boxes = [...owners].flatMap(i => fragments.get(i) ?? []);
+        if (![...owners].every(i => measured.nodes[i]!.style.direction === "ltr")) continue;
+        const lines = softWrappedLines(expected, boxes);
+        if (lines) wrapped.set(p.index, lines);
+      }
+    }
+    return { ...measured, nodes: measured.nodes.map(n => ({ ...n, rendered_fonts: faces.get(n.index), wrappedLines: wrapped.get(n.index) })) };
+  } finally { await cdp.detach(); }
 }
 
+export type MeasuredElement = Awaited<ReturnType<typeof measure>>["nodes"][number];
+
 export async function captureHtml(source: string, sourceHash: string, viewport: Viewport, scale: number, signal: AbortSignal,
-  resource: (file: string, kind: string) => Resource, media: (id: string, bytes: Buffer, ext: string) => string) {
+  resource: (file: string, kind: string) => Resource, media: (id: string, bytes: Buffer, ext: string) => string, systemBars?: SystemBars) {
   checkStaticHtml(source);
-  invariant(viewport.width * viewport.height * scale ** 2 <= 4_000_000, "INVALID_INPUT", "Reference viewport exceeds four million pixels");
+  const width = Math.round(viewport.width * scale), height = Math.round(viewport.height * scale);
+  invariant(width * height <= 4_000_000, "INVALID_INPUT", "Reference viewport exceeds four million pixels");
   signal.throwIfAborted();
   const executablePath = process.env.DEVECO_CHROME;
   invariant(!executablePath || path.isAbsolute(executablePath), "INVALID_INPUT", "DEVECO_CHROME must be an absolute browser path");
@@ -156,11 +329,11 @@ export async function captureHtml(source: string, sourceHash: string, viewport: 
       await page.emulateMedia({ colorScheme: scheme });
       await page.goto(entry, { waitUntil: "load" });
       if (failure) throw failure;
-      const measured = await measure(page).catch(error => {
+      const measured = await measure(page, systemBars).catch(error => {
         if (failure) throw failure;
         throw new ToolError("EVIDENCE_MISSING", "Could not measure the rendered design or decode its images", { cause: String(error) });
       });
-      const { nodes, vectors, scrollers, horizontal_overflow, scheme: actual } = measured;
+      const { nodes, vectors, scrollers, systemUi, horizontal_overflow, scheme: actual } = measured;
       invariant(actual === scheme, "EVIDENCE_MISSING", "Browser did not apply the selected color scheme");
       if (failure) throw failure;
       for (const { index, svg } of vectors) {
@@ -206,7 +379,7 @@ export async function captureHtml(source: string, sourceHash: string, viewport: 
           invariant(Math.abs(actualOffset - offset) <= 1, "EVIDENCE_MISSING", "Design did not reach the requested scroll offset");
         }
         const png = await page.screenshot({ type: "png" });
-        invariant(png.readUInt32BE(16) === viewport.width * scale && png.readUInt32BE(20) === viewport.height * scale,
+        invariant(png.readUInt32BE(16) === width && png.readUInt32BE(20) === height,
           "EVIDENCE_MISSING", "Reference image dimensions do not match the design viewport");
         const file = scheme + "-" + String(i).padStart(2, "0") + ".png";
         save(file, png);
@@ -215,7 +388,6 @@ export async function captureHtml(source: string, sourceHash: string, viewport: 
       if (failure) throw failure;
       let overview = frames[0]!.file;
       if (frames.length > 1) {
-        const width = viewport.width * scale, height = viewport.height * scale;
         invariant(width * height * frames.length <= 16_000_000 && height * frames.length <= 32767,
           "INVALID_INPUT", "Reference overview exceeds capture limits. Split the design or reduce the pixel ratio.");
         // Keep viewport frames as the comparison targets. The stacked view is for human inspection.
@@ -239,7 +411,7 @@ export async function captureHtml(source: string, sourceHash: string, viewport: 
         await sheet.close();
       }
       const facts = scheme + "-layout.json";
-      save(facts, Buffer.from(JSON.stringify({ source_sha256: sourceHash, viewport, scale, scheme, nodes,
+      save(facts, Buffer.from(JSON.stringify({ source_sha256: sourceHash, viewport, scale, scheme, nodes, systemUi,
         resource_sha256: resourceHashes(), overview, scrollers, captured_scroller: scroller?.index ?? null, horizontal_overflow, frames })));
       themes.push({ scheme, facts, overview, nodes: nodes.length, frames, horizontal_overflow, additional_scrollers: Math.max(0, scrollers.length - 1) });
       await page.close();

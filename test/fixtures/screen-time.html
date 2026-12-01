@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Screen Time · Weekly Activity</title>
+<style>
+:root { color-scheme:light; --bg:#f2f2f7;--card:#fff;--ink:#17171b;--sub:#62636c;--rail:#e9e9ef;--line:#d8d8df;--accent:#315bd1;--social:#496de3;--reading:#35a99c;--other:#eca34f;--seg:#e5e5ec; }
+@media(prefers-color-scheme:dark){:root { color-scheme:dark;--bg:#101014;--card:#222227;--ink:#f4f4f7;--sub:#aaaab3;--rail:#36363e;--line:#44444c;--accent:#96acff;--social:#839bff;--reading:#62cdbf;--other:#f3b977;--seg:#303037; }}
+*{box-sizing:border-box}html,body{margin:0}body{font-family:-apple-system,BlinkMacSystemFont,Arial,sans-serif;background:var(--bg);color:var(--ink)}
+#layoutRoot{width:360px;height:650px;background:var(--bg)} nav{position:relative;height:48px;display:flex;align-items:center;justify-content:center;border-bottom:1px solid var(--line);font-size:16px;font-weight:600}
+nav .back{position:absolute;left:16px;color:var(--accent);font-weight:400;font-size:15px} #activityScroll{height:602px;overflow-y:auto;scrollbar-width:none}main{padding:10px 16px 18px}
+h1,h2,p{margin:0}h1{font-size:31px;letter-spacing:-1px;line-height:40px} .date{font-size:13px;color:var(--sub);line-height:22px}
+.segment{margin:10px 0 12px;display:flex;background:var(--seg);padding:3px;border-radius:9px;height:34px}
+.segment span{flex:1;text-align:center;font-size:13px;line-height:28px}.segment .selected{font-weight:600;background:var(--card);border-radius:7px}
+.card{background:var(--card);border-radius:16px;overflow:hidden}.summary{padding:14px 16px}.kicker,.muted{font-size:13px;color:var(--sub);line-height:18px}
+.headline{display:flex;align-items:center;justify-content:space-between;height:41px}.total{font-size:30px;letter-spacing:-1px;font-weight:700}.trend{color:var(--reading);font-size:12px;font-weight:600}
+.plot{height:84px;display:flex;margin-top:8px;gap:6px}.chart{position:relative;flex:1;display:flex;align-items:flex-end;justify-content:space-around}
+.guides{position:absolute;inset:0;display:flex;flex-direction:column;justify-content:space-between}.guides i{height:1px;background:var(--line)}
+.stack{width:17px;z-index:1;border-radius:3px 3px 0 0;overflow:hidden;display:flex;flex-direction:column;justify-content:flex-end}.stack i{display:block}
+.blue{background:var(--social)}.mint{background:var(--reading)}.amber{background:var(--other)}.scale{width:22px;display:flex;flex-direction:column;justify-content:space-between;font-size:10px;color:var(--sub);line-height:11px}
+.days{height:18px;margin-right:28px;display:flex;align-items:center;justify-content:space-around;font-size:10px;color:var(--sub)}.days span{width:17px;text-align:center}
+.legend{display:flex;gap:14px;height:24px;align-items:center}.legend span{display:flex;align-items:center;gap:5px;font-size:11px;color:var(--sub)}.legend i{width:7px;height:7px;border-radius:50%}
+.section{height:44px;display:flex;align-items:flex-end;padding-bottom:7px;justify-content:space-between}h2{font-size:19px;line-height:24px;letter-spacing:-.35px}.section small{font-size:12px;line-height:20px;color:var(--sub)}
+.row{padding:0 14px;height:54px;display:flex;align-items:center;gap:10px;position:relative}.row+.row:before{content:"";position:absolute;left:54px;right:0;top:0;height:1px;background:var(--line)}
+.row svg{flex:none}.copy{flex:1;min-width:0}.title{font-size:15px;line-height:20px;font-weight:500}.track{margin-top:4px;height:4px;width:106px;border-radius:2px;background:var(--rail);overflow:hidden}.track i{display:block;height:100%;border-radius:2px}
+.value{font-size:13px;color:var(--sub);line-height:18px}.tiles{display:grid;grid-template-columns:1fr 1fr;gap:10px}.tile{padding:12px 14px}.stat{font-size:23px;line-height:31px;font-weight:650}
+.spark{height:24px;display:flex;align-items:flex-end;gap:3px}.spark i{flex:1;border-radius:2px 2px 0 0}.pair{display:flex;align-items:center;justify-content:space-between}
+.limitcard{padding:14px 16px}.limitbar{height:8px;border-radius:4px;background:var(--rail);margin:10px 0 7px;overflow:hidden}.limitbar i{display:block;background:var(--other);width:72%;height:100%}
+.switch{width:40px;height:24px;border-radius:12px;background:#34aa69;display:flex;align-items:center;justify-content:flex-end;padding:2px}.switch i{width:20px;height:20px;border-radius:50%;background:white}
+.foot{padding:9px 4px 0;color:var(--sub);font-size:12px;line-height:17px}
+</style></head><body><div id="layoutRoot"><nav id="navbar"><span class="back">‹ Settings</span><span>Screen Time</span></nav><div id="activityScroll"><main>
+<h1 id="pageTitle">Weekly Activity</h1><p class="date" id="range">November 23 – 29</p>
+<div class="segment" id="period"><span>Day</span><span class="selected" id="weekTab">Week</span></div>
+<section id="summary" class="card summary"><div class="kicker">Daily average</div><div class="headline"><strong class="total" id="average">3h 42m</strong><span class="trend">↓ 12% this week</span></div>
+<div class="plot"><div class="chart" id="chart"><div class="guides"><i></i><i></i><i></i></div>
+<div class="stack" id="bar0"><i class="amber" style="height:9px"></i><i class="mint" style="height:14px"></i><i class="blue" style="height:29px"></i></div>
+<div class="stack" id="bar1"><i class="amber" style="height:12px"></i><i class="mint" style="height:15px"></i><i class="blue" style="height:43px"></i></div>
+<div class="stack" id="bar2"><i class="amber" style="height:8px"></i><i class="mint" style="height:21px"></i><i class="blue" style="height:32px"></i></div>
+<div class="stack" id="bar3"><i class="amber" style="height:14px"></i><i class="mint" style="height:17px"></i><i class="blue" style="height:47px"></i></div>
+<div class="stack" id="bar4"><i class="amber" style="height:14px"></i><i class="mint" style="height:11px"></i><i class="blue" style="height:38px"></i></div>
+<div class="stack" id="bar5"><i class="amber" style="height:8px"></i><i class="mint" style="height:17px"></i><i class="blue" style="height:24px"></i></div>
+<div class="stack" id="bar6"><i class="amber" style="height:6px"></i><i class="mint" style="height:10px"></i><i class="blue" style="height:27px"></i></div>
+</div><div class="scale"><span>6h</span><span>3h</span><span>0</span></div></div><div class="days"><span>M</span><span>T</span><span>W</span><span>T</span><span>F</span><span>S</span><span>S</span></div>
+<div class="legend"><span><i class="blue"></i>Social</span><span><i class="mint"></i>Reading</span><span><i class="amber"></i>Other</span></div></section>
+<div class="section"><h2>Most Used</h2><small>Daily average</small></div>
+<section class="card" id="rankings">
+<div class="row" id="row_messages"><svg id="icon_messages" width="30" height="30" viewBox="0 0 24 24" role="img" aria-label="messages"><rect width="24" height="24" rx="6" fill="#31bf65"/><path d="M5 15a8 6.5 0 1 1 4 3l-4 2 1-4z" fill="white"/></svg><div class="copy"><div class="title" id="name_messages">Messages</div><div class="track"><i class="blue" style="width:90px"></i></div></div><span class="value">1h 18m</span></div>
+<div class="row" id="row_safari"><svg id="icon_safari" width="30" height="30" viewBox="0 0 24 24" role="img" aria-label="safari"><rect width="24" height="24" rx="6" fill="#087df1"/><circle cx="12" cy="12" r="8" fill="none" stroke="white" stroke-width="1.6"/><path d="m16.7 6.4-3.3 7-7 4 4.1-7z" fill="white"/><path d="m16.7 6.4-3.3 7-2.9-3z" fill="#ff675e"/></svg><div class="copy"><div class="title" id="name_safari">Safari</div><div class="track"><i class="mint" style="width:62px"></i></div></div><span class="value">54m</span></div>
+<div class="row" id="row_books"><svg id="icon_books" width="30" height="30" viewBox="0 0 24 24" role="img" aria-label="books"><rect width="24" height="24" rx="6" fill="#ed8b24"/><path d="M3.5 6q5-1.8 8 1v12q-3-2.8-8-1zm17 0q-5-1.8-8 1v12q3-2.8 8-1z" fill="white"/></svg><div class="copy"><div class="title" id="name_books">Books</div><div class="track"><i class="amber" style="width:37px"></i></div></div><span class="value">32m</span></div>
+</section><div class="section"><h2>Activity Details</h2><small>This week</small></div>
+<div class="tiles" id="tiles"><section class="card tile" id="pickups"><div class="kicker">Pickups</div><div class="stat">48</div><div class="spark"><i class="blue" style="height:10px"></i><i class="blue" style="height:16px"></i><i class="blue" style="height:12px"></i><i class="blue" style="height:20px"></i><i class="blue" style="height:13px"></i><i class="blue" style="height:23px"></i><i class="blue" style="height:19px"></i><i class="blue" style="height:15px"></i><i class="blue" style="height:11px"></i><i class="blue" style="height:16px"></i><i class="blue" style="height:13px"></i><i class="blue" style="height:8px"></i></div></section>
+<section class="card tile" id="notifications"><div class="kicker">Notifications</div><div class="stat">126</div><div class="spark"><i class="mint" style="height:7px"></i><i class="mint" style="height:13px"></i><i class="mint" style="height:19px"></i><i class="mint" style="height:23px"></i><i class="mint" style="height:16px"></i><i class="mint" style="height:21px"></i><i class="mint" style="height:12px"></i><i class="mint" style="height:15px"></i><i class="mint" style="height:12px"></i><i class="mint" style="height:20px"></i><i class="mint" style="height:10px"></i><i class="mint" style="height:7px"></i></div></section>
+</div><div class="section"><h2>App Limits</h2><small>Weekdays</small></div>
+<section class="card limitcard" id="budget"><div class="pair"><div class="title">Social apps</div><div class="value">43 of 60 min</div></div><div class="limitbar"><i id="progress"></i></div><p class="muted">17 minutes remaining today</p></section>
+<div class="section"><h2>Schedule & Sharing</h2><small></small></div>
+<section class="card" id="settings">
+<div class="row" id="row_downtime"><svg id="icon_downtime" width="30" height="30" viewBox="0 0 24 24" role="img" aria-label="downtime"><rect width="24" height="24" rx="6" fill="#7764da"/><path d="M15.5 4a8.5 8.5 0 1 0 4.5 12.5A8 8 0 0 1 15.5 4z" fill="white"/></svg><div class="copy title" id="name_downtime">Downtime</div><span class="value">22:00 – 07:00</span></div>
+<div class="row" id="row_limits"><svg id="icon_limits" width="30" height="30" viewBox="0 0 24 24" role="img" aria-label="limits"><rect width="24" height="24" rx="6" fill="#ed8b24"/><path d="M7 4h10M7 20h10M8 5c0 5 4 5.5 4 7s-4 2-4 7m8-14c0 5-4 5.5-4 7s4 2 4 7" fill="none" stroke="white" stroke-width="1.8"/></svg><div class="copy title" id="name_limits">Daily limit</div><span class="value">1 hour</span></div>
+<div class="row" id="row_share"><svg id="icon_share" width="30" height="30" viewBox="0 0 24 24" role="img" aria-label="share"><rect width="24" height="24" rx="6" fill="#087df1"/><rect x="4" y="5" width="12" height="10" rx="1.5" fill="none" stroke="white" stroke-width="1.5"/><rect x="14" y="10" width="6.5" height="10" rx="1.3" fill="none" stroke="white" stroke-width="1.5"/></svg><div class="copy title" id="name_share">Share Across Devices</div><span class="switch" id="sharing" role="switch" aria-checked="true"><i></i></span></div>
+</section><p id="footer" class="foot">Activity is combined across devices signed in to your account.</p></main></div></div></body></html>

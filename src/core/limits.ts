@@ -1,0 +1,9 @@
+/** Shared wait/timeout limits and build metadata kept dependency-free so server startup never loads zod or json5 eagerly. */
+export const MAX_WAIT_MS = 55000;
+/** Budget of one synchronous UI call (assert, act steps): MAX_WAIT_MS minus room for the final dump/response. */
+export const SYNC_WAIT_MS = MAX_WAIT_MS - 3000;
+
+declare const __DEVECO_BUILD__: { version: string; input_hash: string; generation?: string };
+export const buildInfo = typeof __DEVECO_BUILD__ === "undefined"
+  ? { version: "0.0.0-dev", input_hash: "unbundled" } : __DEVECO_BUILD__;
+export const version = buildInfo.version;

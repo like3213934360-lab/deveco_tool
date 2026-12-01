@@ -97,6 +97,7 @@ export async function request(team: string, route: string, method: string, body?
         : /205389859/.test(text) ? "Device limit reached: remove unused devices in AGC"
         : /205389872/.test(text) ? "Certificate limit reached for this team. Keep existing signing material and build with it; request additional quota in AGC. Auto replacement also needs a free slot and never revokes a working certificate to make room."
         : /205389904/.test(text) ? "This account is not enabled for HarmonyOS app development in this team: apply for the permission in AppGallery Connect, or use another team (auth action=teams)"
+        : /agreement/i.test(text) ? "Sign the HUAWEI Developer Basic Service Agreement in AppGallery Connect or DevEco Studio first"
         : /205389830/.test(text) ? "A profile with this name already exists: use another name" : undefined;
       throw new ToolError("SIGN_CLOUD_REJECTED", `AGC rejected ${route} (${data.ret.code}): ${data.ret.msg ?? ""}`, undefined, hint);
     }

@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: white; color: #212635; font: 16px/24px sans-serif; }
+  main { width: 300px; height: 500px; padding: 16px; }
+  p { margin: 0 0 12px; width: 241px; }
+  #mixed { line-height: 26px; }
+  b { color: #914222; }
+  #normal { line-height: normal; width: 224px; }
+  #compact { font: 14px/21px sans-serif; width: 200px; }
+  @media (prefers-color-scheme: dark) {
+    html, body { background: #171920; color: #eef2ff; }
+    b { color: #ffb28d; }
+  }
+</style>
+<main id="layoutRoot">
+  <p id="plain">Please check the backup schedule before connecting another external storage device.</p>
+  <p id="mixed">Review <b>the new settings</b> before leaving the office. 当前更改将自动保存到这台设备。</p>
+  <p id="normal">默认行高测试：文件已加密，所有更改会在下次连接时自动同步。请检查上次备份时间。</p>
+  <p id="compact">Chapter 12 / Signal processing and verification. Read the summary and compare both charts.</p>
+</main></html>
