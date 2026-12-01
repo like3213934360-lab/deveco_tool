@@ -1,6 +1,5 @@
 import fs from "node:fs";
 import path from "node:path";
-import JSON5 from "json5";
 import { z } from "zod";
 import { invariant } from "../core/errors.js";
 import { readJson5, walk } from "../core/files.js";

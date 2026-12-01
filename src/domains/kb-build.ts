@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { assetRoot, version as mcpVersion } from "../core/config.js";
 import { invariant } from "../core/errors.js";
+import { fileSha256 } from "../core/files.js";
 import { run } from "../core/proc.js";
 import { catalogs, KB_SCHEMA, UPSTREAM_API_VERSION, validatePack, type Manifest } from "./knowledge.js";
 
@@ -111,7 +112,7 @@ export async function buildKnowledgePack(options: { upstream: string; out: strin
         local: { files: localDocs.length, generator: `deveco-mcp ${mcpVersion}`, content_sha256: contentSha256 },
       },
       created_at: new Date().toISOString(),
-      docs_sha256: sha256File(docsOut),
+      docs_sha256: await fileSha256(docsOut),
       counts,
     };
     fs.writeFileSync(path.join(target, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
@@ -150,26 +151,18 @@ export async function buildKnowledgePack(options: { upstream: string; out: strin
 
 /** Recognize the legacy docs/ layout and the upstream kb/source/ layout with its archive metadata. */
 async function docsRoot(file: string): Promise<"docs" | "kb/source" | undefined> {
-  const yauzl = (await import("yauzl")).default;
-  return new Promise((resolve, reject) => {
-    yauzl.open(file, { lazyEntries: true, decodeStrings: false }, (error, zip) => {
-      if (error || !zip) return reject(error);
-      let files = 0, legacy = 0, source = 0, metadata = 0;
-      zip.on("entry", (entry) => {
-        const name = Buffer.isBuffer(entry.fileName) ? (entry.fileName as unknown as Buffer).toString("utf8") : String(entry.fileName);
-        if (!name.endsWith("/")) {
-          files++;
-          if (name.startsWith("docs/")) legacy++;
-          else if (name.startsWith("kb/source/")) source++;
-          else if (name === "kb/knowledgebase-meta.json" || name === "kb/mdfile-state.jsonl") metadata++;
-        }
-        zip.readEntry();
-      });
-      zip.on("end", () => resolve(legacy && legacy === files ? "docs" : source && source + metadata === files ? "kb/source" : undefined));
-      zip.on("error", reject);
-      zip.readEntry();
-    });
-  });
+  const { openPromise } = await import("yauzl");
+  const zip = await openPromise(file, { lazyEntries: true, decodeStrings: false });
+  let files = 0, legacy = 0, source = 0, metadata = 0;
+  for await (const entry of zip.eachEntry()) {
+    const name = entry.fileNameRaw.toString("utf8");
+    if (name.endsWith("/")) continue;
+    files++;
+    if (name.startsWith("docs/")) legacy++;
+    else if (name.startsWith("kb/source/")) source++;
+    else if (name === "kb/knowledgebase-meta.json" || name === "kb/mdfile-state.jsonl") metadata++;
+  }
+  return legacy && legacy === files ? "docs" : source && source + metadata === files ? "kb/source" : undefined;
 }
 
 type LocalDocument = { id: string; title: string; catalog: number; file: string; text: string; relative: string };
@@ -251,8 +244,4 @@ function segmentText(text: string) {
 function sdkRange(meta: Record<string, unknown>): [number, number] | undefined {
   const value = meta.sdkApiRange;
   return Array.isArray(value) && value.length === 2 ? [Number(value[0]), Number(value[1])] : undefined;
-}
-
-function sha256File(file: string) {
-  return crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
 }

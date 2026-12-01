@@ -3,7 +3,6 @@ import { bundleInputScan } from "../support/input-scan.mjs";
 // Efficiency features (batch UI steps, screen diff, incremental preflight, ...): pure logic, no device.
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";

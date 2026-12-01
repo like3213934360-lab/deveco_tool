@@ -99,10 +99,12 @@ export function select(nodes: UiNode[], s: Selector): UiNode[] {
   const type = s.type?.toLowerCase();
   const mode = s.text_match ?? (s.exact ? "exact" : "contains");
   const scope = s.within ? new Set(subtree(nodes, s.within).map((n) => n.i)) : undefined;
-  const hits = queryNodes(nodes, s).filter((n) =>
+  const candidates = queryNodes(nodes, s);
+  const description = s.description?.toLowerCase();
+  const matches = (n: UiNode) =>
     (!scope || scope.has(n.i)) &&
     (text === undefined || (mode === "exact" ? n.text.toLowerCase() === text : mode === "prefix" ? n.text.toLowerCase().startsWith(text) : mode === "suffix" ? n.text.toLowerCase().endsWith(text) : n.text.toLowerCase().includes(text))) &&
-    (s.description === undefined || n.description?.toLowerCase().includes(s.description.toLowerCase())) &&
+    (description === undefined || n.description?.toLowerCase().includes(description)) &&
     (s.focused === undefined || n.focused === s.focused) &&
     (s.scrollable === undefined || n.scrollable === s.scrollable) &&
     (s.long_clickable === undefined || n.long_clickable === s.long_clickable) &&
@@ -115,9 +117,13 @@ export function select(nodes: UiNode[], s: Selector): UiNode[] {
     (s.checked === undefined || n.checked === s.checked) &&
     (s.selected === undefined || n.selected === s.selected) &&
     (s.enabled === undefined || n.enabled === s.enabled) &&
-    n.visible !== false && !!n.rect && n.rect.x2 > n.rect.x1 && n.rect.y2 > n.rect.y1,
-  );
-  return s.index !== undefined ? (hits.at(s.index) ? [hits.at(s.index)!] : []) : hits;
+    n.visible !== false && !!n.rect && n.rect.x2 > n.rect.x1 && n.rect.y2 > n.rect.y1;
+  if (s.index === undefined) return candidates.filter(matches);
+  const fromEnd = s.index < 0;
+  let remaining = fromEnd ? -s.index - 1 : s.index;
+  const atIndex = (n: UiNode) => matches(n) && remaining-- === 0;
+  const hit = fromEnd ? candidates.findLast(atIndex) : candidates.find(atIndex);
+  return hit ? [hit] : [];
 }
 
 export function center(node: UiNode) {
@@ -1294,7 +1300,7 @@ export function pickMatch(matches: UiNode[], selector: Selector) {
   const clickable = matches.filter((m) => m.clickable);
   if (clickable.length === 1) return clickable[0];
   if (matches.length > 1 && matches.every((m) => m.text === matches[0]!.text))
-    return [...matches].sort((a, b) => a.rect!.y1 - b.rect!.y1 || a.rect!.x1 - b.rect!.x1)[0];
+    return matches.reduce((best, node) => (node.rect!.y1 - best.rect!.y1 || node.rect!.x1 - best.rect!.x1) < 0 ? node : best);
   return undefined;
 }
 

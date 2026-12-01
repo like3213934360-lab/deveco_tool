@@ -4,7 +4,7 @@ import { assetRoot } from "../core/config.js";
 import { invariant, ToolError } from "../core/errors.js";
 import { saveArtifact } from "../core/artifacts.js";
 import { faultlogNames, readFaultlog } from "./device.js";
-import { locate, type ResolvedRef } from "./sourcemap.js";
+import { locate, sourceProject, type ResolvedRef } from "./sourcemap.js";
 
 /* ------------------------------ crash parsing ------------------------------ */
 
@@ -310,8 +310,7 @@ export async function diagnoseCrash(input: { target?: string; bundle?: string; l
 export async function projectModel(root: string) {
   try {
     const { inspectProject } = await import("./project.js");
-    const p = inspectProject(root);
-    return { root: p.root, product: p.product, modules: p.modules.map((m) => ({ name: m.name, root: m.root, target: m.target })) };
+    return sourceProject(inspectProject(root));
   } catch {
     return undefined;
   }

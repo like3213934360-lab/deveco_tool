@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { violations, legal, runtime } from "../fixtures/checker.mjs";
-import { session, required, hashes } from "../support/acceptance.mjs";
+import { session, required, hashes, isAppInstalled } from "../support/acceptance.mjs";
 import { waitJob } from "../support/mcp.mjs";
 
 test("checker file scope and complete report", async (t) => {
@@ -175,17 +175,7 @@ test("checker runtime claims", async (t) => {
   const target = required("E2E_TARGET");
   const { call, job, directory } = await session(t);
   const api = (await call("device", { action: "info", target })).api_level;
-  const installed = async (bundle) => {
-    let offset = 0;
-    do {
-      const page = await call("device", { action: "app", operation: "list", target, offset, limit: 200 });
-      assert.ok(Array.isArray(page.bundles));
-      if (page.bundles.includes(bundle)) return true;
-      assert.ok(page.next_offset === null || Number.isInteger(page.next_offset) && page.next_offset > offset);
-      offset = page.next_offset;
-    } while (offset !== null);
-    return false;
-  };
+  const installed = (bundle) => isAppInstalled(call, target, bundle);
   for (const [rule, source] of Object.entries(runtime)) await t.test(rule, async () => {
     const project = path.join(directory, rule), bundle = `com.devecomcp.rules.r${crypto.randomUUID().replaceAll("-", "")}`;
     await call("project", { action: "create", project, app_name: "Rules", bundle_name: bundle, compatible_api: api });

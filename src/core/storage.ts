@@ -7,7 +7,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { packageRoot, stateDir } from "./config.js";
 import { database, writeState } from "./db.js";
 import { invariant } from "./errors.js";
-import { processIsGone } from "./proc.js";
+import { processIsGone } from "./pid.js";
 import { withResourceSnapshot } from "./operations.js";
 
 const DAY = 86400000;

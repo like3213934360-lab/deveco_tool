@@ -1,7 +1,7 @@
 import { isArtifactReference } from "./core/artifact-refs.js";
 import { errorResult, ToolError } from "./core/errors.js";
 import { MAX_WAIT_MS, SYNC_WAIT_MS, version } from "./core/limits.js";
-import { McpServer } from "./mcp.js";
+import { isRecord, McpServer } from "./mcp.js";
 import type { ToolDef } from "./registry.js";
 
 let loadedTools: Promise<{ z: typeof import("zod").z; tools: ToolDef[]; byName: Map<string, ToolDef> }> | undefined;
@@ -24,7 +24,6 @@ const instructions = [
   "Responses are summaries. Read any returned artifact id with job action=read artifact_id=<id>; line/limit page, grep filters. Artifacts and tracked local exports expire after 24h. Skill placement and updates are user-managed; no automatic distribution or synchronization.",
 ].join(" ");
 
-const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 /** Every artifact id in a response, wherever it is nested (result, error.details, reports[]...). Pure. */
 export function artifactIds(value: unknown, out = new Map<string, string>(), key = "", depth = 0): Map<string, string> {
   if (depth > 6 || value === null || value === undefined) return out;
@@ -59,21 +58,32 @@ function respond(value: unknown, isError = false) {
     value = rest;
   }
   content.unshift({ type: "text", text: JSON.stringify(value) });
-  return { content, ...(object(value) ? { structuredContent: value } : {}), ...(isError ? { isError: true } : {}) };
+  return { content, ...(isRecord(value) ? { structuredContent: value } : {}), ...(isError ? { isError: true } : {}) };
 }
 
 /** Edit distance, for "did you mean" on misspelled parameters. */
 function distance(a: string, b: string) {
-  const d = Array.from({ length: a.length + 1 }, (_, i) => [i, ...Array(b.length).fill(0)] as number[]);
-  for (let j = 1; j <= b.length; j++) d[0]![j] = j;
-  for (let i = 1; i <= a.length; i++)
-    for (let j = 1; j <= b.length; j++)
-      d[i]![j] = Math.min(d[i - 1]![j]! + 1, d[i]![j - 1]! + 1, d[i - 1]![j - 1]! + (a[i - 1] === b[j - 1] ? 0 : 1));
-  return d[a.length]![b.length]!;
+  if (b.length > a.length) [a, b] = [b, a];
+  const row = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    let diagonal = row[0]!;
+    row[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const above = row[j]!;
+      row[j] = Math.min(above + 1, row[j - 1]! + 1, diagonal + Number(a[i - 1] !== b[j - 1]));
+      diagonal = above;
+    }
+  }
+  return row[b.length]!;
 }
 function closest(name: string, known: string[]) {
-  const best = known.map((k) => [k, distance(name, k)] as const).sort((x, y) => x[1] - y[1])[0];
-  return best && best[1] <= Math.max(2, Math.floor(name.length / 3)) ? best[0] : undefined;
+  let best: string | undefined, minimum = Math.max(2, Math.floor(name.length / 3)) + 1;
+  for (const key of known) {
+    if (Math.abs(key.length - name.length) >= minimum) continue;
+    const edits = distance(name, key);
+    if (edits < minimum) { minimum = edits; best = key; }
+  }
+  return best;
 }
 
 /**
@@ -82,7 +92,7 @@ function closest(name: string, known: string[]) {
  * clamped instead of rejected, because hosts routinely ask for long waits.
  */
 export function checkArguments(tool: ToolDef, raw: unknown) {
-  if (!object(raw)) throw new ToolError("INVALID_INPUT", "Tool arguments must be an object");
+  if (!isRecord(raw)) throw new ToolError("INVALID_INPUT", "Tool arguments must be an object");
   const args = { ...raw };
   const notes: string[] = [];
   const shape = (tool.schema as unknown as { shape?: Record<string, unknown> }).shape ?? {};
@@ -119,7 +129,7 @@ export function checkArguments(tool: ToolDef, raw: unknown) {
   // post-deploy assertion) is independent of the tools/call response deadline.
   if (tool.name === "ui") {
     capTimeout(args, "");
-    if (object(args.assert)) { args.assert = { ...args.assert }; capTimeout(args.assert as Record<string, unknown>, "assert."); }
+    if (isRecord(args.assert)) { args.assert = { ...args.assert }; capTimeout(args.assert as Record<string, unknown>, "assert."); }
   }
   if (tool.name === "ui" && Array.isArray(args.steps)) {
     const before = notes.length;
@@ -202,7 +212,7 @@ export async function serve() {
     // Malformed MCP envelopes and unknown tools are protocol errors. Valid tool arguments
     // retain the actionable structured errors below (unknown fields, schemas, execution).
     if (typeof params.name !== "string" || !params.name.trim()
-      || (params.arguments !== undefined && !object(params.arguments)))
+      || (params.arguments !== undefined && !isRecord(params.arguments)))
       throw new ToolError("INVALID_INPUT", "tools/call requires a nonempty name and object arguments");
     const { z, byName } = await loadTools();
     const name = params.name;

@@ -11,6 +11,13 @@ import { importFixture } from "../support/bundle.mjs";
 import { waitJob as terminal } from "../support/mcp.mjs";
 import { workspace } from "../support/workspace.mjs";
 
+async function hapEntries(artifacts) {
+  const hap = artifacts.find(({ path }) => path.endsWith(".hap"));
+  assert.ok(hap, "The real SDK must build a HAP");
+  const archive = await openPromise(hap.path, { lazyEntries: true });
+  return Array.fromAsync(archive.eachEntry(), entry => entry.fileName);
+}
+
 test("Chrome isolates successive and concurrent designs and releases the process", { timeout: 45_000 }, async t => {
   const scratch = workspace("design-browser");
   t.after(scratch.remove);
@@ -144,11 +151,7 @@ test("reviewed ArkUI page and media import build into a HAP", async (t) => {
   assert.equal(fs.readFileSync(profile, "utf8"), registered);
 
   const { result } = await job("project", { action: "build", project, wait: 0 });
-  const hap = result.artifacts.find(({ path }) => path.endsWith(".hap"));
-  assert.ok(hap, "The real SDK must build a HAP");
-  const archive = await openPromise(hap.path, { lazyEntries: true });
-  const contained = [];
-  for await (const entry of archive.eachEntry()) contained.push(entry.fileName);
+  const contained = await hapEntries(result.artifacts);
   assert.ok(contained.some((file) => file.endsWith("/imported_image.svg")), JSON.stringify(contained));
 });
 
@@ -422,11 +425,8 @@ struct HostPage {
   fs.writeFileSync(path.join(materials, "external-svg.html"), '<svg xmlns="http://www.w3.org/2000/svg"><image href="https://example.org/resource.png"/></svg>');
   await assertRejected(exportArgs("ExternalAsset", { ...html, file: "external-svg.html" }), "CAPABILITY_UNAVAILABLE");
   const { result } = await job("project", { action: "build", project, wait: 0 });
-  const hap = result.artifacts.find(({ path }) => path.endsWith(".hap"));
-  assert.ok(hap);
-  const archive = await openPromise(hap.path, { lazyEntries: true });
-  const resources = [];
-  for await (const entry of archive.eachEntry()) if (/\.(?:png|svg)$/.test(entry.fileName)) resources.push(path.basename(entry.fileName));
+  const contained = await hapEntries(result.artifacts);
+  const resources = contained.filter(file => /\.(?:png|svg)$/.test(file)).map(file => path.basename(file));
   assert.equal(resources.filter((file) => file === bitmap).length, 1);
   for (const vector of vectors) assert.equal(resources.filter(file => file === vector).length, 1);
   assert.ok(resources.includes("host_badge.png"));
@@ -443,11 +443,7 @@ test("native C++ template builds a HAP with its NAPI library", async (t) => {
   assert.equal(conflict.data.error.code, "CONFLICT");
   assert.deepEqual(fs.readFileSync(source), original);
   const { result } = await job("project", { action: "build", project, debug_line: true, preflight: false, wait: 0 });
-  const hap = result.artifacts.find(({ path }) => path.endsWith(".hap"));
-  assert.ok(hap, "SDK build must return a HAP");
-  const archive = await openPromise(hap.path, { lazyEntries: true });
-  const contained = [];
-  for await (const entry of archive.eachEntry()) contained.push(entry.fileName);
+  const contained = await hapEntries(result.artifacts);
   for (const abi of ["arm64-v8a", "x86_64"]) assert.ok(contained.includes(`libs/${abi}/libentry.so`), JSON.stringify(contained));
   await t.test("symbolicate an SDK-generated ELF with a matching Build ID", async () => {
     const { checks } = await call("doctor", { remote: false });

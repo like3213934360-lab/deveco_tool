@@ -1,6 +1,5 @@
 import { z } from "zod";
 import { selectorSchema } from "../domains/selectors.js";
-export { selectorSchema } from "../domains/selectors.js";
 import { errorResult, invariant } from "../core/errors.js";
 import * as repeatModule from "../domains/repeat.js";
 import { fields, MAX_WAIT_MS, SYNC_WAIT_MS, tool } from "../registry.js";
@@ -159,6 +158,12 @@ export const projectTool = tool({
   },
 });
 
+const wantSchema = z.object({
+  uri: z.string().max(4096).optional(),
+  action: z.string().max(256).optional(),
+  parameters: z.record(z.string(), z.union([z.string().max(4096), z.number().int(), z.boolean()])).optional(),
+}).strict().optional();
+
 const assertSchema = z.object({
   visible: z.lazy(() => selectorSchema).optional(),
   hidden: z.lazy(() => selectorSchema).optional(),
@@ -205,7 +210,7 @@ export const runTool = tool({
     debug_line: z.boolean().optional().describe("Hvigor debugLine; inherited by patches"),
     module: z.string().optional().describe("Launch module (default entry)"),
     ability: z.string().optional().describe("Launch ability (default module mainElement)"),
-    want: z.object({ uri: z.string().max(4096).optional(), action: z.string().max(256).optional(), parameters: z.record(z.string(), z.union([z.string().max(4096), z.number().int(), z.boolean()])).optional() }).strict().optional().describe("launch: URI/action and typed Want parameters"),
+    want: wantSchema.describe("launch: URI/action and typed Want parameters"),
     assert: assertSchema.optional(),
     hot_reload: z.boolean().optional(),
     hot_reload_module: z.union([z.string().min(1), z.array(z.string().min(1)).min(1).max(16)]).optional(),
@@ -453,7 +458,7 @@ export const deviceTool = tool({
     action: z.enum(["list", "info", "log", "shell", "sqlite", "send", "recv", "databases", "scenario", "fixture", "trace", "profile", "app", "file", "clipboard", "screen", "system", "font", "location", "network_sim", "playback"]),
     operation: z.enum(["background", "clear_data", "grant", "revoke", "prepare", "inspect", "cleanup", "list", "info", "foreground", "start", "stop", "uninstall", "install", "clear_cache", "exists", "delete", "read", "write", "clear", "size", "rotation", "rotate", "rotation_lock", "sleeptime", "viewmode", "wake", "sleep", "status", "time", "timezone", "unlock", "control_center", "notification_center", "set", "enable", "disable", "play", "pause", "next", "previous", "forward", "rewind", "seek"]).optional(),
     ability: z.string().optional(),
-    want: z.object({ uri: z.string().max(4096).optional(), action: z.string().max(256).optional(), parameters: z.record(z.string(), z.union([z.string().max(4096), z.number().int(), z.boolean()])).optional() }).strict().optional(),
+    want: wantSchema,
     files: z.array(z.string()).min(1).max(64).optional().describe("HAP/HSP paths"),
     replace: z.boolean().optional().describe("default true"),
     user: z.number().int().min(0).optional().describe("OS user ID"),
@@ -658,12 +663,12 @@ export const uiTool = tool({
     selectors: z.array(selectorSchema).min(1).max(128).optional().describe("find: one snapshot, ordered results, default limit 1 per selector"),
     to: selectorSchema.optional(),
     touch: touchSchema.optional(),
-    scroll_offset: z.number().int().min(0).optional().describe("scroll_find: edge offset px"),
-    duration_ms: z.number().int().min(500).max(60000).optional(),
+    scroll_offset: batchStepSchema.shape.scroll_offset.describe("scroll_find: edge offset px"),
+    duration_ms: batchStepSchema.shape.duration_ms,
     op: uiOpSchema.optional(),
-    keys: z.array(z.string()).min(1).max(3).optional().describe("Chord or mouse modifiers"),
-    button: z.enum(["left", "right", "middle"]).optional(),
-    ticks: z.number().int().min(1).max(50).optional(),
+    keys: batchStepSchema.shape.keys.describe("Chord or mouse modifiers"),
+    button: batchStepSchema.shape.button,
+    ticks: batchStepSchema.shape.ticks,
     verify_change: z.boolean().optional(),
     diff: z.boolean().optional(),
     steps: z.array(batchStepSchema).min(1).max(30).optional().describe("act: path instead of op; perf: swipe/fling/drag/scroll only"),
@@ -671,12 +676,12 @@ export const uiTool = tool({
     save_flow: z.object({ project: z.string(), id: z.string(), name: z.string().optional() }).optional()
       .describe("act steps + assert: save ui_flow; start at launch screen"),
     x: z.number().int().optional(), y: z.number().int().optional(), x2: z.number().int().optional(), y2: z.number().int().optional(),
-    direction: z.enum(["up", "down", "left", "right"]).optional(),
+    direction: batchStepSchema.shape.direction,
     text: z.string().optional(),
     uri: z.string().min(1).max(4096).optional().describe("test_step: registered custom URI"),
     append: z.boolean().optional().describe("Input: keep existing text"),
     key: z.string().optional().describe("Key name/code"),
-    speed: z.number().int().min(200).max(40000).optional(),
+    speed: batchStepSchema.shape.speed,
     visible: selectorSchema.optional(),
     hidden: selectorSchema.optional(),
     timeout_ms: z.number().int().min(1).max(3600000).optional(),

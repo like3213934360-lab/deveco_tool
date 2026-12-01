@@ -41,8 +41,8 @@ export function centerForms(nodes: UiNode[], bundle: string) {
   });
 }
 
-function selectedPreview(nodes: UiNode[], bundle: string) {
-  const selected = centerForms(nodes, bundle).filter((v) => v.bounds)
+function selectedPreview(candidates: ReturnType<typeof centerForms>) {
+  const selected = candidates.filter((v) => v.bounds)
     .sort((a, b) => (b.bounds!.x2 - b.bounds!.x1) - (a.bounds!.x2 - a.bounds!.x1))[0];
   invariant(selected, "CAPABILITY_UNAVAILABLE", "This card center exposes no recognized preview identity");
   return selected;
@@ -83,8 +83,8 @@ function exact(nodes: UiNode[], key: string) {
   return matches[0]!;
 }
 
-/** Bounded desktop traversal. Visitor true stops on the page containing the selected instance/icon. */
-async function scan(input: FormInput, signal: AbortSignal, visitor?: (nodes: UiNode[]) => boolean) {
+/** Bounded desktop traversal. The first match stops the scan on its page. */
+async function scan<T>(input: FormInput, signal: AbortSignal, match?: (nodes: UiNode[], forms: FormInstance[]) => T | undefined) {
   const limit = input.max_pages ?? 12, seen = new Set<number>(), visited = new Set<number>(), instances = new Map<string, FormInstance>();
   await act(input.target, { action: "key", key: "Home" }, signal);
   let nodes = await desktopNodes(input.target, signal), page = desktopPage(nodes);
@@ -98,15 +98,17 @@ async function scan(input: FormInput, signal: AbortSignal, visitor?: (nodes: UiN
   const covered = () => fromFirst && seen.size === Math.max(...seen) + 1;
   for (let i = 0; i < limit; i++) {
     page = desktopPage(nodes);
-    if (visited.has(page.index)) return { instances: [...instances.values()], pages: [...seen], complete: covered(), nodes, found: false };
+    if (visited.has(page.index)) return { instances: [...instances.values()], pages: [...seen], complete: covered(), nodes, found: undefined };
     visited.add(page.index);
     page.indices.forEach((index) => seen.add(index));
-    for (const item of desktopForms(nodes)) instances.set(`${item.bundle}:${item.instance_id}`, item);
-    if (visitor?.(nodes)) return { instances: [...instances.values()], pages: [...seen], complete: false, nodes, found: true };
+    const forms = desktopForms(nodes);
+    for (const item of forms) instances.set(`${item.bundle}:${item.instance_id}`, item);
+    const found = match?.(nodes, forms);
+    if (found !== undefined) return { instances: [...instances.values()], pages: [...seen], complete: false, nodes, found };
     await slide(input.target, page.node, true, signal);
     nodes = await desktopNodes(input.target, signal);
   }
-  return { instances: [...instances.values()], pages: [...seen], complete: covered() && visited.has(desktopPage(nodes).index), nodes, found: false };
+  return { instances: [...instances.values()], pages: [...seen], complete: covered() && visited.has(desktopPage(nodes).index), nodes, found: undefined };
 }
 
 export async function inventoryForms(input: FormInput, signal: AbortSignal) {
@@ -126,10 +128,12 @@ export async function catalogForms(input: FormInput, signal: AbortSignal) {
   const { bundle } = formContext(input);
   // Observed desktop versions use either container; their nested AppIcon_Image is the same entry.
   const prefixes = [`Container_AppIcon_Image_${bundle}`, `AppIconCommonView_${bundle}.`];
-  const iconsOn = (nodes: UiNode[]) => nodes.filter((n) => n.rect && n.visible !== false && prefixes.some((prefix) => n.key?.startsWith(prefix)));
-  const located = await scan(input, signal, (nodes) => iconsOn(nodes).length > 0);
-  invariant(located.found, "NOT_FOUND", "Application icon not found in scanned desktop pages", { bundle, pages: located.pages });
-  const icons = iconsOn(located.nodes);
+  const located = await scan(input, signal, (nodes) => {
+    const icons = nodes.filter((n) => n.rect && n.visible !== false && prefixes.some((prefix) => n.key?.startsWith(prefix)));
+    return icons.length ? icons : undefined;
+  });
+  const icons = located.found;
+  invariant(icons, "NOT_FOUND", "Application icon not found in scanned desktop pages", { bundle, pages: located.pages });
   invariant(icons.length === 1, "UI_AMBIGUOUS", "Multiple app entry icons; open the intended card center explicitly", { keys: icons.map((n) => n.key) });
   await click(input.target, icons[0]!, signal, true);
   let nodes = await fresh(input.target, signal);
@@ -143,17 +147,17 @@ export async function catalogForms(input: FormInput, signal: AbortSignal) {
   // Confirm the leading boundary before claiming an enumeration is complete.
   let fromFirst = false;
   for (let i = 0; i < (input.max_pages ?? 12); i++) {
-    const previous = selectedPreview(nodes, bundle).index;
+    const previous = selectedPreview(centerForms(nodes, bundle)).index;
     if (previous === 0) { fromFirst = true; break; }
     await slide(input.target, exact(nodes, "FormCenterSwiper"), false, signal);
     nodes = await fresh(input.target, signal);
-    if (selectedPreview(nodes, bundle).index === previous) { fromFirst = true; break; }
+    if (selectedPreview(centerForms(nodes, bundle)).index === previous) { fromFirst = true; break; }
   }
   const previews = new Map<number, ReturnType<typeof centerForms>[number]>(), visited = new Set<number>();
   for (let i = 0; i < (input.max_pages ?? 12); i++) {
     const candidates = centerForms(nodes, bundle);
     for (const item of candidates) previews.set(item.index, item);
-    const selected = selectedPreview(nodes, bundle);
+    const selected = selectedPreview(candidates);
     if (visited.has(selected.index)) return { bundle, previews: [...previews.values()].sort((a, b) => a.index - b.index), complete: fromFirst, selected_index: selected.index };
     visited.add(selected.index);
     await slide(input.target, exact(nodes, "FormCenterSwiper"), true, signal);
@@ -178,7 +182,7 @@ export async function attachForm(input: FormInput, baseline: FormBaseline, signa
   invariant(index !== undefined && catalog.previews.some((v) => v.index === index), "INVALID_INPUT", "Select form_index from ui form catalog; indices do not prove declaration identity", { previews: catalog.previews });
   let nodes = await fresh(input.target, signal);
   for (let i = 0; i <= catalog.previews.length; i++) {
-    const selected = selectedPreview(nodes, catalog.bundle);
+    const selected = selectedPreview(centerForms(nodes, catalog.bundle));
     if (selected.index === index) break;
     invariant(i < catalog.previews.length, "CAPABILITY_UNAVAILABLE", "Could not select requested card preview");
     await slide(input.target, exact(nodes, "FormCenterSwiper"), selected.index < index, signal);
@@ -204,16 +208,20 @@ export async function attachForm(input: FormInput, baseline: FormBaseline, signa
   }
 }
 
+function matchesAttachment(attachment: Attachment) {
+  return (form: FormInstance) => form.bundle === attachment.bundle && form.instance_id === attachment.instance.instance_id;
+}
+
 export async function removeForm(input: FormInput, attachment: Attachment, signal: AbortSignal) {
-  invariant(attachment.target === input.target && !attachment.baseline.instances.some((v) => v.bundle === attachment.bundle && v.instance_id === attachment.instance.instance_id), "CONFLICT", "Cleanup requires this operation's new instance on the same target");
-  const located = await scan(input, signal, (nodes) => desktopForms(nodes).some((v) => v.bundle === attachment.bundle && v.instance_id === attachment.instance.instance_id));
+  const matches = matchesAttachment(attachment);
+  invariant(attachment.target === input.target && !attachment.baseline.instances.some(matches), "CONFLICT", "Cleanup requires this operation's new instance on the same target");
+  const located = await scan(input, signal, (_, forms) => forms.find(matches));
   if (!located.found) {
     invariant(located.complete, "EVIDENCE_MISSING", "Cannot prove the instance was already removed");
     invariant(attachment.baseline.instances.every((v) => located.instances.some((a) => a.bundle === v.bundle && a.instance_id === v.instance_id)), "FORM_CLEANUP_FAILED", "A pre-existing form is missing", { before: attachment.baseline.instances, after: located.instances });
     return { removed: true, already_absent: true, instance_id: attachment.instance.instance_id, preexisting_preserved: true };
   }
-  const item = desktopForms(located.nodes).find((v) => v.bundle === attachment.bundle && v.instance_id === attachment.instance.instance_id)!;
-  await click(input.target, exact(located.nodes, item.key), signal, true);
+  await click(input.target, exact(located.nodes, located.found.key), signal, true);
   let nodes = await fresh(input.target, signal);
   const menus = nodes.filter((n) => /^FormMenu_HorizontalMenuItem_/.test(n.key ?? "") && subtree(nodes, n.i).some((v) => /^(移除|Remove)$/i.test(v.text)));
   invariant(menus.length === 1, "CAPABILITY_UNAVAILABLE", "No unique system form removal menu");
@@ -223,15 +231,15 @@ export async function removeForm(input: FormInput, attachment: Attachment, signa
   invariant(confirm.length <= 1, "UI_AMBIGUOUS", "Ambiguous removal confirmation");
   if (confirm.length) await click(input.target, confirm[0]!, signal);
   const after = await inventoryForms(input, signal);
-  invariant(after.complete && !after.instances.some((v) => v.bundle === attachment.bundle && v.instance_id === attachment.instance.instance_id), "FORM_CLEANUP_FAILED", "Form removal could not be confirmed", { after });
+  invariant(after.complete && !after.instances.some(matches), "FORM_CLEANUP_FAILED", "Form removal could not be confirmed", { after });
   invariant(attachment.baseline.instances.every((v) => after.instances.some((a) => a.bundle === v.bundle && a.instance_id === v.instance_id)), "FORM_CLEANUP_FAILED", "A pre-existing form is missing after cleanup", { before: attachment.baseline.instances, after: after.instances });
   return { removed: true, instance_id: attachment.instance.instance_id, preexisting_preserved: true };
 }
 
 export async function inspectForm(input: FormInput, attachment: Attachment, signal: AbortSignal) {
-  const located = await scan(input, signal, (nodes) => desktopForms(nodes).some((v) => v.bundle === attachment.bundle && v.instance_id === attachment.instance.instance_id));
-  invariant(located.found, "EVIDENCE_MISSING", "Added form is no longer observable");
-  const instance = desktopForms(located.nodes).find((v) => v.bundle === attachment.bundle && v.instance_id === attachment.instance.instance_id)!;
+  const matches = matchesAttachment(attachment);
+  const { found: instance } = await scan(input, signal, (_, forms) => forms.find(matches));
+  invariant(instance, "EVIDENCE_MISSING", "Added form is no longer observable");
   const seconds = Math.min(10800, Math.max(1, Math.ceil((Date.now() - attachment.started_at) / 1000)));
   const id = attachment.instance.instance_id;
   const logs = await hilog(input.target, { from: `${seconds}s`, grep: `(?:formId|form_id|formID)[=:\\s"']+${id}(?!\\d)`, lines: 200 }, signal);

@@ -784,11 +784,11 @@
     "cli:cmd:docs update:opt:--check": { "status": "full", "to": "knowledge check" },
     "cli:cmd:docs update:opt:--force": { "status": "full", "to": "knowledge force" },
 
-    "climcp:tool:restart": { "status": "full", "to": "code action=lsp_restart resync" },
-    "climcp:tool:restart:param:target": { "status": "full", "to": "code action=lsp_restart language" },
-    "climcp:tool:restart:enum:target=all": { "status": "full", "to": "code action=lsp_restart language=all" },
-    "climcp:tool:restart:enum:target=arkts": { "status": "full", "to": "code action=lsp_restart language=arkts" },
-    "climcp:tool:restart:enum:target=cpp": { "status": "full", "to": "code action=lsp_restart language=cpp" },
+    "climcp:tool:restart": { "status": "full", "to": "code action=lsp_restart" },
+    "climcp:tool:restart:param:target": { "status": "full", "to": "code language" },
+    "climcp:tool:restart:enum:target=all": { "status": "full", "to": "code language=all" },
+    "climcp:tool:restart:enum:target=arkts": { "status": "full", "to": "code language=arkts" },
+    "climcp:tool:restart:enum:target=cpp": { "status": "full", "to": "code language=cpp" },
     "climcp:tool:check": { "status": "full", "to": "code action=check" },
     "climcp:tool:check:param:files": { "status": "full", "to": "code files" },
     "climcp:tool:check_cpp_files": { "status": "full", "to": "code action=check files" },
@@ -805,12 +805,7 @@
     "climcp:tool:callHierarchy": { "status": "full", "to": "code op=call_hierarchy" },
     "climcp:tool:callHierarchy:param:direction": { "status": "full", "to": "code direction" },
     "climcp:tool:callHierarchy:enum:direction=incoming": { "status": "full", "to": "code direction=incoming" },
-    "climcp:tool:callHierarchy:enum:direction=outgoing": { "status": "full", "to": "code direction=outgoing" },
-    "climcp:tool:restart": { "status": "full", "to": "code action=lsp_restart" },
-    "climcp:tool:restart:param:target": { "status": "full", "to": "code language" },
-    "climcp:tool:restart:enum:target=arkts": { "status": "full", "to": "code language=arkts" },
-    "climcp:tool:restart:enum:target=cpp": { "status": "full", "to": "code language=cpp" },
-    "climcp:tool:restart:enum:target=all": { "status": "full", "to": "code language=all" }
+    "climcp:tool:callHierarchy:enum:direction=outgoing": { "status": "full", "to": "code direction=outgoing" }
   },
   "rules": [
     { "match":"cli:cmd:workflow*","status":"host","reason":"YAML agent orchestration, model selection and human gates belong to the host. The deterministic quick-verify preset is mapped separately." },

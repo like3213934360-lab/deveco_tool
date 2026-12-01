@@ -7,15 +7,14 @@ import { test, after } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { build } from 'esbuild';
+import { importFixture } from "../support/bundle.mjs";
 const root = path.resolve(import.meta.dirname, '../..'), work = temporaryDirectory("deveco-verify-");
 process.env.DEVECO_STATE_DIR = path.join(work, 'state');
 process.env.DEVECO_COORDINATION_DIR = path.join(work, 'coordination');
 fs.symlinkSync(path.join(root, 'node_modules'), path.join(work, 'node_modules'), 'junction');
 const entry = path.join(work, 'entry.ts'), bundle = path.join(work, 'entry.mjs');
 fs.writeFileSync(entry, ['domains/project-test', 'domains/evidence', 'domains/quality', 'domains/verify', 'core/operations', 'core/artifacts', 'core/audit', 'core/db', 'core/toolchain', 'domains/device', 'domains/entries', 'domains/uitest', 'domains/hotreload', 'domains/appanalyzer', 'domains/testing-runtime', 'domains/testing-console'].map((p) => `export * from ${JSON.stringify(path.join(root, 'src', p + '.ts'))}`).join('\n'));
-await build({ entryPoints: [entry], outfile: bundle, bundle: true, format: 'esm', platform: 'node', packages: 'external', logLevel: 'error' });
-const m = await import(pathToFileURL(bundle));
+const m = await importFixture(bundle, { entryPoints: [entry] });
 after(async () => { await m.stopCleanup(); await m.closeCoordination(); m.closeDatabase(); fs.rmSync(work, { recursive: true, force: true }); });
 
 test('audit expiry preserves active operation evidence and captures only the current owner', async () => {

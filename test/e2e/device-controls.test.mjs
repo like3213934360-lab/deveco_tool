@@ -30,6 +30,15 @@ async function bundles(device) {
   assert.fail("Bundle inventory exceeded the bounded pagination budget");
 }
 
+async function withRestoration(message, action, ...restore) {
+  const errors = [];
+  for (const step of [action, ...restore]) {
+    try { await step(); } catch (error) { errors.push(error); }
+  }
+  if (errors.length === 1) throw errors[0];
+  if (errors.length) throw new AggregateError(errors, message);
+}
+
 async function foreground(device, bundle, present) {
   const deadline = performance.now() + 10000;
   let result;
@@ -271,8 +280,7 @@ test("disposable emulator system controls", async (t) => {
 
   await t.test("sleep, wake and unprotected lockscreen gesture have independent observations", async () => {
     assert.equal((await screen("status")).state, "AWAKE", "Start the disposable emulator awake, before changing power state");
-    const errors = [];
-    try {
+    await withRestoration("Screen operation and wake restoration failed", async () => {
       assert.equal((await screen("sleep")).verified, true);
       assert.ok(["SLEEP", "INACTIVE"].includes((await screen("status")).state));
       assert.equal((await screen("wake")).verified, true);
@@ -284,20 +292,13 @@ test("disposable emulator system controls", async (t) => {
       assert.equal(windows.some((w) => w.visible && w.type === 2110), false, "A visible credential lockscreen must fail, never be bypassed");
       assert.ok((await ui({ action: "tree", depth: 8, limit: 100 })).nodes > 0);
       receipt("unlock-observation.json", { screen: (await screen("status")).state, keyguard_visible: false, setter_state_verified: unlocked.state_verified, scope: "visible platform windows only; no credential-unlock claim" });
-    } catch (error) { errors.push(error); }
-    finally {
-      try { assert.equal((await screen("wake")).verified, true); }
-      catch (error) { errors.push(error); }
-    }
-    if (errors.length === 1) throw errors[0];
-    if (errors.length) throw new AggregateError(errors, "Screen operation and wake restoration failed");
+    }, async () => { assert.equal((await screen("wake")).verified, true); });
   });
 
   await t.test("rotation changes are read back; lock setter does not claim a lock getter", async () => {
     const before = (await screen("rotation")).rotation;
     assert.ok([0, 1, 2, 3].includes(before));
-    const errors = [];
-    try {
+    await withRestoration("Rotation operation and restoration failed", async () => {
       const value = (before + 1) % 4, rotated = await screen("rotate", value);
       assert.equal(rotated.verified, true); assert.equal((await screen("rotation")).rotation, value);
       for (const locked of [true, false]) {
@@ -306,21 +307,15 @@ test("disposable emulator system controls", async (t) => {
         assert.equal(result.locked_requested, locked);
         assert.ok([0, 1, 2, 3].includes((await screen("rotation")).rotation));
       }
-    } catch (error) { errors.push(error); }
-    finally {
-      try {
-        assert.equal((await screen("rotate", before)).verified, true);
-        assert.equal((await screen("rotation")).rotation, before);
-        receipt("rotation-restored.json", { rotation: before, original_lock_state: "unavailable", lock_restored: false, disposable_emulator: info.emulator.name });
-      } catch (error) { errors.push(error); }
-    }
-    if (errors.length === 1) throw errors[0];
-    if (errors.length) throw new AggregateError(errors, "Rotation operation and restoration failed");
+    }, async () => {
+      assert.equal((await screen("rotate", before)).verified, true);
+      assert.equal((await screen("rotation")).rotation, before);
+      receipt("rotation-restored.json", { rotation: before, original_lock_state: "unavailable", lock_restored: false, disposable_emulator: info.emulator.name });
+    });
   });
 
   await t.test("sleep timeout has an observed effect and its override is restored", async () => {
-    const errors = [];
-    try {
+    await withRestoration("Sleep timeout operation/restoration/wake failed", async () => {
       assert.equal((await screen("wake")).verified, true);
       const result = await screen("sleeptime", 5000);
       assert.equal(result.command_confirmed, true); assert.equal(result.state_verified, false);
@@ -333,42 +328,28 @@ test("disposable emulator system controls", async (t) => {
       } while (performance.now() < deadline);
       assert.ok(["SLEEP", "INACTIVE"].includes(status.state), "A requested timeout alone is not evidence of sleep");
       receipt("sleeptime-observed.json", { requested_ms: 5000, state: status.state, setter_state_verified: result.state_verified });
-    } catch (error) { errors.push(error); }
-    finally {
-      try {
-        const restored = await screen("sleeptime", "restore");
-        assert.equal(restored.command_confirmed, true); assert.equal(restored.state_verified, false);
-      } catch (error) { errors.push(error); }
-      try { assert.equal((await screen("wake")).verified, true); }
-      catch (error) { errors.push(error); }
-    }
-    if (errors.length === 1) throw errors[0];
-    if (errors.length) throw new AggregateError(errors, "Sleep timeout operation/restoration/wake failed");
+    }, async () => {
+      const restored = await screen("sleeptime", "restore");
+      assert.equal(restored.command_confirmed, true); assert.equal(restored.state_verified, false);
+    }, async () => { assert.equal((await screen("wake")).verified, true); });
   });
 
   await t.test("viewmode requires a readable baseline and an independent readback", async () => {
     const before = (await screen("viewmode")).value;
     assert.ok(["light", "dark"].includes(before));
-    const errors = [];
-    try {
+    await withRestoration("Viewmode operation and restoration failed", async () => {
       const value = before === "dark" ? "light" : "dark", changed = await screen("viewmode", value);
       assert.equal(changed.command_confirmed, true);
       assert.equal(changed.state_verified, changed.unchanged, "A setter receipt is not an independent state observation");
       assert.equal((await screen("viewmode")).value, value);
-    } catch (error) { errors.push(error); }
-    finally {
-      try {
-        assert.equal((await screen("viewmode", before)).command_confirmed, true);
-        assert.equal((await screen("viewmode")).value, before);
-      } catch (error) { errors.push(error); }
-    }
-    if (errors.length === 1) throw errors[0];
-    if (errors.length) throw new AggregateError(errors, "Viewmode operation and restoration failed");
+    }, async () => {
+      assert.equal((await screen("viewmode", before)).command_confirmed, true);
+      assert.equal((await screen("viewmode")).value, before);
+    });
   });
 
   for (const operation of ["control_center", "notification_center"]) await t.test(`${operation} reports independently observable window/control changes`, async () => {
-    const errors = [];
-    try {
+    await withRestoration(`${operation} and return-home cleanup failed`, async () => {
       await ui({ action: "act", op: "key", key: "home" });
       const before = (await ui({ action: "windows", all: true })).windows;
       const treeBefore = await ui({ action: "tree", depth: 8, limit: 100 });
@@ -381,13 +362,7 @@ test("disposable emulator system controls", async (t) => {
       assert.ok(after.some((w) => w.visible && w.focused && w.type >= 2000 && ![2001, 2110].includes(w.type)), "The focused window must be a system panel, not desktop/keyguard");
       assert.ok(treeAfter.nodes > 0);
       receipt(`${operation}-observation.json`, { windows: after, scope: "system window/control change; no business or semantic panel-verification claim", setter_state_verified: result.state_verified });
-    } catch (error) { errors.push(error); }
-    finally {
-      try { await ui({ action: "act", op: "key", key: "home" }); }
-      catch (error) { errors.push(error); }
-    }
-    if (errors.length === 1) throw errors[0];
-    if (errors.length) throw new AggregateError(errors, `${operation} and return-home cleanup failed`);
+    }, async () => { await ui({ action: "act", op: "key", key: "home" }); });
   });
 
   // Last: restore wall time before restoring timezone; no other system mutation follows this block.

@@ -10,55 +10,38 @@ async function projectOf(input: { project: string; product?: string; modules?: s
 }
 
 /** A single-step job returns its journaled output directly. Step IDs also identify old persisted jobs. */
-function singleStepJob<I>(kind: string, step: Step<I>) {
-  defineJob<I>({ kind, steps: [step], summarize: (outputs) => outputs[step.id] });
+function singleStepJob<I>(kind: string, id: string, run: Step<I>["run"], policy?: Pick<Step<I>, "effect" | "replay">) {
+  defineJob<I>({ kind, steps: [{ id, run, ...policy }], summarize: (outputs) => outputs[id] });
 }
 
 const once = { effect: true, replay: false } as const;
-singleStepJob<{ operation: "install" | "update"; service: string }>("testing_service", {
-  id: "maintain", ...once, async run({ input, signal }) {
-    return (await import("./domains/testing-console.js")).maintainTestingService(input.operation, input.service, signal);
-  },
-});
-singleStepJob<{ target: string; params: Record<string, unknown>; update_service?: boolean }>("testing_run", {
-  id: "run", ...once, async run(ctx) {
-    return (await import("./domains/testing-console.js")).runTesting(ctx.input.params, ctx.input.update_service ?? false, ctx);
-  },
-});
-singleStepJob<{ project: string; product?: string; plan: string; output?: string }>("export_page", {
-  id: "export", ...once, async run({ input, signal }) {
-    const { project } = await projectOf(input);
-    return (await import("./domains/design-export.js")).exportDesign(project, input.plan, input.output, signal, "session");
-  },
-});
-singleStepJob<{ project: string; product?: string; modules?: string[]; execution_mode?: "module" | "project" }>("project_clean", {
-  id: "clean", ...once, async run(ctx) {
-    const { project, modules } = await projectOf(ctx.input);
-    return (await import("./domains/project.js")).cleanProject(project, ctx.signal, modules, ctx.input.execution_mode);
-  },
-});
-singleStepJob<{ target: string; files?: string[]; replace?: boolean; user?: number; install_timeout?: number }>("device_install", {
-  id: "install", ...once, async run(ctx) {
-    const input = { ...ctx.input } as Record<string, unknown>;
-    delete input._job_id;
-    (await import("./domains/device-controls.js")).validateControl({ ...input, action: "app", operation: "install" });
-    return (await import("./domains/device.js")).install(ctx.input.target, ctx.input.files ?? [], ctx.signal, ctx.input.replace ?? true, ctx.input);
-  },
-});
+singleStepJob<{ operation: "install" | "update"; service: string }>("testing_service", "maintain", async ({ input, signal }) =>
+  (await import("./domains/testing-console.js")).maintainTestingService(input.operation, input.service, signal), once);
+singleStepJob<{ target: string; params: Record<string, unknown>; update_service?: boolean }>("testing_run", "run", async (ctx) =>
+  (await import("./domains/testing-console.js")).runTesting(ctx.input.params, ctx.input.update_service ?? false, ctx), once);
+singleStepJob<{ project: string; product?: string; plan: string; output?: string }>("export_page", "export", async ({ input, signal }) => {
+  const { project } = await projectOf(input);
+  return (await import("./domains/design-export.js")).exportDesign(project, input.plan, input.output, signal, "session");
+}, once);
+singleStepJob<{ project: string; product?: string; modules?: string[]; execution_mode?: "module" | "project" }>("project_clean", "clean", async (ctx) => {
+  const { project, modules } = await projectOf(ctx.input);
+  return (await import("./domains/project.js")).cleanProject(project, ctx.signal, modules, ctx.input.execution_mode);
+}, once);
+singleStepJob<{ target: string; files?: string[]; replace?: boolean; user?: number; install_timeout?: number }>("device_install", "install", async (ctx) => {
+  const input = { ...ctx.input } as Record<string, unknown>;
+  delete input._job_id;
+  (await import("./domains/device-controls.js")).validateControl({ ...input, action: "app", operation: "install" });
+  return (await import("./domains/device.js")).install(ctx.input.target, ctx.input.files ?? [], ctx.signal, ctx.input.replace ?? true, ctx.input);
+}, once);
 
 const formDomain = () => import("./domains/forms.js");
 type UiActInput = Parameters<(typeof import("./tools/core.js"))["uiTool"]["handler"]>[0];
-for (const [kind, id] of [["ui_long_press", "press"], ["ui_scroll", "scroll"]] as const) singleStepJob<UiActInput>(kind, {
-  id, ...once, async run({ input, signal }) {
-    return (await import("./tools/core.js")).uiTool.handler(input, { signal, fromJob: true });
-  },
-});
+for (const [kind, id] of [["ui_long_press", "press"], ["ui_scroll", "scroll"]] as const) singleStepJob<UiActInput>(kind, id, async ({ input, signal }) =>
+  (await import("./tools/core.js")).uiTool.handler(input, { signal, fromJob: true }), once);
 
 type FormJobInput = import("./domains/forms.js").FormInput & { form_action?: string; _form_cleanup_attempted?: boolean };
-singleStepJob<FormJobInput>("form_inventory", {
-  id: "inspect", run: async (ctx) => ctx.input.form_action === "catalog"
-    ? (await formDomain()).catalogForms(ctx.input, ctx.signal) : (await formDomain()).inventoryForms(ctx.input, ctx.signal),
-});
+singleStepJob<FormJobInput>("form_inventory", "inspect", async (ctx) => ctx.input.form_action === "catalog"
+  ? (await formDomain()).catalogForms(ctx.input, ctx.signal) : (await formDomain()).inventoryForms(ctx.input, ctx.signal));
 defineJob<FormJobInput>({
   kind: "form_check",
   steps: [
@@ -141,18 +124,14 @@ defineJob<FormJobInput & { form_cases: { target?: string; emulator?: { device_ty
 
 interface BuildInput { project: string; product?: string; modules?: string[]; task?: BuildTask; mode?: string; signing_config?: string; clean?: boolean; preflight?: boolean; debug_line?: boolean }
 
-singleStepJob<{ project: string; product?: string }>("sync", {
-  id: "sync", async run(ctx) {
-    const { inspectProject, syncProject } = await import("./domains/project.js");
-    return syncProject(inspectProject(ctx.input.project, ctx.input.product), ctx.signal, true, ctx.job_id);
-  },
+singleStepJob<{ project: string; product?: string }>("sync", "sync", async (ctx) => {
+  const { inspectProject, syncProject } = await import("./domains/project.js");
+  return syncProject(inspectProject(ctx.input.project, ctx.input.product), ctx.signal, true, ctx.job_id);
 });
 
-singleStepJob<{ project: string; product?: string; language: "arkts" | "cpp" | "all" }>("lsp_resync", {
-  id: "resync", async run(ctx) {
-    const { project, product, language } = ctx.input;
-    return (await import("./domains/code.js")).resyncLsp(project, language, product, ctx.signal, ctx.job_id);
-  },
+singleStepJob<{ project: string; product?: string; language: "arkts" | "cpp" | "all" }>("lsp_resync", "resync", async (ctx) => {
+  const { project, product, language } = ctx.input;
+  return (await import("./domains/code.js")).resyncLsp(project, language, product, ctx.signal, ctx.job_id);
 });
 
 const preflightStep = {
@@ -560,40 +539,29 @@ const runSummary = (o: Record<string, any>) => ({
 defineJob<RunInput>({ kind: "build_run", steps: runSteps(true), summarize: runSummary });
 defineJob<RunInput>({ kind: "deploy", steps: runSteps(false), summarize: runSummary });
 
-singleStepJob<Parameters<typeof import("./domains/ark-debug.js").startArkDebug>[0]>("ark_debug_start", {
-  id: "start", ...once, async run(ctx) {
-    return (await import("./domains/ark-debug.js")).startArkDebug(ctx.input, ctx.signal, ctx.job_id);
-  },
-});
+singleStepJob<Parameters<typeof import("./domains/ark-debug.js").startArkDebug>[0]>("ark_debug_start", "start", async (ctx) =>
+  (await import("./domains/ark-debug.js")).startArkDebug(ctx.input, ctx.signal, ctx.job_id), once);
 
-singleStepJob<{ project: string; target?: string; id: string; variables: Record<string, string>; repair: boolean; snapshot?: boolean }>("flow_replay", {
-  id: "replay", ...once, async run(ctx) {
-    const { resolveTarget, deviceInfo } = await import("./domains/device.js");
-    const { replayFlow } = await import("./domains/flows.js");
-    const target = await resolveTarget(ctx.input.target, ctx.signal);
-    const info = await deviceInfo(target, ctx.signal);
-    const screen = info.screen ? { w: info.screen.width, h: info.screen.height } : undefined;
-    const result = await replayFlow(ctx.input.project, ctx.input.id, target, ctx.input.variables, { repair: ctx.input.repair, screen }, ctx.signal, ctx.log);
-    if (!ctx.input.snapshot) return result;
-    // The page the flow proved it reached, compared with how it looked last time.
-    const { visualCheck } = await import("./domains/visual.js");
-    const visual = await visualCheck(target, { project: ctx.input.project, name: `flow-${ctx.input.id}` }, { model: info.model ?? info.name ?? target, size: screen }, ctx.signal)
-      .catch((e: Error) => ({ error: e.message }));
-    return { ...result, visual };
-  },
-});
+singleStepJob<{ project: string; target?: string; id: string; variables: Record<string, string>; repair: boolean; snapshot?: boolean }>("flow_replay", "replay", async (ctx) => {
+  const { resolveTarget, deviceInfo } = await import("./domains/device.js");
+  const { replayFlow } = await import("./domains/flows.js");
+  const target = await resolveTarget(ctx.input.target, ctx.signal);
+  const info = await deviceInfo(target, ctx.signal);
+  const screen = info.screen ? { w: info.screen.width, h: info.screen.height } : undefined;
+  const result = await replayFlow(ctx.input.project, ctx.input.id, target, ctx.input.variables, { repair: ctx.input.repair, screen }, ctx.signal, ctx.log);
+  if (!ctx.input.snapshot) return result;
+  // The page the flow proved it reached, compared with how it looked last time.
+  const { visualCheck } = await import("./domains/visual.js");
+  const visual = await visualCheck(target, { project: ctx.input.project, name: `flow-${ctx.input.id}` }, { model: info.model ?? info.name ?? target, size: screen }, ctx.signal)
+    .catch((e: Error) => ({ error: e.message }));
+  return { ...result, visual };
+}, once);
 
-singleStepJob<import("./domains/layout.js").LayoutInput>("layout_check", {
-  id: "check", async run(ctx) {
-    return (await import("./domains/layout.js")).layoutCheck(ctx.input, ctx.signal, ctx.log, ctx.job_id);
-  },
-});
+singleStepJob<import("./domains/layout.js").LayoutInput>("layout_check", "check", async (ctx) =>
+  (await import("./domains/layout.js")).layoutCheck(ctx.input, ctx.signal, ctx.log, ctx.job_id));
 
-singleStepJob<{ version?: string; source?: string; force?: boolean }>("kb_update", {
-  id: "update", async run(ctx) {
-    return (await import("./domains/knowledge.js")).update(ctx.input, ctx.signal);
-  },
-});
+singleStepJob<{ version?: string; source?: string; force?: boolean }>("kb_update", "update", async (ctx) =>
+  (await import("./domains/knowledge.js")).update(ctx.input, ctx.signal));
 
 // Each remote mutation has its own durable intent/receipt. Import the signing domain lazily.
 const autoDomain = () => import("./domains/sign-auto.js");
@@ -613,19 +581,11 @@ defineJob<import("./domains/sign-auto.js").AutoInput>({
 });
 
 // Test and verify effects are never blindly replayed after an interrupted SDK/device action.
-singleStepJob<import("./domains/project-test.js").ProjectTestInput>("project_test", {
-  id: "tests", ...once, async run(ctx) {
-    return (await import("./domains/project-test.js")).runProjectTests(ctx.input, ctx.signal, ctx.job_id);
-  },
-});
-singleStepJob<import("./domains/profiler.js").ProfileOptions & { target?: string }>("device_profile", {
-  id: "profile", ...once, async run(ctx) {
-    const target = ctx.input.target ?? await (await import("./domains/device.js")).resolveTarget(ctx.input.target, ctx.signal);
-    return (await import("./domains/profiler.js")).profileColdStart(target, ctx.input, ctx.signal, ctx.job_id);
-  },
-});
-singleStepJob<import("./domains/verify.js").VerifyInput>("verify", {
-  id: "verify", ...once, async run(ctx) {
-    return (await import("./domains/verify.js")).runVerification(ctx.input, ctx.signal, ctx.job_id);
-  },
-});
+singleStepJob<import("./domains/project-test.js").ProjectTestInput>("project_test", "tests", async (ctx) =>
+  (await import("./domains/project-test.js")).runProjectTests(ctx.input, ctx.signal, ctx.job_id), once);
+singleStepJob<import("./domains/profiler.js").ProfileOptions & { target?: string }>("device_profile", "profile", async (ctx) => {
+  const target = ctx.input.target ?? await (await import("./domains/device.js")).resolveTarget(ctx.input.target, ctx.signal);
+  return (await import("./domains/profiler.js")).profileColdStart(target, ctx.input, ctx.signal, ctx.job_id);
+}, once);
+singleStepJob<import("./domains/verify.js").VerifyInput>("verify", "verify", async (ctx) =>
+  (await import("./domains/verify.js")).runVerification(ctx.input, ctx.signal, ctx.job_id), once);

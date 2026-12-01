@@ -209,8 +209,6 @@ export function cliCommands(cmdFiles, entryFile, sharedChoices = new Map()) {
 
   // Scan a command chain text: options / args / choices / subcommands (.command) / inline addCommand
   const scanChain = (file, text, id) => {
-    const n = nodes.get(id);
-    let pos = 0;
     // stop at the first .command( — it starts a child chain; process sequentially
     const re = /\.(option|requiredOption|argument|arguments|addOption|addArgument|command|addCommand|choices)\(/g;
     let current = id;

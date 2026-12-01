@@ -1067,7 +1067,13 @@ function findStructBodyEnd(lines, lineIdx, state) {
 // that every candidate agrees is undecorated, so an ambiguous name cannot produce
 // a false positive.
 function collectComponentRegularProperties(files) {
+  return indexComponentDeclarations(files).properties;
+}
+
+function indexComponentDeclarations(files) {
   const index = new Map();
+  const declaringFiles = new Map();
+  let allReadable = true;
   const add = (name, members) => {
     if (members.size === 0) return;
     const list = index.get(name);
@@ -1076,11 +1082,15 @@ function collectComponentRegularProperties(files) {
   };
   for (const filePath of files) {
     let content;
-    try { content = fs.readFileSync(filePath, 'utf-8'); } catch { continue; }
+    try { content = fs.readFileSync(filePath, 'utf-8'); } catch { allReadable = false; continue; }
     const lines = content.split('\n');
     const structs = collectStructs(lines);
     for (let s = 0; s < structs.length; s++) {
       const { lineIdx, name, inline } = structs[s];
+      // Even V1 or fully decorated declarations can suppress a same-name V2 diagnostic.
+      const paths = declaringFiles.get(name) ?? new Set();
+      paths.add(filePath);
+      declaringFiles.set(name, paths);
       const decorators = collectStructDecorators(lines, lineIdx, inline);
       // V2 only — see the note above on why '@Component' is excluded.
       if (!decorators.has('ComponentV2')) continue;
@@ -1153,7 +1163,7 @@ function collectComponentRegularProperties(files) {
       add(name, members);
     }
   }
-  return index;
+  return { properties: index, declaringFiles, allReadable };
 }
 
 // Independent confirmation that `member` really is undecorated in every
@@ -1195,7 +1205,7 @@ function declaresDecoratedMember(declarationFiles, componentName, member) {
 
 function validateRegularPropertyInit(files, projectPath) {
   const declarationFiles = projectPath ? unionProjectFiles(files, projectPath) : files;
-  const index = collectComponentRegularProperties(declarationFiles);
+  const { properties: index, declaringFiles, allReadable } = indexComponentDeclarations(declarationFiles);
   if (index.size === 0) return [];
 
   const diagnostics = [];
@@ -1213,6 +1223,8 @@ function validateRegularPropertyInit(files, projectPath) {
       const componentName = call[1];
       const candidates = index.get(componentName);
       if (!candidates) continue;
+      // Retry unreadable files in the confirmation pass if the initial index was incomplete.
+      const sources = allReadable ? declaringFiles.get(componentName) : declarationFiles;
       // A name may resolve to several declarations across the project. Report only
       // what EVERY candidate agrees on, and prefer the stricter 'local' wording
       // only when it is unanimous too.
@@ -1276,7 +1288,7 @@ function validateRegularPropertyInit(files, projectPath) {
           // ANY declaration of this component carries a state decorator on this
           // member, the index entry is wrong and reporting it would produce a
           // diagnostic the model cannot fix by writing correct code.
-          if (kind === 'regular' && declaresDecoratedMember(declarationFiles, componentName, key)) continue;
+          if (kind === 'regular' && declaresDecoratedMember(sources, componentName, key)) continue;
           diagnostics.push({
             file: relFile,
             line: j + 1,
@@ -1828,8 +1840,8 @@ function validateHideNavBarUsage(files, projectPath) {
 // branches itself, OR the target page uses NavDestination as its own build()
 // root. Only a branch that satisfies neither is reported, so the component is
 // resolved across the project before judging it.
-function collectNavDestinationRootComponents(files, projectPath) {
-  const names = new Set();
+function collectNavDestinationComponents(files, projectPath) {
+  const wrappedPages = new Set(), localComponents = new Set();
   const declarationFiles = projectPath ? unionProjectFiles(files, projectPath) : files;
   for (const filePath of declarationFiles) {
     let content;
@@ -1837,6 +1849,7 @@ function collectNavDestinationRootComponents(files, projectPath) {
     const lines = content.split('\n');
     const structs = collectStructs(lines);
     for (const { lineIdx, name } of structs) {
+      localComponents.add(name);
       const state = { quote: null, inBlockComment: false };
       const bodyEnd = findStructBodyEnd(lines, lineIdx, state);
       for (let i = lineIdx + 1; i < bodyEnd && i < lines.length; i++) {
@@ -1847,7 +1860,7 @@ function collectNavDestinationRootComponents(files, projectPath) {
           if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('.')) continue;
           const comp = /^([A-Z][\w$]*)\s*[({]/.exec(trimmed);
           if (comp) {
-            if (comp[1] === 'NavDestination') names.add(name);
+            if (comp[1] === 'NavDestination') wrappedPages.add(name);
             break;
           }
           break;
@@ -1856,22 +1869,12 @@ function collectNavDestinationRootComponents(files, projectPath) {
       }
     }
   }
-  return names;
+  return { wrappedPages, localComponents };
 }
 
 function validateNavDestinationRoot(files, projectPath) {
   const diagnostics = [];
-  const wrappedPages = collectNavDestinationRootComponents(files, projectPath);
-  // Components the project itself declares. A branch rendering anything else
-  // (a library page, an unresolvable import) cannot be judged: its root node is
-  // not in the sources we can read, so staying silent is the only safe choice.
-  const localComponents = new Set();
-  const declarationFiles = projectPath ? unionProjectFiles(files, projectPath) : files;
-  for (const declFile of declarationFiles) {
-    let declContent;
-    try { declContent = fs.readFileSync(declFile, 'utf-8'); } catch { continue; }
-    for (const { name } of collectStructs(declContent.split('\n'))) localComponents.add(name);
-  }
+  const { wrappedPages, localComponents } = collectNavDestinationComponents(files, projectPath);
 
   for (const filePath of files) {
     let content;

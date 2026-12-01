@@ -22,6 +22,42 @@ export function globalConfigs() {
     .map((f) => [f, fs.existsSync(path.join(os.homedir(), f)) ? sha(fs.readFileSync(path.join(os.homedir(), f))) : null]));
 }
 
+export function claimBaselines(project, model, names, defer) {
+  const state = path.join(fs.realpathSync(project), ".arkpilot");
+  if (fs.existsSync(state)) assert.equal(fs.realpathSync(state), state, "Project state directory must not be redirected");
+  assert.equal(typeof model, "string"); assert.ok(model.length > 0);
+  const visual = path.join(state, "baselines", `${names.visual}@${model.replace(/[^\w.-]+/g, "_")}.png`);
+  const quality = ["build", "diagnostics", "launch"].filter(kind => names[kind])
+    .map(kind => path.join(state, "quality-baselines", names[kind] + ".json"));
+  const files = [...quality, visual, visual + ".json"];
+  for (const file of files) {
+    const parent = path.dirname(file);
+    if (fs.existsSync(parent)) assert.equal(fs.realpathSync(parent), parent, "Baseline directory must not be redirected");
+    assert.equal(fs.lstatSync(file, { throwIfNoEntry: false }), undefined, `Refusing to overwrite ${file}`);
+  }
+  for (const file of files) defer(() => {
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!stat) return;
+    const parent = path.dirname(file);
+    assert.equal(fs.realpathSync(parent), parent, "Baseline directory changed; retain for inspection");
+    assert.ok(stat.isFile() && !stat.isSymbolicLink(), `Not an owned baseline file: ${file}`);
+    assert.equal(fs.realpathSync(file), file);
+    fs.rmSync(file);
+  });
+  return { visual, files };
+}
+
+export async function isAppInstalled(call, target, bundle) {
+  for (let offset = 0; offset !== null;) {
+    const page = await call("device", { action: "app", operation: "list", target, offset, limit: 200 });
+    assert.ok(Array.isArray(page.bundles));
+    if (page.bundles.includes(bundle)) return true;
+    assert.ok(page.next_offset === null || Number.isInteger(page.next_offset) && page.next_offset > offset);
+    offset = page.next_offset;
+  }
+  return false;
+}
+
 export async function session(t, env = {}) {
   const base = required("E2E_DIR"); assert.ok(path.isAbsolute(base));
   fs.mkdirSync(base, { recursive: true, mode: 0o700 });
@@ -86,14 +122,6 @@ export async function app(t, device = true, kind = process.env.E2E_DEVICE_KIND ?
   const launch = () => call("run", { action: "launch", project, target });
   const file = "entry/src/main/ets/pages/Index.ets";
   const lsp = (op, args = {}) => call("code", { action: "lsp", project, file, op, ...args });
-  const installed = async () => {
-    for (let offset = 0; offset !== null;) {
-      const page = await call("device", { action: "app", operation: "list", target, offset, limit: 200 });
-      if (page.bundles.includes(bundle)) return true;
-      assert.ok(page.next_offset === null || page.next_offset > offset);
-      offset = page.next_offset;
-    }
-    return false;
-  };
+  const installed = () => isAppInstalled(call, target, bundle);
   return { ...context, target, project, bundle, ui, visible, launch, file, lsp, info, installed };
 }

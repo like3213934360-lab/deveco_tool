@@ -2,7 +2,6 @@ import { temporaryDirectory } from "../support/workspace.mjs";
 // Real domains and schemas with a deterministic SDK fixture. Live SDK evidence is recorded separately.
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import net from "node:net";
 import JSON5 from "json5";

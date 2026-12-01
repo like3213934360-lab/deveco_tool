@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { test } from "node:test";
-import { app, required, session, sha } from "../support/acceptance.mjs";
+import { app, claimBaselines, required, session, sha } from "../support/acceptance.mjs";
 import { waitJob } from "../support/mcp.mjs";
 
 test("launch smoke detects a covered control and clears the finding after repair", async (t) => {
@@ -230,23 +230,8 @@ test("flows", async (t) => {
   });
   await t.test("ui.visual", async () => {
     await launch(); await visible("Hello World");
-    const name = run, state = path.join(fs.realpathSync(project), ".arkpilot");
-    if (fs.existsSync(state)) assert.equal(fs.realpathSync(state), state);
-    const model = info.model ?? info.name ?? target;
-    assert.equal(typeof model, "string"); assert.ok(model.length > 0);
-    const expected = path.join(state, "baselines", `${name}@${model.replace(/[^\w.-]+/g, "_")}.png`);
-    const files = [expected, `${expected}.json`], parent = path.dirname(expected);
-    if (fs.existsSync(parent)) assert.equal(fs.realpathSync(parent), parent);
-    for (const file of files) assert.equal(fs.lstatSync(file, { throwIfNoEntry: false }), undefined, `Refusing to overwrite ${file}`);
-    for (const file of files) {
-      defer(() => {
-        const stat = fs.lstatSync(file, { throwIfNoEntry: false });
-        if (!stat) return;
-        assert.equal(fs.realpathSync(parent), parent, "Baseline directory changed; retain for inspection");
-        assert.ok(stat.isFile() && !stat.isSymbolicLink(), `Not an owned baseline file: ${file}`);
-        fs.rmSync(file);
-      });
-    }
+    const name = run;
+    const { visual: expected } = claimBaselines(project, info.model ?? info.name ?? target, { visual: name }, defer);
     const baseline = await ui({ action: "visual", project, name });
     assert.equal(baseline.baseline, "created"); assert.equal(fs.realpathSync(baseline.file), expected);
     assert.equal((await ui({ action: "visual", project, name })).same, true);

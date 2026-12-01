@@ -8,6 +8,7 @@ import http from "node:http";
 import { once } from "node:events";
 import { test } from "node:test";
 import { connect } from "../support/mcp.mjs";
+import { actionScenarios } from "../model/eval.mjs";
 
 const root = path.resolve(import.meta.dirname, "../..");
 function raw(t) {
@@ -172,18 +173,20 @@ test("required prompt arguments never interpolate missing or malformed project v
 });
 
 test("the audited entrypoint set exactly matches discovery and rejects unknown fields before execution", async (t) => {
-  const c = connect(raw(t).env);
+  const state = temporaryDirectory("deveco-rpc-actions-");
+  t.after(() => fs.rmSync(state, { recursive: true, force: true }));
+  const c = connect({ DEVECO_STATE_DIR: state, DEVECO_CONFIG: path.join(state, "none.json"), DEVECO_COORDINATION_DIR: path.join(state, "coordination") });
   try {
     await c.initialize();
     const listed = await c.request("tools/list");
-    const entries = JSON.parse(fs.readFileSync(path.join(root, "test/fixtures/tool-actions.json"), "utf8"));
+    const entries = new Set(actionScenarios.flatMap(({ expect }) => expect.map(({ tool, arguments: args }) =>
+      args?.action ? `${tool}.${args.action}` : tool)));
     const discovered = listed.result.tools.flatMap(({ name, inputSchema }) => {
       const action = inputSchema.properties.action;
       if (!action) return [name];
       assert.ok(Array.isArray(action.enum) && action.enum.length > 0, `${name}: actions must be enumerated`);
       return action.enum.map((value) => `${name}.${value}`);
     });
-    assert.equal(new Set(entries).size, entries.length, "the audited fixture must not contain duplicates");
     assert.equal(new Set(discovered).size, discovered.length, "discovery must not contain duplicate entrypoints");
     assert.deepEqual([...discovered].sort(), [...entries].sort(), "every discovered entrypoint must be audited, with no stale fixture entries");
     for (const entry of entries) {

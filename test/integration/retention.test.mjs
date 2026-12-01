@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { after, test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { connect } from "../support/mcp.mjs";
 import { once } from "node:events";
 import { spawn } from "node:child_process";
@@ -16,6 +17,13 @@ const { exportIdentity } = await importFixture(bundle, { stdin: { contents: "exp
 const exportSchema = "CREATE TABLE exported_files(path TEXT PRIMARY KEY,created INTEGER NOT NULL,identity TEXT NOT NULL)";
 function seedExport(db, file, created) {
   db.prepare("INSERT INTO exported_files VALUES(?,?,?)").run(file, created, exportIdentity(file));
+}
+
+async function waitForRetentionLog(client) {
+  await client.initialize();
+  const started = Date.now();
+  while (!client.stderr.includes("[retention]") && Date.now() - started < 5000) await delay(20);
+  return started;
 }
 
 test("startup removes expired invalid hot states, preserving valid, fresh and pinned state", async (t) => {
@@ -35,7 +43,7 @@ test("startup removes expired invalid hot states, preserving valid, fresh and pi
   const client = connect({ DEVECO_STATE_DIR: state, DEVECO_CONFIG: path.join(state, "none.json"), DEVECO_COORDINATION_DIR: path.join(state, "coordination") });
   try {
     await client.initialize(); const deadline = Date.now() + 3000;
-    while ([files[0], files[4]].some((file) => fs.existsSync(file)) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+    while ([files[0], files[4]].some((file) => fs.existsSync(file)) && Date.now() < deadline) await delay(20);
     assert.equal(fs.existsSync(files[0]), false, "expired state with a missing module must be reclaimed");
     assert.equal(fs.existsSync(files[4]), false, "an interrupted cache write cannot live forever");
     for (const i of [1, 2, 3]) assert.ok(fs.existsSync(files[i]), `protected state ${i}`);
@@ -58,9 +66,9 @@ test("startup expires audit rows at their deadlines without new operations", asy
     const db = new DatabaseSync(path.join(state, "state.db"), { readOnly: true });
     try {
       const ids = () => db.prepare("SELECT data FROM audit_events ORDER BY created").all().map((r) => JSON.parse(r.data).id);
-      while (Date.now() < deadline && ids().includes("expired")) await new Promise(r => setTimeout(r, 20));
+      while (Date.now() < deadline && ids().includes("expired")) await delay(20);
       assert.deepEqual(ids(), ["soon", "fresh"]);
-      while (Date.now() < deadline + 1500 && ids().includes("soon")) { await client.request("ping", {}); await new Promise((r) => setTimeout(r, 20)); }
+      while (Date.now() < deadline + 1500 && ids().includes("soon")) { await client.request("ping", {}); await delay(20); }
       assert.deepEqual(ids(), ["fresh"]); assert.doesNotMatch(client.stderr, /\[retention\]/);
     } finally { db.close(); }
   } finally { await client.close(); fs.rmSync(state, { recursive: true, force: true }); }
@@ -84,13 +92,13 @@ test("owned test workspaces expire only after 24 hours and all parent/child user
     assert.ok(JSON.parse(fs.readFileSync(path.join(held.directory, ".deveco-temporary.json"))).pids.includes(child.child.pid));
     collector = connect({ DEVECO_STATE_DIR: path.join(state, "collector"), DEVECO_CONFIG: path.join(state, "none.json"), DEVECO_COORDINATION_DIR: path.join(state, "coordination") });
     await collector.initialize(); const deadline = Date.now() + 3000;
-    while ([old, external].some((area) => fs.existsSync(area.directory)) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+    while ([old, external].some((area) => fs.existsSync(area.directory)) && Date.now() < deadline) await delay(20);
     assert.equal(fs.existsSync(old.directory), false); assert.equal(fs.existsSync(external.directory), false); assert.ok(fs.existsSync(held.directory)); assert.ok(fs.existsSync(fresh.directory));
     assert.equal(fs.readFileSync(outside, "utf8"), "user file"); assert.ok(fs.existsSync(unowned));
     await collector.close(); await child.close();
     collector = connect({ DEVECO_STATE_DIR: path.join(state, "collector"), DEVECO_CONFIG: path.join(state, "none.json"), DEVECO_COORDINATION_DIR: path.join(state, "coordination") });
     await collector.initialize(); const stopped = Date.now() + 3000;
-    while (fs.existsSync(held.directory) && Date.now() < stopped) await new Promise((r) => setTimeout(r, 20));
+    while (fs.existsSync(held.directory) && Date.now() < stopped) await delay(20);
     assert.equal(fs.existsSync(held.directory), false, `a dead parent and closed child no longer pin a workspace\n${collector.stderr}`);
     assert.doesNotMatch(collector.stderr, /\[retention\]/);
   } finally { await child.close(); await collector?.close(); for (const area of [old, held, fresh, external]) area.remove(); fs.rmSync(unowned, { recursive: true, force: true }); fs.rmSync(state, { recursive: true, force: true }); }
@@ -164,7 +172,7 @@ test("MCP expires media and exports at their deadline without jobs, and remains 
       if (deleting) callsDuringCleanup++;
       if (!deleting && fs.existsSync(discardedPack)) callsDuringPackCleanup++;
       if (!deleting && [media, copy, orphan, discardedPack].every((file) => !fs.existsSync(file))) break;
-      await new Promise((resolve) => setTimeout(resolve, 10));
+      await delay(10);
     }
     assert.ok(callsDuringCleanup > 0, "Protocol requests must run while the backlog is being removed");
     assert.ok(callsDuringPackCleanup > 0, "Protocol requests must also run during recursive package cleanup");
@@ -201,11 +209,7 @@ test("MCP logs a bounded failure summary, never retries the file and preserves t
   const env = { DEVECO_STATE_DIR: state, DEVECO_CONFIG: path.join(state, "none.json") };
   let client = connect(env);
   try {
-    await client.initialize();
-    const started = Date.now();
-    while (!client.stderr.includes("[retention]") && Date.now() - started < 5000) {
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    }
+    const started = await waitForRetentionLog(client);
     assert.match(client.stderr, /70 deletion\(s\) failed.*Automatic retries disabled, including after restart/);
     assert.equal(fs.readFileSync(path.join(blocked, "keep"), "utf8"), "user content");
     fs.rmSync(blocked, { recursive: true }); // Correct the obstruction without generating a new MCP export.
@@ -213,7 +217,7 @@ test("MCP logs a bounded failure summary, never retries the file and preserves t
     while (Date.now() - started < 31000) {
       assert.deepEqual((await client.request("ping", {}, 1000)).result, {});
       assert.ok(fs.existsSync(blocked), "A failed file must not be retried, even after its permissions/obstruction change");
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      await delay(100);
     }
     assert.equal(fs.existsSync(healthy), false, "Failures must not block other expiry deadlines");
     const lines = client.stderr.split("\n").filter((line) => line.startsWith("[retention]"));
@@ -222,7 +226,7 @@ test("MCP logs a bounded failure summary, never retries the file and preserves t
     await client.close();
     client = connect(env);
     await client.initialize();
-    await new Promise((resolve) => setTimeout(resolve, 1200));
+    await delay(1200);
     assert.equal(fs.readFileSync(blocked, "utf8"), "retained for manual cleanup");
     assert.doesNotMatch(client.stderr, /\[retention\]/, "Restart must not retry or relog the failed files");
     const check = new DatabaseSync(path.join(state, "state.db"), { readOnly: true });
@@ -248,18 +252,14 @@ test("an inaccessible cleanup directory stops the cleaner once until a repaired 
   const env = { DEVECO_STATE_DIR: state, DEVECO_CONFIG: path.join(state, "none.json") };
   let client = connect(env);
   try {
-    await client.initialize();
-    const started = Date.now();
-    while (!client.stderr.includes("[retention]") && Date.now() - started < 5000) {
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    }
+    await waitForRetentionLog(client);
     assert.match(client.stderr, /Cleanup stopped:.*No automatic retry; fix the error and restart MCP/);
     assert.ok(Date.now() < deadline, "The directory error must precede the export deadline");
     fs.unlinkSync(dir);
     fs.mkdirSync(dir);
     while (Date.now() < deadline + 500) {
       assert.deepEqual((await client.request("ping", {}, 1000)).result, {});
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      await delay(50);
     }
     assert.ok(fs.existsSync(copy), "Fixing the directory must not silently restart a stopped cleaner");
     assert.equal(client.stderr.split("\n").filter((line) => line.startsWith("[retention]")).length, 1);
@@ -268,7 +268,7 @@ test("an inaccessible cleanup directory stops the cleaner once until a repaired 
     await client.initialize();
     const restarted = Date.now();
     while (fs.existsSync(copy) && Date.now() - restarted < 5000) {
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      await delay(20);
     }
     assert.equal(fs.existsSync(copy), false, "A repaired process restart restores normal expiry");
     assert.doesNotMatch(client.stderr, /\[retention\]/);

@@ -2,7 +2,6 @@ import { temporaryDirectory } from "../support/workspace.mjs";
 // Pure domain logic (no device): bundled on the fly from src/ with esbuild.
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -138,7 +137,13 @@ test("UI selectors combine semantic attributes, text modes, subtree and negative
   assert.equal(m.select(nodes, { text: "all", text_match: "suffix" })[0].key, "b");
   assert.equal(m.select(nodes, { text: "save", exact: true }).length, 0);
   assert.equal(m.select(nodes, { text: "save", within: "a" }).length, 1);
-  assert.equal(m.select(nodes, { text: "save", index: -3 }).length, 0);
+  for (const selector of [{}, { text: "save" }, { focused: true }, { text: "absent" }]) {
+    const all = m.select(nodes, selector);
+    for (let index = -nodes.length - 1; index <= nodes.length + 1; index++) {
+      const expected = all.at(index);
+      assert.deepEqual(m.select(nodes, { ...selector, index }), expected ? [expected] : []);
+    }
+  }
 });
 
 test("XPath tree relationships intersect regex, semantic filters, scope and final index", () => {
@@ -828,6 +833,40 @@ test('unrelated ObservedV2 declarations cannot classify a local imported type by
   assert.deepEqual(chk.validateObservedV2PropertyTypes([main],dir),[]);assert.deepEqual(chk.validateAppStorageV2Mixing([main],dir),[]);
   fs.writeFileSync(main,fs.readFileSync(main,'utf8').replace("import { Model } from './Model'","@ObservedV2\nclass Model {}"));
   assert.equal(chk.validateObservedV2PropertyTypes([main],dir).length,1);assert.equal(chk.validateAppStorageV2Mixing([main],dir).length,1);
+});
+
+test('checker confirms repeated component arguments against every same-name declaration', async t => {
+  const { validateRegularPropertyInit, validateNavDestinationRoot } = await import('../../resources/vendor/arkts-check.cjs');
+  const project = fs.mkdtempSync(path.join(out, 'component-declarations-'));
+  const dir = path.join(project, 'entry/src/main/ets');
+  fs.mkdirSync(dir, { recursive: true });
+  const caller = path.join(dir, 'Caller.ets'), card = path.join(dir, 'Card.ets');
+  const alias = path.join(dir, 'Alias.ets'), unrelated = path.join(dir, 'Other.ets');
+  fs.writeFileSync(unrelated, 'struct Unrelated {}');
+  let unrelatedReads = 0, failNextAliasRead = false;
+  const read = fs.readFileSync;
+  t.mock.method(fs, 'readFileSync', (file, ...args) => {
+    if (file === unrelated) unrelatedReads++;
+    if (file === alias && failNextAliasRead) {
+      failNextAliasRead = false;
+      throw new Error('temporarily unreadable declaration');
+    }
+    return read(file, ...args);
+  });
+  for (const calls of [1, 9]) {
+    fs.writeFileSync(caller, '@Builder\nroute() {\n Card()\n}\n.navDestination(this.route)\n' + 'Card({ value: 1 })\n'.repeat(calls));
+    for (const [name, rootNode] of [['Other', 'Column'], ['Card', 'NavDestination']]) {
+      fs.writeFileSync(alias, `@Component\nstruct ${name} {\n @Param value: number = 0\n}`);
+      fs.writeFileSync(card, `@ComponentV2\nstruct Card {\n value: number = 0\n build() {\n ${rootNode}() {}\n }\n}`);
+      unrelatedReads = 0;
+      const issues = validateRegularPropertyInit([caller], project);
+      assert.deepEqual(issues.map(d => d.rule), Array(name === 'Card' ? 0 : calls).fill('regular-property-init'));
+      assert.ok(unrelatedReads <= 1, 'more calls should not rescan unrelated declarations');
+      assert.equal(validateNavDestinationRoot([caller], project).length, rootNode === 'NavDestination' ? 0 : 1);
+      failNextAliasRead = true;
+      assert.deepEqual(validateRegularPropertyInit([caller], project), issues);
+    }
+  }
 });
 
 test('warm checker rechecks dependencies and auto-fix rolls back every later failure',async()=>{

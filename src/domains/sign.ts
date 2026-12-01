@@ -2,13 +2,12 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import JSON5 from "json5";
 import { invariant, ToolError } from "../core/errors.js";
 import { atomicWrite, clip, readJson5 } from "../core/files.js";
 import { run } from "../core/proc.js";
 import { toolchain, toolCommand } from "../core/toolchain.js";
 import { credentials, serviceBase } from "./auth.js";
-import { listTargets, shell } from "./device.js";
+import { shell } from "./device.js";
 import { inspectProject } from "./project.js";
 
 /** AppGallery Connect API; DEVECO_AGC_URL points tests at a local mock (never set in normal use). */

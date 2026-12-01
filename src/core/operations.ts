@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
-import { processIsGone } from "./proc.js";
+import { processIsGone } from "./pid.js";
 import { buildInfo } from "./config.js";
 import { invariant, ToolError } from "./errors.js";
 import { appendAudit, readAudit } from "./audit.js";

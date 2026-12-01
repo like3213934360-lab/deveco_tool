@@ -3,15 +3,13 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { after, test } from "node:test";
-import { pathToFileURL } from "node:url";
-import { build } from "esbuild";
+import { importFixture } from "../support/bundle.mjs";
 
 const root = path.resolve(import.meta.dirname, "../.."), work = temporaryDirectory("deveco-layout-");
 process.env.DEVECO_STATE_DIR = work;
 const fixture = globalThis.__devecoLayoutFixture = { instances: [{ name: "deveco_layout_foldable", running: true }], mutations: [], rejectFold: false };
 const bundle = path.join(work, "deveco-layout-harness.mjs");
-await build({ stdin: { contents: `export { uiTool } from ${JSON.stringify(path.join(root, "src/tools/core.ts"))}; export { layoutCheck, withOwnedEmulator } from ${JSON.stringify(path.join(root, "src/domains/layout.ts"))};`, resolveDir: root }, outfile: bundle,
-  bundle: true, platform: "node", format: "esm", packages: "external", logLevel: "error", plugins: [{ name: "sdk", setup(b) {
+const m = await importFixture(bundle, { stdin: { contents: `export { uiTool } from ${JSON.stringify(path.join(root, "src/tools/core.ts"))}; export { layoutCheck, withOwnedEmulator } from ${JSON.stringify(path.join(root, "src/domains/layout.ts"))};`, resolveDir: root }, plugins: [{ name: "sdk", setup(b) {
     b.onResolve({ filter: /(?:device|project|emulator|ui|jobs|flows)\.js$/ }, (a) => {
       if (/tools\/core\.ts$/.test(a.importer.replaceAll("\\", "/")) && /core\/jobs\.js$/.test(a.path)) return { path: "jobs", namespace: "fixture" };
       if (/tools\/core\.ts$/.test(a.importer.replaceAll("\\", "/")) && /device\.js$/.test(a.path)) return { path: "routing", namespace: "fixture" };
@@ -30,7 +28,6 @@ await build({ stdin: { contents: `export { uiTool } from ${JSON.stringify(path.j
       ui: `export async function dumpTree(){return globalThis.__devecoLayoutFixture.nodes??[{i:0,parent:null,type:'Text',text:'app',bundle:'com.test.layout',rect:{x1:0,y1:0,x2:300,y2:100}}]};export async function acceptAgreements(_t,_s,nodes){return {nodes,accepted:[]}};export function select(){return []};export function center(){return {x:1,y:1}};export async function act(){};export function invalidate(){};export async function listWindows(){return globalThis.__devecoLayoutFixture.windows??[{type:1,visible:true,name:'app',bounds:[0,0,1000,2000]}]};export async function saveTree(){return {artifact_id:'fixture'}};export async function screenshot(){return undefined};`,
     }[a.path], loader: "js" }));
   } }] });
-const m = await import(pathToFileURL(bundle).href);
 after(() => { fs.rmSync(bundle, { force: true }); fs.rmSync(work, { recursive: true, force: true }); delete globalThis.__devecoLayoutFixture; });
 
 test("forms routing bypasses unrelated target ambiguity while ordinary UI preserves it", async () => {

@@ -7,10 +7,6 @@ export interface ToolContext {
   signal: AbortSignal;
   fromJob?: true;
 }
-/** Handlers may attach one image; the server emits it as MCP image content. */
-export interface ImageResult {
-  _image?: { data: string; mime: string };
-}
 export interface ToolDef<S extends z.ZodType = z.ZodType> {
   name: string;
   title: string;

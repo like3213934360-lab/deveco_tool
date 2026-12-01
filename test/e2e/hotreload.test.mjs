@@ -53,8 +53,7 @@ test("automatic deploy rebuilds edits made after installation before recording a
 });
 
 test("hot reload and deploy", async (t) => {
-  const { call, directory: work, project, target, bundle, defer } = await app(t);
-  const waitJob = (status) => terminal(call, status);
+  const { call, job, directory: work, project, target, bundle, defer } = await app(t);
   const source = path.join(project, "entry/src/main/ets/pages/Index.ets"), originalSource = fs.readFileSync(source);
   defer(() => fs.writeFileSync(source, originalSource));
   const verifyReset = async (patchedText) => {
@@ -74,8 +73,7 @@ test("hot reload and deploy", async (t) => {
   };
 
   await t.test("hot reload patches the running app without restart", async () => {
-    const status = await waitJob(await call("run", { action: "build_run", project, target, hot_reload: true, wait: 60000 }));
-    assert.equal(status.status, "succeeded", JSON.stringify(status.error ?? status).slice(0, 2000));
+    const status = await job("run", { action: "build_run", project, target, hot_reload: true, wait: 60000 });
     await call("device", { action: "sqlite", target, bundle, module: "entry", db: "audit.db", sql: "INSERT OR REPLACE INTO proof VALUES (71, 'preserved across reset')", write: true });
     const pid = status.result.launch.pid;
     const page = path.join(project, "entry/src/main/ets/pages/Index.ets");
@@ -92,10 +90,8 @@ test("hot reload and deploy", async (t) => {
   });
 
   await t.test("deploy without building + uninstall first; hot reload of explicit files with restart", async () => {
-    const base = await waitJob(await call("run", { action: "build_run", project, target, hot_reload: true, wait: 60000 }));
-    assert.equal(base.status, "succeeded", JSON.stringify(base.error ?? base).slice(0, 2000));
-    const redeploy = await waitJob(await call("run", { action: "build_run", project, target, skip_build: true, uninstall_first: true, hot_reload: true, wait: 60000 }));
-    assert.equal(redeploy.status, "succeeded", JSON.stringify(redeploy.error ?? redeploy).slice(0, 2000));
+    await job("run", { action: "build_run", project, target, hot_reload: true, wait: 60000 });
+    const redeploy = await job("run", { action: "build_run", project, target, skip_build: true, uninstall_first: true, hot_reload: true, wait: 60000 });
     assert.equal(redeploy.kind, "deploy");
     await call("device", { action: "sqlite", target, bundle, module: "entry", db: "audit.db", sql: "INSERT OR REPLACE INTO proof VALUES (71, 'preserved across reset')", write: true });
     const page = path.join(project, "entry/src/main/ets/pages/Index.ets");
@@ -112,11 +108,7 @@ test("hot reload and deploy", async (t) => {
   });
 
   await t.test("auto deploy relaunches unchanged installs and fully deploys dependency changes", async () => {
-    const deploy = async () => {
-      const status = await waitJob(await call("run", { action: "build_run", project, target, wait: 60000 }));
-      assert.equal(status.status, "succeeded", JSON.stringify(status.error ?? status).slice(0, 2000));
-      return status.result;
-    };
+    const deploy = async () => (await job("run", { action: "build_run", project, target, wait: 60000 })).result;
     const stamp = async () => {
       const dump = await call("device", { action: "shell", target, command: `bm dump -n ${bundle}` });
       const text = dump.output;
@@ -153,7 +145,7 @@ test("hot reload and deploy", async (t) => {
   });
 
   await t.test("three successive patches keep the original six-second budget", async (t) => {
-    assert.equal((await terminal(call, await call("run", { action: "build_run", project, target, hot_reload: true, run_mode: "full", wait: 0 }))).status, "succeeded");
+    await job("run", { action: "build_run", project, target, hot_reload: true, run_mode: "full", wait: 0 });
     t.after(async () => {
       fs.writeFileSync(source, originalSource);
       assert.equal((await call("hot_reload", { action: "reset", project, target })).reset, true);

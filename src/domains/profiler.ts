@@ -11,7 +11,7 @@ import { killTree, run, spawnManaged } from "../core/proc.js";
 import { toolchain, toolCommand, type Toolchain } from "../core/toolchain.js";
 import { forceStop, launch, pidOf, recvFile, sendFile, shell } from "./device.js";
 import { inspectProject, mainAbility } from "./project.js";
-import { locate } from "./sourcemap.js";
+import { locate, sourceProject, type SourceProject } from "./sourcemap.js";
 
 const BRIDGE_TIMEOUT_MS = 600_000;
 const MAX_LOCAL_TRACE_BYTES = 256 * 1024 * 1024;
@@ -162,9 +162,7 @@ function hasTableColumn(db: DatabaseSync, table: string, column: string): boolea
   } catch { return false; }
 }
 
-type ProjectModel = { root: string; product?: string; modules: { name: string; root: string; target?: string }[] };
-
-function resolveArkTsRef(sliceName: string, projModel?: ProjectModel) {
+function resolveArkTsRef(sliceName: string, projModel?: SourceProject) {
   let entry: string | undefined;
   let lazy: boolean | undefined;
   const ep = /entryPoint:\s*(?:&([^&\s]+)&|([^\s,|]+))/i.exec(sliceName);
@@ -210,11 +208,10 @@ export function extractLaunchMetrics(
 ) {
   const db = new DatabaseSync(traceDbPath, { readOnly: true });
   try {
-    let projModel: ProjectModel | undefined;
+    let projModel: SourceProject | undefined;
     if (opts.project) {
       try {
-        const p = inspectProject(opts.project, opts.product);
-        projModel = { root: p.root, product: p.product, modules: p.modules.map((m) => ({ name: m.name, root: m.root, target: m.target })) };
+        projModel = sourceProject(inspectProject(opts.project, opts.product));
       } catch { /* non-fatal */ }
     }
 

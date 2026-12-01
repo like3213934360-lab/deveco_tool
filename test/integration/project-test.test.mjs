@@ -4,8 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { after, test } from 'node:test';
-import { pathToFileURL } from 'node:url';
-import { build } from 'esbuild';
+import { importFixture } from "../support/bundle.mjs";
 const work = temporaryDirectory("deveco-sdk-reports-");
 fs.symlinkSync(path.resolve('node_modules'),path.join(work,'node_modules'),'junction');
 after(() => { delete globalThis.__sdkReports; fs.rmSync(work,{recursive:true,force:true}); });
@@ -13,7 +12,7 @@ const f = globalThis.__sdkReports = { root: work, mode: 'valid' };
 fs.mkdirSync(path.join(work, 'src/ohosTest'), {recursive: true});
 fs.writeFileSync(path.join(work, 'src/ohosTest/Probe.test.ets'), '// discovery fixture');
 const bundle = path.join(work, 'test.mjs');
-await build({entryPoints: [path.resolve('src/domains/project-test.ts')], outfile: bundle, bundle: true, format: 'esm', platform: 'node', packages: 'external', logLevel: 'error', plugins: [{name: 'sdk-boundary', setup(b) {
+const m = await importFixture(bundle, {entryPoints: [path.resolve('src/domains/project-test.ts')], plugins: [{name: 'sdk-boundary', setup(b) {
   b.onResolve({filter: /(?:artifacts|proc|toolchain|hdc-target|project|device)\.js$/}, a => a.importer.replaceAll('\\','/').endsWith('/domains/project-test.ts') ? {path: path.basename(a.path, '.js'), namespace: 'boundary'} : undefined);
   b.onLoad({filter: /.*/, namespace: 'boundary'}, a => ({resolveDir: path.resolve('.'), contents: {
     artifacts: `export function artifactPath(){return {id:'log',file:globalThis.__sdkReports.root+'/build.log'}} export async function commitArtifact(){return {artifact_id:'log'}} export async function saveArtifact(){return {artifact_id:'report'}}`,
@@ -39,7 +38,6 @@ await build({entryPoints: [path.resolve('src/domains/project-test.ts')], outfile
       }`,
   }[a.path]}));
 }}]});
-const m = await import(pathToFileURL(bundle));
 async function run(mode, coverage=true) {
   fs.rmSync(path.join(work,'.test'),{recursive:true,force:true});
   f.mode=mode; f.closed=false;

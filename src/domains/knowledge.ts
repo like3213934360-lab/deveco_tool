@@ -86,9 +86,7 @@ export async function validatePack(dir: string, manifest: Manifest, signal?: Abo
         signal?.throwIfAborted();
         const entry = archive.entries.get(`${row.document_id}.md`);
         invariant(entry, "INVALID_INPUT", `Knowledge document missing from archive: ${row.document_id}`);
-        const stream = await new Promise<import("node:stream").Readable>((resolve, reject) => {
-          archive.zip.openReadStream(entry, (error, stream) => error || !stream ? reject(error) : resolve(stream));
-        });
+        const stream = await archive.zip.openReadStreamPromise(entry);
         let checksum = 0, bytes = 0;
         const abort = () => stream.destroy(signal!.reason);
         signal?.addEventListener("abort", abort, { once: true });
@@ -254,7 +252,12 @@ export function readableSnippet(lead: string | undefined, indexSnippet: string, 
   const text = (lead ?? "").replace(/\s+/g, " ").trim();
   if (!text) return indexSnippet.replace(/\s+/g, " ").slice(0, max);
   const lower = text.toLowerCase();
-  const hit = tokens.map((t) => lower.indexOf(t.toLowerCase())).filter((i) => i >= 0).sort((a, b) => a - b)[0] ?? 0;
+  let hit = -1;
+  for (const token of tokens) {
+    const at = lower.indexOf(token.toLowerCase());
+    if (at >= 0 && (hit < 0 || at < hit)) hit = at;
+    if (hit === 0) break;
+  }
   const start = Math.max(0, Math.min(hit - 60, text.length - max));
   return `${start > 0 ? "…" : ""}${text.slice(start, start + max)}${start + max < text.length ? "…" : ""}`;
 }
@@ -362,21 +365,17 @@ function closeZip(zip: import("yauzl").ZipFile): Promise<void> {
   return new Promise((resolve) => { zip.once("close", resolve); zip.close(); });
 }
 
-function openZipIndex(zipFile: string): Promise<ZipIndex> {
-  return import("yauzl").then(({ default: yauzl }) => new Promise<ZipIndex>((resolve, reject) => {
-    yauzl.open(zipFile, { lazyEntries: true, autoClose: false, decodeStrings: false }, (error, zip) => {
-      if (error || !zip) return reject(error);
-      const entries = new Map<string, import("yauzl").Entry>();
-      zip.on("entry", (entry: import("yauzl").Entry) => {
-        const name = Buffer.isBuffer(entry.fileName) ? (entry.fileName as unknown as Buffer).toString("utf8") : String(entry.fileName);
-        if (!name.endsWith("/")) entries.set(name, entry);
-        zip.readEntry();
-      });
-      zip.on("end", () => resolve({ zip, entries }));
-      zip.on("error", (error) => { void closeZip(zip).then(() => reject(error)); });
-      zip.readEntry();
-    });
-  }));
+async function openZipIndex(zipFile: string): Promise<ZipIndex> {
+  const { openPromise } = await import("yauzl");
+  const zip = await openPromise(zipFile, { lazyEntries: true, autoClose: false, decodeStrings: false });
+  try {
+    const entries: ZipIndex["entries"] = new Map();
+    for await (const entry of zip.eachEntry()) {
+      const name = entry.fileNameRaw.toString("utf8");
+      if (!name.endsWith("/")) entries.set(name, entry);
+    }
+    return { zip, entries };
+  } catch (error) { await closeZip(zip); throw error; }
 }
 
 async function readZipEntry(handle: KnowledgeHandle, name: string): Promise<string> {
@@ -384,15 +383,9 @@ async function readZipEntry(handle: KnowledgeHandle, name: string): Promise<stri
   const { zip, entries } = await handle.zip;
   const entry = entries.get(name);
   invariant(entry, "NOT_FOUND", `${name} missing from docs archive`);
-  return new Promise((resolve, reject) => {
-    zip.openReadStream(entry, (err, stream) => {
-      if (err || !stream) return reject(err);
-      const chunks: Buffer[] = [];
-      stream.on("data", (c: Buffer) => chunks.push(c));
-      stream.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
-      stream.on("error", reject);
-    });
-  });
+  const chunks: Buffer[] = [];
+  for await (const chunk of await zip.openReadStreamPromise(entry)) chunks.push(chunk);
+  return Buffer.concat(chunks).toString("utf8");
 }
 
 export async function catalog() {

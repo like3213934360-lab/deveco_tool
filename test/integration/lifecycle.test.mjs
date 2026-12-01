@@ -2,7 +2,6 @@ import { temporaryDirectory } from "../support/workspace.mjs";
 // Actual domains with an isolated SDK fixture. These checks do not claim real media playback.
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
 import { importFixture } from "../support/bundle.mjs";

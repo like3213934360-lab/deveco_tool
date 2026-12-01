@@ -5,12 +5,11 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { after, test } from "node:test";
-import { pathToFileURL } from "node:url";
-import { build } from "esbuild";
+import { importFixture } from "../support/bundle.mjs";
 const root = path.resolve(import.meta.dirname, "../.."), work = temporaryDirectory("deveco-perf-");
 const f = globalThis.__devecoPerf = {};
 const entry = path.join(work, "perf.mjs");
-await build({ entryPoints: [path.join(root, "src/domains/perf.ts")], outfile: entry, bundle: true, format: "esm", platform: "node", packages: "external", logLevel: "error", plugins: [{ name: "commands", setup(b) {
+const m = await importFixture(entry, { entryPoints: [path.join(root, "src/domains/perf.ts")], plugins: [{ name: "commands", setup(b) {
   b.onResolve({ filter: /(?:ui|device|artifacts)\.js$/ }, (a) => /domains\/perf\.ts$/.test(a.importer.replaceAll("\\", "/")) ? { path: path.basename(a.path, ".js"), namespace: "fixture" } : undefined);
   b.onLoad({ filter: /.*/, namespace: "fixture" }, (a) => ({ contents: {
     artifacts: `export async function saveArtifact(raw){globalThis.__devecoPerf.artifact=JSON.parse(raw);return {artifact_id:'diagnostic'}}`,
@@ -44,7 +43,6 @@ await build({ entryPoints: [path.join(root, "src/domains/perf.ts")], outfile: en
     }`,
   }[a.path] }));
 } }] });
-const m = await import(pathToFileURL(entry).href);
 after(() => { fs.rmSync(work, { recursive: true, force: true }); delete globalThis.__devecoPerf; });
 function reset(values = {}) {
   for (const k of Object.keys(f)) delete f[k];

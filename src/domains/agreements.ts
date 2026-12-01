@@ -19,9 +19,10 @@ function control(nodes: UiNode[], node: UiNode): UiNode | undefined {
   return undefined;
 }
 
+const visibleNodes = (nodes: UiNode[]) => nodes.filter((n) => n.visible !== false && n.rect && n.rect.x2 > n.rect.x1 && n.rect.y2 > n.rect.y1);
+
 /** Consent meaning + legal context in the same window; no application name or fixed ids. */
-export function agreementAction(nodes: UiNode[]) {
-  const visible = nodes.filter((n) => n.visible !== false && n.rect && n.rect.x2 > n.rect.x1 && n.rect.y2 > n.rect.y1);
+export function agreementAction(nodes: UiNode[], visible = visibleNodes(nodes)) {
   const candidates = visible.filter((n) => (positive.test(n.text.trim()) || allow.test(n.text.trim())) && !negative.test(n.text) && !consequential.test(n.text));
   const continuations = visible.filter((n) => /^(?:继续|开始使用|进入应用|continue|next|get started)$/i.test(n.text.trim()));
   candidates.push(...continuations.filter((n) => visible.some((c) => c.window === n.window && c.bundle === n.bundle && control(nodes, c)?.checked === true && positive.test(c.text.trim()) && legal.test(c.text))));
@@ -62,8 +63,7 @@ const skip = /^(?:跳过|跳过引导|跳过介绍|skip|skip (?:tour|intro|tutor
 const sensitiveSetup = /登录|登入|注册|密码|验证码|付款|银行卡|人脸|指纹|login|log in|sign (?:in|up)|password|verification code|credit card|face recognition|fingerprint/i;
 
 /** Setup semantics + controls in one window. Preserve defaults; never invent a preference. */
-export function onboardingAction(nodes: UiNode[]) {
-  const visible = nodes.filter((n) => n.visible !== false && n.rect && n.rect.x2 > n.rect.x1 && n.rect.y2 > n.rect.y1);
+export function onboardingAction(nodes: UiNode[], visible = visibleNodes(nodes)) {
   for (const title of visible.filter((n) => n.text.length <= 100 && !/Input|TextArea|Search/i.test(n.type) && (onboarding.test(n.text.trim()) || setupChoice.test(n.text.trim())))) {
     const window = visible.filter((n) => n.window === title.window && n.bundle === title.bundle);
     if (window.some((n) => consequential.test(n.text) || sensitiveSetup.test(n.text) || legal.test(n.text) || permission.test(n.text) || /Input|TextArea|Search/i.test(n.type))) continue;
@@ -92,7 +92,11 @@ export async function resolveAgreements(initial: UiNode[], io: { read: () => Pro
   let previous = "", transitionDeadline = 0;
   const accepted: AutomaticAction[] = [], sent = new Set<string>();
   const deadline = Date.now() + Math.min(io.settleMs ?? 0, 1500);
-  const decide = () => (io.agreements !== false ? agreementAction(nodes) : undefined) ?? (io.onboarding !== false ? onboardingAction(nodes) : undefined);
+  const decide = () => {
+    if (io.agreements === false && io.onboarding === false) return;
+    const visible = visibleNodes(nodes);
+    return (io.agreements !== false ? agreementAction(nodes, visible) : undefined) ?? (io.onboarding !== false ? onboardingAction(nodes, visible) : undefined);
+  };
   const blocked = (kind: string, message: string) => new ToolError(kind === "onboarding" ? "UI_ONBOARDING_BLOCKED" : "UI_AGREEMENT_BLOCKED", message, { ...automaticResult(accepted) });
   for (let i = 0; i < 8;) {
     signal?.throwIfAborted();

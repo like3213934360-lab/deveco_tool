@@ -3,31 +3,13 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
-import { app, sha } from '../support/acceptance.mjs';
+import { app, claimBaselines, sha } from '../support/acceptance.mjs';
 
 test('baselines: measured SDK/device evidence with explicit record and compare', async (t) => {
   const { call, job, ui, project, target, directory, receipt, defer, info } = await app(t);
   const prefix = `acceptance-${crypto.randomUUID()}`;
   const names = Object.fromEntries(['build', 'diagnostics', 'launch', 'visual'].map((kind) => [kind, `${prefix}-${kind}`]));
-  const root = fs.realpathSync(project), state = path.join(root, '.arkpilot');
-  if (fs.existsSync(state)) assert.equal(fs.realpathSync(state), state, 'Project state directory must not be redirected');
-  const model = info.model ?? info.name ?? target;
-  assert.equal(typeof model, 'string'); assert.ok(model.length > 0);
-  const visual = path.join(root, '.arkpilot', 'baselines', `${names.visual}@${model.replace(/[^\w.-]+/g, '_')}.png`);
-  const files = [...['build', 'diagnostics', 'launch'].map((kind) => path.join(root, '.arkpilot', 'quality-baselines', `${names[kind]}.json`)), visual, `${visual}.json`];
-  // Claim only absent, exact UUID-scoped files before recording, including partial-failure outputs.
-  for (const file of files) {
-    const parent = path.dirname(file);
-    if (fs.existsSync(parent)) assert.equal(fs.realpathSync(parent), parent, 'Baseline directory must not be redirected');
-    assert.equal(fs.lstatSync(file, { throwIfNoEntry: false }), undefined, `Refusing to overwrite ${file}`);
-  }
-  for (const file of files) defer(() => {
-    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
-    if (!stat) return;
-    assert.equal(fs.realpathSync(path.dirname(file)), path.dirname(file), 'Baseline directory changed; retain for inspection');
-    assert.ok(stat.isFile() && !stat.isSymbolicLink(), `Not an owned baseline file: ${file}`);
-    fs.rmSync(file); // No directory/glob deletion; all pre-existing baselines remain untouched.
-  });
+  const { files } = claimBaselines(project, info.model ?? info.name ?? target, names, defer);
   receipt('baseline-ownership.json', { names, files });
   let sequence = 0;
   const verify = async (checks, mode = 'compare') => {

@@ -15,7 +15,11 @@ import path from "node:path";
 export interface SourceRef { raw: string; module?: string; source_map?: string; rel: string; line: number; column?: number }
 export interface ResolvedRef { file: string; line: number; column?: number; snippet: string[]; mapped_from?: string; stale?: string; mapping_note?: string }
 
-interface SourceProject { root: string; product?: string; modules: { name: string; root: string; target?: string }[] }
+export interface SourceProject { root: string; product?: string; modules: { name: string; root: string; target?: string }[] }
+
+export function sourceProject({ root, product, modules }: SourceProject): SourceProject {
+  return { root, product, modules: modules.map(({ name, root, target }) => ({ name, root, target })) };
+}
 
 /** A path-ish token followed by :line[:col]. Tokens stop at whitespace, parentheses, quotes and commas. */
 const LOC = /([^\s()"'`,]+?):(\d+)(?::(\d+))?(?=[\s)"'`,]|$)/gm;

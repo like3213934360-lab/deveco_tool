@@ -24,28 +24,28 @@ let sequence = 0;
 const archives = new Map();
 const exec = promisify(execFile);
 const integrity = (bytes) => `sha512-${crypto.createHash("sha512").update(bytes).digest("base64")}`;
-function index(file) {
+function index(file, title = "Router") {
   const db = new DatabaseSync(file);
   db.exec(`CREATE TABLE vocab(term TEXT PRIMARY KEY); CREATE TABLE documents(id INTEGER PRIMARY KEY, document_id TEXT UNIQUE, catalog_id INTEGER, doc_title TEXT);
     CREATE TABLE segments(id INTEGER PRIMARY KEY, doc_id INTEGER, section_title TEXT DEFAULT '', lead_text TEXT DEFAULT '', search_text TEXT, excerpt_truncated INTEGER DEFAULT 0);
     CREATE VIRTUAL TABLE segments_fts USING fts5(search_text, content='segments', content_rowid='id');
     CREATE TRIGGER segments_ai AFTER INSERT ON segments BEGIN INSERT INTO segments_fts(rowid,search_text) VALUES(new.id,new.search_text); END;
-    INSERT INTO documents VALUES(1,'doc/one',0,'Router');
     INSERT INTO segments VALUES(1,1,'Usage','router navigation','router navigation',0);`);
+  db.prepare("INSERT INTO documents VALUES(1,'doc/one',0,?)").run(title);
   db.close();
 }
-async function archive(name, version, upstream = true) {
+async function archive(name, version, upstream = true, marker) {
   const dir = path.join(work, `fixture-${++sequence}`, "package");
   fs.mkdirSync(dir, { recursive: true });
   const dbFile = path.join(dir, upstream ? "search.db" : "index.db");
-  index(dbFile);
+  index(dbFile, marker);
   fs.writeFileSync(path.join(dir, "docs.zip"), zipFixture({ "doc/one.md": `# Router\n\n## Usage\nrouter navigation official ${version}\n` }));
   if (upstream) {
     fs.writeFileSync(path.join(dir, "index.zip"), zipFixture({ "search.db": fs.readFileSync(dbFile) }));
     fs.rmSync(dbFile);
-  } else fs.writeFileSync(path.join(dir, "manifest.json"), JSON.stringify({ schema: 1, version, sources: {}, created_at: "2026-01-01", counts: { "harmonyos-guides": 1 } }));
+  } else fs.writeFileSync(path.join(dir, "manifest.json"), JSON.stringify({ schema: 1, version, sources: {}, created_at: marker ?? "2026-01-01", counts: { "harmonyos-guides": 1 } }));
   fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name, version, ...(upstream ? { apiVersion: 1 } : { kbSchema: 1 }) }));
-  const file = path.join(path.dirname(dir), "fixture.tgz");
+  const file = path.join(path.dirname(dir), marker ? `.download-user-${marker}.tgz` : "fixture.tgz");
   // Keep the local registry and fetch socket timers running while tar prepares fixtures.
   await exec("tar", ["-czf", file, "-C", path.dirname(dir), "package"]);
   const bytes = fs.readFileSync(file);
@@ -101,6 +101,7 @@ before(async () => {
       if (transfer) {
         res.writeHead(200, { "content-length": bytes.length }); res.flushHeaders();
         res.write(bytes.subarray(0, 32));
+        if (transfer.closed) res.once("close", transfer.closed);
         transfer.started?.();
         if (transfer.mode === "disconnect") setTimeout(() => res.destroy(), 20);
         return;
@@ -292,7 +293,7 @@ test("interrupted downloads retain their transport cause without retrying or rep
   for (const source of ["upstream", "pack", "url"]) {
     await isolate({ kb_package: "@private/kb" });
     await m.update({ source: "upstream" }, signal);
-    const before = pointer(), count = downloads;
+    const before = pointer(), active = m.activePack().dir, count = downloads;
     transfer = { mode: "disconnect" };
     const input = { source: source === "url" ? registry["@private/kb"].versions["2.0.0"].dist.tarball : source, force: true };
     try {
@@ -304,26 +305,58 @@ test("interrupted downloads retain their transport cause without retrying or rep
     } finally { transfer = undefined; }
     assert.equal(downloads - count, 1);
     assert.equal(pointer(), before);
-    assert.equal(fs.readdirSync(path.join(state, "kb")).some((name) => /^\.(download|upstream)-/.test(name)), false);
+    assert.equal(m.activePack().dir, active);
+    assert.deepEqual(fs.readdirSync(path.join(state, "kb")).filter((name) => name.startsWith(".")), []);
   }
 });
 
 test("download cancellation stays cancelled and preserves the active pack and cleanup", { timeout: 10000 }, async () => {
-  for (const source of ["upstream", "pack"]) {
+  for (const source of ["upstream", "pack", "url"]) {
     await isolate({ kb_package: "@private/kb" });
     await m.update({ source: "upstream" }, signal);
-    const before = pointer(), controller = new AbortController();
-    let entered;
-    const started = new Promise((resolve) => { entered = resolve; });
-    transfer = { mode: "stall", started: entered };
-    const updating = m.update({ source, force: true }, controller.signal);
+    const before = pointer(), active = m.activePack().dir, controller = new AbortController();
+    const started = Promise.withResolvers(), closed = Promise.withResolvers();
+    transfer = { mode: "stall", started: started.resolve, closed: closed.resolve };
+    const selected = source === "url" ? registry["@private/kb"].versions["2.0.0"].dist.tarball : source;
+    const updating = m.update({ source: selected, force: true }, controller.signal);
     try {
-      await started; controller.abort();
+      await started.promise; controller.abort();
       await assert.rejects(updating, { name: "AbortError" });
+      await Promise.race([closed.promise, new Promise((_, reject) =>
+        setTimeout(() => reject(new Error("HTTP remained open")), 1500).unref())]);
     } finally { controller.abort(); transfer = undefined; server.closeAllConnections(); }
     assert.equal(pointer(), before);
-    assert.equal(fs.readdirSync(path.join(state, "kb")).some((name) => /^\.(download|upstream)-/.test(name)), false);
+    assert.equal(m.activePack().dir, active);
+    assert.deepEqual(fs.readdirSync(path.join(state, "kb")).filter((name) => name.startsWith(".")), []);
   }
+});
+
+test("same-version pointer failure preserves the installed database and caller-owned archives", async () => {
+  await isolate();
+  const a = await archive("local", "1.0.0", false, "old"), b = await archive("local", "1.0.0", false, "new");
+  await m.update({ source: a.file }, signal);
+  const before = pointer(), index = path.join(m.activePack().dir, "index.db"), original = fs.readFileSync(index);
+  fault.pointer = true;
+  try { await assert.rejects(m.update({ source: b.file, force: true }, signal), /injected pointer failure/); }
+  finally { fault.pointer = false; }
+  assert.equal(pointer(), before);
+  assert.deepEqual(fs.readFileSync(index), original);
+  const old = new DatabaseSync(index, { readOnly: true });
+  try { assert.equal(old.prepare("SELECT doc_title FROM documents").get().doc_title, "old"); }
+  finally { old.close(); }
+  for (const pack of [a, b]) assert.equal(integrity(fs.readFileSync(pack.file)), pack.dist.integrity);
+  await m.update({ source: b.file, force: true }, signal);
+  assert.equal(m.activePack().manifest.created_at, "new");
+  await m.rollback();
+  assert.equal(m.activePack().manifest.created_at, "old");
+});
+
+test("unsafe archive version cannot escape the KB directory or alter the active pack", async () => {
+  await isolate(); await m.update({}, signal);
+  const before = m.activePack().dir, unsafe = await archive("local", "../../escape", false);
+  await assert.rejects(m.update({ source: unsafe.file }, signal), code("INVALID_INPUT"));
+  assert.equal(m.activePack().dir, before);
+  assert.equal(fs.existsSync(path.join(work, "escape")), false);
 });
 
 test("legacy fingerprint is unknown; differing indexed content is local refresh, not official update", async () => {

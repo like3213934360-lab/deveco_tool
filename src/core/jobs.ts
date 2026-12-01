@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { processIsGone } from "./proc.js";
+import { processIsGone } from "./pid.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { scheduleCleanup, saveArtifact } from "./artifacts.js";
 import { database, writeState } from "./db.js";

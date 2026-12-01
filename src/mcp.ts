@@ -5,7 +5,7 @@
  */
 type Json = Record<string, unknown>;
 export type Handler = (params: Json, signal: AbortSignal) => Promise<unknown>;
-const object = (value: unknown): value is Json => !!value && typeof value === "object" && !Array.isArray(value);
+export const isRecord = (value: unknown): value is Json => !!value && typeof value === "object" && !Array.isArray(value);
 const requestId = (value: unknown): value is string | number => typeof value === "string" || (typeof value === "number" && Number.isSafeInteger(value));
 
 // Older revisions require receiving JSON-RPC batches, which this single-message transport
@@ -78,16 +78,16 @@ export class McpServer {
       return;
     }
     // MCP 2025-06-18 uses single messages, named params and non-null string/integer ids.
-    const id = object(message) && requestId(message.id) ? message.id : null;
+    const id = isRecord(message) && requestId(message.id) ? message.id : null;
     const invalid = (code: number, detail: string) => this.send({ id, error: { code, message: detail } });
-    if (!object(message) || message.jsonrpc !== "2.0" || typeof message.method !== "string" || !message.method
+    if (!isRecord(message) || message.jsonrpc !== "2.0" || typeof message.method !== "string" || !message.method
       || (Object.hasOwn(message, "id") && !requestId(message.id))) {
       invalid(-32600, "Invalid Request (expected a single MCP JSON-RPC 2.0 request)");
       return;
     }
     const { method } = message;
     const notification = !Object.hasOwn(message, "id");
-    if (message.params !== undefined && !object(message.params)) {
+    if (message.params !== undefined && !isRecord(message.params)) {
       if (!notification) invalid(-32602, "Invalid params: expected an object");
       return;
     }
@@ -105,7 +105,7 @@ export class McpServer {
       return;
     }
     if (method === "initialize") {
-      if (typeof params.protocolVersion !== "string" || !object(params.capabilities) || !object(params.clientInfo)
+      if (typeof params.protocolVersion !== "string" || !isRecord(params.capabilities) || !isRecord(params.clientInfo)
         || typeof params.clientInfo.name !== "string" || typeof params.clientInfo.version !== "string") {
         invalid(-32602, "initialize requires protocolVersion, capabilities and clientInfo");
         return;

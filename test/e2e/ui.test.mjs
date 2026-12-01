@@ -7,7 +7,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import JSON5 from "json5";
-import { app, required, session, sha } from "../support/acceptance.mjs";
+import { app, claimBaselines, required, session, sha } from "../support/acceptance.mjs";
 import { connect, waitJob } from "../support/mcp.mjs";
 
 test("UI display inventory on an explicitly selected device", async (t) => {
@@ -552,13 +552,19 @@ struct Index {
   assert.doesNotMatch(JSON.stringify(log), /unregistered\?mode=opaque/);
 });
 
-test("two-finger gestures change the selected surface", async (t) => {
-  const { ui, raw, job, project, target, file, visible, defer } = await app(t, true, "emulator");
+async function useGesturePage(t, fixture) {
+  const context = await app(t, true, "emulator");
+  const { job, project, target, file, defer } = context;
   const page = path.join(project, file), original = fs.readFileSync(page);
   const deploy = () => job("run", { action: "build_run", project, target, run_mode: "full", wait: 0 });
   defer(async () => { fs.writeFileSync(page, original); await deploy(); });
-  fs.copyFileSync(new URL("../fixtures/two-finger-page.ets", import.meta.url), page);
+  fs.copyFileSync(new URL(`../fixtures/${fixture}`, import.meta.url), page);
   await deploy();
+  return context;
+}
+
+test("two-finger gestures change the selected surface", async (t) => {
+  const { ui, raw, target, visible } = await useGesturePage(t, "two-finger-page.ets");
   const pinch = { key: "PinchSurface" }, rotate = { key: "RotateSurface" };
   for (const [args, code] of [
     [{ op: "pinch", selector: pinch, touch: { scale: 1 } }, "INVALID_INPUT"],
@@ -586,12 +592,7 @@ test("two-finger gestures change the selected surface", async (t) => {
 });
 
 test("timed long press holds and releases the touchscreen", async (t) => {
-  const { ui, call, raw, job, project, target, file, visible, defer } = await app(t, true, "emulator");
-  const page = path.join(project, file), original = fs.readFileSync(page);
-  const deploy = () => job("run", { action: "build_run", project, target, run_mode: "full", wait: 0 });
-  defer(async () => { fs.writeFileSync(page, original); await deploy(); });
-  fs.copyFileSync(new URL("../fixtures/timed-press-page.ets", import.meta.url), page);
-  await deploy();
+  const { ui, call, raw, job, target, visible } = await useGesturePage(t, "timed-press-page.ets");
   const press = { action: "act", op: "long_click", selector: { key: "HoldTarget" }, diff: false };
   const receipt = async (count, min, max) => {
     const { matches } = await ui({ action: "find", selector: { key: "HoldReceipt" } });
@@ -623,12 +624,7 @@ test("timed long press holds and releases the touchscreen", async (t) => {
 });
 
 test("native container scroll reaches both ends and finds a hidden row", async (t) => {
-  const { ui, raw, job, project, target, file, visible, defer } = await app(t, true, "emulator");
-  const page = path.join(project, file), original = fs.readFileSync(page);
-  const deploy = () => job("run", { action: "build_run", project, target, run_mode: "full", wait: 0 });
-  defer(async () => { fs.writeFileSync(page, original); await deploy(); });
-  fs.copyFileSync(new URL("../fixtures/scroll-page.ets", import.meta.url), page);
-  await deploy();
+  const { ui, raw, job, target, visible } = await useGesturePage(t, "scroll-page.ets");
   const selector = { key: "Rows" };
   await visible("row 0");
   assert.equal((await ui({ action: "find", selector: { key: "row59" } })).count, 0);
@@ -785,22 +781,8 @@ test("UI failure boundaries and stability", async (t) => {
     t.diagnostic(`First act: ${Math.round(warmStart - actStart)} ms`);
   });
   const newVisualBaseline = async (label) => {
-    const name = `ui-${label}-${crypto.randomUUID()}`, state = path.join(fs.realpathSync(project), ".arkpilot");
-    if (fs.existsSync(state)) assert.equal(fs.realpathSync(state), state);
-    const model = info.model ?? info.name ?? target;
-    assert.equal(typeof model, "string"); assert.ok(model.length > 0);
-    const file = path.join(state, "baselines", `${name}@${model.replace(/[^\w.-]+/g, "_")}.png`);
-    const files = [file, `${file}.json`], parent = path.dirname(file);
-    if (fs.existsSync(parent)) assert.equal(fs.realpathSync(parent), parent);
-    for (const owned of files) assert.equal(fs.lstatSync(owned, { throwIfNoEntry: false }), undefined, `Refusing to overwrite ${owned}`);
-    for (const owned of files) defer(() => {
-      const stat = fs.lstatSync(owned, { throwIfNoEntry: false });
-      if (!stat) return;
-      assert.equal(fs.realpathSync(parent), parent, "Baseline directory changed; retain for inspection");
-      assert.ok(stat.isFile() && !stat.isSymbolicLink(), `Not an owned baseline file: ${owned}`);
-      assert.equal(fs.realpathSync(owned), owned);
-      fs.rmSync(owned);
-    });
+    const name = `ui-${label}-${crypto.randomUUID()}`;
+    const { visual: file } = claimBaselines(project, info.model ?? info.name ?? target, { visual: name }, defer);
     const baseline = await ui({ action: "visual", project, name });
     assert.equal(baseline.baseline, "created"); assert.equal(fs.realpathSync(baseline.file), file);
     return { name, file };

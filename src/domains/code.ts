@@ -9,7 +9,7 @@ import { isFile, sha256, walk } from "../core/files.js";
 import { LspClient } from "../core/lsp-client.js";
 import { killTree, run, spawnManaged } from "../core/proc.js";
 import { pool } from "../core/sessions.js";
-import { component, toolCommand, toolchain, type Toolchain } from "../core/toolchain.js";
+import { component, toolCommand, toolchain } from "../core/toolchain.js";
 import { buildFailureHints } from "./diagnose.js";
 import { scanInputs } from "./input-scan.js";
 

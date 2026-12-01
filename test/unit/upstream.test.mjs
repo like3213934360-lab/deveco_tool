@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import ts from "typescript";
 import { extract } from "../../tools/upstream/extract.mjs";
 import { workspace } from "../support/workspace.mjs";
 
@@ -84,7 +85,21 @@ program.action(() => program.addCommand(callbackOnly));
 });
 
 test("every decision rule and item is well-formed", () => {
-  const d = JSON.parse(fs.readFileSync(path.join(root, "tools/upstream/decisions.json"), "utf8"));
+  const file = path.join(root, "tools/upstream/decisions.json");
+  const source = fs.readFileSync(file, "utf8");
+  const d = JSON.parse(source);
+  function checkUniqueKeys(node) {
+    if (ts.isObjectLiteralExpression(node)) {
+      const keys = new Set();
+      for (const property of node.properties) {
+        const key = property.name.text;
+        assert.ok(!keys.has(key), `duplicate decision key: ${key}`);
+        keys.add(key);
+      }
+    }
+    ts.forEachChild(node, checkUniqueKeys);
+  }
+  checkUniqueKeys(ts.parseJsonText(file, source));
   for (const [id, x] of [...Object.entries(d.items), ...d.rules.map((r) => [r.match, r])]) {
     assert.ok(["full", "host", "skip"].includes(x.status), `${id}: bad status`);
     if (x.status === "full") assert.ok(x.to, `${id}: full needs a target`);

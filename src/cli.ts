@@ -36,6 +36,11 @@ if (command === "mcp") {
   v8.setFlagsFromString("--max-semi-space-size=1");
 }
 
+function flag(name: string) {
+  const i = args.indexOf(name);
+  return i >= 0 ? args[i + 1] : undefined;
+}
+
 async function main() {
   switch (command) {
     case "mcp": {
@@ -72,7 +77,6 @@ async function main() {
     }
     case "kb-build": {
       // deveco-mcp kb-build <upstream-knowledgebase-dir> [out-dir] [--version x] [--name @scope/pkg]
-      const flag = (name: string) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : undefined; };
       const positional = args.filter((a, i) => !a.startsWith("--") && !args[i - 1]?.startsWith("--"));
       const { buildKnowledgePack } = await import("./domains/kb-build.js");
       const upstream = positional[0];
@@ -83,7 +87,6 @@ async function main() {
     }
     case "init": {
       // deveco-mcp init --host cursor [--project <path>] [--force] [--skills-only|--mcp-only]
-      const flag = (name: string) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : undefined; };
       const host = flag("--host");
       if (!host) throw new Error("usage: deveco-mcp init --host <cursor|claude|codex|opencode|trae-cn|codebuddy|qoder|pi> [--project <path>] [--path <skills dir>] [--force] [--skills-only|--mcp-only]");
       const { initHost } = await import("./domains/skills.js");
@@ -96,7 +99,6 @@ async function main() {
     }
     case "serve-lsp": {
       // Editor-facing LSP: stdio passthrough to the SDK ArkTS server (or clangd with --cpp).
-      const flag = (name: string) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : undefined; };
       const { lspCommand } = await import("./domains/code.js");
       const { spawn } = await import("node:child_process");
       // --auto-detect: without --project, search the cwd and its subdirectories (never upward) for a project root.

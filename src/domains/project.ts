@@ -665,34 +665,20 @@ function removePackages(dir: string, ext: string) {
 
 /** Exclude container/signing metadata, including the SDK signer's root page-alignment entry. */
 async function packagePayload(file: string) {
-  const yauzl = (await import("yauzl")).default;
-  return new Promise<string>((resolve, reject) => {
-    yauzl.open(file, { lazyEntries: true }, (error, zip) => {
-      if (error || !zip) return reject(error);
-      const entries = new Map<string, string>();
-      const seen = new Set<string>();
-      const fail = (error: unknown) => { zip.close(); reject(error); };
-      zip.on("error", fail);
-      zip.on("entry", (entry) => {
-        void (async () => {
-          if (!entry.fileName.endsWith("/")) {
-            invariant(!seen.has(entry.fileName), "CONFLICT", `Duplicate package entry: ${entry.fileName}`, { file });
-            seen.add(entry.fileName);
-            if (entry.fileName === ".pages.info") { zip.readEntry(); return; }
-            const stream = await new Promise<import("node:stream").Readable>((resolve, reject) => {
-              zip.openReadStream(entry, (error, stream) => error || !stream ? reject(error) : resolve(stream));
-            });
-            const hash = crypto.createHash("sha256");
-            for await (const chunk of stream) hash.update(chunk);
-            entries.set(entry.fileName, hash.digest("hex"));
-          }
-          zip.readEntry();
-        })().catch(fail);
-      });
-      zip.on("end", () => resolve(crypto.createHash("sha256").update(JSON.stringify([...entries].sort(([a], [b]) => a.localeCompare(b)))).digest("hex")));
-      zip.readEntry();
-    });
-  });
+  const { openPromise } = await import("yauzl");
+  const zip = await openPromise(file, { lazyEntries: true });
+  const entries = new Map<string, string>(), seen = new Set<string>();
+  for await (const entry of zip.eachEntry()) {
+    const name = entry.fileName;
+    if (name.endsWith("/")) continue;
+    invariant(!seen.has(name), "CONFLICT", `Duplicate package entry: ${name}`, { file });
+    seen.add(name);
+    if (name === ".pages.info") continue;
+    const hash = crypto.createHash("sha256");
+    for await (const chunk of await zip.openReadStreamPromise(entry)) hash.update(chunk);
+    entries.set(name, hash.digest("hex"));
+  }
+  return crypto.createHash("sha256").update(JSON.stringify([...entries].sort(([a], [b]) => a.localeCompare(b)))).digest("hex");
 }
 
 /** Locate unambiguous packages; timestamps cannot establish which payload was built. */
@@ -719,7 +705,10 @@ export async function buildOutputs(project: Project, task: BuildTask = "assemble
       invariant(new Set(found.filter((item) => item.signed).map((item) => item.sha256)).size <= 1,
         "CONFLICT", "Package outputs contain multiple distinct signed containers", { directory: dir }, "Build again with the intended signing configuration");
     }
-    const selected = found.sort((a, b) => Number(b.signed) - Number(a.signed) || a.path.localeCompare(b.path))[0];
+    let selected: (typeof list)[number] | undefined;
+    for (const item of found) {
+      if (!selected || (item.signed !== selected.signed ? item.signed : item.path.localeCompare(selected.path) < 0)) selected = item;
+    }
     if (selected) list.push(selected);
   }
   return list;
