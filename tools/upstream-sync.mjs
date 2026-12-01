@@ -16,6 +16,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { connect } from "../test/support/mcp.mjs";
 import { extract } from "./upstream/extract.mjs";
+import { verifyToolTarget } from "./upstream/target.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const arg = (name) => { const i = process.argv.indexOf(name); return i >= 0 ? process.argv[i + 1] : undefined; };
@@ -52,19 +53,7 @@ export function verifyTarget(to) {
   if (to.startsWith("cli:")) return cliSource.includes(to.slice(4)) ? [] : [`src/cli.ts lacks "${to.slice(4)}"`];
   if (to.startsWith("prompt:")) return prompts.has(to.slice(7)) ? [] : [`prompt ${to.slice(7)} not served`];
   if (to.startsWith("skill:")) return skills.has(to.slice(6)) ? [] : [`skill ${to.slice(6)} not bundled`];
-  const [toolName, ...conds] = to.split(/\s+/);
-  const schema = tools.get(toolName);
-  if (!schema) return [`tool ${toolName} missing`];
-  const props = schema.properties ?? {};
-  const problems = [];
-  for (const c of conds) {
-    const [param, value] = c.split("=");
-    const prop = props[param];
-    if (!prop) { problems.push(`${toolName}.${param} missing`); continue; }
-    const values = prop.enum ?? prop.items?.enum;
-    if (value !== undefined && values && !values.includes(value)) problems.push(`${toolName}.${param} lacks value ${value}`);
-  }
-  return problems;
+  return verifyToolTarget(to, tools);
 }
 
 const globRe = (g) => new RegExp(`^${g.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*")}$`);

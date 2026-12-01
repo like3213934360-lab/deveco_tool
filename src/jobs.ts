@@ -583,6 +583,8 @@ defineJob<import("./domains/sign-auto.js").AutoInput>({
 // Test and verify effects are never blindly replayed after an interrupted SDK/device action.
 singleStepJob<import("./domains/project-test.js").ProjectTestInput>("project_test", "tests", async (ctx) =>
   (await import("./domains/project-test.js")).runProjectTests(ctx.input, ctx.signal, ctx.job_id), once);
+singleStepJob<import("./domains/memory-profiler.js").MemoryProfileOptions>("memory_profile", "analyze", async (ctx) =>
+  (await import("./domains/memory-profiler.js")).analyzeMemory(ctx.input, ctx.signal, ctx.job_id));
 singleStepJob<import("./domains/profiler.js").ProfileOptions & { target?: string }>("device_profile", "profile", async (ctx) => {
   const target = ctx.input.target ?? await (await import("./domains/device.js")).resolveTarget(ctx.input.target, ctx.signal);
   return (await import("./domains/profiler.js")).profileColdStart(target, ctx.input, ctx.signal, ctx.job_id);

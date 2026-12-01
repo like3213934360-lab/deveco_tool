@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { extract } from "../../tools/upstream/extract.mjs";
+import { verifyToolTarget } from "../../tools/upstream/target.mjs";
 import { workspace } from "../support/workspace.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -81,6 +82,34 @@ program.action(() => program.addCommand(callbackOnly));
       if (cli === updated.directory) expected.push("cli:cmd:device playback rewind", "cli:cmd:device playback rewind:opt:--device", "cli:cmd:device playback rewind:opt:--speed");
       assert.deepEqual(extract({ code: path.join(code, "code"), cli: path.join(cli, "cli") }), expected.sort());
     }
+  }
+});
+
+test("nested target fields and enum values must survive in the advertised schema", () => {
+  for (const referenced of [false, true]) {
+    const kind = { enum: ["trace", "jsleak"] };
+    const memory = { properties: { kind, inputs: { type: "array" } } };
+    const defs = { "memory/input schema": memory, kind };
+    const schema = { $defs: defs, properties: { action: { enum: ["memory"] }, memory } };
+    if (referenced) {
+      schema.properties.memory = { $ref: "#/$defs/memory~1input%20schema" };
+      memory.properties.kind = { $ref: "#/$defs/kind" };
+    }
+    const tools = new Map([["device", schema]]);
+    const check = () => verifyToolTarget("device action=memory memory.kind=trace memory.inputs", tools);
+    assert.deepEqual(check(), []);
+    kind.enum.shift();
+    assert.deepEqual(check(), ["device.memory.kind lacks value trace"]);
+    delete kind.enum;
+    assert.deepEqual(check(), ["device.memory.kind lacks value trace"]);
+    kind.const = "trace";
+    assert.deepEqual(check(), []);
+    delete memory.properties.inputs;
+    assert.deepEqual(check(), ["device.memory.inputs missing"]);
+  }
+  for (const ref of ["#/$defs/missing", "#/properties/memory", "#/broken%", "https://example.invalid/schema"]) {
+    const tools = new Map([["device", { properties: { memory: { $ref: ref } } }]]);
+    assert.deepEqual(verifyToolTarget("device memory.kind=trace", tools), ["device.memory.kind missing"]);
   }
 });
 

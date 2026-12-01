@@ -23,7 +23,7 @@
 | `npm run test:build-signing` | 真实 SDK 单次签名选择、签名包校验、失败恢复；E2E_DIR、E2E_PROJECT（专用单入口工程）、E2E_SIGNING_CONFIG、E2E_BUNDLE，可选 E2E_BUILD_MODE |
 | `npm run test:release-signing` | 云端 Release 自动签名及独立 Profile 检查；E2E_DIR、E2E_PROJECT（专用工程，无已有 product_release）、E2E_TEAM、E2E_BUNDLE、E2E_ALLOW_SIGN_AUTO=1，可选 E2E_PRODUCT；需要空闲配额和发行权限，只清理本轮对象 |
 | `npm run test:unit` | 独立规则及纯逻辑；某些规则夹具包含临时文件 |
-| `npm run test:integration` | MCP、进程、数据库、打包、模型采集/评分的离线回归。[知识包安装与回滚](integration/kb-source.test.mjs) 同时覆盖归档归属、下载断连和取消。 |
+| `npm run test:integration` | MCP、进程、数据库、打包、模型采集/评分的离线回归。内存分析使用受控原生进程夹具验证三种模式的参数和报告交接，真实报告仍需含 mem-analyzer 的 CLT 及相应采集文件。[知识包安装与回滚](integration/kb-source.test.mjs) 同时覆盖归档归属、下载断连和取消。 |
 | `npm run test:media` | 已安装 ffmpeg/ffprobe 的真实生成与严格解码；缺少命令直接失败 |
 | `npm run test:cli-local` | 本地 init 模式/范围/保护、SQLite + ZIP 知识包构建及本地安装、缺工程的 serve-lsp 拒绝；Node >=22.18、tar、POSIX zip，无 SDK/账号/远程 registry |
 | `npm run test:lsp` | 真实 SDK 的编辑器 stdio：initialize、ArkTS hover / C++ 符号、shutdown/exit、独立 EOF/SIGTERM、ArkTS 分块 exit；POSIX、E2E_DIR、含 leaf/Add 与 compile_commands.json 的完整 E2E_PROJECT，无设备 |

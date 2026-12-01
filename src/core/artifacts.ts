@@ -10,6 +10,7 @@ import { cleanupAudit, auditDeadline } from "./audit.js";
 
 const extensions: Record<string, string> = {
   "text/plain": "txt",
+  "text/html": "html",
   "text/markdown": "md",
   "application/json": "json",
   "application/zip": "zip",

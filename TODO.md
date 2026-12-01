@@ -12,6 +12,7 @@
 
 当前对齐的 DevEco CLI 和 DevEco Code 提交见[上游映射基线](tools/upstream/decisions.json)。
 
+- [ ] 使用同一次真机采集的 htrace、rawheap 和地址映射核对 ArkTS 句柄到堆对象的关联，再用设备上的两份 rawheap 核对真实 ArkTS 泄漏候选与对比结果。
 - [ ] 使用带 `profiler-cli` 桥接 JAR 的官方 Command Line Tools 实测冷启动采集和分析。
 - [ ] 在官方 DevEcoTestingCli 上实测独立安装和更新服务，用操作前后的服务清单确认版本。当前 macOS 安装只提供 DevEcoTestingConsole。
 - [ ] 在允许 HDC 调用 `ohos-avsession-manager` 的设备验收媒体会话列举、播放暂停、切歌、快进快退和跳转进度。

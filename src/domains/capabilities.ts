@@ -17,6 +17,8 @@ export async function capabilities(projectPath: string | undefined, targets: str
   add("runtime.appanalyzer", appanalyzer ? "unprobed" : "blocked", appanalyzer ? "CLT executable found" : "AppAnalyzer CLI was not found", "Set appanalyzer_clt to a Command Line Tools installation containing bin/appanalyzer");
   const profiler = (await import("./profiler.js")).profilerRuntime();
   add("runtime.profiler", profiler ? "unprobed" : "blocked", profiler ? `Profiler engine available: ${profiler.engine}` : "Neither CLT profiler-cli JAR nor Studio trace_streamer was found", "Set profiler_clt to a CLT with profiler/lib/profiler-cli-*.jar or configure DevEco Studio");
+  const memoryAnalyzer = (await import("./memory-profiler.js")).memoryAnalyzerRuntime();
+  add("device.memory", memoryAnalyzer ? "unprobed" : "blocked", memoryAnalyzer ? "Native mem-analyzer found" : "CLT mem-analyzer was not found", "Set profiler_clt to a CLT containing tool/memanalyzer or set DEVECO_MEM_ANALYZER_HOME");
   let testing: ReturnType<typeof testingRuntime>;
   try {
     testing = testingRuntime();
@@ -38,5 +40,5 @@ export async function capabilities(projectPath: string | undefined, targets: str
   add("perf.source", "unsupported", "Composer FPS does not identify ArkTS calls", "device trace exports official raw events for analysis with matching debug metadata");
   add("scenario.http_mock", "unprobed", "Project-owned prepare/check/cleanup commands may expose test endpoints; no system proxy is installed", "Use reviewed verify commands with allow_commands=true");
   for (const action of ["form.standalone_host", "distributed.device_farm", "release.agc"]) add(action, "unsupported", "No implementation in this release");
-  return { matrix, sdk: components ? sdkInfo() : undefined, analysis_runtimes: { appanalyzer: appanalyzer ?? null, profiler: profiler ?? null, deveco_testing: testing ?? null }, coordination: { directory: coordinationDirectory(), resources: await resourceStatus(), scope: "same host, participating server processes; older MCP versions and external tools do not honor these locks", stale_owner: "Inspect side effects, then job release_resource; no automatic stealing" } };
+  return { matrix, sdk: components ? sdkInfo() : undefined, analysis_runtimes: { appanalyzer: appanalyzer ?? null, profiler: profiler ?? null, memory_analyzer: memoryAnalyzer, deveco_testing: testing ?? null }, coordination: { directory: coordinationDirectory(), resources: await resourceStatus(), scope: "same host, participating server processes; older MCP versions and external tools do not honor these locks", stale_owner: "Inspect side effects, then job release_resource; no automatic stealing" } };
 }

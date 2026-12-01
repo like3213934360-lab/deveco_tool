@@ -39,8 +39,8 @@ export const projectTool = tool({
   title: "Project create/sync/build",
   description: [
     "info/templates/clean/sync/create(app_name,bundle_name). build restores signing_config. Build already checks edited files: no code check first.",
-    "test: instrument erases data, requires allow_data_reset. testing: vendor operation. verify: JSON plan. entries: static graph.",
-    "export_page: HTML needs source.viewport. For edge-to-edge pages set source.fullscreen, identify design status/gesture elements in source.system_bars by ID, and apply window_setup in UIAbility before loadContent. Review generated candidate_page and flagged nodes with light/dark facts, export arkts_plan. import_page previews the returned plan; apply with review_sha256. request_key/wait: sync/build/clean/test/verify/export_page/testing start/install/update only.",
+    "test: instrument needs allow_data_reset. testing: vendor operation. verify: JSON plan. entries: static graph.",
+    "export_page: HTML needs source.viewport. Edge-to-edge: set source.fullscreen and source.system_bars (status/gesture IDs); apply window_setup in UIAbility before loadContent. Review candidate_page and flagged nodes against light/dark facts; export arkts_plan. import_page previews it; apply with review_sha256. request_key/wait: sync/build/clean/test/verify/export_page/testing start/install/update only.",
   ].join(" "),
   schema: z.object({
     action: z.enum(["info", "templates", "create", "sync", "build", "clean", "test", "testing", "verify", "entries", "export_page", "import_page"]),
@@ -267,7 +267,7 @@ export const runTool = tool({
 export const jobTool = tool({
   name: "job",
   title: "Jobs",
-  description: `resources: inspect same-host reservations; release_resource: exact resource+owner_pid, dead owners only after effect reconciliation. Jobs: wait (default 20000, max ${MAX_WAIT_MS} ms; repeat while running, never restart), status, list, cancel; resume failed/interrupted/needs_input jobs only after inspection (force=true repeats an uncertain step). read: full artifacts (logs/reports/images) by artifact_id; line/limit page, grep filters.`,
+  description: `resources lists same-host reservations; release_resource(resource,owner_pid): exact owner, confirmed dead; reconcile effects first. wait: default 20000 ms (max ${MAX_WAIT_MS}); repeat while running, never restart. status/list/cancel; resume failed/interrupted/needs_input only after inspection (force=true retries uncertain steps). read: full log/report/image artifacts by artifact_id; line/limit page, grep filters.`,
   schema: z.object({
     action: z.enum(["wait", "status", "list", "cancel", "resume", "read", "resources", "release_resource"]),
     resource: z.string().optional(),
@@ -278,7 +278,7 @@ export const jobTool = tool({
     force: z.boolean().optional(),
     status: z.string().optional().describe("list: filter by status"),
     limit: z.number().int().min(1).max(2000).optional(),
-    artifact_id: z.string().optional().describe("read: artifact to read"),
+    artifact_id: z.string().optional(),
     line: z.number().int().min(0).optional().describe("read: next_line (0-based)"),
     offset: z.number().int().min(0).optional().describe("read: next_offset within line"),
     grep: z.string().optional().describe("read: regex filter, e.g. 'error|ERROR'"),
@@ -453,9 +453,9 @@ export const codeTool = tool({
 export const deviceTool = tool({
   name: "device",
   title: "Devices/logs/files",
-  description: "list/info: devices. action=log: HiLog; shell: read-only. action=sqlite: write=true to mutate; databases: RDBs; fixture: owned table. scenario: testing; trace: hitrace; profile: cold-start. app/file/font/clipboard/screen/system: operation. send/recv: files. location: coordinates/GPX. network_sim: preset/limits. playback: session_id/bundle; seek s.",
+  description: "list/info: devices. action=log: HiLog; shell: read-only command. action=sqlite: write=true to mutate; databases: RDBs; fixture: owned table. scenario: testing; trace: hitrace; profile: cold-start; memory: offline CLT analysis job (trace=htrace, tshandle=ZIP, jsleak=heap snapshot). app/file/font/clipboard/screen/system: operation. send/recv: files. location: coordinates/GPX. network_sim: preset/limits. playback: session_id/bundle; seek s.",
   schema: z.object({
-    action: z.enum(["list", "info", "log", "shell", "sqlite", "send", "recv", "databases", "scenario", "fixture", "trace", "profile", "app", "file", "clipboard", "screen", "system", "font", "location", "network_sim", "playback"]),
+    action: z.enum(["list", "info", "log", "shell", "sqlite", "send", "recv", "databases", "scenario", "fixture", "trace", "profile", "memory", "app", "file", "clipboard", "screen", "system", "font", "location", "network_sim", "playback"]),
     operation: z.enum(["background", "clear_data", "grant", "revoke", "prepare", "inspect", "cleanup", "list", "info", "foreground", "start", "stop", "uninstall", "install", "clear_cache", "exists", "delete", "read", "write", "clear", "size", "rotation", "rotate", "rotation_lock", "sleeptime", "viewmode", "wake", "sleep", "status", "time", "timezone", "unlock", "control_center", "notification_center", "set", "enable", "disable", "play", "pause", "next", "previous", "forward", "rewind", "seek"]).optional(),
     ability: z.string().optional(),
     want: wantSchema,
@@ -483,10 +483,25 @@ export const deviceTool = tool({
     rows: z.array(z.record(z.string(), z.string())).min(1).max(500).optional(),
     seconds: z.number().int().min(1).max(30).optional(),
     categories: z.array(z.string()).min(1).max(10).optional(),
+    memory: z.object({
+      kind: z.enum(["trace", "tshandle", "jsleak"]),
+      inputs: z.array(z.string().min(1)).max(64).describe("Local capture paths; jsleak takes one"),
+      category: z.enum(["nativeheap", "mmap", "dma", "ashmem", "fd", "thread"]).optional(),
+      scope: z.enum(["app-only", "system-only", "app-and-system", "mixed"]).optional(),
+      top_n: z.number().int().positive().max(2147483647).optional(),
+      parse_only: z.boolean().optional(),
+      format: z.enum(["html", "json"]).optional(),
+      mode: z.enum(["all", "property-tag", "top-chain"]).optional(),
+      leaklist: z.string().min(1).optional(),
+      so_dir: z.string().min(1).optional(),
+      sourcemap: z.string().min(1).optional(),
+      namecache: z.string().min(1).optional(),
+      baseline: z.string().min(1).optional().describe("jsleak: compare with earlier snapshot (HTML)"),
+    }).strict().optional(),
     db: z.string().optional().describe("db path or RDB name + bundle"),
     module: z.string().optional().describe("owning module"),
     sql: z.string().max(20000).optional().describe("SQL or .tables/.schema"),
-    write: z.boolean().optional().describe("allow writes"),
+    write: z.boolean().optional(),
     target: fields.target,
     bundle: z.string().optional().describe("log: app process; sqlite: debuggable app owning db"),
     grep: z.string().optional().describe("regex"),
@@ -498,7 +513,7 @@ export const deviceTool = tool({
     follow: z.boolean().optional().describe("log: poll from cursor"),
     cursor: z.string().optional().describe("previous cursor"),
     wait_ms: z.number().int().min(0).max(30000).optional().describe("poll wait ms (5000)"),
-    command: z.string().optional().describe("read-only command"),
+    command: z.string().optional(),
     name: z.string().max(256).optional().describe("font name"),
     local: z.string().optional(),
     remote: z.string().optional(),
@@ -516,12 +531,17 @@ export const deviceTool = tool({
     screen: ["target", "operation", "value"], system: ["target", "operation", "value"],
     databases: ["target", "bundle", "module"], scenario: ["target", "operation", "bundle", "permission", "allow_data_reset"],
     fixture: ["target", "operation", "db", "bundle", "module", "fixture_id", "rows"], trace: ["target", "seconds", "categories"],
+    memory: ["memory", "wait", "request_key"],
     profile: ["target", "bundle", "ability", "module", "project", "product", "seconds", "local", "limit", "wait", "request_key"],
     log: ["target", "bundle", "grep", "level", "lines", "clear", "from", "to", "follow", "cursor", "wait_ms", "project"],
     shell: ["target", "command"], sqlite: ["target", "db", "module", "sql", "write", "bundle", "lines"],
     send: ["target", "local", "remote"], recv: ["target", "local", "remote"],
   },
   async handler(input, ctx) {
+    if (input.action === "memory") {
+      invariant(input.memory, "INVALID_INPUT", "Pass memory.kind and memory.inputs");
+      return startAndWait("memory_profile", input.memory, input.request_key, input.wait, ctx.signal);
+    }
     const device = await import("../domains/device.js");
     if (["app", "file", "clipboard", "screen", "system", "font", "location", "network_sim", "playback"].includes(input.action)) {
       const controls = await import("../domains/device-controls.js");
@@ -1071,7 +1091,7 @@ function repeatHint(target: string, executed: { action: import("../domains/ui.js
 export const uiFlowTool = tool({
   name: "ui_flow",
   title: "Reuse UI navigation flows",
-  description: "Repeat a page visit or return after deploy: list(project), then show(project,id); check restart/attach mode and steps, supply required variables (e.g. input1). replay(project,target,id,variables) is a job; run then_flow replays after launch. Save via ui act steps+assert+save_flow, or record -> ui act -> stop(assert or discard=true). Files: <project>/.arkpilot/flows; delete(project,id). wait/request_key: replay only. repair=true promotes alternates; snapshot=true compares screens. Uses ui consent/setup handling; inspect blockers before retrying.",
+  description: "Revisit pages after deploy: list(project), then show(project,id); inspect restart/attach and steps; supply required variables (input1). replay(project,target,id,variables); run then_flow after launch. Save via ui act steps+assert+save_flow or record -> ui act -> stop(assert or discard=true). Files: <project>/.arkpilot/flows; delete(project,id). wait/request_key: replay only (job). repair=true promotes alternates; snapshot=true compares screens. UI consent/setup handling: inspect blockers before retrying.",
   schema: z.object({
     action: z.enum(["list", "show", "record", "stop", "replay", "delete"]),
     project: fields.project,
@@ -1154,8 +1174,8 @@ export const diagnoseTool = tool({
     pc: z.array(z.string()).min(1).max(40).optional(),
     since_minutes: z.number().int().min(1).max(10080).optional().describe("crash: only reports from the last N minutes (device clock)"),
     strict: z.boolean().optional().describe("crash: require readable inventory; empty scan is an explicit result"),
-    diagnostics: z.array(z.object({ code: z.string().optional(), message: z.string() })).max(100).optional().describe("build: diagnostics to explain"),
-    project: z.string().optional().describe("crash: project root; adds source code around app frames"),
+    diagnostics: z.array(z.object({ code: z.string().optional(), message: z.string() })).max(100).optional(),
+    project: z.string().optional().describe("crash: project for app-frame source context"),
   }),
   params: { crash: ["target", "bundle", "log", "file", "directory", "hilog", "report", "name", "latest", "since_minutes", "project", "strict"], stack: ["file", "limit"], symbolize: ["file", "build_id", "pc"], build: ["diagnostics"] },
   async handler(input, ctx) {
@@ -1187,7 +1207,7 @@ export const knowledgeTool = tool({
   readOnly: false,
   description: [
     "Offline HarmonyOS docs and ArkTS rules/errors/crash patterns.",
-    "search: Chinese/English; read: id+section; catalog: no parameters; rollback: no parameters; status/update: check.",
+    "search: Chinese/English; read: id+section; rollback/catalog: no parameters; status/update: check.",
     "source=cloud: only query; CodeGenie auth; official(local_doc)/official_other_platform/community/unverified. Full answer: full_artifact via job read. SDK declarations and a successful build win, then official docs; community never defines the API.",
   ].join(" "),
   schema: z.object({
@@ -1286,7 +1306,7 @@ export const skillsTool = tool({
 export const authTool = tool({
   name: "auth",
   title: "Huawei login",
-  description: "provider=codegenie: cloud knowledge; developer: signing (certificates/profiles/devices). login opens/returns Huawei URL; after browser completion poll status: login_pending=false, logged_in=true, no error. logged_in alone may be an old session. logout cancels login and deletes credentials. teams lists developer teams.",
+  description: "codegenie: cloud knowledge; developer: signing certs/profiles/devices. login opens/returns Huawei URL; finish in browser, poll status: login_pending=false, logged_in=true, no error. logged_in alone may be an old session. logout cancels login and deletes credentials. teams lists developer teams.",
   schema: z.object({
     action: z.enum(["login", "status", "logout", "teams"]),
     provider: z.enum(["developer", "codegenie"]).optional().describe("login/logout: default codegenie; status: omitted=both; teams: no parameters"),

@@ -50,6 +50,24 @@ CLI 仅 passed 返回 0，包括基线录制在内的其他结果均非零。MCP
 - 临时路由执行前校验当前安装与基线任务、安装模块集合及本地安装包摘要。执行完会恢复源码和生成的 HAP/HSP，并用原包覆盖安装，无需卸载或重建原包。源码发生并发编辑或设备安装无法归属时返回恢复冲突，并保留恢复目录供检查。`deeplink` 检查只运行计划给定的路由和断言，自然语言计划及截图语义由宿主通过 `ui test_*` 和 `review` 处理。
 - crash 必须给 since_minutes；严格读取目录或 Faultlogger 的有效清单并验证设备时钟，读取失败不能被解释为“没有崩溃”。
 
+## 离线内存分析
+
+`device action=memory` 在电脑上分析已有采集文件。可用 `profiler_clt` 指向带 `tool/memanalyzer` 组件的官方 Command Line Tools 根目录，也可用 `DEVECO_MEM_ANALYZER_HOME` 指向解压后的原生分析器目录，其中需包含程序和配套资源。用 `doctor` 查看组件是否可用。
+
+| `memory.kind` | `inputs` 接收的文件 | 分析选项 |
+| --- | --- | --- |
+| `trace` | 内存采集的 htrace | 用 `category` 选 nativeheap、mmap、dma、ashmem、fd 或 thread，用 `scope` 选应用或系统范围。支持 `so_dir`、`leaklist` 和 `parse_only`。 |
+| `tshandle` | 含 htrace 的句柄采集 ZIP | 支持 `so_dir`、`sourcemap`、`namecache` 和 `parse_only`。原生分析器的诊断会说明缺失的关联信息。 |
+| `jsleak` | 一份 HeapSnapshot 或 rawheap | 用 `mode` 选 all、property-tag 或 top-chain。支持 `sourcemap` 和 `namecache`。单快照可传 `leaklist`，双快照用 `baseline` 指定较早的一份。 |
+
+例如，比较两次 JS 堆快照时，向 `device` 传入以下参数。
+
+```json
+{"action":"memory","memory":{"kind":"jsleak","inputs":["/captures/after.rawheap"],"baseline":"/captures/before.rawheap"},"wait":0}
+```
+
+用返回的 `job_id` 调用 `job action=wait` 等待完成，也可用 `job action=cancel` 取消。默认报告为 HTML，单份分析可选 `format=json`，`parse_only=true` 输出 JSON，双快照比较输出 HTML。用 `top_n` 控制排名数量。每份报告用 `job action=read artifact_id=<report_artifact>` 分页读取。如需长期保存，可将结果中的 `report_file` 复制到自己的目录。
+
 ## 场景、入口和归因
 
 `device databases` 发现调试应用 user100 的实际 RDB 路径。`device fixture operation=prepare` 在指定现存数据库新建唯一测试表，接收 rows（字符串键值对象）；inspect 验证所有 id/value，cleanup 在写事务内复核所有行后只删除这张表。原表不改；夹具被其他写入者改变则拒绝清理，保留所有权回执。进程中断的 intent 不会盲目重放。

@@ -1,7 +1,8 @@
 # Changelog / 更新日志
 
-## v4.0.0 (未发布)
+## v4.0.0
 
+- 新增 `device action=memory` 后台任务。安装带 `mem-analyzer` 的官方 Command Line Tools 后，可离线分析内存资源、ArkTS 句柄和 JS 堆快照，也可比较两次快照，读取 HTML 或 JSON 报告。
 - 多进程任务恢复仅在确认所有者进程已退出后将任务标记为中断。系统拒绝探测进程时，保留原任务状态。
 
 - HTML 转 ArkUI 减少浏览器布局数据传输并复用已验证的媒体。连续导出可复用空闲不满 3 秒的 Chromium 进程，每个设计独立渲染。修复隐藏元素旁文字的顺序，以及大写 PNG 媒体类型的识别。
@@ -12,8 +13,6 @@
 - 流程文件使用当前 UI 选择器字段。v0.x 的 `textMode`、`node_id`、`bundle_name`、`clickableOnly` 需分别改用 `text_match`、`id`、`bundle`、`clickable`。多余的选择器字段会返回 `FLOW_INVALID`。
 - 移除 v0.x 登录凭据导入和旧 JSONL 审计日志的自动迁移。模拟器冷启动使用 `boot_mode=coldboot`，电池充电状态使用 `battery_status`。
 - 构建回收器仅管理带当前租约标记的构建。没有待回收构建时可省去系统进程扫描。
-
-## v3.1.0 (未发布)
 
 - 修复 HTML 首稿中紧凑单行文字的末尾字符被截断。系统文字保留原设计字距，必要时在原字号的 90% 至 100% 之间适配。
 
