@@ -65,6 +65,8 @@ test("startup expires audit rows at their deadlines without new operations", asy
     await client.initialize();
     const db = new DatabaseSync(path.join(state, "state.db"), { readOnly: true });
     try {
+      // The stdio handshake may finish while startup still holds the journal-mode lock.
+      db.exec("PRAGMA busy_timeout=500");
       const ids = () => db.prepare("SELECT data FROM audit_events ORDER BY created").all().map((r) => JSON.parse(r.data).id);
       while (Date.now() < deadline && ids().includes("expired")) await delay(20);
       assert.deepEqual(ids(), ["soon", "fresh"]);
