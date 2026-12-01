@@ -4,7 +4,10 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { test } from "node:test";
 import { app, sha } from "../support/acceptance.mjs";
+import { renderWindowReferences, screenInsets } from "../support/design-window.mjs";
 
+const referenceMode = process.env.E2E_DESIGN_REFERENCE ?? "source";
+assert.ok(["source", "window"].includes(referenceMode), "E2E_DESIGN_REFERENCE must be source or window");
 const candidate = process.env.E2E_DESIGN_CANDIDATE ?? "generated";
 assert.ok(["generated", "reviewed"].includes(candidate), "E2E_DESIGN_CANDIDATE must be generated or reviewed");
 const fixtures = [
@@ -34,6 +37,10 @@ for (const { name, width, height } of fixtures) test(name + " " + candidate + " 
   assert.ok(["light", "dark"].includes(baseline));
 
   fs.copyFileSync(new URL(`../fixtures/${name}.html`, import.meta.url), path.join(directory, "layout.html"));
+  const measuredInsets = async () => screenInsets(screen, (await ui({ action: "windows", all: true })).windows);
+  const insets = referenceMode === "window" && !densityControl ? await measuredInsets() : undefined;
+  const windowRefs = insets && await renderWindowReferences(fs.readFileSync(path.join(directory, "layout.html"), "utf8"), screen, insets, directory);
+  if (insets) t.diagnostic(`Window reference ${screen.width}×${screen.height} px at ${screen.vpr}×; OS insets ${insets.top}/${insets.bottom} px`);
   const index = path.join(project, file), original = fs.readFileSync(index);
   const routes = path.join(project, "entry/src/main/resources/base/profile/main_pages.json"), oldRoutes = fs.readFileSync(routes);
   const plan = path.join(directory, "design.json");
@@ -161,7 +168,16 @@ for (const { name, width, height } of fixtures) test(name + " " + candidate + " 
         assert.equal(result.reference_sha256, frame.sha256);
         assert.equal(result.candidate_sha256, sha(png));
         t.diagnostic(`${label}: upstream first-frame score ${result.score}/100 (system bands ${result.ignored_top_px}/${result.ignored_bottom_px} px)`);
-        if (result.score < 80) issues.push("upstream first-frame score " + result.score + " < 80");
+        if (windowRefs) {
+          assert.deepEqual(await measuredInsets(), insets, "System bars changed since the HTML reference was rendered");
+          const reference = windowRefs[theme.scheme];
+          const windowResult = await call("ui", { action: "visual", reference_image: reference.file, candidate_image: shot, score_script: script });
+          assert.equal(windowResult.reference_sha256, reference.sha256);
+          assert.equal(windowResult.candidate_sha256, result.candidate_sha256);
+          assert.deepEqual([windowResult.ignored_top_px, windowResult.ignored_bottom_px], [result.ignored_top_px, result.ignored_bottom_px]);
+          t.diagnostic(`${label}: upstream window-reference score ${windowResult.score}/100`);
+          if (windowResult.score < 80) issues.push("upstream window-reference score " + windowResult.score + " < 80");
+        } else if (result.score < 80) issues.push("upstream first-frame score " + result.score + " < 80");
       }
       if (issues.length) problems.push(label + ": " + issues.join(", "));
     }
