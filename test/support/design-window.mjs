@@ -36,6 +36,9 @@ export async function renderWindowReferences(html, screen, insets, directory) {
       await frame.waitForLoadState("load");
       await frame.evaluate(async () => { await document.fonts.ready; });
       assert.deepEqual(blocked, [], "Window references require self-contained test HTML");
+      const root = await frame.locator("#layoutRoot").boundingBox();
+      assert.ok(root, "Expected the fixture root in the window reference");
+      const rootBounds = [root.x, root.y, root.x + root.width, root.y + root.height].map(value => Math.round(value * vpr));
       const cdp = await context.newCDPSession(page);
       const capture = await cdp.send("Page.captureScreenshot", { format: "png", fromSurface: true,
         clip: { x: 0, y: 0, width: width / vpr, height: height / vpr, scale: vpr } });
@@ -44,7 +47,7 @@ export async function renderWindowReferences(html, screen, insets, directory) {
       assert.equal(data.readUInt32BE(20), height);
       const file = path.join(directory, scheme + "-window-reference.png");
       fs.writeFileSync(file, data, { flag: "wx", mode: 0o600 });
-      references[scheme] = { file, sha256: sha(data) };
+      references[scheme] = { file, sha256: sha(data), rootBounds };
       await page.close();
     }
     return references;

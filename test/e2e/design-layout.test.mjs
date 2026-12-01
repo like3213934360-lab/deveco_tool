@@ -37,8 +37,8 @@ for (const { name, width, height } of fixtures) test(name + " " + candidate + " 
   assert.ok(["light", "dark"].includes(baseline));
 
   fs.copyFileSync(new URL(`../fixtures/${name}.html`, import.meta.url), path.join(directory, "layout.html"));
-  const measuredInsets = async () => screenInsets(screen, (await ui({ action: "windows", all: true })).windows);
-  const insets = referenceMode === "window" && !densityControl ? await measuredInsets() : undefined;
+  const insets = referenceMode === "window" && !densityControl
+    ? screenInsets(screen, (await ui({ action: "windows", all: true })).windows) : undefined;
   const windowRefs = insets && await renderWindowReferences(fs.readFileSync(path.join(directory, "layout.html"), "utf8"), screen, insets, directory);
   if (insets) t.diagnostic(`Window reference ${screen.width}×${screen.height} px at ${screen.vpr}×; OS insets ${insets.top}/${insets.bottom} px`);
   const index = path.join(project, file), original = fs.readFileSync(index);
@@ -148,6 +148,13 @@ for (const { name, width, height } of fixtures) test(name + " " + candidate + " 
         if (!node) { issues.push(id + " missing"); continue; }
         if (name === "screen-time" && text.trim() && node.text !== text) issues.push(id + " text: " + node.text);
       }
+      if (windowRefs && index === 0) {
+        // The OS status overlay can expand independently of the space allocated to the app.
+        const expected = windowRefs[theme.scheme].rootBounds;
+        const bounds = actual.get("layoutRoot")?.bounds;
+        assert.ok(bounds?.every((edge, i) => Math.abs(edge - expected[i]) <= 1),
+          `Native content bounds ${bounds} differ from the independent HTML window bounds ${expected}`);
+      }
       const shot = path.join(directory, label + "-device.png");
       await ui({ action: "screenshot", display: 0, width: screen.width, format: "png", save_path: shot });
       const png = fs.readFileSync(shot);
@@ -169,7 +176,6 @@ for (const { name, width, height } of fixtures) test(name + " " + candidate + " 
         assert.equal(result.candidate_sha256, sha(png));
         t.diagnostic(`${label}: upstream first-frame score ${result.score}/100 (system bands ${result.ignored_top_px}/${result.ignored_bottom_px} px)`);
         if (windowRefs) {
-          assert.deepEqual(await measuredInsets(), insets, "System bars changed since the HTML reference was rendered");
           const reference = windowRefs[theme.scheme];
           const windowResult = await call("ui", { action: "visual", reference_image: reference.file, candidate_image: shot, score_script: script });
           assert.equal(windowResult.reference_sha256, reference.sha256);
