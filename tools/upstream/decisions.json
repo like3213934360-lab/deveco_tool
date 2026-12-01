@@ -7,7 +7,7 @@
     "  '<tool> [param] [param=value] ...'  checked against the live tools/list JSON Schema (value must be in the enum when one exists)",
     "  'cli:<text>'  src/cli.ts must contain the text;  'prompt:<name>' / 'skill:<name>'  must be served by the MCP server"
   ],
-  "upstream_rev": {"deveco-code":"d93b90ebeac05d35a3bf607ae692d5f5c28c1a60","deveco-cli":"b14154a998db968f38a94008aec15e6562945ede"},
+  "upstream_rev": {"deveco-code":"af218b15705984882eac68d6b6b450ed83531db0","deveco-cli":"50bcf214831de1d5b076fab663eb2f17139d3180"},
   "items": {
     "cli:cmd:build:opt:--frontend-test": { "status":"skip","reason":"The upstream design run records the build in its own directory. MCP verification exports build and source identities." },
     "cli:cmd:design2arkts configure:choice:--source=lanhu": { "status":"skip","reason":"Upstream design run metadata. MCP takes an explicit source or reviewed import manifest in its plan." },
@@ -244,7 +244,6 @@
     "cli:skill:hmos-arkui-develop-skill": { "status": "full", "to": "skill:hmos-arkui-develop-skill", "reason": "Local Skill is available on request; delivery and updates remain user-managed." },
     "cli:skill:hmos-dfx-analyzer": { "status": "skip", "reason": "The same optional analyzer as DevEco Code. The standalone MCP does not distribute or auto-install it." },
     "code:command:debug": { "status": "full", "to": "prompt:debug-crash" },
-    "code:command:goal": { "status": "host", "reason": "Codex provides create_goal, get_goal and update_goal for user-owned persistent goals." },
     "code:command:init": { "status": "host", "reason": "Repository agent guidance is created by the host." },
     "code:tool:update_goal": { "status": "host", "reason": "Codex provides update_goal for a user-owned goal." },
     "code:tool:update_goal:param:status": { "status": "host", "reason": "Codex update_goal accepts a status argument." },
@@ -280,6 +279,7 @@
 
     "cli:cmd:build": { "status": "full", "to": "project action=build" },
     "cli:cmd:build:opt:--build-mode": { "status": "full", "to": "project mode" },
+    "cli:cmd:build:opt:--no-ide-config": { "status": "full", "to": "project action=build", "reason": "Builds always resolve the requested product, modules and mode from the project profile and MCP inputs. They do not read IDE workspace.xml run configurations." },
     "cli:cmd:build:opt:--modules": { "status": "full", "to": "project modules" },
     "cli:cmd:build:opt:--product": { "status": "full", "to": "project product" },
     "cli:cmd:build clean": { "status": "full", "to": "project action=clean" },
@@ -505,8 +505,10 @@
     "cli:cmd:docs search:arg:keywords": { "status": "full", "to": "knowledge query" },
     "cli:cmd:docs search:opt:--catalog": { "status": "full", "to": "knowledge catalog" },
     "cli:cmd:docs search:opt:--limit": { "status": "full", "to": "knowledge limit" },
+    "cli:cmd:docs search:opt:--online": { "status": "skip", "reason": "This option proxies a separate region-specific documentation MCP and returns its remote document IDs. Our document index uses local pack IDs. The optional CodeGenie query returns attributed answer passages." },
     "cli:cmd:docs read": { "status": "full", "to": "knowledge action=read" },
     "cli:cmd:docs read:arg:documentId": { "status": "full", "to": "knowledge id" },
+    "cli:cmd:docs read:opt:--online": { "status": "skip", "reason": "Remote document IDs belong to the upstream documentation MCP. The read tool resolves IDs issued by the installed knowledge pack." },
     "cli:cmd:docs catalog": { "status": "full", "to": "knowledge action=catalog" },
 
     "cli:cmd:emulator": { "status": "full", "to": "emulator" },
