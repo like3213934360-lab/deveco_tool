@@ -38,10 +38,11 @@
 | `npm run test:recording` | 指定设备全新录制、取回、严格解码、最终 idle；不改变原视频 |
 | `npm run test:video -- /absolute/video.mp4 /absolute/new-receipt.json` | 只读检查已有视频，回执排他创建 |
 | `npm run test:prompts -- --snapshot /absolute/new-snapshot.json` | 实际 tools/list 与 instructions 字节/字符统计，不声称是 token 数 |
-| `npm run bench` | 握手、整个进程树的空闲 CPU/RSS、提示说明门限。需要 POSIX `ps`。附加 `-- --project <绝对工程路径> --file <ArkTS 文件>` 时先启动真实 SDK 检查器和语言服务，单独测量其常驻开销 |
+| `npm run bench` | 握手、获取工具清单、首次和重复检索操作、从启动到首次检索的总耗时、整个进程树的空闲 CPU/RSS、提示说明门限。需要 POSIX `ps`。附加 `-- --project <绝对工程路径> --file <ArkTS 文件>` 时先启动真实 SDK 检查器和语言服务，单独测量其常驻开销 |
 | `npm run upstream:sync -- --json` | 当前上游清单与本地独立能力映射；需要 Git/network |
 | `npm run test:model -- --host opencode --model provider/id --suite live --cases /absolute/cases.json --out /absolute/new-run` | 明确选择宿主/原模型的真实调用验收；遵守用户指定的模型与模态范围 |
 | `npm run test:models -- --out /absolute/new-matrix --rounds 2 --models provider/id,...` | 明确授权后才运行所选 OpenCode 免费模型矩阵；先核对当前目录中的工具调用、模态和费用，不自动降级/替换模型 |
+| `npm run test:model-skills -- --list` 和 `npm run test:model-skills -- --events /absolute/redacted.json` | 列出 7 组正反例，或对已脱敏、按顺序记录的 Skill 加载及 MCP 调用评分。无需模型密钥，不启动宿主 |
 | `npm run test:model-report -- /absolute/private-run /absolute/new-summary.json` | 从真实证据生成脱敏摘要 |
 
 模型 `live-cases.mjs`、`workflow-cases.mjs` 是场景生成器，`proxy.mjs` 和 `capture.mjs` 由评测器加载。分别运行 `node test/model/live-cases.mjs <existing-project> <target> <new-cases.json>` 或 `node test/model/workflow-cases.mjs project|ui|ui-text <dedicated-project> <explicit-target> <new-artifacts-directory> <new-cases.json>` 生成输入；这些操作本身不算模型验收。保留拟调用、实际请求/响应、任务终态、模型模态和宿主版本的区别。每次有写入的试验独占新的制品目录，前一轮结束并清理本轮对象后才能继续；模型能力目录不能代替服务端实际可用性验证。
@@ -69,6 +70,16 @@ MCP 契约回归同样包含在 `npm test`：`integration/protocol.test.mjs`、`
 ## 当前宿主模型验收
 
 直接在当前 Codex App 中调用已加载的 MCP，不启动 Codex CLI，也不改审批设置。先用 doctor 确认运行版本、SDK、工程和显式设备，再完成场景中的实际调用及结果断言。返回静态候选、无数据或未执行必须按实际边界报告；工具发现和拟调用方案不能计为执行通过。
+
+### Skill 触发与后续使用
+
+用 `--list` 取盲测目标，每条在独立上下文执行，仅记录本次相关的真实加载和调用。未获授权的操作不要执行。未完成的案例保持缺失，不能用预期事件填补。输入 JSON 使用 `source`（`codex-app`、`manual` 或 `synthetic`）和 `trials` 数组。每项记录场景 `id`、`complete: true` 和按序排列的 `events`。负例也需要显式完整记录，无调用时传空数组。
+
+- 宿主主动加载用 `{"skill":"hmos-performance"}`。通过工具读取则直接记录成功的 `skills.read` 调用，避免重复记账。
+- MCP 调用可用已脱敏的 Codex `mcp_tool_call_end` 或 `{"tool":"device","arguments":{"action":"profiler","operation":"info"},"succeeded":true}`。异步任务需保留 result 中的 job_id、status 和终态回执。移除用户数据、密钥和无关日志。
+- 评分分开记录命中、误触发、首次任务前加载、调用顺序、参数和无关调用。未完成、缺场景或不达标退出 1，输入错误退出 2。来源由提交者声明，合成输入只验证评分逻辑。
+
+`integration/discovery.test.mjs` 对两种工具清单逐项检查字段、示例和 Skill 关联，并验证搜索、统计隐私与分页。`model/eval.mjs` 对拟调用和真实记录共用服务端字段检查和 Zod 校验，不能替代实际执行和结果核对。
 
 ## 真实验收条件与作用范围
 

@@ -165,6 +165,141 @@ test("running elapsed time advances and interrupted detail remains inspectable",
   assert.equal(detail.next.action, "resume");
 });
 
+test("job detail protects secret inputs and nested receipts without changing failure evidence or resume data", async () => {
+  const input = { project: "/fixture", variables: { username: "private-name" }, flow_variables: { code: "private-code" } };
+  let first = true;
+  m.defineJob({ kind: "t_private_detail", steps: [
+    { id: "prepare", effect: true, run: async ctx => ({ directory: "/work", credentials: "private-key", variables: ctx.input.variables,
+      nested: [{ access_token: "private-token", keyPassword: "private-password", id: "receipt" }] }) },
+    { id: "apply", run: async ctx => {
+      if (first) {
+        first = false;
+        throw new m.ToolError("EFFECT_UNCERTAIN", "verify before continuing", { code: "UNKNOWN", password: "private-password", artifact_id: "a_123456789abcdef0" });
+      }
+      assert.deepEqual(ctx.input.variables, input.variables);
+      assert.deepEqual(ctx.input.flow_variables, input.flow_variables);
+      assert.equal(ctx.outputs.prepare.nested[0].keyPassword, "private-password");
+      return { finished: true };
+    } },
+  ] });
+  const { job_id } = await m.startJob("t_private_detail", input, "private-detail-key");
+  await m.waitJob(job_id, 5000);
+  const failed = await m.jobStatus(job_id, true);
+  assert.equal(failed.status, "needs_input");
+  assert.equal(failed.step, "apply");
+  assert.equal(failed.next.action, "resume");
+  assert.equal(failed.error.details.artifact_id, "a_123456789abcdef0");
+  assert.equal(failed.error.details.code, "UNKNOWN");
+  assert.equal(failed.input.project, "/fixture");
+  assert.equal(failed.input.variables.username, "[redacted]");
+  assert.equal(failed.input.flow_variables.code, "[redacted]");
+  assert.equal(failed.outputs.prepare.nested[0].id, "receipt");
+  assert.doesNotMatch(JSON.stringify(failed), /private-/);
+  assert.equal((await m.startJob("t_private_detail", input, "private-detail-key")).deduplicated, true);
+  await assert.rejects(m.startJob("t_private_detail", { ...input, variables: { username: "other" } }, "private-detail-key"), { code: "CONFLICT" });
+  await m.resumeJob(job_id);
+  const complete = await m.waitJob(job_id, 5000);
+  assert.equal(complete.status, "succeeded");
+  assert.equal(complete.result.apply.finished, true);
+  assert.doesNotMatch(JSON.stringify(complete), /private-/);
+});
+
+test("job detail bounds UTF-8 checkpoint previews, retains small receipts, and reuses the single result artifact", async () => {
+  const db = await m.database();
+  const text = "页面".repeat(12000);
+  const install = { stamp: "install-1", package_files: [{ path: "/build.hap", module: "entry", sha256: "x".repeat(64) }] };
+  m.defineJob({ kind: "t_large_detail", steps: [
+    { id: "preflight", run: async () => ({ errors: 1, report_artifact: "a_123456789abcdef0", diagnostics: text }) },
+    { id: "install", run: async () => install },
+    { id: "target", run: async () => ({ target: "fixture" }) },
+    { id: "cleanup", run: async () => ({ preserved: true }) },
+  ] });
+  const { job_id } = await m.startJob("t_large_detail", { project: "/demo", note: text });
+  const result = await m.waitJob(job_id, 5000);
+  assert.equal(result.status, "succeeded");
+  assert.equal(result.outputs, undefined);
+  assert.match(result.result.result_artifact, /^a_/);
+  for (let i = 0; i < 3; i++) {
+    const detail = await m.jobStatus(job_id, true);
+    assert.equal(detail.result.result_artifact, result.result.result_artifact);
+    assert.equal(detail.detail_omitted.outputs, true);
+    assert.equal(detail.detail_omitted.input, true);
+    assert.ok(Buffer.byteLength(JSON.stringify(detail.outputs)) <= 65536);
+    assert.ok(Buffer.byteLength(JSON.stringify(detail.input)) <= 65536);
+    assert.equal(detail.input.project, "/demo");
+    assert.equal(detail.outputs.target.target, "fixture");
+    assert.deepEqual(detail.outputs.install, install);
+    assert.equal(detail.outputs.preflight.report_artifact, "a_123456789abcdef0");
+    assert.equal(detail.outputs.preflight.errors, 1);
+    assert.equal(detail.outputs.preflight.detail_omitted, true);
+    assert.equal(detail.outputs.cleanup.preserved, true);
+  }
+  const artifacts = db.prepare("SELECT file FROM artifacts WHERE job_id=?").all(job_id);
+  assert.equal(artifacts.length, 1);
+  assert.equal(JSON.parse(fs.readFileSync(artifacts[0].file, "utf8")).preflight.diagnostics, text);
+  assert.equal(JSON.parse(db.prepare("SELECT outputs FROM jobs WHERE id=?").get(job_id).outputs).preflight.diagnostics, text);
+});
+
+test("job detail shares a large single-step result by JSON Pointer even when its wrapper exceeds the preview budget", async () => {
+  const payload = { rows: "x".repeat(65520) };
+  m.defineJob({ kind: "t_shared_result", steps: [{ id: "capture", run: async () => payload }], summarize: o => o.capture });
+  const { job_id } = await m.startJob("t_shared_result", {});
+  assert.deepEqual((await m.waitJob(job_id, 5000)).result, payload);
+  const status = await m.jobStatus(job_id, true);
+  assert.deepEqual(status.result, payload);
+  assert.deepEqual(status.outputs.capture, { same_as: "/result", bytes: Buffer.byteLength(JSON.stringify(payload)) });
+  assert.equal(status.detail_omitted, undefined);
+  const db = await m.database();
+  assert.deepEqual(JSON.parse(db.prepare("SELECT outputs FROM jobs WHERE id=?").get(job_id).outputs), { capture: payload });
+  assert.equal(db.prepare("SELECT count(*) n FROM artifacts WHERE job_id=?").get(job_id).n, 0);
+});
+
+test("job detail shares only exact large duplicates, retaining small and protected receipts", async () => {
+  const body = "界面".repeat(900);
+  const outputs = { inspect: { rows: [body], count: 1, previous: body + "!" }, logs: body,
+    install: { stamp: body }, cleanup: { note: body }, flow: { passed: false, evidence: body }, keep: { count: 1 } };
+  const result = { "group~/new": { data: [body] }, diagnostic: body, install: outputs.install, cleanup: outputs.cleanup, flow: outputs.flow, keep: outputs.keep };
+  const db = await m.database(), id = "j_shared_fields";
+  db.prepare("INSERT INTO jobs(id,kind,status,input,outputs,result,created,updated) VALUES(?,?,'succeeded','{}',?,?,?,?)")
+    .run(id, "t_shared_fields", JSON.stringify(outputs), JSON.stringify(result), Date.now(), Date.now());
+  const detail = await m.jobStatus(id, true);
+  assert.deepEqual(detail.result, result);
+  assert.equal(detail.outputs.inspect.rows.same_as, "/result/group~0~1new/data");
+  assert.equal(detail.outputs.logs.same_as, "/result/diagnostic");
+  assert.equal(detail.outputs.inspect.previous, body + "!");
+  assert.equal(detail.outputs.inspect.count, 1);
+  for (const key of ["install", "cleanup", "flow", "keep"]) assert.deepEqual(detail.outputs[key], outputs[key]);
+  db.prepare("UPDATE jobs SET status='failed' WHERE id=?").run(id);
+  assert.deepEqual((await m.jobStatus(id, true)).outputs, outputs);
+});
+
+test("job detail preserves the checkpoint map when result equals outputs", async () => {
+  const rows = ["i".repeat(5000)];
+  m.defineJob({ kind: "t_matching_outputs", steps: [
+    { id: "rows", run: async () => rows }, { id: "ready", run: async () => true },
+  ] });
+  const { job_id } = await m.startJob("t_matching_outputs", {});
+  await m.waitJob(job_id, 5000);
+  const response = await m.jobStatus(job_id, true);
+  assert.deepEqual(response.result, { rows, ready: true });
+  assert.equal(response.outputs.rows.same_as, "/result/rows");
+  assert.equal(response.outputs.ready, true);
+});
+
+test("job detail hides signing receipt locations while retaining reconciliation identifiers", async () => {
+  const db = await m.database(), id = "j_sign_receipts";
+  const outputs = { prepare: { password: "encrypted-material", dir: "receipt-dir" },
+    certificate: { id: "cert-1", object: "private-cert" }, profile: { object: "private-url", deletion: "no id" } };
+  db.prepare("INSERT INTO jobs(id,kind,status,input,outputs,created,updated) VALUES(?,?,'interrupted','{}',?,?,?)")
+    .run(id, "auto_sign", JSON.stringify(outputs), Date.now(), Date.now());
+  const detail = await m.jobStatus(id, true);
+  assert.doesNotMatch(JSON.stringify(detail), /encrypted-material|private-/);
+  assert.equal(detail.outputs.prepare.dir, "receipt-dir");
+  assert.equal(detail.outputs.certificate.id, "cert-1");
+  assert.equal(detail.outputs.profile.deletion, "no id");
+  assert.deepEqual(JSON.parse(db.prepare("SELECT outputs FROM jobs WHERE id=?").get(id).outputs), outputs);
+});
+
 test("another server's job waits for completion and cannot be silently cancelled", async (t) => {
   const child = spawn(process.execPath, ["--input-type=module", "-e", `
     const m=await import(${JSON.stringify(pathToFileURL(bundle).href)});
@@ -864,6 +999,10 @@ test("actual auto-deploy binds its baseline to every selected module target", as
       assert.equal((await step("hot").run(ctx)).path, "full", "old baselines cannot skip deployment");
       delete ctx.outputs.hot;
     }
+    const unverified = { ...ctx, input: { ...ctx.input, uninstall_first: true, hot_reload: true },
+      outputs: { ...ctx.outputs, build: { hot_input_issue: "dangling input" } } };
+    for (const id of ["uninstall", "install"]) await assert.rejects(step(id).run(unverified),
+      { code: "BASELINE_INCOMPATIBLE", details: { installed: false, reason: "dangling input" } });
     let installed=0;const uninstallStep=step("uninstall");assert.equal(uninstallStep.replay,false);
     m.defineJob({kind:'t_actual_uninstall',steps:[{id:'target',run:async()=>({target:'offline'})},uninstallStep,{id:'install',run:async()=>{installed++;return {installed:true}}}]});
     globalThis.__uninstallFailure=true;
@@ -905,6 +1044,11 @@ test('job list and wait project only state until the final status response',asyn
   try{
     await m.listJobs(1,'running');assert.equal(queries.filter(q=>/^SELECT.*FROM jobs/i.test(q)).length,1);assert.ok(!queries.some(q=>/SELECT \*/i.test(q)));
     queries.length=0;await m.waitJob(id,550);
-    assert.equal(queries.filter(q=>/SELECT \* FROM jobs/.test(q)).length,1,'only final status loads outputs');assert.ok(queries.filter(q=>/SELECT id,kind,status/.test(q)).length>=3);
+    const statusQueries = queries.filter(q=>q.includes(" FROM jobs WHERE id=?"));
+    assert.ok(statusQueries.every(q=>!/(?:\*|\binput\b|\boutputs\b)/.test(q)), "ordinary wait/status never loads checkpoints");
+    assert.equal(queries.filter(q=>/result,error FROM jobs/.test(q)).length, 1, "only the final status reads the result");
+    assert.ok(queries.filter(q=>/SELECT id,kind,status/.test(q)).length>=3);
+    queries.length=0;await m.jobStatus(id,true);
+    assert.equal(queries.filter(q=>/SELECT \* FROM jobs/.test(q)).length,1,"explicit detail loads the durable checkpoints");
   }finally{mock.mock.restore();db.prepare('DELETE FROM jobs WHERE id=?').run(id)}
 });

@@ -120,3 +120,23 @@ test("recording never saves an unlocatable coordinate action when the display is
   const step = flows.makeStep(structuredClone(loginFlow), {}, drag, { id: "start" }, undefined);
   assert.deepEqual([step.selector, step.endSelector], [{ id: "start" }, { id: "end" }]);
 });
+
+test("flow search ranks labels, steps and assertions, discloses invalid files and never indexes input values", () => {
+  const project = path.join(out, "search");
+  flows.writeFlow(project, { ...loginFlow, steps: [...loginFlow.steps, { id: "s6", action: "input", value: "NeverIndexThis" }] });
+  flows.writeFlow(project, { ...loginFlow, id: "home", name: "打开首页", steps: [], start: { mode: "attach" } });
+  fs.writeFileSync(path.join(project, ".arkpilot/flows/invalid.json"), "{");
+  const result = flows.matchFlows(project, "首页", 1);
+  assert.equal(result.total, 2);
+  assert.equal(result.truncated, true);
+  assert.deepEqual(result.invalid_ids, ["invalid"]);
+  assert.equal(result.flows[0].id, "home");
+  assert.equal(result.flows[0].start, "attach");
+  assert.deepEqual(result.flows[0].match.fields, ["name", "assert"]);
+  const match = flows.matchFlows(project, "登录");
+  assert.equal(match.flows[0].start, "restart");
+  assert.deepEqual(match.flows[0].match.fields, ["steps"]);
+  assert.equal(flows.matchFlows(project, "NeverIndexThis").total, 0);
+  assert.equal(flows.matchFlows(project, "登录", 5, "another.app").total, 0);
+  assert.ok(!JSON.stringify(match).includes("NeverIndexThis"));
+});

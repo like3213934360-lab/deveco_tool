@@ -14,7 +14,10 @@ test('scenario: explicit dedicated application on the selected device', async (t
     receipt('origin.json', origin);
     const doctor = await call('doctor', { project, target, remote: false }); receipt('capabilities.json', doctor.capabilities);
     assert.ok(doctor.capabilities.matrix.every((item) => item.executed === false));
-    assert.equal(doctor.capabilities.matrix.find((item) => item.action === 'ui.source').status, 'unsupported');
+    const api = doctor.checks.find(item => item.name === "devices").detail.info.api_level;
+    const source = doctor.capabilities.matrix.find(item => item.action === "ui.source");
+    assert.equal(source.status, api < 26 ? "blocked" : "unprobed");
+    assert.match(source.reason, /ui inspector.*has_debug_line/);
     const knowledge = await call('knowledge', { action: 'search', project, query: 'Text', limit: 1 }); receipt('knowledge-context.json', knowledge);
     assert.equal(knowledge.project_api.product, 'default'); assert.match(knowledge.document_version_filter, /^unknown:/);
   });

@@ -40,7 +40,8 @@ const items = extract({ code, cli });
 
 /* ---------------------------- live server state ---------------------------- */
 
-const client = connect();
+// Check all direct fields, including those grouped under options in the default profile.
+const client = connect({ DEVECO_TOOL_PROFILE: "full" });
 await client.initialize();
 const tools = new Map((await client.request("tools/list")).result.tools.map((t) => [t.name, t.inputSchema]));
 const prompts = new Set(((await client.request("prompts/list")).result?.prompts ?? []).map((p) => p.name));

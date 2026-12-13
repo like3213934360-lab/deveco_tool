@@ -1,11 +1,11 @@
 ---
 name: hmos-runtime-fix-skill
-description: Load for ArkTS/JavaScript jscrash, runtime crash, uncaught exception, stack trace, faultlog, or hilog diagnosis. Also load when the app 闪退/崩溃/白屏, exits after 点击/启动/launch, or build succeeds but runtime fails (no compile error). Use before broad Read/Glob on crash-only tasks.
+description: Load for HarmonyOS ArkTS/JavaScript jscrash, native cppcrash, ELF symbolization, uncaught exception, stack trace, faultlog, or hilog diagnosis. Also load when the app 闪退/崩溃/白屏, exits after 点击/启动/launch, or build succeeds but runtime fails (no compile error). Use before broad Read/Glob on crash-only tasks.
 ---
 
-# Harmony JSCrash Fixes
+# HarmonyOS Crash Diagnosis
 
-Use this skill to diagnose and fix ArkTS or JavaScript runtime crashes with minimal edits.
+Identify the crash type and locate the first relevant application frame before proposing a fix.
 
 > Adapted from DevEco Code's `hmos-runtime-fix-skill` (MIT). Device access and crash parsing go through the **deveco MCP tools** (`diagnose`, `device`, `run`, `ui`) instead of `devecocli` and private scripts.
 
@@ -15,7 +15,7 @@ Load this skill when the issue looks like one of these:
 
 - Runtime logs show `TypeError`, `ReferenceError`, `RangeError`, `SyntaxError`, `BusinessError`, or similar exceptions.
 - The app exits, flashes back, or white-screens during launch or after a tap (`run` reports `smoke: FAIL_CRASH` or `FAIL_BLANK`).
-- The user provides a `jscrash` log, stack trace, or a log file.
+- The user provides a `jscrash` or `cppcrash` report, a stack trace, or a native PC and Build ID.
 - Build succeeds, but runtime behavior fails immediately.
 
 ## Core Approach
@@ -35,10 +35,11 @@ Do not over-collect logs. If the user already gave enough crash evidence, parse 
 
 ### Case A: The user provided crash text or a log file
 
-Read the file if needed, then:
+Choose one offline input. Use an absolute path for a UTF-8 log file up to 4 MB. Omit device filters (`target`, `bundle`, `since_minutes`, `strict`). Add `project=/absolute/project` when the matching project is available for ArkTS source lookup.
 
 ```text
 diagnose action=crash log="<crash text>"
+diagnose action=crash file="/absolute/fault.log"
 ```
 
 ### Case B: Only symptoms, no logs
@@ -60,9 +61,23 @@ diagnose action=crash target=<serial> bundle=<bundleName> since_minutes=10
 device action=log target=<serial> bundle=<bundleName> level=E lines=400
 ```
 
-`diagnose` returns `type`, `kind` (error name), `message`, `code`, app `frames`, `candidates` (matched patterns from this skill's references) and `guidance`. It works on emulators and production phones.
+If no matching crash is returned, reproduce and retry immediately. Avoid guessing from symptoms alone.
 
-If no matching crash is returned, ask the user to reproduce and retry immediately; do not guess from symptoms alone.
+### Interpret each entry in `reports`
+
+Check `type` against the fault header and crashing thread in `frames`. Treat `guidance` and `candidates` as leads. Use `job action=read artifact_id=<report_artifact>` for the original report. Reserve `diagnose action=stack` for hotspots in timestamped thread samples.
+
+- `jscrash` (ArkTS/JavaScript) — compare `kind`, `message` and `code` with the first relevant `app_frames` entry and the JS patterns below. If `source` is an array, check `mapping_note` and `stale` before citing a line. A compiled `.ts` line needs the matching build's source map to establish an original `.ets` location.
+- `cppcrash` (native) — check the signal (e.g. `SIGSEGV`) and group `#… pc` frames by library. For each library use its matching local ELF with debug information, the Build ID from the report and 1–40 image-relative hexadecimal PC offsets. Stop if the ID is missing or mismatched.
+- `appfreeze` indicates a hang. For `unknown` or conflicting evidence, request the complete report before assigning a cause.
+
+Native example for the focused profile (`discover query=diagnose.symbolize` shows the active schema). Replace the example values with those for the same library.
+
+```text
+diagnose action=symbolize file="/absolute/debug/libentry.so" options={"build_id":"28ecad2b6a815087c25e2126360b8cc5ea47c322","pc":["00001cb4"]}
+```
+
+Check each returned frame's `status`. Only `source` gives a file and line in `symbols`. Report `symbol` as a function only and `unresolved` as an unknown location.
 
 ## JSCrash Fix Knowledge Base
 
@@ -121,7 +136,7 @@ After obtaining the error type, match patterns from the knowledge base and apply
 
 ## Verify The Fix
 
-1. `code action=check` on the changed files, then `run action=build_run` (expect `smoke: PASS`).
+1. Use `run action=build_run` directly. It checks edited files. Verify launch, then reproduce the original path. Use `code action=check` only for a standalone check.
 2. Repeat the repro steps with `ui act`, and confirm with `ui assert` (or a `ui test_start` session for multi-step repros).
 3. `diagnose action=crash bundle=<bundleName> since_minutes=5` must return no new report.
 

@@ -59,7 +59,7 @@ test("invalid frames return protocol errors and the subprocess stays usable", as
   c.send({ jsonrpc: "2.0", method: "notifications/initialized" });
   c.send({ jsonrpc: "2.0", id: "list", method: "tools/list" });
   const list = await c.next();
-  assert.equal(list.id, "list"); assert.equal(list.result.tools.length, 15);
+  assert.equal(list.id, "list"); assert.equal(list.result.tools.length, 16);
   // Concurrent string/numeric ids are returned intact without a serialization dependency.
   for (const id of [0, "0", 42, "last"]) c.send({ jsonrpc: "2.0", id, method: "ping" });
   const ids = await Promise.all(Array.from({ length: 4 }, c.next));

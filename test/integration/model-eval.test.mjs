@@ -167,3 +167,37 @@ test('host parent exit still terminates its owned stubborn descendant',{skip:pro
     for(let i=0;i<50&&alive();i++)await new Promise(r=>setTimeout(r,20));assert.equal(alive(),false);
   }finally{try{process.kill(-child.pid,'SIGKILL')}catch(e){if(e.code!=='ESRCH')throw e}}
 });
+
+test("discovery and live grading reject fields belonging to a different action", () => {
+  for (const expected of [
+    { tool: "code", arguments: { action: "check", project: "/workspace/Demo" } },
+    { tool: "job", arguments: { action: "status", job_id: "j_example" } },
+    { tool: "ui_flow", arguments: { action: "show", project: "/workspace/Demo", id: "example" } },
+  ]) {
+    const cases = [{ id: "misplaced", expect: [expected] }];
+    const calls = [{ ...expected, arguments: { ...expected.arguments, limit: 1 }, succeeded: true }];
+    for (const result of [grade([{ id: "misplaced", calls }], tools, cases), gradeLive(calls, tools, cases)]) {
+      assert.equal(result[0].passed, false);
+      assert.ok(result[0].failures.some(f => f.invalid_call && f.issues.some(i => i.path.includes("limit"))));
+    }
+  }
+});
+
+test("focused options are validated and matched as flat arguments in both scoring modes", {
+  skip: process.env.DEVECO_TOOL_PROFILE === "full",
+}, () => {
+  const expected = { tool: "device", arguments: { action: "sqlite", db: ":memory:", sql: "SELECT 1" } };
+  const cases = [{ id: "packed", expect: [expected], require_fields: ["sql"], forbid_fields: ["write"] }];
+  const check = (args, passed) => {
+    const calls = [{ tool: "mcp__deveco__device", arguments: args, succeeded: true }];
+    assert.equal(grade([{ id: "packed", calls }], tools, cases)[0].passed, passed);
+    assert.equal(gradeLive(calls, tools, cases)[0].passed, passed);
+  };
+  const options = { db: ":memory:", sql: "SELECT 1" };
+  check({ action: "sqlite", options, view: "summary" }, true);
+  check({ action: "sqlite", options: { ...options, write: true } }, false);
+  check({ action: "sqlite", options: { ...options, lines: "1" } }, false);
+  check({ action: "sqlite", options: { ...options, grep: "oops" } }, false);
+  check({ action: "sqlite", db: options.db, options }, false);
+  check({ action: "sqlite", options: { ...options, action: "list" } }, false);
+});

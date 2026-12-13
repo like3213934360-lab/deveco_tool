@@ -4,7 +4,7 @@ import { build } from "esbuild";
 import fs from "node:fs";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { atomicWrite, digest, packageInfo, leaseMarker, sourceFingerprint, verifyBuild, withBuildLock, collectBuilds } from "../bin/runtime.mjs";
 
 function ensureBridge(dist) {
@@ -40,11 +40,21 @@ async function compilePackage(root, dist) {
   const staging = path.join(dist, "builds", `.staging-${nonce}`);
   try {
     await build({
-      entryPoints: [path.join(root, "src/cli.ts"), path.join(root, "src/input-scan-worker.ts")], outdir: staging,
+      entryPoints: {
+        cli: path.join(root, "src/cli.ts"),
+        "input-scan-worker": path.join(root, "src/input-scan-worker.ts"),
+        registry: path.join(root, "src/tools/index.ts"),
+      }, outdir: staging,
       bundle: true, splitting: true, format: "esm", platform: "node", target: "node22",
       packages: "external", sourcemap: "linked", chunkNames: "chunks/[name]-[hash]", logLevel: "warning",
       define: { __DEVECO_BUILD__: JSON.stringify({ version, input_hash, generation }) },
     });
+    // tools/list is on every connection's critical path. Keep schemas inside the same hashed
+    // generation as their validators. A running host cannot mix a later catalog with old code.
+    const { toolList } = await import(pathToFileURL(path.join(staging, "registry.js")).href);
+    for (const profile of ["focused", "full"]) {
+      fs.writeFileSync(path.join(staging, `tools-${profile}.json`), JSON.stringify(toolList(profile)));
+    }
     fs.writeFileSync(path.join(staging, "runtime.json"), leaseMarker);
     for (const dir of ["resources", "templates", "knowledge"]) fs.cpSync(path.join(root, dir), path.join(staging, "assets", dir), { recursive: true, dereference: true, filter: (file) => ![".DS_Store", "Thumbs.db"].includes(path.basename(file)) });
     if (sourceFingerprint(root) !== input_hash) throw new Error("Source changed during build; no build was published");

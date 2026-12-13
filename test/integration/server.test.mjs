@@ -25,15 +25,16 @@ test("handshake, tools/list and schema validation", async (t) => {
   assert.match(init.result.instructions, /HarmonyOS/);
   const list = await client.request("tools/list");
   const names = list.result.tools.map((t) => t.name);
-  assert.deepEqual(names, ["doctor", "project", "run", "job", "code", "device", "ui", "ui_flow", "diagnose", "knowledge", "skills", "auth", "sign", "emulator", "hot_reload"]);
+  assert.deepEqual(names, ["doctor", "project", "run", "job", "code", "device", "ui", "ui_flow", "diagnose", "knowledge", "skills", "auth", "sign", "emulator", "hot_reload", "discover"]);
   for (const tool of list.result.tools) assert.equal(tool.inputSchema.type, "object");
   const logFields = list.result.tools.find(t => t.name === 'device').inputSchema.properties;
   assert.match(logFields.from.description, /5m\/30s\/1h/);
   assert.match(logFields.to.description, /1m/);
   assert.doesNotMatch(logFields.from.description + logFields.to.description, /\dm ago/);
-  // The 1.5 schema adds test/verify/scenario contracts without adding tools; cap at 44 KiB. Keep guidance inside the host's default truncation boundary.
+  // Keep both direct and expanded host prompts bounded.
   const metrics = promptMetrics(init.result.instructions, list.result.tools);
   assert.ok(metrics.tools_list_bytes <= 44 * 1024, `tools/list: ${metrics.tools_list_bytes} bytes > 44 KB`);
+  assert.ok(metrics.repeated_instructions_bytes <= 52 * 1024, JSON.stringify(metrics));
   assert.ok(metrics.instructions_chars <= 2048, `instructions: ${metrics.instructions_chars} characters > 2048`);
   assert.ok(metrics.longest_description_chars <= 2048, `description: ${metrics.longest_description_chars} characters > 2048`);
   assert.doesNotMatch(JSON.stringify(list.result), /9007199254740991/, "no +/-2^53 integer bounds");
@@ -58,8 +59,8 @@ test("handshake, tools/list and schema validation", async (t) => {
 test("tools/list annotations cover every action and external interaction", async (t) => {
   const client = await clientFor(t);
   const list = await client.request("tools/list");
-  const readOnly = new Set(["doctor", "diagnose"]);
-  const closedWorld = new Set(["code", "diagnose"]);
+  const readOnly = new Set(["doctor", "diagnose", "discover"]);
+  const closedWorld = new Set(["code", "diagnose", "discover"]);
   for (const tool of list.result.tools) {
     assert.equal(tool.annotations.readOnlyHint, readOnly.has(tool.name), `${tool.name}: include optional write actions`);
     assert.equal(tool.annotations.openWorldHint, !closedWorld.has(tool.name), `${tool.name}: include services, devices and other external interactions`);
@@ -105,7 +106,7 @@ test("retired form size selection is absent and rejected before any form job", a
 test("skills are exposed as tools, resources and prompts", async (t) => {
   const client = await clientFor(t);
   const skills = await client.call("skills", { action: "list" });
-  assert.deepEqual(skills.data.skills.map((s) => s.name).sort(), ["deveco-mcp-workflow", "hmos-arkui-develop-skill", "hmos-runtime-fix-skill", "hmos-test-design"]);
+  assert.deepEqual(skills.data.skills.map((s) => s.name).sort(), ["deveco-mcp-workflow", "hmos-arkui-develop-skill", "hmos-design-to-arkui", "hmos-performance", "hmos-runtime-fix-skill", "hmos-test-design", "hmos-ui-verification"]);
   const card = await client.call("skills", { action: "read", name: "hmos-arkui-develop-skill", reference: "quick-apis/_index.md" });
   assert.match(card.data.content, /ArkUI API/);
   const escape = await client.call("skills", { action: "read", name: "hmos-arkui-develop-skill", reference: "../../../package.json" });

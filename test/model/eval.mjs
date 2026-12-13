@@ -6,10 +6,30 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { z } from "zod";
+import { importFixture } from "../support/bundle.mjs";
+import { workspace } from "../support/workspace.mjs";
 import { connect } from "../support/mcp.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+// tools/list can group many actions and expose advanced fields under options.
+// Reuse the dispatcher's validation only. A model plan must never invoke a handler.
+async function loadContracts() {
+  const work = workspace("model-contracts");
+  try {
+    return await importFixture(path.join(work.directory, "contracts.mjs"), {
+      stdin: { resolveDir: root, contents: [
+        'export { checkArguments } from "./src/server.ts";',
+        'export { ToolError } from "./src/core/errors.ts";',
+        'export { isRecord } from "./src/mcp.ts";',
+        'export { unpack } from "./src/tools/contracts.ts";',
+        'export { allTools } from "./src/tools/index.ts";',
+      ].join("\n") },
+    });
+  } finally { work.remove(); }
+}
+const { allTools, checkArguments, unpack, ToolError, isRecord } = await loadContracts();
+const definitions = new Map(allTools.map(t => [t.name, t]));
+
 export const scenarios = JSON.parse(fs.readFileSync(path.join(root, "test/fixtures/model-scenarios.json"), "utf8"));
 export const actionScenarios = [...scenarios, ...JSON.parse(fs.readFileSync(path.join(root, "test/fixtures/model-actions.json"), "utf8"))];
 const matches = (actual, expected) => Array.isArray(expected)
@@ -27,27 +47,49 @@ export const callSet = (calls) => calls.map((c) => JSON.stringify(canonical([too
 export const unfinishedJobs = (calls) => calls.filter((c) => c.pending && !calls.some((done) => done.succeeded && !done.pending
   && done.result?.job_id === c.result?.job_id && done.result?.status === "succeeded")).map((c) => c.result?.job_id);
 
+function validateCalls(raw, tools) {
+  const calls = [], failures = [];
+  const advertised = new Set(tools.map(t => t.name));
+  for (const call of raw) {
+    const name = typeof call?.tool === "string" ? toolName(call.tool) : undefined;
+    const definition = advertised.has(name) && definitions.get(name);
+    if (!definition) { failures.push({ invalid_call: call, issues: "unknown tool" }); continue; }
+    try {
+      const rawArgs = call.arguments === undefined ? {} : call.arguments;
+      if (!isRecord(rawArgs)) throw new ToolError("INVALID_INPUT", "Tool arguments must be an object");
+      const { args } = checkArguments(definition, unpack(name, rawArgs).args);
+      const parsed = definition.schema.safeParse(args);
+      if (!parsed.success) { failures.push({ invalid_call: call, issues: parsed.error.issues }); continue; }
+      // Match only supplied keys, so a default cannot satisfy a required explicit field.
+      calls.push({ ...call, tool: name, arguments: args });
+    } catch (error) {
+      if (!(error instanceof ToolError) || error.code !== "INVALID_INPUT") throw error;
+      const fields = error.details?.not_used ?? error.details?.unknown ?? [error.details?.field];
+      failures.push({ invalid_call: call, issues: fields.map(field => ({ path: field ? [field] : [], message: error.message })) });
+    }
+  }
+  return { calls, failures };
+}
+
+function compare(s, checked, notes) {
+  const { calls } = checked, failures = [...checked.failures];
+  for (const expected of s.expect) if (!calls.some((c) => matches(c, expected))) failures.push({ missing: expected });
+  if (s.one_of && !s.one_of.some((expected) => calls.some((c) => matches(c, expected)))) failures.push({ missing_one_of: s.one_of });
+  for (const forbidden of s.forbid ?? []) if (calls.some((c) => matches(c, forbidden))) failures.push({ forbidden });
+  for (const field of s.forbid_fields ?? []) if (calls.some((c) => c.arguments[field] !== undefined)) failures.push({ forbidden_field: field });
+  for (const text of s.notes_include ?? []) if (!notes?.includes(text)) failures.push({ missing_note: text });
+  for (const field of s.require_fields ?? []) if (!calls.some((c) => c.tool === s.expect[0].tool && c.arguments[field] !== undefined)) failures.push({ missing_field: field });
+  return { id: s.id, passed: failures.length === 0, failures };
+}
+
 export function grade(plans, tools, cases = scenarios) {
   assert.ok(Array.isArray(plans), "model response must be a JSON array");
   assert.equal(new Set(plans.map((p) => p.id)).size, plans.length, "duplicate scenario ids");
   assert.deepEqual(plans.map((p) => p.id).sort(), cases.map((s) => s.id).sort(), "scenario set must match");
-  const schemas = Object.fromEntries(tools.map((t) => [t.name, z.fromJSONSchema(t.inputSchema).strict()]));
   return cases.map((s) => {
     const plan = plans.find((p) => p.id === s.id);
-    assert.ok(Array.isArray(plan.calls), `${s.id}: calls must be an array`);
-    const calls = plan.calls.map((c) => ({ tool: toolName(c.tool), arguments: c.arguments }));
-    const failures = [];
-    for (const c of calls) {
-      const result = schemas[c.tool]?.safeParse(c.arguments);
-      if (!result?.success) failures.push({ invalid_call: c, issues: result?.error.issues ?? "unknown tool" });
-    }
-    for (const expected of s.expect) if (!calls.some((c) => matches(c, expected))) failures.push({ missing: expected });
-    if (s.one_of && !s.one_of.some((expected) => calls.some((c) => matches(c, expected)))) failures.push({ missing_one_of: s.one_of });
-    for (const forbidden of s.forbid ?? []) if (calls.some((c) => matches(c, forbidden))) failures.push({ forbidden });
-    for (const field of s.forbid_fields ?? []) if (calls.some((c) => c.arguments?.[field] !== undefined)) failures.push({ forbidden_field: field });
-    for (const text of s.notes_include ?? []) if (!plan.notes?.includes(text)) failures.push({ missing_note: text });
-    for (const field of s.require_fields ?? []) if (!calls.some((c) => c.tool === s.expect[0].tool && c.arguments?.[field] !== undefined)) failures.push({ missing_field: field });
-    return { id: s.id, passed: failures.length === 0, failures };
+    assert.ok(Array.isArray(plan.calls), s.id + ": calls must be an array");
+    return compare(s, validateCalls(plan.calls, tools), plan.notes);
   });
 }
 
@@ -94,11 +136,11 @@ export function waitHostExit(child, timeoutMs = 600000, graceMs = 1000) {
 }
 
 export function gradeLive(calls, tools, cases) {
-  const plans = cases.map((s) => ({ id: s.id, calls, notes: "" }));
+  const checked = validateCalls(calls, tools);
   const input = ({ result, ...call }) => call;
-  const succeeded = (expected) => calls.some((c) => c.succeeded && matches(c, input(expected))
+  const succeeded = (expected) => checked.calls.some((c) => c.succeeded && matches(c, input(expected))
     && (expected.result === undefined || matches(c.result, expected.result)));
-  const results = grade(plans, tools, cases.map((s) => ({ ...s, expect: s.expect.map(input), one_of: s.one_of?.map(input) })));
+  const results = cases.map(s => compare({ ...s, expect: s.expect.map(input), one_of: s.one_of?.map(input) }, checked, ""));
   for (const result of results) {
     const s = cases.find((s) => s.id === result.id);
     for (const expected of s.expect) if (!succeeded(expected)) result.failures.push({ missing_successful_call: expected });
@@ -212,3 +254,5 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     total: report.cases?.length, calls: report.calls?.length, error: report.error, out }));
   if (report.passed === false) process.exitCode = 1;
 }
+
+export { allTools, validateCalls, matches };

@@ -264,6 +264,31 @@ test("UI test inherits the selected display and window for steps and capture", a
   } finally { delete f.chosenTree; delete f.scopedCommands; }
 });
 
+test("short UI test replies preserve the rest of the same observation in exported evidence", async () => {
+  const tree = app();
+  tree.children.push(raw("Original second"), raw("Original third"));
+  reset([tree]);
+  const call = args => m.uiTool.handler({ target: "test", ...args }, ctx);
+  const start = await call({ action:"test_start", plan:"1. Check the page", limit:1 });
+  assert.match(start.elements,/2 more matching nodes/);
+  assert.doesNotMatch(start.elements,/Original second/);
+  assert.ok(start.elements_artifact);
+  const test_id = start.test_id;
+  const later = app();
+  later.children.push(raw("Later second"), raw("Later third"));
+  f.frames = [later];
+  const proof = await call({ action:"test_step", test_id, visible:{text:"Later third"}, limit:2 });
+  assert.equal(proof.passed, true);
+  assert.match(proof.elements,/Later second/);
+  assert.doesNotMatch(proof.elements,/Later third/);
+  assert.notEqual(proof.elements_artifact, start.elements_artifact);
+  await call({ action:"test_finish", test_id });
+  const directory = path.join(work, "short-test-export");
+  await call({ action:"test_export", test_id, directory });
+  assert.match(fs.readFileSync(path.join(directory,"step00-elements.txt"),"utf8"),/Original third/);
+  assert.match(fs.readFileSync(path.join(directory,"step01-elements.txt"),"utf8"),/Later third/);
+});
+
 test("a finished UI test refuses additional reviews and keeps its report stable", async () => {
   reset([app()]);
   const call = args => m.uiTool.handler({ target: "test", ...args }, ctx);
@@ -453,4 +478,61 @@ test('a timed wait invalidates coordinates before the following selector action'
   try{const result=await m.runBatch('test',[{op:'wait',ms:150},{op:'click',selector:{id:'action'}}],{},ctx.signal);
     assert.equal(result.passed,true);assert.deepEqual(f.clicks,[520]);
   }finally{clearTimeout(move);fs.writeFileSync(process.env.DEVECO_CONFIG,'{}');m.resetConfig()}
+});
+
+test("same-action diff reuses the settled tree once and verify_change still polls for a late transition", async () => {
+  const click = { action: "act", op: "click", x: 100, y: 420, target: "test" };
+  try {
+    f.taps = 0;
+    reset([app()]);
+    // A transport slower than 500 ms means exactly one read after the initial
+    // post-action tree is needed to cover the 1000 ms setup settle window.
+    f.onTap = () => { f.dumpDelay = 550; f.frames = [app()]; };
+    const diff = await m.uiTool.handler(click, ctx);
+    assert.equal(diff.after.changed, true);
+    assert.equal(f.taps, 1);
+    assert.equal(f.dumps.length, 3, "one before, two during setup, no redundant final dump");
+    assert.equal(Object.hasOwn(diff, "nodes"), false);
+    delete f.dumpDelay;
+    f.taps = 0;
+    reset([app()]);
+    f.onTap = () => { f.dumpDelay = 550; };
+    f.chosenTree = () => f.dumps.length >= 4 ? app() : f.frames[0];
+    const observed = await m.uiTool.handler({ ...click, verify_change: true }, ctx);
+    assert.equal(observed.changed, true);
+    assert.equal(f.dumps.length, 4, "an unchanged settled frame must be followed by a fresh comparison");
+    assert.equal(f.taps, 1);
+  } finally { delete f.dumpDelay; delete f.onTap; delete f.chosenTree; }
+});
+
+test("a display-wide setup observation never replaces a requested window's diff", async () => {
+  reset([app()]);
+  f.windowReply = { code: 0, stderr: "", stdout: "WindowName DisplayId Pid WinId Type\nFixture 2 7 123 1 [0 0 400 800]\nFocus window: 123" };
+  f.scopedCommands = [];
+  f.chosenTree = command => command.includes("-w 123") ? app() : raw("unrelated screen");
+  try {
+    const result = await m.uiTool.handler({ action: "act", target: "test", op: "click", window: 123, x: 60, y: 400 }, ctx);
+    assert.equal(result.after.changed, false);
+    assert.equal(f.dumps.filter(command => /-w 123 -d 2$/.test(command)).length, 2);
+    assert.match(f.dumps.at(-1), /-w 123 -d 2$/);
+  } finally { delete f.scopedCommands; delete f.chosenTree; }
+});
+
+test("without automatic setup a failed post-action diff is reported and the action is not retried", async () => {
+  reset([app()]);
+  fs.writeFileSync(process.env.DEVECO_CONFIG, JSON.stringify({ auto_accept_ui_agreements: false, auto_complete_ui_onboarding: false }));
+  m.resetConfig();
+  f.onTap = () => { f.dumpFailure = true; };
+  try {
+    await assert.rejects(m.uiTool.handler({ action: "act", target: "test", op: "click", x: 100, y: 420 }, ctx), error => {
+      assert.equal(error.code, "UI_OBSERVATION_FAILED");
+      assert.equal(error.details.action_completed, true);
+      assert.match(error.details.observation_error.message, /fixture observation unavailable/);
+      return true;
+    });
+    assert.equal(f.taps, 1);
+  } finally {
+    delete f.onTap; delete f.dumpFailure;
+    fs.writeFileSync(process.env.DEVECO_CONFIG, "{}"); m.resetConfig();
+  }
 });

@@ -7,7 +7,7 @@ import { resourceStatus, coordinationDirectory } from "../core/operations.js";
 import { testingRuntime } from "./testing-runtime.js";
 
 /** Preflight facts are separate from execution evidence and unsupported platform features. */
-export async function capabilities(projectPath: string | undefined, targets: string[], target?: string) {
+export async function capabilities(projectPath: string | undefined, targets: string[], target?: string, deviceApi?: number) {
   const matrix: Record<string, unknown>[] = [];
   const add = (action: string, status: "ready_for_attempt" | "blocked" | "unprobed" | "unsupported", reason: string, fix?: string) => matrix.push({ action, status, reason, fix, executed: false });
   let project, components;
@@ -36,7 +36,17 @@ export async function capabilities(projectPath: string | undefined, targets: str
   add("ui.form:desktop", "unprobed", "Bounded desktop inventory, system card center, owned attachment/removal and explicit matrix; recognized host controls required", "Probe inventory/catalog on the selected unlocked device; unknown host structures and size controls are unsupported");
   add("ui.form:disposable", "unprobed", "Matrix emulator cases require an explicitly selected installed device_type/os_version image and a buildable project; only owned instances are removed", "List installed images; no image download or license acceptance is automatic");
   for (const host of ["lockscreen", "assistant"]) add(`ui.form:${host}`, "unsupported", "No verified adapter for this host; desktop evidence does not establish support");
-  add("ui.source", "unsupported", "UI dump lacks verified ArkTS source metadata", "code origin returns explicitly labelled static candidates");
+  const selected = target ? targets.includes(target) : targets.length === 1;
+  for (const [action, api, reason] of [
+    ["ui.source", 26, "ui inspector may return debugLine source positions for a debug_line build. Check has_debug_line."],
+    ["device.profile:snapshot", 24, "Capture a running app's raw heap with hidumper."],
+    ["device.profile:allocation", 26, "Capture a running app's nativeheap with hiprofiler_cmd."],
+  ] as const) {
+    const blocked = !selected || deviceApi !== undefined && deviceApi < api;
+    add(action, blocked ? "blocked" : "unprobed", reason, `Select a supported device (API ${api}+) and a running debug app.`);
+  }
+  add("code.map", project ? "ready_for_attempt" : "blocked", "Static project overview. Use code query or impact for source matches.", "Pass a valid project root");
+  add("device.compare_perf", "unprobed", "Requires two compatible v5 launch or scroll artifacts.");
   add("perf.source", "unsupported", "Composer FPS does not identify ArkTS calls", "device trace exports official raw events for analysis with matching debug metadata");
   add("scenario.http_mock", "unprobed", "Project-owned prepare/check/cleanup commands may expose test endpoints; no system proxy is installed", "Use reviewed verify commands with allow_commands=true");
   for (const action of ["form.standalone_host", "distributed.device_farm", "release.agc"]) add(action, "unsupported", "No implementation in this release");

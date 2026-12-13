@@ -45,7 +45,7 @@ export function checkLayout(nodes: UiNode[], screen: { w: number; h: number; x?:
       issues.push({ rule, element: label(node), bounds: box(node), ...(other && { other: label(other) }), ...(detail && { detail }) });
   }
   const interesting = own.filter((n) => n.text || n.clickable);
-  const density = options.density ?? 3;
+  const density = options.density && Number.isFinite(options.density) && options.density > 0 ? options.density : undefined;
   const { x = 0, y = 0 } = screen;
 
   for (const n of interesting) {
@@ -57,7 +57,7 @@ export function checkLayout(nodes: UiNode[], screen: { w: number; h: number; x?:
     }
     const out = r.x1 < x - 2 || r.x2 > x + screen.w + 2 || r.y1 < y - 2 || r.y2 > y + screen.h + 2;
     if (out && !inScroll(n)) report("offscreen", n, undefined, `screen ${screen.w}x${screen.h}`);
-    if (n.clickable && (w / density < (options.min_target_vp ?? 32) || h / density < (options.min_target_vp ?? 32)) && n.type !== "Text")
+    if (n.clickable && density && (w / density < (options.min_target_vp ?? 32) || h / density < (options.min_target_vp ?? 32)) && n.type !== "Text")
       report("tiny_target", n, undefined, `${Math.round(w / density)}x${Math.round(h / density)} vp`);
   }
 
@@ -109,11 +109,18 @@ export function checkLayout(nodes: UiNode[], screen: { w: number; h: number; x?:
 
   // Nothing of the app on screen (covered by a system dialog, still starting, crashed): no verdict.
   if (!interesting.length) return { passed: false, checked: 0, counts, issues: [], error: "No elements of the app on screen (covered by a dialog, still loading, or not in front): nothing was checked" };
-  return { passed: total === 0 || (!options.strict_targets && total === counts.tiny_target), checked: interesting.length, checked_unit: "nodes", density_source: options.density ? "device" : "assumed", counts, issues: issues.slice(0, limit), ...(total > limit ? { more: total - limit } : {}) };
+  const missingDensity = !density && interesting.some(n => n.clickable && n.type !== "Text");
+  return { passed: !(missingDensity && options.strict_targets) && (total === 0 || (!options.strict_targets && total === counts.tiny_target)),
+    checked: interesting.length, checked_unit: "nodes", density_source: density ? "device" : "unavailable", counts,
+    ...(missingDensity ? { skipped_rule: "tiny_target", hint: "Device density unavailable. Touch target size in vp could not be measured." } : {}),
+    issues: limit < 0 ? issues : issues.slice(0, limit), ...(limit >= 0 && total > limit ? { more: total - limit } : {}) };
 }
 
-/** Forms checked by default and the fold states worth a separate look (Emulator -foldedState values). */
+/** Keep the historical defaults. Fixed-size devices are opt-in, never sent a fold command. */
+const DEFAULT_FORMS = ["foldable", "widefold", "triplefold"];
 export const LAYOUT_FORMS: Record<string, { device_type: string; states: string[] }> = {
+  phone: { device_type: "phone", states: ["default"] },
+  tablet: { device_type: "tablet", states: ["default"] },
   foldable: { device_type: "foldable", states: ["open", "close"] },
   widefold: { device_type: "widefold", states: ["open", "close"] },
   triplefold: { device_type: "triplefold", states: ["triple", "double", "single"] },
@@ -178,12 +185,38 @@ export async function withOwnedEmulator<T>(input: { owner: string; purpose: stri
   }
 }
 
-/** One form: create/reuse emulator, boot, install, launch, (flow), then check each fold state. */
-async function checkForm(form: string, input: LayoutInput, packages: string[], app: { bundle: string; ability: string; module: string }, signal: AbortSignal, log: Log, owner: string) {
+type MatrixState = {
+  state: string; passed: boolean; checked: number; counts?: ReturnType<typeof checkLayout>["counts"];
+  window?: string; viewport_vp?: { w: number; h: number }; screenshot?: string; tree?: string;
+  error?: unknown; flow?: unknown; assertion_passed?: boolean;
+};
+type MatrixReport = { form: string; results?: MatrixState[]; error?: unknown; skipped?: string };
+
+/** Compare observed rule counts only. A different number of nodes can be intentional on a wider screen. */
+export function compareLayouts(reports: MatrixReport[]) {
+  const samples = reports.flatMap(({ form, results }) => (results ?? [])
+    .filter(row => row.checked && row.viewport_vp && row.counts && row.screenshot && row.tree && row.assertion_passed !== false)
+    .map(row => ({ sample: `${form}/${row.state}`, viewport_vp: row.viewport_vp!, counts: row.counts! })));
+  const first = samples[0];
+  if (!first) return undefined;
+  const changes = samples.slice(1).map(item => {
+    const delta: Record<string, number> = {};
+    for (const rule of ["offscreen", "overlap", "clipped", "collapsed", "tiny_target"] as const) {
+      const difference = (item.counts[rule] ?? 0) - (first.counts[rule] ?? 0);
+      if (difference) delta[rule] = difference;
+    }
+    return { sample: item.sample, viewport_vp: item.viewport_vp, issue_count_delta: delta };
+  });
+  return changes.length ? { baseline: first.sample, viewport_vp: first.viewport_vp, changes } : undefined;
+}
+
+/** Install once per form. Re-check final flow assertions after resizing without replaying mutations. */
+async function checkForm(form: string, input: LayoutInput, packages: string[], app: { bundle: string; ability: string; module: string },
+  signal: AbortSignal, log: Log, owner: string, assertion?: import("./flows.js").Flow["assert"]) {
   const spec = LAYOUT_FORMS[form]!;
   const emu = await import("./emulator.js");
   const device = await import("./device.js");
-  const { dumpTree, listWindows } = await import("./ui.js");
+  const { dumpTree, listWindows, select, saveTree, screenshot } = await import("./ui.js");
   const osVersion = await newestImage(spec.device_type, signal);
   if (!osVersion) return { form, skipped: `no downloaded ${spec.device_type} image` };
   return withOwnedEmulator({ owner, purpose: form, device_type: spec.device_type, os_version: osVersion, keep_running: input.keep_running }, signal, async ({ name, target, instancePath }) => {
@@ -192,33 +225,52 @@ async function checkForm(form: string, input: LayoutInput, packages: string[], a
     await device.forceStop(target, app.bundle, signal);
     await device.launch(target, app.bundle, app.ability, app.module, signal);
     await settleApp(target, app.bundle, signal, log);
-    const info = await device.deviceInfo(target, signal);
-    const results: unknown[] = [];
+    const results: MatrixState[] = [];
+    let navigated = false;
     for (const state of spec.states) {
       signal.throwIfAborted();
-      if (state !== spec.states[0] || spec.states.length > 1) {
-        try { await emu.scenario(name, { action: "fold", state }, signal); }
-        catch (error) { signal.throwIfAborted(); results.push({ state, passed: false, checked: 0, error: `Fold state was not applied: ${(error as Error).message}` }); continue; }
-        await new Promise((r) => setTimeout(r, 2500)); // re-layout after the fold animation
-        await settleApp(target, app.bundle, signal, log);
+      try {
+        if (spec.states.length > 1) {
+          await emu.scenario(name, { action: "fold", state }, signal);
+          await new Promise((r) => setTimeout(r, 2500));
+          await settleApp(target, app.bundle, signal, log);
+        }
+        // Re-read after each resize. Coordinates and pixel density can both change.
+        const { screen, density } = await device.deviceScreen(target, signal);
+        if (!navigated && input.then_flow) {
+          const { replayFlow } = await import("./flows.js");
+          const flow = await replayFlow(input.project, input.then_flow, target, input.flow_variables ?? {},
+            { attach: true, screen: screen ? { w: screen.width, h: screen.height } : undefined }, signal, log)
+            .catch(error => ({ passed: false, error: errorResult(error) }));
+          signal.throwIfAborted();
+          if (!flow.passed) {
+            results.push({ state, passed: false, checked: 0, flow });
+            break; // a failed navigation cannot safely be replayed or treated as target-page evidence
+          }
+          navigated = true;
+        }
+        const [nodes, windows] = await Promise.all([dumpTree(target, signal, 0), listWindows(target, false, signal)]);
+        const size = layoutViewport(nodes, app.bundle, windows, screen);
+        const check = checkLayout(nodes, size, { bundle: app.bundle, density, min_target_vp: input.min_target_vp, strict_targets: input.strict_targets });
+        const selector = assertion?.visible ?? assertion?.hidden;
+        const assertionPassed = selector ? (select(nodes, selector).length > 0) === !!assertion?.visible : undefined;
+        const [tree, shot] = await Promise.allSettled([saveTree(nodes), screenshot(target, { format: "jpeg", width: 720, measuredScreen: screen, artifactOnly: true }, signal)]);
+        signal.throwIfAborted();
+        const evidence = { tree: tree.status === "fulfilled" ? tree.value?.artifact_id : undefined,
+          screenshot: shot.status === "fulfilled" ? shot.value?.artifact_id : undefined };
+        const missing = !evidence.tree || !evidence.screenshot;
+        results.push({ state, window: `${size.w}x${size.h}`, ...check, ...evidence,
+          ...(density && Number.isFinite(density) && density > 0 ? { viewport_vp: { w: Math.round(size.w / density), h: Math.round(size.h / density) } } : {}),
+          ...(assertionPassed === undefined ? {} : { assertion_passed: assertionPassed }),
+          passed: check.passed && !missing && assertionPassed !== false,
+          ...(missing ? { error: { code: "EVIDENCE_MISSING", tree: tree.status === "rejected" ? errorResult(tree.reason) : undefined,
+            screenshot: shot.status === "rejected" ? errorResult(shot.reason) : undefined } } : {}) });
+      } catch (error) {
+        signal.throwIfAborted();
+        results.push({ state, passed: false, checked: 0, error: errorResult(error) });
       }
-      if (state === spec.states[0] && input.then_flow) {
-        const { replayFlow } = await import("./flows.js");
-        const flow = await replayFlow(input.project, input.then_flow, target, input.flow_variables ?? {}, { attach: true, screen: info.screen ? { w: info.screen.width, h: info.screen.height } : undefined }, signal, log)
-          .catch((e: Error) => ({ passed: false, error: e.message }));
-        if (!(flow as { passed?: boolean }).passed) results.push({ state, passed: false, checked: 0, flow });
-      }
-      const [nodes, windows] = await Promise.all([dumpTree(target, signal, 0), listWindows(target, false, signal).catch(() => [])]);
-      signal.throwIfAborted();
-      const size = layoutViewport(nodes, app.bundle, windows, info.screen);
-      const density = await pixelRatio(target, signal);
-      const check = checkLayout(nodes, size, { bundle: app.bundle, density, min_target_vp: input.min_target_vp, strict_targets: input.strict_targets });
-      const { saveTree } = await import("./ui.js");
-      const tree = await saveTree(nodes).catch(() => undefined);
-      const shot = await (await import("./ui.js")).screenshot(target, { format: "jpeg", width: 720, artifactOnly: true }, signal).catch(() => undefined);
-      results.push({ state, window: `${size.w}x${size.h}`, ...check, ...(shot ? { screenshot: shot.artifact_id } : {}), ...(tree ? { tree: tree.artifact_id } : {}) });
     }
-    return { form, device: info.model ?? name, results, ...(input.keep_running ? { emulator: name, instance_path: instancePath, retained: true } : {}) };
+    return { form, device: name, os_version: osVersion, results, ...(input.keep_running ? { emulator: name, instance_path: instancePath, retained: true } : {}) };
   });
 }
 
@@ -234,26 +286,22 @@ async function settleApp(target: string, bundle: string, signal: AbortSignal, lo
     const consent = await acceptAgreements(target, signal, initial);
     if (consent.accepted.length) log(`completed ${consent.accepted.length} automatic UI decisions`);
     const nodes = consent.nodes ?? initial;
-    if (nodes.some((n) => n.bundle === bundle && (n.text || n.clickable))) return;
+    if (nodes.some((n) => n.bundle === bundle && n.visible !== false && n.rect && (n.text || n.clickable))) return;
     await new Promise((r) => setTimeout(r, 800));
   }
+  throw new ToolError("EVIDENCE_MISSING", "App UI was not ready before the layout deadline", { bundle });
 }
 
 /** Window bounds apply only if the observed app content identifies one visible window. */
 export function layoutViewport(nodes: UiNode[], bundle: string | undefined, windows: WindowInfo[], screen?: { width: number; height: number }) {
   const ids = new Set(nodes.filter(n => n.bundle === bundle && n.visible !== false && n.rect && (n.text || n.clickable)).map(n => n.window));
   const win = ids.size === 1 && windows.find(w => w.visible && ids.has(String(w.id)));
-  if (win && win.bounds) {
+  if (win && win.bounds && win.bounds[2]! > 0 && win.bounds[3]! > 0) {
     const [x, y, w, h] = win.bounds;
     return { x: x!, y: y!, w: w!, h: h! };
   }
-  return screen ? { w: screen.width, h: screen.height } : { w: 1080, h: 2400 };
-}
-async function pixelRatio(target: string, signal: AbortSignal) {
-  const { shell } = await import("./device.js");
-  const out = (await shell(target, ["hidumper", "-s", "DisplayManagerService", "-a", "-a"], signal, 10000).catch(() => undefined))?.stdout ?? "";
-  const v = Number(/VirtualPixelRatio:\s*([\d.]+)/.exec(out)?.[1]);
-  return v > 0 ? v : undefined;
+  invariant(screen && screen.width > 0 && screen.height > 0, "EVIDENCE_MISSING", "Unable to measure the app window or display");
+  return { w: screen.width, h: screen.height };
 }
 
 /** Run the check on every requested form, one emulator at a time (memory), reporting per form. */
@@ -261,8 +309,9 @@ export async function layoutCheck(input: LayoutInput, signal: AbortSignal, log: 
   const { inspectProject, mainAbility, buildOutputs } = await import("./project.js");
   const project = inspectProject(input.project, input.product);
   invariant(project.bundleName, "PROJECT_INVALID", "bundleName missing");
-  const forms = input.forms?.length ? input.forms : Object.keys(LAYOUT_FORMS);
-  const unknown = forms.filter((f) => !LAYOUT_FORMS[f]);
+  const forms = input.forms ?? DEFAULT_FORMS;
+  invariant(forms.length && new Set(forms).size === forms.length, "INVALID_INPUT", "Specify distinct layout forms");
+  const unknown = forms.filter((f) => !Object.hasOwn(LAYOUT_FORMS, f));
   invariant(!unknown.length, "INVALID_INPUT", `Unknown forms: ${unknown.join(", ")}`, { forms: Object.keys(LAYOUT_FORMS) });
   const entry = project.modules.find((m) => m.type === "entry");
   invariant(entry, "PROJECT_INVALID", "No entry module");
@@ -272,22 +321,30 @@ export async function layoutCheck(input: LayoutInput, signal: AbortSignal, log: 
   const hsp = await buildOutputs(project, "assembleHsp", project.modules.filter((m) => m.type === "shared"));
   const packages = [...haps, ...hsp].map((p) => p.path);
   const supported = entry.deviceTypes.map((t) => t.toLowerCase());
-  const reports: unknown[] = [];
+  const reports: MatrixReport[] = [];
+  const flow = input.then_flow ? (await import("./flows.js")).readFlow(input.project, input.then_flow) : undefined;
+  if (flow) {
+    invariant(flow.app.bundleName === project.bundleName, "INVALID_INPUT", "Layout flow belongs to a different app");
+    invariant(!Object.entries(flow.variables).some(([key, v]) => v.required && input.flow_variables?.[key] === undefined),
+      "INVALID_INPUT", "Layout flow needs variables. Choose a self-contained flow.");
+  }
   for (const form of forms) {
     // A foldable is a phone-class device: entry modules declaring only "phone" still install on it.
-    const allowed = !supported.length || supported.includes("default") || supported.includes(form) || (supported.includes("phone") && form !== "triplefold") || (form === "triplefold" && supported.some((t) => ["phone", "tablet"].includes(t)));
+    const allowed = !supported.length || supported.includes("default") || supported.includes(form)
+      || (supported.includes("phone") && DEFAULT_FORMS.includes(form)) || (form === "triplefold" && supported.includes("tablet"));
     if (!allowed) { reports.push({ form, skipped: `entry deviceTypes ${supported.join("/")} exclude ${form}` }); continue; }
     try {
-      reports.push(await checkForm(form, input, packages, { bundle: project.bundleName, ability: main.ability, module: main.module }, signal, log, owner));
+      reports.push(await checkForm(form, input, packages, { bundle: project.bundleName, ability: main.ability, module: main.module }, signal, log, owner, flow?.assert));
     } catch (error) {
       signal.throwIfAborted();
       const e = error as { code?: string; message: string; hint?: string };
       reports.push({ form, error: { code: e.code, message: e.message.slice(0, 300), ...(e.hint ? { hint: e.hint } : {}) } });
     }
   }
-  const rows = reports.flatMap((r) => ((r as { results?: { state: string; passed?: boolean; checked?: number }[] }).results ?? []).map((x) => ({ form: (r as { form: string }).form, ...x })));
-  const failed = rows.filter((x) => x.passed === false).map((x) => `${x.form}/${x.state}`);
-  const checked = rows.filter((x) => (x.checked ?? 0) > 0).length;
-  // Passed only when something was actually checked and nothing failed.
-  return { passed: checked > 0 && failed.length === 0 && reports.every((r) => !(r as { error?: unknown; skipped?: unknown }).error && !(r as { skipped?: unknown }).skipped), checked_states: checked, failed, forms: reports };
+  const rows = reports.flatMap(({ form, results }) => (results ?? []).map(row => ({ form, ...row })));
+  const failed = rows.filter(row => !row.passed).map(row => `${row.form}/${row.state}`);
+  const checked = rows.filter(row => row.checked > 0).length;
+  const comparison = compareLayouts(reports);
+  return { passed: checked > 0 && failed.length === 0 && reports.every(r => !r.error && !r.skipped && r.results?.length === LAYOUT_FORMS[r.form]!.states.length),
+    checked_states: checked, failed, forms: reports, ...(comparison ? { comparison } : {}) };
 }

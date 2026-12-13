@@ -11,14 +11,21 @@ import { once } from "node:events";
 const root = path.resolve(import.meta.dirname, "../.."), work = temporaryDirectory("deveco-lsp-");
 process.env.DEVECO_STATE_DIR = path.join(work,"state");
 const server = path.join(work,"server.cjs"), trace = path.join(work,"started"), bundle = path.join(work, "deveco-lsp-tests.mjs");
-fs.writeFileSync(server, String.raw`
+fs.writeFileSync(server, String.raw`#!/usr/bin/env node
 const fs=require('node:fs');fs.appendFileSync(${JSON.stringify(trace)},'started\n');fs.appendFileSync(${JSON.stringify(trace+'.pids')},process.pid+'\n');let buffer=Buffer.alloc(0);const docs=new Map();
 const send=(m)=>{const body=Buffer.from(JSON.stringify({jsonrpc:'2.0',...m}));process.stdout.write(Buffer.concat([Buffer.from('Content-Length: '+body.length+'\r\n\r\n'),body]))};
 process.stdin.on('data',chunk=>{buffer=Buffer.concat([buffer,chunk]);for(;;){const h=buffer.indexOf('\r\n\r\n');if(h<0)return;const n=Number(/Content-Length:\s*(\d+)/i.exec(buffer.subarray(0,h).toString())[1]);if(buffer.length<h+4+n)return;const m=JSON.parse(buffer.subarray(h+4,h+4+n));buffer=buffer.subarray(h+4+n);
-if(m.method==='initialize'){const mode=fs.existsSync(${JSON.stringify(trace+'.mode')})?fs.readFileSync(${JSON.stringify(trace+'.mode')},'utf8'):'';if(mode==='hang')continue;if(mode==='error')send({id:m.id,error:{code:-32000,message:'initialize rejected'}});else send({id:m.id,result:{capabilities:{}}})}
+if(m.method==='initialize'){if(process.argv.some(x=>x.startsWith('--compile-commands-dir='))&&!m.params.initializationOptions.clangdFileStatus)throw new Error("missing file status option");const mode=fs.existsSync(${JSON.stringify(trace+'.mode')})?fs.readFileSync(${JSON.stringify(trace+'.mode')},'utf8'):'';if(mode==='hang')continue;if(mode==='error')send({id:m.id,error:{code:-32000,message:'initialize rejected'}});else send({id:m.id,result:{capabilities:{}}})}
 else if(m.method==='initialized')send({method:'aceProject/onModuleInitFinish',params:{}});
+else if(m.method==='workspace/symbol')send({id:m.id,result:[]});
+else if(m.method==='textDocument/hover'){
+ if(docs.get(m.params.textDocument.uri)?.includes('HOVER_FAIL'))send({id:m.id,error:{code:-32001,message:'hover unavailable'}});
+ else send({id:m.id,result:{contents:'@syscap SystemCapability.Test'}});
+}
+else if(m.method==='textDocument/references')send({id:m.id,result:[]});
 else if(m.method==='textDocument/didOpen'||m.method==='textDocument/didChange'){
  const d=m.params.textDocument, text=d.text??m.params.contentChanges[0].text;docs.set(d.uri,text);
+ if(d.languageId==='cpp')send({method:'textDocument/clangd.fileStatus',params:{uri:d.uri,state:'idle'}});
  const publish=(version,items)=>send({method:'textDocument/publishDiagnostics',params:{uri:d.uri,...(version===undefined?{}:{version}),diagnostics:items}});
  const errors=[{range:{start:{line:0,character:0},end:{line:0,character:1}},severity:1,message:'current source error'}];
  if(text.includes('SILENT'))continue;
@@ -30,7 +37,7 @@ else if(m.method==='shutdown')send({id:m.id,result:null});else if(m.method==='ex
  if(mode==='delay')setTimeout(()=>process.exit(0),200);else if(mode!=='hang')process.exit(0);
 }
 }});`);
-await build({stdin:{contents:`export {lsp,cppCheck,restartLsp} from './src/domains/code.ts';export {killAll,spawnManaged} from './src/core/proc.ts';export {LspClient} from './src/core/lsp-client.ts';`,resolveDir:root},outfile:bundle,bundle:true,format:'esm',platform:'node',packages:'external',logLevel:'error',plugins:[{name:'offline-sdk',setup(b){
+await build({stdin:{contents:`export {lsp,cppCheck,restartLsp,lspStatus} from './src/domains/code.ts';export {verifyDeviceApis,summarizeVerified} from './src/domains/syscap.ts';export {killAll,spawnManaged} from './src/core/proc.ts';export {LspClient} from './src/core/lsp-client.ts';`,resolveDir:root},outfile:bundle,bundle:true,format:'esm',platform:'node',packages:'external',logLevel:'error',plugins:[{name:'offline-sdk',setup(b){
   b.onResolve({filter:/toolchain\.js$/},()=>({path:'toolchain',namespace:'fixture'}));
   b.onResolve({filter:/arktsModules\.js$/},()=>({path:'modules',namespace:'fixture'}));
   b.onLoad({filter:/.*/,namespace:'fixture'},a=>({contents:a.path==='modules'?`export const arktsInitializationOptions=()=>({});`:`export const sdkInfo=()=>({});export const toolchain=()=>({sdk:${JSON.stringify(work)}});export const component=(name)=>name==='node'?${JSON.stringify(process.execPath)}:${JSON.stringify(server)};export const toolCommand=()=>{throw new Error('unexpected SDK command')};`}));
@@ -48,6 +55,34 @@ test('every accepted file is checked, including an error in the last file',async
   const files=Array.from({length:20},(_,i)=>source(`File${i}.ets`,i===19?'ERROR':'clean'));
   const r=await diagnostics(files);assert.equal(r.errors,1);assert.equal(r.diagnostics[0].file,'File19.ets');
 });
+test('status never launches an SDK, and a confirmed ArkTS module index is observable', async()=>{
+  await m.restartLsp(work);
+  const traceContents=()=>fs.existsSync(trace)?fs.readFileSync(trace,'utf8'):undefined;
+  const before=traceContents();
+  assert.ok(m.lspStatus(work).servers.every(s=>s.phase==='not_started'));
+  assert.equal(traceContents(),before);
+  const result=await m.lsp({project:work,action:'workspace_symbols',query:'x'},signal);
+  assert.equal(result.partial,false);
+  assert.equal(m.lspStatus(work,'arkts').servers[0].phase,'modules_loaded');
+});
+
+test('clangd file readiness and initialization never imply a complete index', {skip:process.platform==='win32'}, async()=>{
+  fs.chmodSync(server,0o700);
+  const db=source('compile_commands.json','[]');
+  try {
+    const file=source('Native.cpp','int sum();');
+    const result=await m.lsp({project:work,action:'references',file,line:1,column:5},signal);
+    assert.equal(result.partial,true);
+    assert.equal(result.server.initialized,true);
+    assert.equal(result.server.background_index,false);
+    assert.equal(result.server.indexed,false);
+    assert.equal(result.server.last_file.state,'idle');
+    assert.equal(m.lspStatus(work,'cpp').servers[0].phase,'file_index');
+    assert.equal((await m.lsp({project:work,action:'workspace_symbols',query:'sum',language:'cpp'},signal)).partial,true);
+  } finally {await m.restartLsp(work,'cpp');fs.rmSync(db)}
+  assert.equal(m.lspStatus(work,'cpp').servers[0].phase,'not_started');
+});
+
 test('old versions and late unversioned diagnostics cannot certify changed code',async()=>{
   const file=source('Changing.ets','clean');assert.equal((await diagnostics([file])).errors,0);
   fs.writeFileSync(file,'STALE ERROR');assert.equal((await diagnostics([file])).errors,1);
@@ -131,4 +166,48 @@ test('serve-lsp frames exit, reports invalid input and cleans descendants after 
       for(let i=0;i<50&&alive();i++)await new Promise(r=>setTimeout(r,20));assert.equal(alive(),false,mode);
     }finally{clearTimeout(timer);child.kill('SIGKILL');if(fs.existsSync(pidFile)){try{process.kill(Number(fs.readFileSync(pidFile)),'SIGKILL')}catch(e){if(e.code!=='ESRCH')throw e}}}
   }
+});
+
+test('syscap failures group by SDK path and cause, preserving counts and retrying on the next verification', async () => {
+  const definitions = path.join(work, 'default/openharmony/ets/api/device-define');
+  fs.mkdirSync(definitions, { recursive: true });
+  const sdkFile = path.join(definitions, 'default.json');
+  fs.writeFileSync(sdkFile, '{}');
+  fs.writeFileSync(path.join(definitions, 'tablet.json'), '{}');
+  const project = { root: work, modules: [
+    { root: path.join(work, 'phone'), deviceTypes: ['default'] },
+    { root: path.join(work, 'tablet'), deviceTypes: ['tablet'] },
+  ] };
+  for (const mod of project.modules) fs.mkdirSync(mod.root);
+  source('phone/Page.ets', 'foo()\n'.repeat(12));
+  source('tablet/Page.ets', 'foo()');
+  source('phone/Fail.ets', 'HOVER_FAIL');
+  const calls = Array.from({ length: 12 }, (_, i) => ({ file: 'phone/Page.ets', line: i + 1, column: 1, api: 'foo' }));
+  const failed = await m.verifyDeviceApis(project, [
+    ...calls, { ...calls[0], file: 'tablet/Page.ets' }, { ...calls[0], file: 'phone/Fail.ets' },
+    { ...calls[0], file: 'unknown/Page.ets' },
+  ], signal);
+  const result = m.summarizeVerified(failed, 3, 10, 2);
+  assert.equal(result.unverified, 15);
+  assert.equal(result.verification_error_count, 14);
+  assert.equal(result.verification_errors.length, 3);
+  assert.equal(result.unguarded_calls, 0);
+  const [phone, tablet, hover] = result.verification_errors;
+  assert.equal(phone.count, 12);
+  assert.equal(phone.details.file, sdkFile);
+  assert.equal(phone.details.cause.message, 'Invalid SysCaps array');
+  assert.deepEqual(phone.at, ['phone/Page.ets:1:1 (foo)', 'phone/Page.ets:2:1 (foo)']);
+  assert.equal(phone.more_locations, 10);
+  assert.equal(tablet.details.file, path.join(definitions, 'tablet.json'));
+  assert.match(hover.message, /hover unavailable/);
+  const limited = m.summarizeVerified(failed, 3, 1, 2);
+  assert.equal(limited.more_verification_errors, 2);
+  assert.equal(limited.verification_error_count, 14);
+  fs.writeFileSync(sdkFile, '{');
+  const changed = await m.verifyDeviceApis(project, [calls[0]], signal);
+  assert.equal(m.summarizeVerified({ ...failed, unverified: [...failed.unverified, ...changed.unverified] }, 0).verification_errors.length, 4);
+  fs.writeFileSync(sdkFile, JSON.stringify({ SysCaps: ['SystemCapability.Test'] }));
+  const fixed = m.summarizeVerified(await m.verifyDeviceApis(project, calls, signal), 0);
+  assert.equal(fixed.compiler_false_positives, 12);
+  assert.equal(fixed.verification_errors, undefined);
 });

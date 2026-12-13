@@ -1,5 +1,19 @@
 # Changelog / 更新日志
 
+## v5.0.0
+
+- 新增只读 `discover`，按中文、英文目标或精确操作查参数、示例和相关 Skill。默认 `focused` 展示常用字段，专项参数可放入 `options`。依赖完整平铺清单的宿主可设 `DEVECO_TOOL_PROFILE=full` 并重载。构建时预生成工具清单，内联 UI 选择器定义，拒绝重复字段和隐藏的授权标志。
+- 新增 `code map/query/impact`、语言服务索引状态和 `ui_flow list` 关键词匹配。内置 Skill 扩为 7 个，覆盖性能分析、设计稿转 ArkUI 和页面验收。`skills compare` 只读比较本地副本。
+- 新增一次性 UI 引用、ArkUI Inspector、手机和平板布局对照及离线 HTML 验收报告。保留遮挡置信度，减少同一动作的重复控件树读取，修复自定义滑动的重复次数与屏幕尺寸记录。
+- 支持运行中应用的堆快照与原生分配采集、性能分析器状态、离线 trace 缓存和两次同条件启动或滑动的制品对比。
+- 热重载支持可验证的文件软链接。请求热重载基线时在安装前校验构建输入和包身份。任务状态查询避免读取无关检查点，详情隐藏敏感字段，成功任务的重复大块可通过 `same_as` 指向原值。新增 `view` 和进程内 `job metrics`。重复的 SDK 能力表错误按文件和原因汇总。UI 测试支持限制回复长度，保留原始匹配控件制品。
+
+- Added local operation search, tailored schemas and examples. Focused mode groups advanced fields under `options`. Clients that require fully expanded flat schemas can set `DEVECO_TOOL_PROFILE=full` and reload. Tool lists are built ahead of time with inline UI selectors.
+- Added codebase mapping, symbol and resource queries, impact candidates, index status and ranked flow lookup. Seven bundled Skills include performance, design conversion and UI verification. Compare copies without writing files.
+- Added single-use UI references, ArkUI Inspector, phone and tablet layout comparisons and standalone HTML reports. Reuse the final observation within an action and honor explicit gesture repeats.
+- Capture heap snapshots or native allocations, inspect profiler availability and the bounded offline trace cache, and compare compatible launch or scroll reports.
+- Verify explicitly requested hot reload inputs before installation and track file symlinks. Reduce job polling overhead, bound and redact checkpoint detail, reference large duplicates via `same_as`, and expose response views and local call metrics. Group SDK verification errors by file and cause. UI tests retain the original matching elements when replies are shortened.
+
 ## v4.0.0
 
 - 新增 `device action=memory` 后台任务。安装带 `mem-analyzer` 的官方 Command Line Tools 后，可离线分析内存资源、ArkTS 句柄和 JS 堆快照，也可比较两次快照，读取 HTML 或 JSON 报告。

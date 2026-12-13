@@ -7,3 +7,9 @@ declare const __DEVECO_BUILD__: { version: string; input_hash: string; generatio
 export const buildInfo = typeof __DEVECO_BUILD__ === "undefined"
   ? { version: "0.0.0-dev", input_hash: "unbundled" } : __DEVECO_BUILD__;
 export const version = buildInfo.version;
+
+export function toolProfile() {
+  const profile = process.env.DEVECO_TOOL_PROFILE ?? "focused";
+  if (profile !== "focused" && profile !== "full") throw new Error("DEVECO_TOOL_PROFILE must be focused or full");
+  return profile;
+}

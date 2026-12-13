@@ -5,7 +5,7 @@ import { saveArtifact } from "../core/artifacts.js";
 import { database, writeState } from "../core/db.js";
 import { errorResult, invariant, ToolError } from "../core/errors.js";
 import { forceStop, installStamp, launch, launchDeepLink, pidOf, shell } from "./device.js";
-import { automaticResult, act, compact, dumpTree, invalidate, screenshot, waitFor, type Action, type AutomaticAction, type AutomaticResult, type Selector } from "./ui.js";
+import { automaticResult, act, compact, compactTree, dumpTree, invalidate, screenshot, waitFor, type Action, type AutomaticAction, type AutomaticResult, type Selector } from "./ui.js";
 
 /*
  * Host-driven UI test sessions (parity with deveco-code verify_ui / get_ui_verification_log /
@@ -28,6 +28,8 @@ export interface StepRecord extends AutomaticResult {
   before?: string; // screenshot artifact ids
   after?: string;
   elements?: string;
+  elements_artifact?: string;
+  elements_error?: ReturnType<typeof errorResult>;
   log?: string;
   at: number;
 }
@@ -120,7 +122,20 @@ async function logWindow(target: string, bundle: string | undefined, since: numb
   return lines.join("\n");
 }
 
-export async function startTest(target: string, input: { plan: string; bundle?: string; ability?: string; module?: string; fresh_start?: boolean; scope?: TestScope }, signal: AbortSignal) {
+// Retain the observed elements when shortening the reply. A new dump would be a different
+// observation. Failure to save the additional evidence must not cause a gesture to be resent.
+async function elementEvidence(nodes: Awaited<ReturnType<typeof dumpTree>>, bundle: string | undefined, limit: number) {
+  const page = compactTree(nodes, { interactive: true, limit, bundle });
+  if (!page.truncated) return { elements: page.tree };
+  try {
+    const full = await saveArtifact(compact(nodes, { interactive: true, limit: nodes.length, bundle }));
+    return { elements: page.tree, elements_artifact: full.artifact_id };
+  } catch (error) {
+    return { elements: page.tree, elements_error: errorResult(error) };
+  }
+}
+
+export async function startTest(target: string, input: { limit?: number; plan: string; bundle?: string; ability?: string; module?: string; fresh_start?: boolean; scope?: TestScope }, signal: AbortSignal) {
   const installation = input.bundle ? await installStamp(target, input.bundle, signal) : undefined;
   invariant(!input.bundle || installation, "EVIDENCE_MISSING", "Cannot identify the installed test app");
   if (input.fresh_start && input.bundle) {
@@ -137,10 +152,11 @@ export async function startTest(target: string, input: { plan: string; bundle?: 
   const baseline = await shot(target, signal, s.scope?.display);
   const nodes = await dumpTree(target, signal, 0, s.scope);
   invariant(!input.bundle || await installStamp(target, input.bundle, signal) === installation, "EVIDENCE_MISSING", "Installed app changed during the UI baseline");
-  s.steps.push({ n: 0, kind: "observe", description: "baseline", after: baseline, elements: compact(nodes, { interactive: true, limit: 120, bundle: input.bundle }), at: Date.now() });
+  const evidence = await elementEvidence(nodes, input.bundle, input.limit ?? 120);
+  s.steps.push({ n: 0, kind: "observe", description: "baseline", after: baseline, ...evidence, at: Date.now() });
   await save(s);
   return {
-    test_id: s.id, installation, checklist: s.checklist, baseline_screenshot: baseline, elements: s.steps[0]!.elements,
+    test_id: s.id, installation, checklist: s.checklist, baseline_screenshot: baseline, ...evidence,
     next: "Execute each checklist item with ui action=test_step (op/selector or top-level visible/hidden), use action=review for visual checks, then action=test_finish",
   };
 }
@@ -152,7 +168,7 @@ export function validateDeepLink(value: string) {
   "INVALID_INPUT", "Use a custom-scheme URI with a host and path. Omit credentials, ports and fragments");
 }
 
-export async function testStep(s: TestSession, step: { checklist_item?: number; description?: string; action?: Action; selector?: Selector; uri?: string; automatic?: AutomaticAction[];
+export async function testStep(s: TestSession, step: { limit?: number; checklist_item?: number; description?: string; action?: Action; selector?: Selector; uri?: string; automatic?: AutomaticAction[];
   assert?: { visible?: Selector; hidden?: Selector; timeout_ms?: number }; scope?: TestScope }, signal: AbortSignal) {
   invariant(step.action || step.assert || step.uri, "INVALID_INPUT", "Pass op, uri, visible or hidden");
   if (step.uri !== undefined) {
@@ -191,8 +207,10 @@ export async function testStep(s: TestSession, step: { checklist_item?: number; 
     record.detail = step.uri ? { error: errorResult(error) } : { error: (error as Error).message };
   }
   record.after = await shot(s.target, signal, scope.display).catch(() => undefined);
-  const nodes = await dumpTree(s.target, signal, 0, scope).catch(() => []);
-  record.elements = compact(nodes, { interactive: true, limit: 80, bundle: s.bundle });
+  const evidence = await dumpTree(s.target, signal, 0, scope)
+    .then(nodes => elementEvidence(nodes, s.bundle, step.limit ?? 80))
+    .catch(error => ({ elements: "", elements_error: errorResult(error) }));
+  Object.assign(record, evidence);
   const log = await logWindow(s.target, s.bundle, started, signal).catch(() => "");
   if (log) {
     const artifact = await saveArtifact(log);
@@ -204,7 +222,7 @@ export async function testStep(s: TestSession, step: { checklist_item?: number; 
   await save(s);
   const errors = log.split("\n").filter((l) => /\s[EF]\s/.test(l)).slice(-5);
   return {
-    step: record.n, passed: record.passed, detail: record.detail, after_screenshot: record.after, elements: record.elements,
+    step: record.n, passed: record.passed, detail: record.detail, after_screenshot: record.after, ...evidence,
     ...automaticResult(record),
     ...(errors.length ? { app_errors: errors } : {}),
   };
@@ -281,17 +299,21 @@ export async function testLog(testId: string, options: { grep?: string; max_char
 }
 
 /** Export step screenshots + report into a directory (absolute path). */
-export async function exportTest(testId: string, directory: string) {
+export async function exportTest(testId: string, directory: string, signal?: AbortSignal) {
   invariant(path.isAbsolute(directory), "INVALID_INPUT", "directory must be an absolute path");
   const s = await load(testId);
   if (!s.report) throw new ToolError("CONFLICT", "Finish the test first (ui action=test_finish)");
   const db = await database();
   const { writeExport } = await import("../core/artifacts.js");
   const files: string[] = [];
+  const images = new Map<string, { file: string; mime: "image/jpeg" | "image/png" }>();
+  const missing = new Set<string>();
   const copy = async (id: string | undefined, name: string) => {
     if (!id) return;
-    const row = db.prepare("SELECT file FROM artifacts WHERE id=?").get(id) as { file: string } | undefined;
-    if (!row || !fs.existsSync(row.file)) return;
+    signal?.throwIfAborted();
+    const row = db.prepare("SELECT file,mime FROM artifacts WHERE id=?").get(id) as { file: string; mime: string } | undefined;
+    if (!row || !fs.existsSync(row.file)) { missing.add(id); return; }
+    if (row.mime === "image/jpeg" || row.mime === "image/png") images.set(id, { file: row.file, mime: row.mime });
     const out = path.join(directory, `${name}${path.extname(row.file)}`);
     files.push(await writeExport(out, (temporary) => fs.promises.copyFile(row.file, temporary, fs.constants.COPYFILE_EXCL)));
   };
@@ -299,9 +321,14 @@ export async function exportTest(testId: string, directory: string) {
     const prefix = `step${String(st.n).padStart(2, "0")}`;
     await copy(st.before, `${prefix}-before`);
     await copy(st.after, `${prefix}-after`);
+    await copy(st.elements_artifact, `${prefix}-elements`);
   }
   for (const [i, review] of s.reviews.entries()) await copy(review.screenshot, `review${i}`);
   await copy(s.report, "report");
   files.push(await writeExport(path.join(directory, "test.json"), (temporary) => fs.promises.writeFile(temporary, JSON.stringify(s, null, 2), { flag: "wx" })));
-  return { exported: files.length, directory, files: files.map((f) => path.basename(f)) };
+  const { writeUiReport } = await import("./ui-report.js");
+  const uncovered = new Set(missingChecklist(s).map(item => item.checklist_item));
+  files.push(await writeExport(path.join(directory, "report.html"), temporary => writeUiReport(temporary, s, uncovered, images, signal)));
+  return { exported: files.length, directory, files: files.map((f) => path.basename(f)), html: "report.html",
+    ...(missing.size ? { missing_artifacts: [...missing] } : {}) };
 }

@@ -1,27 +1,22 @@
 import { isArtifactReference } from "./core/artifact-refs.js";
 import { errorResult, ToolError } from "./core/errors.js";
-import { MAX_WAIT_MS, SYNC_WAIT_MS, version } from "./core/limits.js";
+import { MAX_WAIT_MS, SYNC_WAIT_MS, toolProfile, version } from "./core/limits.js";
 import { isRecord, McpServer } from "./mcp.js";
 import type { ToolDef } from "./registry.js";
 
-let loadedTools: Promise<{ z: typeof import("zod").z; tools: ToolDef[]; byName: Map<string, ToolDef> }> | undefined;
-function loadTools() {
-  return loadedTools ??= Promise.all([import("zod"), import("./tools/index.js")]).then(([zodMod, toolsMod]) => ({
-    z: zodMod.z,
-    tools: toolsMod.allTools,
-    byName: new Map(toolsMod.allTools.map((tool) => [tool.name, tool])),
-  }));
+async function readTools() {
+  const [zod, { allTools }, contracts, { record }] = await Promise.all([
+    import("zod"), import("./tools/index.js"), import("./tools/contracts.js"), import("./core/metrics.js"),
+  ]);
+  return { z: zod.z, tools: allTools, contracts, record, byName: new Map(allTools.map(tool => [tool.name, tool])) };
 }
+let loadedTools: ReturnType<typeof readTools> | undefined;
+function loadTools() { return loadedTools ??= readTools(); }
 
-// Some hosts defer tool definitions; others repeat these instructions for every tool. Keep a
-// discoverable capability index here, with call details on each tool and shared rules in both places.
+// Some hosts repeat this text once per tool. Keep task-specific advice on its own tool.
 const instructions = [
-  "HarmonyOS/ArkTS development tools. Discover by task: doctor environment; project create/sync/build; run deploy/launch; code SDK APIs/checks/LSP; knowledge docs; device logs/files/SQLite; ui interaction/tests/layout/scroll performance/recording; ui_flow record/replay; diagnose crashes; emulator lifecycle/boot modes/sensors; hot_reload patches; auth logins/teams; sign packages/certificates; skills user-managed skills/host setup; job wait/resume/read full artifacts.",
-  "Use doctor for unknown/failing environments. Pass absolute project paths. Before answering ArkTS/ArkUI/@kit API questions, use knowledge action=search/read; exact signatures: code action=lsp op=hover/definition against the project SDK. Conflicts: project SDK declarations and a successful build > official docs > community hints, never an API contract.",
-  "Fullscreen: await setWindowLayoutFullScreen(true) in UIAbility.onWindowStageCreate before loadContent. V2 API 23+: @Env(SystemProperties.WINDOW_AVOID_AREA) in vp. Inset foreground once.",
-  "project build and run build_run already check edited files; no code check first. For running jobs use job action=wait, never repeat the operation. Inspect needs_input before resume; DEVICE_AMBIGUOUS/TEAM_AMBIGUOUS: ask the user, never choose silently. Invalid parameters execute nothing; follow the error.",
-  "UI actions handle recognizable consent and setup/tours automatically, preserving selected defaults. If blocked, observe current controls before continuing, never retry blindly. Repeated page visits: ui_flow list/show first, reuse a matching flow. For new paths use ui act steps=[...]; after reports changes. Verify with ui assert, not screenshots alone. Save reusable paths with save_flow+assert; run then_flow replays after deploy; inspect flow.passed.",
-  "Responses are summaries. Read any returned artifact id with job action=read artifact_id=<id>; line/limit page, grep filters. Artifacts and tracked local exports expire after 24h. Skill placement and updates are user-managed; no automatic distribution or synchronization.",
+  "HarmonyOS/ArkTS development tools. Unsure? discover query=<goal or tool.action> for fields and examples. doctor for unknown/failing environments. project build; run deploy; code SDK/LSP; knowledge API docs; device logs/performance; ui interaction/tests/layout/scroll; ui_flow replay; diagnose crashes; emulator controls; hot_reload patches; auth login; sign packages; skills guides; job tracking.",
+  "Pass absolute project paths. Running: job action=wait, never repeat. Inspect needs_input before resume. DEVICE_AMBIGUOUS/TEAM_AMBIGUOUS: ask the user. Invalid parameters execute nothing. Full evidence: job action=read artifact_id=<id>.",
 ].join(" ");
 
 /** Every artifact id in a response, wherever it is nested (result, error.details, reports[]...). Pure. */
@@ -103,7 +98,7 @@ export function checkArguments(tool: ToolDef, raw: unknown) {
       { unknown, did_you_mean: Object.fromEntries(unknown.map((u) => [u, closest(u, known) ?? null])), accepted: known },
       "Nothing was executed. Use the parameter names listed in accepted and call again");
   const action = typeof args.action === "string" ? args.action : undefined;
-  const allowed = action && tool.params?.[action];
+  const allowed = action && tool.params && Object.hasOwn(tool.params, action) && tool.params[action];
   if (allowed) {
     const misplaced = Object.keys(args).filter((k) => k !== "action" && args[k] !== undefined && !allowed.includes(k));
     if (misplaced.length)
@@ -150,6 +145,7 @@ export async function validateTool(name: string, input: Record<string, unknown>)
   const { z, byName } = await loadTools();
   const definition = byName.get(name);
   if (!definition) throw new ToolError("INVALID_INPUT", `Unknown tool: ${name}`);
+  // Verification plans have their own policy checks on flat inputs. Never unpack host options here.
   const { args } = checkArguments(definition, input);
   const parsed = definition.schema.safeParse(args);
   if (!parsed.success) throw new ToolError("INVALID_INPUT", z.prettifyError(parsed.error));
@@ -161,29 +157,30 @@ export async function invokeTool(name: string, input: Record<string, unknown>, s
   return withOperation(name, data, signal, () => definition.handler(data, { signal }));
 }
 
-/**
- * tools/list goes into every host's model context: drop JSON Schema noise that carries no meaning
- * for the model (zod's int() emits +/-2^53 bounds on every integer). Validation is unaffected: the
- * server validates with the zod schema, not with this JSON. Pure.
- */
-export function compactSchema(node: unknown): unknown {
-  if (Array.isArray(node)) return node.map(compactSchema);
-  if (!node || typeof node !== "object") return node;
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
-    if ((k === "minimum" && v === Number.MIN_SAFE_INTEGER) || (k === "maximum" && v === Number.MAX_SAFE_INTEGER)) continue;
-    out[k] = compactSchema(v);
+// Only shorten lists with well-defined detail semantics. Never hide errors, assertion results,
+// continuation handles or side effects. Re-read a job, never repeat an operation for more detail.
+function summarize(value: unknown) {
+  if (!isRecord(value)) return value;
+  const out = { ...value };
+  const omitted: Record<string,number> = {};
+  if (Array.isArray(out.checks) && isRecord(out.server)) {
+    out.checks = out.checks.map(check => isRecord(check) && check.ok === true && !check.fix ? { name: check.name, ok: true } : check);
   }
-  // Some provider tool parsers inspect only a top-level argument's type before decoding it.
-  // Keep the full reference and repeat its declared type; never infer or coerce tool input.
-  const definitions = out.$defs as Record<string, { type?: string }> | undefined;
-  if (definitions && out.properties) for (const field of Object.values(out.properties as Record<string, Record<string, unknown>>)) {
-    if (typeof field.$ref === "string" && field.$ref.startsWith("#/$defs/")) {
-      const type = definitions[field.$ref.slice(8)]?.type;
-      if (type && field.type === undefined) field.type = type;
+  // Never slice pages after execution: the handler's next_offset must match the rows returned.
+  for (const key of ["recent_events", "diagnostics"]) {
+    const list = out[key];
+    if (!Array.isArray(list) || list.length <= 5 || "next_offset" in out || "next" in out) continue;
+    omitted[key] = list.length - 5;
+    out[key] = key === "recent_events" ? list.slice(-5) : list.slice(0,5);
+  }
+  if (typeof out.job_id === "string") {
+    if (isRecord(out.result)) out.result = summarize(out.result);
+    for (const key of ["detail", "input", "outputs"]) if (out[key] !== undefined) {
+      delete out[key];
+      omitted[key] = 1;
     }
   }
-  return out;
+  return Object.keys(omitted).length ? { ...out, summary_omitted: omitted } : out;
 }
 
 /** Told once per process: the state database was found corrupted and recreated. */
@@ -192,20 +189,21 @@ async function recoveryNote() {
   return takeRecoveryNote();
 }
 
-export async function serve() {
-  let listed: unknown[] | undefined; // JSON Schemas are built on first tools/list, not at startup
+export async function serve(generation?: URL) {
+  const profile = toolProfile();
+  let listed: unknown[] | undefined;
 
   const server = new McpServer({ name: "deveco-mcp", version }, { tools: {}, resources: {}, prompts: {} }, instructions);
   server.on("tools/list", async () => {
-    const { z, tools } = await loadTools();
-    listed ??= tools.map((tool) => {
-      const { $schema: _s, ...schema } = z.toJSONSchema(tool.schema, { io: "input" }) as Record<string, unknown>;
-      return {
-        name: tool.name, title: tool.title, description: tool.description,
-        inputSchema: { ...(compactSchema(schema) as object), type: "object" },
-        annotations: { readOnlyHint: tool.readOnly ?? false, openWorldHint: tool.openWorld ?? true },
-      };
-    });
+    if (!listed) {
+      listed = generation
+        ? JSON.parse((await import("node:fs")).readFileSync(new URL(`tools-${profile}.json`, generation), "utf8"))
+        : (await import("./tools/index.js")).toolList(profile);
+      // Warm validators once after the reply. The first real call awaits exactly the same promise.
+      if (generation) setImmediate(() => {
+        if (!stopping) void loadTools().catch(error => process.stderr.write(`[tools] Load failed: ${error.message}\n`));
+      });
+    }
     return { tools: listed };
   });
   server.on("tools/call", async (params, signal) => {
@@ -214,13 +212,27 @@ export async function serve() {
     if (typeof params.name !== "string" || !params.name.trim()
       || (params.arguments !== undefined && !isRecord(params.arguments)))
       throw new ToolError("INVALID_INPUT", "tools/call requires a nonempty name and object arguments");
-    const { z, byName } = await loadTools();
+    const started = performance.now();
+    const { z, byName, contracts, record } = await loadTools();
     const name = params.name;
     const tool = byName.get(name);
     if (!tool) throw new ToolError("INVALID_INPUT", `Unknown tool: ${name}`);
+    const raw = params.arguments ?? {};
+    const finish = (value: unknown, code?: string) => {
+      const response = respond(value, !!code);
+      const bytes = response.content.reduce((n,c) => n + Buffer.byteLength(c.type === "text" ? c.text : c.data), 0);
+      record(tool, raw, started, bytes, code);
+      return response;
+    };
     let notes: string[] = [];
     try {
-      const checked = checkArguments(tool, params.arguments ?? {});
+      const { args: unpacked, view } = contracts.unpack(name, raw);
+      const actionId = typeof unpacked.action === "string" ? name + "." + unpacked.action : name;
+      if (["code.query", "code.map", "code.impact", "ui.inspector", "ui.tree", "ui.observe", "ui.test_start", "ui.test_step", "job.list"].includes(actionId)
+          && unpacked.limit === undefined && (view === "summary" || view === "full")) {
+        unpacked.limit = view === "summary" ? 5 : name === "ui" ? 400 : 100;
+      }
+      const checked = checkArguments(tool, unpacked);
       const args = checked.args;
       notes = checked.notes;
       const parsed = tool.schema.safeParse(args);
@@ -231,13 +243,17 @@ export async function serve() {
       if (recovery) notes.push(recovery);
       const read = artifactHint(name, result, (params.arguments as Record<string, unknown> | undefined)?.action);
       const extra = { ...(notes.length ? { notes } : {}), ...(read ? { read_full: read } : {}) };
-      return respond(Object.keys(extra).length && result && typeof result === "object" && !Array.isArray(result) ? { ...(result as object), ...extra } : result);
+      const payload = view === "summary" && !(name === "job" && raw.action === "read") ? summarize(result) : result;
+      return finish(Object.keys(extra).length && isRecord(payload) ? { ...payload, ...extra } : payload);
     } catch (error) {
       const recovery = await recoveryNote();
       if (recovery) notes.push(recovery);
       const err = errorResult(error);
       const read = artifactHint(name, err, (params.arguments as Record<string, unknown> | undefined)?.action);
-      return respond({ error: err, ...(notes.length ? { notes } : {}), ...(read ? { read_full: read } : {}) }, true);
+      const help = err.code === "INVALID_INPUT" && name !== "discover"
+        ? { discover: { query: typeof raw.action === "string" && Object.hasOwn(tool.params ?? {}, raw.action) ? name + "." + raw.action : name } }
+        : {};
+      return finish({ error: err, ...help, ...(notes.length ? { notes } : {}), ...(read ? { read_full: read } : {}) }, err.code);
     }
   });
   server.on("resources/list", async () => {
@@ -283,6 +299,7 @@ export async function serve() {
   // Mark jobs from dead processes as interrupted, and schedule retention off the handshake path.
   setTimeout(() => void import("./core/jobs.js").then((m) => m.recoverJobs())
     .catch((error) => process.stderr.write(`[jobs] Recovery failed: ${error.message}\n`)), 2000).unref();
-  setImmediate(() => void import("./core/artifacts.js").then((m) => { if (!stopping) m.scheduleCleanup(); })
-    .catch((error) => process.stderr.write(`[retention] Startup failed: ${error.message}\n`))).unref();
+  // A next-turn import competes with the host's immediate tools/list for zod and SQLite.
+  setTimeout(() => void import("./core/artifacts.js").then((m) => { if (!stopping) m.scheduleCleanup(); })
+    .catch((error) => process.stderr.write(`[retention] Startup failed: ${error.message}\n`)), 100).unref();
 }

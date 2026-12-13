@@ -124,7 +124,7 @@ test('cleanup failure and source contamination cannot pass', async () => {
   fs.unlinkSync(path.join(project, 'unexpected.ets'));
 });
 test('all tool options validate before prepare can mutate anything', async () => {
-  for (const [type, options] of [['entries', { nonexistent: true }], ['lint', { fix: true }], ['api_scan', { files: ['A.ets'], modules: ['entry'] }]]) {
+  for (const [type, options] of [['entries', { nonexistent: true }], ['lint', { fix: true }], ['lint', { options: { fix: true } }], ['lint', { options: { output_path: 'ignored' } }], ['api_scan', { files: ['A.ets'], modules: ['entry'] }]]) {
     const { result } = await verify({ schema: 1, prepare: cmd('require("fs").writeFileSync("should-not-exist","bad")'), cleanup: cmd('console.log(JSON.stringify({verdict:"passed"}))'), checks: [{ id: 'bad', type, options }] });
     assert.equal(result.status, 'failed'); assert.equal(fs.existsSync(path.join(project, 'should-not-exist')), false);
   }

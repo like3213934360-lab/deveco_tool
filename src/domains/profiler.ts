@@ -6,10 +6,11 @@ import { DatabaseSync } from "node:sqlite";
 import { saveArtifact } from "../core/artifacts.js";
 import { config } from "../core/config.js";
 import { invariant, ToolError } from "../core/errors.js";
-import { isFile } from "../core/files.js";
+import { fileSha256, isFile } from "../core/files.js";
 import { killTree, run, spawnManaged } from "../core/proc.js";
 import { toolchain, toolCommand, type Toolchain } from "../core/toolchain.js";
 import { forceStop, launch, pidOf, recvFile, sendFile, shell } from "./device.js";
+import { memoryAnalyzerRuntime } from "./memory-profiler.js";
 import { inspectProject, mainAbility } from "./project.js";
 import { locate, sourceProject, type SourceProject } from "./sourcemap.js";
 
@@ -51,7 +52,7 @@ export function profilerRuntime(tc?: Toolchain): ProfilerRuntime | null {
     if (!fs.existsSync(libDir)) continue;
     let jars: string[] = [];
     try {
-      jars = fs.readdirSync(libDir).filter((f) => /^profiler-cli-.*\.jar$/i.test(f) && isFile(path.join(libDir, f))).sort();
+      jars = fs.readdirSync(libDir).filter((f) => /^profiler-cli-.*\.jar$/i.test(f) && isFile(path.join(libDir, f))).sort((a, b) => a.localeCompare(b, "en", { numeric: true }));
     } catch { continue; }
     if (!jars.length) continue;
     const jreJava = path.join(root, "tool", "jre", "bin", exe("java"));
@@ -562,18 +563,32 @@ function findTraceOutputs(rootPath: string): { htrace?: string; perf?: string } 
   }
   if (!fs.existsSync(rootPath)) return {};
   const found: { htrace?: string; perf?: string } = {};
+  let insight: string | undefined;
   const walk = (dir: string) => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) walk(full);
       else if (entry.isFile()) {
-        if (!found.htrace && /\.(?:htrace|trace|ftrace)$/i.test(entry.name)) found.htrace = full;
+        if (/\.insight$/i.test(entry.name)) insight ??= full;
+        else if (!found.htrace && /\.(?:htrace|trace|ftrace)$/i.test(entry.name)) found.htrace = full;
         else if (!found.perf && /(?:^perf.*\.data$|\.data$)/i.test(entry.name)) found.perf = full;
       }
     }
   };
   walk(rootPath);
-  return found;
+  return insight ? { htrace: insight, perf: insight } : found;
+}
+
+/** CLT 26.1 switched the recording verb, file format and analysis arguments together. */
+function modernCli(runtime: Extract<ProfilerRuntime, { engine: "profiler_cli" }>) {
+  const version = path.join(runtime.root, "version.txt");
+  if (!isFile(version)) return false;
+  const match = /Version\s*:\s*(\d+)\.(\d+)/i.exec(fs.readFileSync(version, "utf8"));
+  return !!match && (Number(match[1]) > 26 || (Number(match[1]) === 26 && Number(match[2]) >= 1));
+}
+
+export function launchCommand(modern: boolean, target: string, bundle: string, seconds: number, outDir: string) {
+  return ["record", ...(modern ? ["--template", "launch"] : ["app-launch"]), "--device", target, "--bundle", bundle, "-t", String(seconds), "--output", outDir];
 }
 
 async function runProfilerCliAnalysis(
@@ -585,72 +600,65 @@ async function runProfilerCliAnalysis(
   signal: AbortSignal,
 ) {
   const limit = options.limit ?? 10;
-  let scenePid: number | undefined;
-  let sceneStart: number | undefined;
-  let sceneEnd: number | undefined;
-  let sceneColdStartMs: number | undefined;
+  const insight = !!htraceFile && /\.insight$/i.test(htraceFile);
+  const modern = insight || modernCli(runtime);
+  invariant(!modern || htraceFile, "INVALID_INPUT", "CLT 26.1+ needs .insight or a trace with a launch window. Standalone CPU data lacks that window.");
+  const file = (name: string) => modern ? [name] : ["--input", name];
   let sceneReconstruction: unknown;
-  let launchPhases: unknown;
-
+  type Scene = { bundle?: string; pid?: number; start?: number; end?: number };
+  let picked: Scene | undefined;
   if (htraceFile) {
-    const sceneRes = await invokeProfilerCli(runtime, ["performance", "scene-reconstruction", "--input", htraceFile], signal);
-    if (sceneRes.code === 0) {
-      sceneReconstruction = parseJsonOrText(sceneRes.stdout);
-      const scenes = (sceneReconstruction as { data?: { scenes?: { bundle?: string; pid?: number; start?: number; end?: number }[] } })?.data?.scenes;
-      if (Array.isArray(scenes) && scenes.length) {
-        const picked = (options.bundle ? scenes.find((s) => s.bundle === options.bundle) : undefined) ?? scenes[0]!;
-        if (typeof picked.pid === "number") scenePid = picked.pid;
-        if (typeof picked.start === "number") sceneStart = picked.start;
-        if (typeof picked.end === "number") sceneEnd = picked.end;
-        if (sceneStart !== undefined && sceneEnd !== undefined && sceneEnd > sceneStart) {
-          sceneColdStartMs = nsToMs(sceneEnd - sceneStart);
-        }
-      }
+    const sceneRes = await invokeProfilerCli(runtime, ["performance", "scene-reconstruction", ...file(htraceFile),
+      ...(modern && options.bundle ? ["--bundle", options.bundle] : [])], signal);
+    invariant(sceneRes.code === 0, "PROFILER_FAILED", "Scene reconstruction failed", { exit_code: sceneRes.code, stderr: sceneRes.stderr.slice(-500) });
+    sceneReconstruction = parseJsonOrText(sceneRes.stdout);
+    const scenes = (sceneReconstruction as { data?: { scenes?: Scene[] } })?.data?.scenes;
+    if (Array.isArray(scenes)) {
+      const matches = scenes.filter((s) => !options.bundle || s.bundle === options.bundle);
+      if (matches.length === 1) picked = matches[0];
     }
   }
-
-  const windowArgs = [
-    ...(scenePid !== undefined ? ["--pid", String(scenePid)] : []),
-    ...(sceneStart !== undefined && sceneEnd !== undefined ? ["--start", String(sceneStart), "--end", String(sceneEnd)] : []),
-  ];
-  const frameWindowArgs = sceneStart !== undefined && sceneEnd !== undefined ? ["--start", String(sceneStart), "--end", String(sceneEnd)] : [];
-
-  const hotInput = perfFile ?? htraceFile!;
+  const scenePid = Number(picked?.pid), start = Number(picked?.start), end = Number(picked?.end);
+  const window = Number.isSafeInteger(scenePid) && scenePid > 0 && Number.isSafeInteger(start) && start >= 0 && Number.isSafeInteger(end) && end > start;
+  if (htraceFile && !window) {
+    return { verdict: "inconclusive", engine: "profiler_cli", bundle: options.bundle, scene_reconstruction: sceneReconstruction,
+      note: "No unique launch scene with a valid PID and time window for this bundle. Record a single launch." };
+  }
+  const frameArgs = window ? ["--start", String(start), "--end", String(end)] : [];
+  const windowArgs = window ? ["--pid", String(scenePid), ...frameArgs] : [];
+  const hotInput = perfFile ?? (insight || !modern ? htraceFile : undefined);
   const [phaseRes, frameRes, hotRes] = await Promise.all([
-    htraceFile && options.bundle
-      ? invokeProfilerCli(runtime, ["performance", "launch-phases", "--bundle", options.bundle, ...windowArgs, "--input", htraceFile], signal)
-      : Promise.resolve(undefined),
-    htraceFile
-      ? invokeProfilerCli(runtime, ["performance", "lost-frames", "--input", htraceFile, ...frameWindowArgs], signal)
-      : Promise.resolve(undefined),
-    invokeProfilerCli(runtime, ["analyze", "high-cost-function", "--input", hotInput, ...windowArgs, "--top", String(limit)], signal),
+    htraceFile && (modern || options.bundle)
+      ? invokeProfilerCli(runtime, ["performance", "launch-phases", ...file(htraceFile), ...(!modern && options.bundle ? ["--bundle", options.bundle] : []), ...windowArgs], signal)
+      : undefined,
+    htraceFile ? invokeProfilerCli(runtime, ["performance", modern ? "hitch-time" : "lost-frames", ...file(htraceFile), ...frameArgs], signal) : undefined,
+    hotInput ? invokeProfilerCli(runtime, ["analyze", "high-cost-function", ...file(hotInput), ...windowArgs,
+      ...(modern ? ["--tid", String(scenePid)] : []), "--top", String(Math.min(limit, 100))], signal) : undefined,
   ]);
-  invariant(hotRes.code === 0, "PROFILER_FAILED", "profiler-cli analyze failed", { exit_code: hotRes.code, stderr: hotRes.stderr.slice(0, 1000) });
-  if (phaseRes && phaseRes.code === 0) launchPhases = parseJsonOrText(phaseRes.stdout);
-
+  if (hotRes) invariant(hotRes.code === 0, "PROFILER_FAILED", "profiler-cli analyze failed", { exit_code: hotRes.code, stderr: hotRes.stderr.slice(0, 1000) });
+  const analysis = (result: NonNullable<typeof phaseRes>) => result.code === 0 ? parseJsonOrText(result.stdout)
+    : { exit_code: result.code, stderr: result.stderr.slice(0, 500) };
+  const sceneColdStartMs = window ? nsToMs(end - start) : undefined;
   const payload: Record<string, unknown> = {
-    verdict: "captured",
-    engine: "profiler_cli",
-    ...(options.bundle ? { bundle: options.bundle } : {}),
-    ...(options.ability ? { ability: options.ability } : {}),
-    ...(scenePid !== undefined ? { pid: scenePid } : {}),
-    ...(sceneColdStartMs !== undefined ? { cold_start_ms: sceneColdStartMs } : {}),
-    ...(sceneReconstruction !== undefined ? { scene_reconstruction: sceneReconstruction } : {}),
-    ...(launchPhases !== undefined ? { launch_phases: launchPhases } : {}),
-    high_cost_functions: parseJsonOrText(hotRes.stdout),
-    ...(frameRes ? { lost_frames: frameRes.code === 0 ? parseJsonOrText(frameRes.stdout) : { exit_code: frameRes.code, stderr: frameRes.stderr.slice(0, 500) } } : {}),
+    verdict: "captured", engine: "profiler_cli",
+    bundle: options.bundle ?? picked?.bundle, ability: options.ability,
+    ...(window ? { pid: scenePid, cold_start_ms: sceneColdStartMs } : {}),
+    scene_reconstruction: sceneReconstruction,
+    ...(phaseRes ? { launch_phases: analysis(phaseRes) } : {}),
+    ...(hotRes ? { high_cost_functions: analysis(hotRes) } : {}),
+    ...(frameRes ? { [modern ? "hitch_time" : "lost_frames"]: analysis(frameRes) } : {}),
   };
 
   const ts = traceStreamerBinary(runtime);
-  if (ts && htraceFile) {
+  if (ts && htraceFile && !insight) {
     try {
       const dbPath = path.join(tempDir, "trace.db");
       await runTraceStreamer(ts, htraceFile, dbPath, signal);
       Object.assign(payload, extractLaunchMetrics(dbPath, { ...options, pid: scenePid, limit }), {
         engine: "profiler_cli",
-        ...(sceneColdStartMs !== undefined ? { cold_start_ms: sceneColdStartMs } : {}),
+        ...(sceneColdStartMs !== undefined ? { verdict: "captured", cold_start_ms: sceneColdStartMs } : {}),
       });
-    } catch { /* preserve profiler_cli output */ }
+    } catch { signal.throwIfAborted(); /* preserve profiler_cli output */ }
   }
   return payload;
 }
@@ -658,6 +666,49 @@ async function runProfilerCliAnalysis(
 async function saveReport<T extends object>(report: T, jobId?: string) {
   const artifact = await saveArtifact(JSON.stringify(report, null, 2), "application/json", jobId);
   return { ...report, report_artifact: artifact.artifact_id };
+}
+
+// Keep only small successful offline analyses. Live captures and source mappings are never reused.
+const cache = new Map<string, { expires: number; json: string }>();
+const cacheLimit = 8, ttlMs = 300_000;
+let hits = 0, misses = 0, generation = 0;
+function pruneCache() {
+  for (const [key, entry] of cache) if (entry.expires <= Date.now()) cache.delete(key);
+}
+
+export function profilerInfo(operation: "status" | "info" | "clear_cache") {
+  pruneCache();
+  const entries = cache.size;
+  if (operation === "clear_cache") {
+    cache.clear();
+    generation++;
+    hits = misses = 0;
+    return { cleared: entries, scope: "Offline trace analysis cache in this MCP process. Saved artifacts are unchanged." };
+  }
+  const status = { entries, capacity: cacheLimit, ttl_ms: ttlMs, hits, misses, scope: "process, offline traces without project" };
+  if (operation === "status") return status;
+  const runtime = profilerRuntime();
+  return {
+    engine: runtime?.engine ?? null, memory_analyzer: !!memoryAnalyzerRuntime(), cache: status,
+    ...(runtime?.engine === "profiler_cli" ? { format: modernCli(runtime) ? "insight" : "legacy" } : {}),
+    ...(!runtime ? { hint: "Configure profiler_clt or install DevEco Studio with trace_streamer for cold-start profiling." } : {}),
+    actions: {
+      profile: "bundle or project for a cold launch (stops app). Absolute local for offline analysis.",
+      snapshot: "profile capture=snapshot bundle=... for a running debug app (API 24+).",
+      allocation: "profile capture=allocation bundle=... seconds=10 for nativeheap (API 26+).",
+      memory: "Offline mem-analyzer. Pass memory={kind: jsleak or trace, inputs: [local]}.",
+      compare_perf: "Pass before and after from two live report_artifact IDs or ui perf diagnostic_artifact IDs.",
+    },
+  };
+}
+
+function runtimeIdentity(runtime: ProfilerRuntime) {
+  const files = runtime.engine === "profiler_cli" ? [runtime.jar, runtime.java, runtime.cli_config,
+    path.join(runtime.root, "version.txt"), traceStreamerBinary(runtime)?.binary] : [runtime.binary];
+  return files.map(file => {
+    const stat = file && fs.statSync(file, { throwIfNoEntry: false });
+    return stat ? [file, stat.size, stat.mtimeMs, stat.ctimeMs] : null;
+  });
 }
 
 export async function analyzeTraceFile(localFile: string, options: ProfileOptions, signal: AbortSignal) {
@@ -668,18 +719,46 @@ export async function analyzeTraceFile(localFile: string, options: ProfileOption
   invariant(runtime, "CAPABILITY_UNAVAILABLE", "No profiler runtime found", undefined, "Install Studio (with trace_streamer) or set profiler_clt to a CLT with profiler-cli-*.jar");
 
   const limit = options.limit ?? 10;
+  const initialGeneration = generation;
+  const key = options.project ? undefined : JSON.stringify([runtimeIdentity(runtime), localFile, await fileSha256(localFile), options, limit]);
+  signal.throwIfAborted();
+  const unchanged = () => {
+    const now = fs.lstatSync(localFile, { throwIfNoEntry: false });
+    return now && stat && stat.ino === now.ino && stat.ctimeMs === now.ctimeMs && stat.mtimeMs === now.mtimeMs && stat.size === now.size;
+  };
+  if (key) {
+    pruneCache();
+    const hit = cache.get(key);
+    if (hit && unchanged()) {
+      hits++;
+      cache.delete(key);
+      cache.set(key, hit);
+      return { ...await saveReport(JSON.parse(hit.json)), cache_hit: true };
+    }
+    misses++;
+  }
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "deveco-prof-"));
   try {
+    let report: Record<string, unknown>;
     if (runtime.engine === "profiler_cli") {
       const isPerf = /\.(?:data|perf)$/i.test(localFile);
-      const payload = await runProfilerCliAnalysis(runtime, isPerf ? undefined : localFile, isPerf ? localFile : undefined, { ...options, limit }, tempDir, signal);
-      return await saveReport(payload);
+      report = await runProfilerCliAnalysis(runtime, isPerf ? undefined : localFile, isPerf ? localFile : undefined, { ...options, limit }, tempDir, signal);
+    } else {
+      invariant(!/\.insight$/i.test(localFile), "CAPABILITY_UNAVAILABLE", ".insight requires CLT 26.1+ profiler-cli");
+      const dbPath = path.join(tempDir, "trace.db");
+      await runTraceStreamer(runtime, localFile, dbPath, signal);
+      report = extractLaunchMetrics(dbPath, { ...options, limit });
     }
-
-    const dbPath = path.join(tempDir, "trace.db");
-    await runTraceStreamer(runtime, localFile, dbPath, signal);
-    const report = extractLaunchMetrics(dbPath, { ...options, limit });
-    return await saveReport(report);
+    signal.throwIfAborted();
+    invariant(unchanged(), "CONFLICT", "Trace changed during analysis. Retry with a stable file.");
+    if (key && initialGeneration === generation && report.verdict === "captured") {
+      const json = JSON.stringify(report);
+      if (Buffer.byteLength(json) <= 1024 * 1024) {
+        cache.set(key, { expires: Date.now() + ttlMs, json });
+        while (cache.size > cacheLimit) cache.delete(cache.keys().next().value!);
+      }
+    }
+    return { ...await saveReport(report), cache_hit: false };
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
@@ -741,17 +820,19 @@ export async function profileColdStart(target: string, options: ProfileOptions, 
       await new Promise((r) => setTimeout(r, 250));
     }
 
+    invariant(!await pidOf(target, bundle, signal), "EVIDENCE_MISSING", "App is still running. Cannot verify a cold start.");
+    const context = { kind: "launch", target, bundle, ability, module: mod, seconds };
     if (runtime.engine === "profiler_cli") {
       const outDir = path.join(tempDir, "launch-data");
       fs.mkdirSync(outDir, { recursive: true });
-      const rec = await invokeProfilerCli(runtime, ["record", "app-launch", "--device", target, "--bundle", bundle, "-t", String(seconds), "--output", outDir], signal);
+      const rec = await invokeProfilerCli(runtime, launchCommand(modernCli(runtime), target, bundle, seconds, outDir), signal);
       const outputs = findTraceOutputs(outDir);
-      invariant(rec.code === 0 && (!!outputs.htrace || !!outputs.perf), "PROFILER_FAILED", "profiler-cli record app-launch failed", {
+      invariant(rec.code === 0 && (!!outputs.htrace || !!outputs.perf), "PROFILER_FAILED", "profiler-cli launch recording failed", {
         exit_code: rec.code,
         stderr: rec.stderr.slice(-1500),
       });
       const payload = await runProfilerCliAnalysis(runtime, outputs.htrace, outputs.perf, { ...options, bundle, ability, limit }, tempDir, signal);
-      const report = { ...payload, seconds };
+      const report = { ...payload, ...context };
       return await saveReport(report, jobId);
     }
 
@@ -923,7 +1004,7 @@ export async function profileColdStart(target: string, options: ProfileOptions, 
       const result = {
         ...metrics,
         ...(deviceHotspots?.length ? { cpu_hotspots: deviceHotspots } : {}),
-        seconds,
+        ...context,
         cpu_sampling: cpuSampling,
       };
       return await saveReport(result, jobId);

@@ -2,7 +2,7 @@ import fs from "node:fs";
 import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
-import { assetRoot } from "../core/config.js";
+import { assetRoot, version } from "../core/config.js";
 import { invariant, ToolError } from "../core/errors.js";
 
 const skillsRoot = () => path.join(assetRoot, "knowledge/skills");
@@ -60,7 +60,7 @@ export function listSkills() {
   if (!fs.existsSync(root)) return [];
   return fs.readdirSync(root).filter((name) => fs.existsSync(path.join(root, name, "SKILL.md"))).map((name) => {
     const meta = frontMatter(fs.readFileSync(path.join(root, name, "SKILL.md"), "utf8"));
-    return { name, description: meta.description ?? "", references: listReferences(path.join(root, name)) };
+    return { name, version, description: meta.description ?? "", references: listReferences(path.join(root, name)) };
   });
 }
 
@@ -114,11 +114,27 @@ function skillsDir(host: string | undefined, scope: "user" | "project", project?
     return dir;
   }
   invariant(host, "INVALID_INPUT", "host is required (or pass path)");
-  const relative = hostDirs[host];
+  const relative = Object.hasOwn(hostDirs, host) ? hostDirs[host] : undefined;
   invariant(relative, "INVALID_INPUT", `Unknown host ${host}`, { hosts: Object.keys(hostDirs) });
   return scope === "project"
     ? path.join((invariant(project, "INVALID_INPUT", "project is required for scope=project"), path.resolve(project!)), sharedProjectDir(host))
     : path.join(os.homedir(), relative);
+}
+
+/** No prompt bodies, local notes or link targets leave the machine in a comparison. */
+export function compareSkills(host: string | undefined, scope: "user" | "project", project?: string, names?: string[], dir?: string) {
+  const root = skillsDir(host, scope, project, dir);
+  const bundled = listSkills();
+  invariant(!names || names.every(n => bundled.some(s => s.name === n)), "INVALID_INPUT", "Unknown bundled Skill name");
+  const differences = bundled.filter(s => !names || names.includes(s.name)).map(({ name }) => {
+    const local = path.join(root, name);
+    const stat = fs.lstatSync(local, { throwIfNoEntry: false });
+    if (!stat?.isDirectory()) return { name, state: !stat ? "missing" : "not_directory_or_link" };
+    const expected = skillDigest(path.join(skillsRoot(), name));
+    const actual = skillDigest(local);
+    return { name, state: expected === actual ? "identical" : "different", bundled_sha256: expected, local_sha256: actual };
+  });
+  return { version, directory: root, differences, writes: false };
 }
 
 /** Export bundled skills as native SKILL.md folders so the host loads them automatically. */

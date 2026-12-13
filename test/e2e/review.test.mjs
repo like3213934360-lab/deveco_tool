@@ -48,7 +48,9 @@ test("finish", async (t) => {
     assert.equal(finished.status, expected);
     const out = path.join(directory, "review-export");
     const exported = await ui({ action: "test_export", test_id, directory: out });
-    assert.ok(exported.files.includes("report.md") && exported.files.includes("test.json"));
+    assert.ok(["report.md", "report.html", "test.json"].every(name => exported.files.includes(name)));
+    const html = fs.readFileSync(path.join(out, exported.html), "utf8");
+    assert.ok(html.includes("data:image/jpeg;base64," + fs.readFileSync(path.join(captured, pending.image)).toString("base64")));
     assert.ok((await ui({ action: "test_log", test_id, max_chars: 5000 })).chars > 0);
     const report = JSON.parse(fs.readFileSync(path.join(out, "test.json"), "utf8"));
     assert.equal(report.status, expected); assert.equal(report.reviews[0].reason, decision.reason);

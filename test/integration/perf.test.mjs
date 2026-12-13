@@ -14,15 +14,16 @@ const m = await importFixture(entry, { entryPoints: [path.join(root, "src/domain
   b.onLoad({ filter: /.*/, namespace: "fixture" }, (a) => ({ contents: {
     artifacts: `export async function saveArtifact(raw){globalThis.__devecoPerf.artifact=JSON.parse(raw);return {artifact_id:'diagnostic'}}`,
     ui: `import { setTimeout as delay } from 'node:timers/promises';
-      export async function dumpTree(){return [{frame:globalThis.__devecoPerf.still?0:globalThis.__devecoPerf.gestures}]}
+      export async function dumpTree(){const f=globalThis.__devecoPerf;f.reads++;return [{frame:f.still?0:f.gestures}]}
       export function treeSignature(nodes){return JSON.stringify(nodes)}
-      export async function act(_t,_g,signal){
+      export async function act(_t,_g,signal,_exact,observation){
         const f=globalThis.__devecoPerf;signal.throwIfAborted();f.gestures++;
         if(!f.samplerStarted)throw new Error('sampling did not begin before gestures');
         if(f.failGesture)throw new Error('gesture failed');if(f.cancel)f.controller.abort();
         f.inGesture=true;
         try { if(f.gestureMs)await delay(f.gestureMs,undefined,{signal}); }
         finally { f.inGesture=false; }
+        if(f.settled) observation.nodes=[{frame:f.still?0:f.gestures}];
         return {};
       }`,
     device: `export async function shell(_t,args,signal){
@@ -46,7 +47,7 @@ const m = await importFixture(entry, { entryPoints: [path.join(root, "src/domain
 after(() => { fs.rmSync(work, { recursive: true, force: true }); delete globalThis.__devecoPerf; });
 function reset(values = {}) {
   for (const k of Object.keys(f)) delete f[k];
-  Object.assign(f, { commands: [], gestures: 0, composerCalls: 0, pollsDuringGestures: 0, profiler: { stdout: 'fps:0|1\nfps:0|2\n' }, composer: { stdout: 'RenderService fps unavailable' }, ...values });
+  Object.assign(f, { commands: [], reads: 0, gestures: 0, composerCalls: 0, pollsDuringGestures: 0, profiler: { stdout: 'fps:0|1\nfps:0|2\n' }, composer: { stdout: 'RenderService fps unavailable' }, ...values });
   return new AbortController().signal;
 }
 test("empty/zero FPS is inconclusive with raw evidence, never a claim that the UI did not animate", async () => {
@@ -193,4 +194,23 @@ test("zero pre-run records do not prove subsequently returned timestamps are fre
   const result = await m.measureScroll('fixture', {repeat: 1}, reset({baseline: {stdout: 'The fps of screen [Id:0] is:\n0\n0'}, composer: {stdout}}));
   assert.equal(result.verdict, 'inconclusive');
   assert.equal(result.diagnostics.composer.boundary.error, 'no_pre_run_timestamps');
+});
+
+test("explicit gesture sequences honor repeat, preserve speed and record actual display dimensions", async () => {
+  const gesture = { action: "swipe", x: 480, y: 1500, x2: 480, y2: 300, speed: 10000 };
+  const screen = { w: 1260, h: 2700 };
+  const result = await m.measureScroll("fixture", { gestures: [gesture], repeat: 3, screen }, reset());
+  assert.equal(result.gestures, 3);
+  assert.equal(f.gestures, 3);
+  assert.deepEqual(f.artifact.gestures, [gesture, gesture, gesture]);
+  assert.deepEqual(f.artifact.screen, screen);
+});
+
+test("settled observations save exactly one tree per gesture without reusing the previous gesture's end frame", async () => {
+  const direct = await m.measureScroll("fixture", {}, reset());
+  assert.equal(f.reads, 12);
+  const reused = await m.measureScroll("fixture", {}, reset({ settled: true }));
+  assert.equal(f.reads, 6);
+  assert.deepEqual(reused.activity.map(item => item.status), direct.activity.map(item => item.status));
+  assert.equal(reused.activity_verified, true);
 });

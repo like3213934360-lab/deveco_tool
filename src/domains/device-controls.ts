@@ -1,3 +1,4 @@
+import { operations } from "../core/action-fields.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -9,17 +10,6 @@ import { displayControl, dumpTree, listWindows, invalidate } from "./ui.js";
 
 /** Reject fields for a different operation before any device side effects. */
 export function validateControl(input: Record<string, unknown>) {
-  const operations: Record<string, Record<string, string[]>> = {
-    app: { list: ["offset", "limit"], info: ["bundle"], foreground: [], start: ["bundle", "ability", "module", "want"], stop: ["bundle"], uninstall: ["bundle", "allow_data_reset"], clear_cache: ["bundle"], clear_data: ["bundle", "allow_data_reset"], install: ["files", "replace", "user", "install_timeout", "wait", "request_key"] },
-    file: { exists: ["remote"], delete: ["remote"] }, clipboard: { read: [], write: ["text"], clear: [] },
-    font: { info: ["local"], install: ["local"], uninstall: ["name"] },
-    screen: { size: [], status: [], wake: [], sleep: [], rotation: [], rotate: ["value"], rotation_lock: ["value"], sleeptime: ["value"], viewmode: ["value"] },
-    system: { time: ["value"], timezone: ["value"], unlock: [], control_center: [], notification_center: [] },
-    location: { enable: [], disable: [], set: ["local", "latitude", "longitude", "altitude", "speed", "bearing", "interval"] },
-    network_sim: { list: [], status: [], stop: [], start: ["scenario_id", "name", "up_bandwidth", "down_bandwidth", "up_latency", "down_latency", "up_drop", "down_drop"] },
-    playback: { list: [], play: ["session_id", "bundle"], pause: ["session_id", "bundle"], next: ["session_id", "bundle"], previous: ["session_id", "bundle"],
-      forward: ["session_id", "bundle"], rewind: ["session_id", "bundle"], seek: ["session_id", "bundle", "position_seconds"] },
-  };
   const fields = operations[String(input.action)]?.[String(input.operation)];
   invariant(fields, "INVALID_INPUT", `Unknown ${input.action} operation`, { operations: Object.keys(operations[String(input.action)] ?? {}) });
   const unused = Object.keys(input).filter((k) => input[k] !== undefined && !["action", "operation", "target", ...fields].includes(k));

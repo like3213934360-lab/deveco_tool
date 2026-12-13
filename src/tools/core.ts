@@ -1,3 +1,4 @@
+import { lspOperations, debugOps } from "../core/action-fields.js";
 import { z } from "zod";
 import { selectorSchema } from "../domains/selectors.js";
 import { errorResult, invariant } from "../core/errors.js";
@@ -38,9 +39,10 @@ export const projectTool = tool({
   name: "project",
   title: "Project create/sync/build",
   description: [
+    "Fullscreen: await setWindowLayoutFullScreen(true) in UIAbility.onWindowStageCreate before loadContent. V2 API 23+: @Env(SystemProperties.WINDOW_AVOID_AREA) in vp. Inset foreground once.",
     "info/templates/clean/sync/create(app_name,bundle_name). build restores signing_config. Build already checks edited files: no code check first.",
     "test: instrument needs allow_data_reset. testing: vendor operation. verify: JSON plan. entries: static graph.",
-    "export_page: HTML needs source.viewport. Edge-to-edge: set source.fullscreen and source.system_bars (status/gesture IDs); apply window_setup in UIAbility before loadContent. Review candidate_page and flagged nodes against light/dark facts; export arkts_plan. import_page previews it; apply with review_sha256. request_key/wait: sync/build/clean/test/verify/export_page/testing start/install/update only.",
+    "export_page: HTML needs source.viewport. Edge-to-edge: set source.fullscreen and source.system_bars (status/gesture IDs); apply window_setup in UIAbility before loadContent. Omit output for summary. Export to a new directory, review candidate_page and light/dark flags. Export arkts_plan to another new directory. Preview its plan with import_page, apply with review_sha256. request_key/wait: sync/build/clean/test/verify/export_page/testing start/install/update only.",
   ].join(" "),
   schema: z.object({
     action: z.enum(["info", "templates", "create", "sync", "build", "clean", "test", "testing", "verify", "entries", "export_page", "import_page"]),
@@ -267,9 +269,9 @@ export const runTool = tool({
 export const jobTool = tool({
   name: "job",
   title: "Jobs",
-  description: `resources lists same-host reservations; release_resource(resource,owner_pid): exact owner, confirmed dead; reconcile effects first. wait: default 20000 ms (max ${MAX_WAIT_MS}); repeat while running, never restart. status/list/cancel; resume failed/interrupted/needs_input only after inspection (force=true retries uncertain steps). read: full log/report/image artifacts by artifact_id; line/limit page, grep filters.`,
+  description: `metrics: local process call latency, errors and size. resources lists same-host reservations; release_resource(resource,owner_pid): exact owner, confirmed dead; reconcile effects first. wait: default 20000 ms (max ${MAX_WAIT_MS}); repeat while running, never restart. status/list/cancel; resume failed/interrupted/needs_input only after inspection (force=true retries uncertain steps). read: full log/report/image artifacts by artifact_id; line/limit page, grep filters. Artifacts and tracked local exports expire after 24h.`,
   schema: z.object({
-    action: z.enum(["wait", "status", "list", "cancel", "resume", "read", "resources", "release_resource"]),
+    action: z.enum(["wait", "status", "list", "cancel", "resume", "read", "resources", "release_resource", "metrics"]),
     resource: z.string().optional(),
     owner_pid: z.number().int().positive().optional(),
     job_id: z.string().optional(),
@@ -284,11 +286,12 @@ export const jobTool = tool({
     grep: z.string().optional().describe("read: regex filter, e.g. 'error|ERROR'"),
   }),
   params: {
-    resources: [], release_resource: ["resource", "owner_pid"],
+    metrics: [], resources: [], release_resource: ["resource", "owner_pid"],
     wait: ["job_id", "wait"], status: ["job_id", "detail"], list: ["limit", "status"], cancel: ["job_id"],
     resume: ["job_id", "force"], read: ["artifact_id", "line", "offset", "limit", "grep"],
   },
   async handler(input, { signal }) {
+    if (input.action === "metrics") return (await import("../core/metrics.js")).statistics();
     if (input.action === "resources") return (await import("../core/operations.js")).resourceStatus();
     if (input.action === "release_resource") {
       invariant(input.resource && input.owner_pid, "INVALID_INPUT", "Exact resource and owner_pid required after reconciling side effects");
@@ -317,7 +320,7 @@ export const jobTool = tool({
   },
 });
 
-const lspOperations = ["hover", "definition", "declaration", "implementation", "references", "symbols", "workspace_symbols", "diagnostics", "completion", "signature", "call_hierarchy"] as const;
+
 
 export const codeTool = tool({
   name: "code",
@@ -325,25 +328,27 @@ export const codeTool = tool({
   readOnly: false,
   openWorld: false,
   description: [
+    "map: project structure, query path/glob or file outline. query: static symbol/resource (query) or literal (text). impact: changed files -> importers, tests & flows. lsp op=status: index progress.",
     "origin: source candidates/Git blame. check, lint, api_scan, api_versions: compiler is the final judge. action=lsp requires op: see enum. lsp_restart resync=true.",
     "debug: start(project, module/ability); attach(project or bundle, pid). output_path: NDJSON. break_add: file/line.",
   ].join(" "),
   schema: z.object({
-    action: z.enum(["check", "lint", "api_scan", "api_versions", "lsp", "lsp_restart", "origin", "debug"]),
+    action: z.enum(["map", "query", "impact", "check", "lint", "api_scan", "api_versions", "lsp", "lsp_restart", "origin", "debug"]),
     project: fields.project.optional(),
-    files: z.array(z.string()).max(200).optional().describe("check/api_scan/lsp diagnostics: check uses files, not file. Max 20 native files."),
+    files: z.array(z.string()).max(200).optional().describe("impact/check/api_scan/lsp diagnostics: check uses files, not file. Max 20 native files."),
     fix: z.boolean().optional(),
     product: fields.product,
-    op: z.enum([...lspOperations,
-      "start", "attach", "status", "stop", "threads", "pause", "resume", "step_into", "step_over", "step_out", "stack", "vars", "eval", "set", "break_add", "break_remove", "break_list", "break_enable", "break_disable", "events"]).optional(),
+    op: z.enum([...lspOperations, "start", ...debugOps]).optional(),
     direction: z.enum(["incoming", "outgoing"]).optional(),
-    file: z.string().optional().describe("lint/lsp: one file (except workspace_symbols)"),
+    file: z.string().optional().describe("map/query: module/path. lint/lsp: one file (except workspace_symbols or status)"),
     symbol: z.string().optional(),
     line: z.number().int().min(1).optional().describe("1-based line (hint when symbol is given)"),
     column: z.number().int().min(1).optional().describe("1-based column (only without symbol)"),
     key: z.string().optional(),
     text: z.string().optional(),
     query: z.string().optional(),
+    offset: z.number().int().nonnegative().optional(),
+    include_code: z.boolean().optional().describe("query: include declaration lines and resource values"),
     language: z.enum(["arkts", "cpp", "all"]).optional().describe("lsp: default by extension; lsp_restart: default all servers"),
     resync: z.boolean().optional(),
     wait: z.number().int().min(0).max(MAX_WAIT_MS).optional(),
@@ -372,6 +377,9 @@ export const codeTool = tool({
     log_expression: z.string().optional(),
   }),
   params: {
+    map: ["project", "product", "file", "query", "limit", "offset"],
+    query: ["project", "product", "file", "query", "text", "limit", "offset", "include_code"],
+    impact: ["project", "product", "files", "limit", "offset"],
     origin: ["project", "key", "text", "file", "line"],
     check: ["project", "files", "fix", "product"],
     lint: ["project", "file", "fix", "product", "config_path", "incremental", "output_path"],
@@ -410,6 +418,10 @@ export const codeTool = tool({
       }
       return arkDebug({ ...input, op }, input.target, project, ctx.signal);
     }
+    if (input.action === "map" || input.action === "query" || input.action === "impact") {
+      invariant(input.project, "INVALID_INPUT", "Pass project");
+      return (await import("../domains/codebase.js")).inspectCode(input.action, input.project, input, ctx.signal);
+    }
     const code = await import("../domains/code.js");
     if (input.action === "api_versions") return { versions: code.apiVersions() };
     invariant(input.project, "INVALID_INPUT", "project is required");
@@ -442,6 +454,10 @@ export const codeTool = tool({
         return code.restartLsp(project, input.language ?? "all");
       case "lsp":
         {
+          if (input.op === "status") {
+            invariant(Object.keys(input).every(k => ["action", "project", "product", "language", "op"].includes(k)), "INVALID_INPUT", "LSP status accepts project, product and language");
+            return code.lspStatus(project, input.language, input.product);
+          }
           const op = lspOperations.find((operation) => operation === input.op);
           invariant(op, "INVALID_INPUT", "Pass an LSP operation");
           return code.lsp({ project, product: input.product, action: op, file: input.file, files: input.files, symbol: input.symbol, line: input.line, column: input.column, query: input.query, language: input.language === "all" ? undefined : input.language, limit: input.limit, direction: input.direction }, ctx.signal);
@@ -453,10 +469,13 @@ export const codeTool = tool({
 export const deviceTool = tool({
   name: "device",
   title: "Devices/logs/files",
-  description: "list/info: devices. action=log: HiLog; shell: read-only command. action=sqlite: write=true to mutate; databases: RDBs; fixture: owned table. scenario: testing; trace: hitrace; profile: cold-start; memory: offline CLT analysis job (trace=htrace, tshandle=ZIP, jsleak=heap snapshot). app/file/font/clipboard/screen/system: operation. send/recv: files. location: coordinates/GPX. network_sim: preset/limits. playback: session_id/bundle; seek s.",
+  description: "list/info: devices. action=log: HiLog; shell: one read-only command (ls/cat), no pipes or redirects. file: exists/delete only. action=sqlite: write=true to mutate; databases: RDBs; fixture: owned table. scenario: testing; trace: hitrace; profile: cold-start or capture=snapshot|allocation on a running bundle; compare_perf: before/after artifact IDs from profile or ui perf; profiler: info/status/clear_cache; memory: offline CLT analysis job (trace=htrace, tshandle=ZIP, jsleak=heap snapshot). app/font/clipboard/screen/system: operation. send/recv: files. location: coordinates/GPX. network_sim: preset/limits. playback: session_id/bundle; seek s.",
   schema: z.object({
-    action: z.enum(["list", "info", "log", "shell", "sqlite", "send", "recv", "databases", "scenario", "fixture", "trace", "profile", "memory", "app", "file", "clipboard", "screen", "system", "font", "location", "network_sim", "playback"]),
+    action: z.enum(["list", "info", "log", "shell", "sqlite", "send", "recv", "databases", "scenario", "fixture", "trace", "profile", "profiler", "compare_perf", "memory", "app", "file", "clipboard", "screen", "system", "font", "location", "network_sim", "playback"]),
     operation: z.enum(["background", "clear_data", "grant", "revoke", "prepare", "inspect", "cleanup", "list", "info", "foreground", "start", "stop", "uninstall", "install", "clear_cache", "exists", "delete", "read", "write", "clear", "size", "rotation", "rotate", "rotation_lock", "sleeptime", "viewmode", "wake", "sleep", "status", "time", "timezone", "unlock", "control_center", "notification_center", "set", "enable", "disable", "play", "pause", "next", "previous", "forward", "rewind", "seek"]).optional(),
+    capture: z.enum(["snapshot", "allocation"]).optional().describe("ArkTS heap (API 24+) or nativeheap (API 26+, seconds=2..30)"),
+    before: z.string().min(1).optional().describe("report_artifact or diagnostic_artifact"),
+    after: z.string().min(1).optional().describe("matching second artifact ID"),
     ability: z.string().optional(),
     want: wantSchema,
     files: z.array(z.string()).min(1).max(64).optional().describe("HAP/HSP paths"),
@@ -532,12 +551,22 @@ export const deviceTool = tool({
     databases: ["target", "bundle", "module"], scenario: ["target", "operation", "bundle", "permission", "allow_data_reset"],
     fixture: ["target", "operation", "db", "bundle", "module", "fixture_id", "rows"], trace: ["target", "seconds", "categories"],
     memory: ["memory", "wait", "request_key"],
-    profile: ["target", "bundle", "ability", "module", "project", "product", "seconds", "local", "limit", "wait", "request_key"],
+    compare_perf: ["before", "after"], profiler: ["operation"],
+    profile: ["capture", "target", "bundle", "ability", "module", "project", "product", "seconds", "local", "limit", "wait", "request_key"],
     log: ["target", "bundle", "grep", "level", "lines", "clear", "from", "to", "follow", "cursor", "wait_ms", "project"],
     shell: ["target", "command"], sqlite: ["target", "db", "module", "sql", "write", "bundle", "lines"],
     send: ["target", "local", "remote"], recv: ["target", "local", "remote"],
   },
   async handler(input, ctx) {
+    if (input.action === "compare_perf") {
+      invariant(input.before && input.after && input.before !== input.after, "INVALID_INPUT", "Pass two distinct before/after performance artifact IDs");
+      return (await import("../domains/perf-compare.js")).compareArtifacts(input.before, input.after);
+    }
+    if (input.action === "profiler") {
+      const operation = input.operation ?? "info";
+      invariant(operation === "info" || operation === "status" || operation === "clear_cache", "INVALID_INPUT", "Use profiler operation=info, status or clear_cache");
+      return (await import("../domains/profiler.js")).profilerInfo(operation);
+    }
     if (input.action === "memory") {
       invariant(input.memory, "INVALID_INPUT", "Pass memory.kind and memory.inputs");
       return startAndWait("memory_profile", input.memory, input.request_key, input.wait, ctx.signal);
@@ -582,6 +611,14 @@ export const deviceTool = tool({
       }
     }
     if (input.action === "profile") {
+      if (input.capture) {
+        invariant(input.local === undefined && input.ability === undefined && input.module === undefined && input.project === undefined &&
+          input.product === undefined && input.limit === undefined, "INVALID_INPUT", "Memory capture uses a running bundle, target and optional allocation seconds");
+        const capture = await import("../domains/memory-capture.js");
+        capture.validateCapture(input.capture, input.bundle, input.seconds);
+        const target = await device.resolveTarget(input.target, ctx.signal);
+        return startAndWait("device_profile", { target, capture: input.capture, bundle: input.bundle, seconds: input.seconds }, input.request_key, input.wait ?? 15000, ctx.signal);
+      }
       if (input.local !== undefined) {
         invariant(input.target === undefined && input.module === undefined && input.seconds === undefined && input.wait === undefined && input.request_key === undefined,
           "INVALID_INPUT", "Offline profile analysis uses local (and optional bundle/ability/project/product/limit) without live device options");
@@ -633,18 +670,19 @@ export const uiTool = tool({
   title: "Device UI",
   description: [
     "observe: screenshot+elements; tree/windows; find: selector or selectors on one fresh snapshot; displays: IDs; diagnose: bundle/window/display.",
+    "tree/observe refs=true: compact, one-use act ref (@snapshot.index), default screen only. inspector: ArkUI component ids and debugLine source.",
     "selector/visible/hidden: objects, e.g. {\"text\":\"Hi\"}. XPath/regex intersect filters.",
     "act: swipe/drag to=end; scroll_find to=selector; pinch touch.scale; rotate touch.degrees; keys=chord; long_click duration_ms.",
     "act after={changed,kind,added,removed}: app's on-screen elements; no extra observe.",
     "act steps=[...]: waits for each element, stops at first failure. Resume at stopped_at.",
-    "assert: visible OR hidden, not screenshots alone.",
+    "assert: visible OR hidden, not screenshots alone. Revisit: ui_flow list/show first. Save new paths via act steps+assert+save_flow.",
     "Accept consent (agreements_accepted) and setup preserving defaults (onboarding_completed) by window text/control state, never app names/fixed IDs. If still blocked, observe; never blindly repeat.",
     "visual: local PNGs or baseline. wait/request_key: layout forms and form. perf: scroll smoothness/jank.",
     "MP4: record_start/record_stop/record_status. Offline: record_receipts/record_archive/record_restore.",
-    "test_start(plan) -> test_step(test_id, op/selector or visible/hidden) -> review(test_id+requirement) captures an image; inspect it before review(test_id+review_id+outcome+reason) -> test_finish -> test_log/test_export. Omit outcome/review_id on capture. checklist_item tracks coverage; gaps=inconclusive.",
+    "test_start(plan) -> test_step(test_id, op/selector or visible/hidden) -> review(test_id+requirement) captures an image; inspect it before review(test_id+review_id+outcome+reason) -> test_finish -> test_log/test_export. Omit outcome/review_id on capture. checklist_item tracks coverage; gaps=inconclusive. test_start/test_step: limit bounds returned elements, full matching history via elements_artifact.",
   ].join(" "),
   schema: z.object({
-    action: z.enum(["observe", "screenshot", "tree", "find", "act", "assert", "windows", "displays", "diagnose", "perf", "visual", "layout", "record_start", "record_stop", "record_status", "record_receipts", "record_archive", "record_restore",
+    action: z.enum(["observe", "screenshot", "tree", "inspector", "find", "act", "assert", "windows", "displays", "diagnose", "perf", "visual", "layout", "record_start", "record_stop", "record_status", "record_receipts", "record_archive", "record_restore",
       "test_start", "test_step", "review", "test_finish", "test_log", "test_export", "form"]),
     form_action: z.enum(["inventory", "catalog", "exercise", "matrix"]).optional().describe("exercise: owned instance; matrix: form_cases"),
     form_index: z.number().int().min(0).max(99).optional(),
@@ -657,7 +695,9 @@ export const uiTool = tool({
     product: fields.product,
     window: z.number().int().optional().describe("Window ID; touch/text or evidence"),
     all_windows: z.boolean().optional().describe("All displays; excludes window"),
-    node: z.string().optional().describe("Tree subtree id/key"),
+    node: z.string().optional().describe("Tree subtree id/key or inspector exact component id"),
+    refs: z.boolean().optional().describe("tree/observe on default screen: compact refs expire after one act, a change, or 60s"),
+    ref: z.string().regex(/^@[\w-]{8}\.(0|[1-9]\d{0,4})$/).optional().describe("Single act click/double_click/long_click/input/clear_text only. No automatic actions or flow capture."),
     display: z.number().int().optional().describe("UI display ID"),
     save_path: z.string().optional().describe("screenshot/record_stop: absolute copy; expires after 24h if unchanged"),
     depth: z.number().int().min(0).max(100).optional().describe("0 all, 1 root"),
@@ -675,7 +715,7 @@ export const uiTool = tool({
     outcome: z.enum(["passed", "failed", "insufficient"]).optional().describe("review: judge only after seeing the image; omit on capture"),
     reason: z.string().max(2000).optional(),
     review_id: z.number().int().optional().describe("returned image id; never invent"),
-    directory: z.string().optional().describe("test_export: absolute path"),
+    directory: z.string().optional().describe("test_export: absolute path for standalone report.html, Markdown, JSON and screenshots"),
     max_chars: z.number().int().min(-1).optional().describe("-1 unlimited, default 5000"),
     grep: z.string().optional().describe("Log regex"),
     offset: z.number().int().min(0).optional(),
@@ -710,7 +750,7 @@ export const uiTool = tool({
     format: z.enum(["jpeg", "png"]).optional(),
     width: z.number().int().min(240).max(2560).optional(),
     limit: z.number().int().min(1).max(2000).optional(),
-    repeat: z.number().int().min(1).max(20).optional().describe("Perf: fling pairs (3)"),
+    repeat: z.number().int().min(1).max(20).optional().describe("Perf: repeat supplied steps (default 1) or built-in swipe pairs (default 3)"),
     name: z.string().optional().describe("Baseline or recording"),
     reference_image: z.string().min(1).optional(),
     candidate_image: z.string().min(1).optional(),
@@ -722,7 +762,8 @@ export const uiTool = tool({
     min_target_vp: z.number().min(1).max(100).optional(),
     strict_targets: z.boolean().optional().describe("Fail tiny targets"),
     threshold: z.number().int().min(1).max(64).optional(),
-    forms: z.array(z.enum(["foldable", "widefold", "triplefold"])).min(1).max(3).optional(),
+    forms: z.array(z.enum(["phone", "tablet", "foldable", "widefold", "triplefold"])).min(1).max(5)
+      .refine(a => new Set(a).size === a.length, "Duplicate forms").optional(),
     then_flow: z.string().optional().describe("Flow without required variables; form needs attach"),
     keep_running: z.boolean().optional().describe("Keep form emulators"),
     request_key: fields.requestKey,
@@ -736,11 +777,12 @@ export const uiTool = tool({
   params: (() => {
     const act = ["target", "op", "selector", "to", "touch", "scroll_offset", "duration_ms", "window", "display", "keys", "button", "ticks", "verify_change", "x", "y", "x2", "y2", "direction", "text", "append", "key", "speed"];
     return {
-      act: [...act, "diff", "steps", "assert", "save_flow", "timeout_ms", "wait", "request_key"],
-      observe: ["target", "window", "display", "depth", "interactive", "limit", "bundle", "format", "width"],
+      act: [...act, "ref", "diff", "steps", "assert", "save_flow", "timeout_ms", "wait", "request_key"],
+      observe: ["target", "refs", "window", "display", "depth", "interactive", "limit", "bundle", "format", "width"],
       form: ["target", "project", "product", "bundle", "form_action", "form_index", "max_pages", "form_cases", "then_flow", "wait", "request_key"],
       screenshot: ["target", "window", "display", "save_path", "format", "width"],
-      tree: ["target", "window", "display", "all_windows", "node", "depth", "interactive", "limit", "bundle"],
+      inspector: ["target", "window", "display", "depth", "limit", "offset", "bundle", "node"],
+      tree: ["target", "refs", "window", "display", "all_windows", "node", "depth", "interactive", "limit", "bundle"],
       find: ["target", "selector", "selectors", "limit", "offset", "timeout_ms", "window", "display", "bundle"],
       assert: ["target", "visible", "hidden", "timeout_ms", "window", "display", "bundle"],
       windows: ["target", "all"],
@@ -751,14 +793,22 @@ export const uiTool = tool({
       layout: ["target", "window", "display", "project", "product", "bundle", "forms", "then_flow", "keep_running", "min_target_vp", "strict_targets", "request_key", "wait"],
       record_start: ["target"], record_status: ["target"], record_stop: ["target", "discard", "external", "save_path"],
       record_receipts: ["target"], record_archive: ["target", "name", "reason"], record_restore: ["receipt_id"],
-      test_start: ["target", "window", "display", "plan", "project", "bundle", "fresh_start"],
-      test_step: [...act, "test_id", "checklist_item", "description", "uri", "visible", "hidden", "timeout_ms"],
+      test_start: ["target", "limit", "window", "display", "plan", "project", "bundle", "fresh_start"],
+      test_step: [...act, "limit", "test_id", "checklist_item", "description", "uri", "visible", "hidden", "timeout_ms"],
       review: ["target", "window", "display", "test_id", "checklist_item", "requirement", "outcome", "reason", "review_id"],
       test_finish: ["target", "test_id"], test_log: ["target", "test_id", "grep", "max_chars"], test_export: ["target", "test_id", "directory"],
     };
   })(),
   async handler(input, ctx) {
     // Validate queries before automatic UI interactions or any explicit action.
+    if (input.refs) invariant(["tree", "observe"].includes(input.action) && !input.all_windows && input.window === undefined && input.display === undefined,
+      "INVALID_INPUT", "refs requires a tree or observe on the default screen. Use selectors for a named window or display.");
+    if (input.ref !== undefined) {
+      const allowed = new Set(["action", "op", "target", "ref", "diff", "verify_change", ...(input.op === "input" ? ["text", "append"] : [])]);
+      invariant(input.action === "act" && ["click", "double_click", "long_click", "input", "clear_text"].includes(input.op ?? "")
+        && Object.entries(input).every(([k, v]) => v === undefined || allowed.has(k)),
+        "INVALID_INPUT", "Use ref alone for a single click, double_click, long_click, input or clear_text on the default screen.");
+    }
     const { validateSelector } = await import("../domains/ui-query.js");
     if (input.action === "find") {
       invariant(!!input.selector !== !!input.selectors, "INVALID_INPUT", "Pass exactly one of selector or selectors");
@@ -841,7 +891,7 @@ export const uiTool = tool({
       if (input.action === "test_finish") return t.finishTest(input.test_id);
       if (input.action === "test_log") return t.testLog(input.test_id, { grep: input.grep, max_chars: input.max_chars }, ctx.signal);
       invariant(input.directory, "INVALID_INPUT", "directory is required");
-      return t.exportTest(input.test_id, input.directory);
+      return t.exportTest(input.test_id, input.directory, ctx.signal);
     }
     if (input.action === "layout" && input.forms) {
       invariant(input.project, "INVALID_INPUT", "layout forms needs project");
@@ -872,6 +922,7 @@ export const uiTool = tool({
       return screen && { w: screen.width, h: screen.height };
     };
     switch (input.action) {
+      case "inspector": return (await import("../domains/ui-inspector.js")).inspectWindow(target, input, ctx.signal);
       case "windows": return { windows: await ui.listWindows(target, input.all, ctx.signal) };
       case "displays": return (await import("../domains/displays.js")).listDisplays(target, input.all ?? false, ctx.signal);
       case "diagnose":
@@ -917,7 +968,7 @@ export const uiTool = tool({
           invariant(!s.to && (!s.selector || s.op === "scroll"), "INVALID_INPUT", "perf swipe/fling/drag require coordinates; scroll accepts selector");
           return stepAction(s);
         });
-        const screen = gestures ? undefined : await screenSize().catch(() => undefined);
+        const screen = await screenSize().catch(() => { ctx.signal.throwIfAborted(); return undefined; });
         return measureScroll(target, { gestures, repeat: input.repeat, bundle: input.bundle, screen }, ctx.signal);
       }
       case "record_start": return ui.startRecording(target, ctx.signal);
@@ -933,7 +984,7 @@ export const uiTool = tool({
           ({ ability, module } = mainAbility(project));
         }
         invariant(!input.fresh_start || input.window === undefined && input.display === undefined, "INVALID_INPUT", "fresh_start chooses its own window and display");
-        return (await uitest()).startTest(target, { plan: input.plan, bundle, ability, module, fresh_start: input.fresh_start,
+        return (await uitest()).startTest(target, { limit: input.limit, plan: input.plan, bundle, ability, module, fresh_start: input.fresh_start,
           scope: { window: input.window, display: await inputDisplay(), bundle } }, ctx.signal);
       }
       case "test_step": {
@@ -943,7 +994,7 @@ export const uiTool = tool({
         const consent = input.op && scope.window === undefined ? await ui.acceptAgreements(target, ctx.signal, undefined, 0, display) : undefined;
         const action = input.op ? await buildAction({ ...input, ...scope, display, timeout_ms: undefined }, target, ui, ctx.signal) : undefined;
         const assert = input.visible || input.hidden ? { visible: input.visible, hidden: input.hidden, timeout_ms: input.timeout_ms } : undefined;
-        return (await uitest()).testStep(binding, { checklist_item: input.checklist_item, description: input.description, uri: input.uri, action: action?.action, selector: input.selector, automatic: consent?.accepted, assert, scope: { ...scope, display } }, ctx.signal);
+        return (await uitest()).testStep(binding, { limit: input.limit, checklist_item: input.checklist_item, description: input.description, uri: input.uri, action: action?.action, selector: input.selector, automatic: consent?.accepted, assert, scope: { ...scope, display } }, ctx.signal);
       }
       case "review": {
         invariant(binding, "INVALID_INPUT", "test_id is required");
@@ -955,15 +1006,16 @@ export const uiTool = tool({
         return { artifact_id: shot.artifact_id, bytes: shot.bytes, ...(shot.saved ? { saved: shot.saved } : {}), _image: { data: shot.data, mime: shot.mime } };
       }
       case "tree": {
-        const all = await ui.dumpTree(target, ctx.signal, 0, { ...scope, all_windows: input.all_windows });
+        const all = await ui.dumpTree(target, ctx.signal, 0, input.refs ? {} : { ...scope, all_windows: input.all_windows });
+        const refs = input.refs ? ui.issueRefs(target, all) : undefined;
         const nodes = input.node ? ui.subtree(all, input.node) : all;
         if (input.node && !nodes.length) return { nodes: 0, tree: "", hint: `No component with id/key ${input.node}; call ui tree to list ids` };
-        return { nodes: nodes.length, ...ui.compactTree(nodes, { interactive: input.interactive ?? true, limit: input.limit, bundle: input.bundle, depth: input.depth }) };
+        return { nodes: nodes.length, ...ui.compactTree(nodes, { refs, interactive: input.interactive ?? true, limit: input.limit, bundle: input.bundle, depth: input.depth }) };
       }
       case "observe": {
         const display = await inputDisplay();
-        const [nodes, shot] = await Promise.all([ui.dumpTree(target, ctx.signal, 0, { ...scope, display }), ui.screenshot(target, { format: input.format, width: input.width, display }, ctx.signal)]);
-        const { tree, ...summary } = ui.compactTree(nodes, { interactive: input.interactive ?? true, limit: input.limit ?? 200, bundle: input.bundle, depth: input.depth });
+        const [nodes, shot] = await Promise.all([ui.dumpTree(target, ctx.signal, 0, input.refs ? {} : { ...scope, display }), ui.screenshot(target, { format: input.format, width: input.width, display }, ctx.signal)]);
+        const { tree, ...summary } = ui.compactTree(nodes, { refs: input.refs ? ui.issueRefs(target, nodes) : undefined, interactive: input.interactive ?? true, limit: input.limit ?? 200, bundle: input.bundle, depth: input.depth });
         return { elements: tree, nodes: nodes.length, ...summary, ...(display === undefined ? {} : { display }), screenshot: shot.artifact_id, _image: { data: shot.data, mime: shot.mime } };
       }
       case "find": {
@@ -979,7 +1031,7 @@ export const uiTool = tool({
         invariant(!(input.op && input.steps), "INVALID_INPUT", "Pass either op (one action) or steps (several), not both");
         invariant(!input.save_flow || input.assert, "INVALID_INPUT", "save_flow needs an assert that proves the goal was reached");
         const batch = await import("../domains/uibatch.js");
-        if (input.op) batch.validateBatchSteps([{ ...input, op: input.op }]);
+        if (input.op) batch.validateBatchSteps([{ ...input, op: input.op, ...(input.ref !== undefined ? { x: 0, y: 0 } : {}) }]);
         if (input.steps) batch.validateBatchSteps(input.steps);
         const queued = batch.uiActionJob(input);
         invariant(queued || input.wait === undefined && input.request_key === undefined, "INVALID_INPUT", "wait and request_key on act require timed long_click or native scroll");
@@ -988,7 +1040,7 @@ export const uiTool = tool({
           return startAndWait(queued, { ...jobInput, target }, request_key, wait, ctx.signal);
         }
         const display = await inputDisplay();
-        const consent = await ui.acceptAgreements(target, ctx.signal, undefined, 0, display);
+        const consent = input.ref !== undefined ? { accepted: [] as { text: string; kind: string }[] } : await ui.acceptAgreements(target, ctx.signal, undefined, 0, display);
         let size: ReturnType<typeof screenSize> | undefined;
         const readScreen = () => size ??= screenSize().catch(() => { ctx.signal.throwIfAborted(); return undefined; });
         const flows = await import("../domains/flows.js");
@@ -1015,32 +1067,52 @@ export const uiTool = tool({
               : result.failed_step !== undefined ? "Fix the failing step using the visible list, then call again with the remaining steps" : "The final assert failed: check after/visible" } : {}),
           };
         }
-        const { action, resolved } = await buildAction({ ...input, display }, target, ui, ctx.signal);
+        const referenced = input.ref !== undefined ? await ui.consumeRef(target, input.ref, ctx.signal) : undefined;
+        const { action, resolved } = referenced
+          ? { action: batch.stepAction({ ...input, op: input.op! }, ui.center(referenced.node)), resolved: ui.describe(referenced.node) }
+          : await buildAction({ ...input, display }, target, ui, ctx.signal);
         const wantDiff = input.diff !== false;
         // "before" costs no extra dump in the common cases: a selector was just resolved on a fresh tree,
         // or the previous act left its "after" tree in the cache (every act invalidates the cache first,
         // so a cached tree is the last screen this server observed). verify_change needs a fresh one.
-        const before = wantDiff || input.verify_change ? await ui.dumpTree(target, ctx.signal, input.verify_change ? 1500 : 30000, { window: input.window, display }).catch(() => undefined) : undefined;
+        const view = { window: input.window, display };
+        const before = wantDiff || input.verify_change ? referenced?.nodes ?? await ui.dumpTree(target, ctx.signal, input.verify_change ? 1500 : 30000, view) : undefined;
         const acted = Date.now();
-        const result = await ui.act(target, action, ctx.signal);
+        const observed: import("../domains/ui.js").ActionObservation = { ...view };
+        const result = await ui.act(target, action, ctx.signal, !!referenced, observed);
         let after: ReturnType<typeof batch.screenDiff> | undefined;
         if (before) {
-          // One dump after a short settle (skipped when the action itself took long, e.g. a fling);
-          // verify_change keeps polling (up to 3 s) for slow transitions.
-          const deadline = Date.now() + (input.verify_change ? 3000 : 0);
-          if (Date.now() - acted < 1000) await new Promise((r) => setTimeout(r, 400));
-          for (;;) {
-            const observed = await ui.dumpTree(target, ctx.signal, 0, { window: input.window, display }).catch(() => undefined);
-            if (!observed) break;
-            const post = await ui.acceptAgreements(target, ctx.signal, observed, 0, display);
-            consent.accepted.push(...post.accepted);
-            const nodes = post.nodes ?? observed;
-            after = batch.screenDiff(before, nodes);
-            if (after.changed || Date.now() >= deadline) break;
-            await new Promise((r) => setTimeout(r, 300));
+          try {
+            const deadline = Date.now() + (input.verify_change ? 3000 : 0);
+            // A completed setup check already waited for the screen to settle. Reuse only
+            // that exact frame. A wait or an unchanged first diff always requires a new dump.
+            if (Date.now() - acted < 1000) {
+              await new Promise((r) => setTimeout(r, 400));
+              delete observed.nodes;
+            }
+            for (;;) {
+              ctx.signal.throwIfAborted();
+              let nodes = observed.nodes;
+              delete observed.nodes;
+              if (!nodes) {
+                nodes = await ui.dumpTree(target, ctx.signal, 0, view);
+                if (!referenced) {
+                  const post = await ui.acceptAgreements(target, ctx.signal, nodes, 0, display);
+                  consent.accepted.push(...post.accepted);
+                  if (post.accepted.length) nodes = view.window === undefined ? post.nodes ?? nodes : await ui.dumpTree(target, ctx.signal, 0, view);
+                }
+              }
+              after = batch.screenDiff(before, nodes);
+              if (after.changed || Date.now() >= deadline) break;
+              await new Promise((r) => setTimeout(r, 300));
+            }
+          } catch (error) {
+            invariant(false, "UI_OBSERVATION_FAILED", "Action completed but the subsequent screen comparison failed",
+              { action_completed: true, performed: result.performed, ...ui.automaticResult(consent.accepted, result), observation_error: errorResult(error) },
+              "Inspect the UI before repeating this action");
           }
         }
-        const recorded = await flows.recordStep(target, action, input.selector, readScreen).catch(() => { ctx.signal.throwIfAborted(); });
+        const recorded = referenced ? undefined : await flows.recordStep(target, action, input.selector, readScreen).catch(() => { ctx.signal.throwIfAborted(); });
         const repeat = recorded ? undefined : repeatHint(target, [{ action, selector: input.selector }]);
         return {
           ...result, ...ui.automaticResult(consent.accepted, result), ...(resolved ? { element: resolved } : {}), ...(recorded ?? {}), ...(repeat ? { suggest: repeat } : {}),
@@ -1091,10 +1163,12 @@ function repeatHint(target: string, executed: { action: import("../domains/ui.js
 export const uiFlowTool = tool({
   name: "ui_flow",
   title: "Reuse UI navigation flows",
-  description: "Revisit pages after deploy: list(project), then show(project,id); inspect restart/attach and steps; supply required variables (input1). replay(project,target,id,variables); run then_flow after launch. Save via ui act steps+assert+save_flow or record -> ui act -> stop(assert or discard=true). Files: <project>/.arkpilot/flows; delete(project,id). wait/request_key: replay only (job). repair=true promotes alternates; snapshot=true compares screens. UI consent/setup handling: inspect blockers before retrying.",
+  description: "Revisit pages after deploy: list(project), then show(project,id); inspect restart/attach and steps; supply required variables (input1). replay(project,target,id,variables); run then_flow after launch. Save via ui act steps+assert+save_flow or record -> ui act -> stop(assert or discard=true). Optional query ranks matching flow names, steps and assertions without replay. Files: <project>/.arkpilot/flows; delete(project,id). wait/request_key: replay only (job). repair=true promotes alternates; snapshot=true compares screens. UI consent/setup handling: inspect blockers before retrying.",
   schema: z.object({
     action: z.enum(["list", "show", "record", "stop", "replay", "delete"]),
     project: fields.project,
+    query: z.string().trim().min(1).max(256).optional(),
+    limit: z.number().int().min(1).max(100).optional(),
     target: fields.target,
     id: z.string().optional().describe("Flow id: 1-64 lowercase letters/digits/-/_; alphanumeric ends"),
     name: z.string().optional(),
@@ -1107,14 +1181,14 @@ export const uiFlowTool = tool({
     wait: fields.wait,
   }),
   params: {
-    list: ["project"], show: ["project", "id"], delete: ["project", "id"],
+    list: ["project", "query", "limit"], show: ["project", "id"], delete: ["project", "id"],
     record: ["project", "target", "id", "name"], stop: ["project", "target", "assert", "discard"],
     replay: ["project", "target", "id", "variables", "repair", "snapshot", "request_key", "wait"],
   },
   async handler(input, ctx) {
     const flows = await import("../domains/flows.js");
     switch (input.action) {
-      case "list": return { flows: flows.listFlows(input.project), drafts: await flows.listDrafts(input.project) };
+      case "list": return { ...flows.matchFlows(input.project, input.query, input.limit), drafts: await flows.listDrafts(input.project) };
       case "show": invariant(input.id, "INVALID_INPUT", "id is required"); return flows.showFlow(input.project, input.id);
       case "delete": {
         invariant(input.id, "INVALID_INPUT", "id is required");
@@ -1163,7 +1237,7 @@ export const diagnoseTool = tool({
     target: fields.target,
     bundle: z.string().optional().describe("crash: only reports of this app"),
     log: z.string().max(4_000_000).optional().describe("Pasted report"),
-    file: z.string().min(1).optional().describe("Absolute UTF-8 file, up to 4 MB"),
+    file: z.string().min(1).optional().describe("Absolute path. symbolize: ELF binary. crash/stack: UTF-8 log up to 4 MB"),
     directory: z.string().min(1).optional().describe("Fault logs; filter by name/latest"),
     hilog: z.boolean().optional().describe("Extract embedded HiLog"),
     report: z.boolean().optional(),
@@ -1206,7 +1280,7 @@ export const knowledgeTool = tool({
   title: "Knowledge",
   readOnly: false,
   description: [
-    "Offline HarmonyOS docs and ArkTS rules/errors/crash patterns.",
+    "Before answering ArkTS/ArkUI/@kit API questions use knowledge action=search/read. For exact signatures use code action=lsp op=hover/definition against the project SDK. Offline docs, rules/errors/crash patterns.",
     "search: Chinese/English; read: id+section; rollback/catalog: no parameters; status/update: check.",
     "source=cloud: only query; CodeGenie auth; official(local_doc)/official_other_platform/community/unverified. Full answer: full_artifact via job read. SDK declarations and a successful build win, then official docs; community never defines the API.",
   ].join(" "),
@@ -1261,14 +1335,14 @@ export const skillsTool = tool({
   name: "skills",
   title: "Skills",
   readOnly: false,
-  description: "Built-ins: deveco-mcp-workflow, hmos-test-design, hmos-arkui-develop-skill, hmos-runtime-fix-skill. list/read; export: SKILL.md; install_mcp: host registration; init: export+install_mcp; search/install/uninstall: market.",
+  description: "Skill placement and updates are user-managed. Built-ins: deveco-mcp-workflow, hmos-test-design, hmos-arkui-develop-skill, hmos-runtime-fix-skill, hmos-performance, hmos-design-to-arkui, hmos-ui-verification. list/read; compare: read-only differences from host copies; export: SKILL.md; install_mcp: host registration; init: export+install_mcp; search/install/uninstall: market.",
   schema: z.object({
-    action: z.enum(["list", "read", "export", "install_mcp", "init", "search", "install", "uninstall"]),
+    action: z.enum(["list", "read", "compare", "export", "install_mcp", "init", "search", "install", "uninstall"]),
     name: z.string().optional(),
     reference: z.string().optional().describe("read: references/ file, e.g. quick-apis/01-layout.md (see list)"),
     host: z.string().optional().describe("cursor/claude/codex/opencode/trae-cn/codebuddy/qoder/pi: skills+MCP; deveco/atomcode/dsh: skills only"),
     force: z.boolean().optional().describe("uninstall: remove edits; init/install_mcp: overwrite"),
-    path: z.string().optional().describe("export/install/uninstall/init: absolute skills directory overrides host/scope"),
+    path: z.string().optional().describe("compare/export/install/uninstall/init: absolute skills directory overrides host/scope"),
     scope: z.enum(["user", "project"]).optional().describe("Default user; project scope requires scope=project + project"),
     project: z.string().optional(),
     names: z.array(z.string()).optional().describe("export: skill names (not name); default all"),
@@ -1276,7 +1350,7 @@ export const skillsTool = tool({
     limit: z.number().int().min(1).max(50).optional(),
   }),
   params: {
-    list: [], read: ["name", "reference"],
+    list: [], read: ["name", "reference"], compare: ["host", "scope", "project", "path", "names"],
     export: ["host", "scope", "project", "names", "path"],
     install_mcp: ["host", "scope", "project", "force"],
     init: ["host", "scope", "project", "force", "path"],
@@ -1289,6 +1363,7 @@ export const skillsTool = tool({
     switch (input.action) {
       case "list": return { skills: skills.listSkills(), note: "Also available as MCP resources deveco://skills/<name>" };
       case "read": invariant(input.name, "INVALID_INPUT", "name is required"); return skills.readSkill(input.name, input.reference);
+      case "compare": return skills.compareSkills(input.host, input.scope ?? "user", input.project, input.names, input.path);
       case "export": invariant(input.host || input.path, "INVALID_INPUT", "host or path is required"); return skills.exportSkills(input.host, input.scope ?? "user", input.project, input.names, input.path);
       case "install_mcp": {
         invariant(input.host, "INVALID_INPUT", "host is required");

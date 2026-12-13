@@ -58,17 +58,80 @@ export function readFlow(project: string, id: string): Flow {
 export function writeFlow(project: string, flow: Flow) {
   atomicWrite(flowFile(project, flow.id), JSON.stringify(flowSchema.parse(flow), null, 2) + "\n");
 }
-export function listFlows(project: string): { id: string; name?: string; bundle?: string; steps?: number; variables?: string[]; has_assert?: boolean; invalid?: string }[] {
-  const dir = flowDir(project);
-  if (!fs.existsSync(dir)) return [];
-  return fs.readdirSync(dir).filter((f) => f.endsWith(".json")).map((f) => {
-    try {
-      const flow = flowSchema.parse(JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")));
-      return { id: flow.id, name: flow.name, bundle: flow.app.bundleName, steps: flow.steps.length, variables: Object.keys(flow.variables), has_assert: !!flow.assert };
-    } catch (error) {
-      return { id: f.replace(/\.json$/, ""), invalid: (error as Error).message.slice(0, 200) };
+interface FlowSummary {
+  id: string; name?: string; bundle?: string; steps?: number; variables?: string[]; has_assert?: boolean;
+  start?: Flow["start"]["mode"]; actions?: string[]; invalid?: string;
+  match?: { score: number; fields: string[] };
+}
+
+/** Keep filenames, camelCase IDs and Chinese labels searchable without sending the UI tree to a model. */
+function terms(value: string) {
+  const parts = value.normalize("NFKC").replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase();
+  const out = new Set<string>();
+  for (const [word] of parts.matchAll(/[\p{Script=Han}]+|[a-z0-9]+|[\p{L}\p{N}]+/gu)) {
+    if (/^\p{Script=Han}/u.test(word) && word.length > 2) {
+      for (let i = 1; i < word.length; i++) out.add(word.slice(i - 1, i + 1));
+    } else out.add(word);
+  }
+  return out;
+}
+
+function rankFlow(flow: Flow, tokens: Set<string>, query: string) {
+  const label = (s?: Selector) => [s?.key, s?.text, s?.description, s?.id, s?.within].filter(Boolean).join(" ");
+  // Never index entered values, variable names or draft content.
+  const groups = [
+    ["id", flow.id, 5], ["name", flow.name, 4],
+    ["assert", [label(flow.assert?.visible), label(flow.assert?.hidden), ...(flow.assert?.alternates ?? []).map(label)].join(" "), 3],
+    ["steps", flow.steps.map(s => [s.id, s.action, label(s.selector), label(s.endSelector), ...(s.alternates ?? []).map(label)].join(" ")).join(" "), 1],
+  ] as const;
+  const fields: string[] = [];
+  let score = 0;
+  for (const [field, value, weight] of groups) {
+    const found = terms(value);
+    let hits = 0;
+    for (const token of tokens) if (found.has(token)) hits++;
+    if (hits || value.toLowerCase().includes(query)) {
+      fields.push(field);
+      score += hits * weight + (value.toLowerCase().includes(query) ? weight * 4 : 0);
     }
-  });
+  }
+  if (query === flow.id || query === flow.name.toLowerCase()) score += 100;
+  return { score, fields };
+}
+
+export function matchFlows(project: string, query?: string, limit?: number, bundle?: string) {
+  const dir = flowDir(project);
+  const flows: FlowSummary[] = [];
+  const tokens = query ? terms(query) : undefined;
+  const invalid: string[] = [];
+  if (fs.existsSync(dir)) for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (!item.isFile() || !item.name.endsWith(".json")) continue;
+    const id = item.name.slice(0, -5);
+    let flow: Flow;
+    try {
+      flow = flowSchema.parse(JSON.parse(fs.readFileSync(path.join(dir, item.name), "utf8")));
+      invariant(id === flow.id, "FLOW_INVALID", "File name must match the flow id");
+    } catch (error) {
+      invalid.push(id);
+      if (!query) flows.push({ id, invalid: (error as Error).message.slice(0, 200) });
+      continue;
+    }
+    if (bundle && flow.app.bundleName !== bundle) continue;
+    const match = tokens && rankFlow(flow, tokens, query!.toLowerCase());
+    if (match && !match.score) continue;
+    flows.push({ id, name: flow.name, bundle: flow.app.bundleName, steps: flow.steps.length,
+      variables: Object.keys(flow.variables), has_assert: !!(flow.assert?.visible || flow.assert?.hidden),
+      start: flow.start.mode, actions: [...new Set(flow.steps.map(step => step.action))], match });
+  }
+  if (tokens) flows.sort((a, b) => b.match!.score - a.match!.score || a.id.localeCompare(b.id));
+  const count = limit ?? (query ? 5 : flows.length);
+  return { flows: flows.slice(0, count), total: flows.length, truncated: count < flows.length,
+    ...(invalid.length && { invalid_count: invalid.length, invalid_ids: invalid.slice(0, 10) }),
+    ...(tokens && { scope: "static candidates only", next: "Inspect ui_flow show before replay. restart relaunches the app, attach continues in place. Actions can change device or app data." }) };
+}
+
+export function listFlows(project: string) {
+  return matchFlows(project).flows;
 }
 
 /* --------------------------------- recording --------------------------------- */

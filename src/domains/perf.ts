@@ -1,4 +1,4 @@
-import { act, dumpTree, treeSignature, type Action } from "./ui.js";
+import { act, dumpTree, treeSignature, type Action, type ActionObservation } from "./ui.js";
 import { shell } from "./device.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { saveArtifact } from "../core/artifacts.js";
@@ -129,10 +129,11 @@ export async function measureScroll(target: string, options: PerfOptions, signal
   const started = Date.now();
   const w = options.screen?.w ?? 1080, h = options.screen?.h ?? 2400;
   const x = Math.round(w / 2), top = Math.round(h * 0.3), bottom = Math.round(h * 0.75);
-  const gestures = options.gestures ?? Array.from({ length: options.repeat ?? 3 }, () => [
+  const sequence = options.gestures ?? [
     { action: "swipe", x, y: bottom, x2: x, y2: top, speed: 3000 } as Action,
     { action: "swipe", x, y: top, x2: x, y2: bottom, speed: 3000 } as Action,
-  ]).flat();
+  ];
+  const gestures = Array.from({ length: options.repeat ?? (options.gestures ? 1 : 3) }, () => sequence).flat();
   const captures: Capture[] = [];
   const capture = async (command: string[], timeoutMs: number, commandSignal = signal) => {
     const at = Date.now();
@@ -210,10 +211,11 @@ export async function measureScroll(target: string, options: PerfOptions, signal
       signal.throwIfAborted();
       const scoped = g.action === "scroll" && g.selector;
       const before = scoped ? undefined : treeSignature(await dumpTree(target, signal));
-      const at = Date.now(), result = await act(target, g, signal);
+      const observed: ActionObservation = {};
+      const at = Date.now(), result = await act(target, g, signal, false, observed);
       const finished = Date.now();
       activity.push({ index: activity.length, started_ms: at - started, finished_ms: finished - started,
-        status: scoped ? result.motion?.status ?? "unobserved" : treeSignature(await dumpTree(target, signal)) !== before ? "changed" : "unchanged",
+        status: scoped ? result.motion?.status ?? "unobserved" : treeSignature(observed.nodes ?? await dumpTree(target, signal)) !== before ? "changed" : "unchanged",
         scope: scoped ? "selected-subtree" : "screen" });
     }
     await delay(600, undefined, { signal });
@@ -251,7 +253,11 @@ export async function measureScroll(target: string, options: PerfOptions, signal
   if (sampling.status !== "overlapping") reasons.push({ code: "sampling_incomplete", message: `Frame sampling is ${sampling.status}; see sampling.windows and sampling.gaps` });
   if (stats?.excluded_intervals.length) reasons.push({ code: "unattributed_gaps", message: `${stats.excluded_intervals.length} long frame intervals may be idle, stalls or missing data; see excluded_intervals` });
   if (!stats) reasons.push({ code: "frame_data_insufficient", message: "Insufficient valid per-frame intervals for a smoothness verdict; see diagnostics" });
-  const artifact = await saveArtifact(JSON.stringify({ target, started_at: new Date(started).toISOString(), gestures, activity, reasons, captures, diagnostics, sampling }, null, 2), "application/json");
+  const artifact = await saveArtifact(JSON.stringify({
+    kind: "scroll", engine: "composer", target, bundle: options.bundle, screen: options.screen,
+    started_at: new Date(started).toISOString(), gestures, activity, reasons, captures, diagnostics, sampling,
+    stats: stats && { frames: stats.frames, active_ms: stats.active_ms, avg_fps: stats.avg_fps, frame_ms: stats.frame_ms, jank_rate: stats.jank_rate, refresh_hz: stats.refresh_hz },
+  }, null, 2), "application/json");
   const common = { gestures: gestures.length, elapsed_ms: Date.now() - started, activity, activity_verified: activityVerified, reasons, diagnostics, sampling, diagnostic_artifact: artifact.artifact_id, ...(memory ? { memory } : {}) };
   if (stats) return { source: "composer", verdict: reasons.length ? "inconclusive" : perfVerdict(stats), ...stats, ...common };
   if (samples.length) return {

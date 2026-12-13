@@ -173,3 +173,31 @@ test("direct patches reject replaced installations and source races before devic
     assert.equal(fixture.calls.length, 0, mode); assert.deepEqual(b.read(), before);
   }
 });
+
+test("one hot scan tracks file aliases, their targets and contents without trusting mtime", { skip: process.platform === "win32" }, async () => {
+  const dir = fs.mkdtempSync(path.join(work, "links-"));
+  const src = path.join(dir, "entry/src/main/ets"), cache = path.join(dir, ".cache");
+  fs.mkdirSync(src, { recursive: true });
+  fs.mkdirSync(cache);
+  const external = path.join(work, "native.a"), other = path.join(work, "also.a");
+  fs.writeFileSync(external, "abcd"); fs.writeFileSync(other, "abcd");
+  const alias = path.join(cache, "lib.so.1");
+  fs.symlinkSync(external, alias);
+  fs.symlinkSync("lib.so.1", path.join(cache, "lib.so"));
+  fs.symlinkSync(other, path.join(src, "Alias.ets"));
+  fs.writeFileSync(path.join(src, "Main.ets"), "const a = 1");
+  const scan = () => m.scanHotProject({ root: dir, modules: [] }, signal);
+  const first = await scan();
+  assert.deepEqual(Object.keys(first.sources).sort(), ["entry/src/main/ets/Alias.ets", "entry/src/main/ets/Main.ets"]);
+  assert.equal(first.inputs["entry/src/main/ets/Main.ets"], undefined);
+  assert.match(first.inputs["entry/src/main/ets/Alias.ets"], /^link:/);
+  const stat = fs.statSync(external);
+  fs.writeFileSync(external, "efgh"); fs.utimesSync(external, stat.atime, stat.mtime);
+  assert.notEqual((await scan()).inputs[".cache/lib.so"], first.inputs[".cache/lib.so"]);
+  fs.unlinkSync(alias); fs.symlinkSync(other, alias);
+  assert.notEqual((await scan()).inputs[".cache/lib.so"], first.inputs[".cache/lib.so"]);
+  fs.unlinkSync(other);
+  await assert.rejects(scan(), { code: "SOURCE_SCAN_FAILED" });
+  fs.mkdirSync(other);
+  await assert.rejects(scan(), /non-file link/);
+});

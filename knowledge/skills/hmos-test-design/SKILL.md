@@ -9,6 +9,12 @@ description: 设计、编写、审查和修复鸿蒙测试，选择官方测试�
 
 按所选路线读取[测试执行要点](references/harmonyos-testing.md)的相关部分。API、配置或命令不确定时，通过项目 SDK／依赖、DevEco MCP 或官方文档核实。
 
+## 先选执行范围
+
+- 只测逻辑时优先用 `project action=test kind=local`。选择对应模块和测试范围，核对发现、执行和通过数。零用例、跳过或无报告不能算通过。
+- 必须依赖系统环境的 Instrument Test 会卸载应用并清除数据。先核对工程、设备和数据清除授权，授权范围匹配才传 `kind=instrument allow_data_reset=true`。不要用普通部署授权代替。
+- 已有验收计划用 `project action=verify`，先读计划中会执行的命令和基线写入。仅需检查当前界面时用 `hmos-ui-verification`。不确定选项时先查 `discover query="project.test"`。
+
 ## 选择测试方式
 
 | 目标 | 优先路线 |

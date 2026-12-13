@@ -1,5 +1,5 @@
-// Copyright (c) 2026 Huawei Device Co., Ltd. SPDX-License-Identifier: MIT
-// DevEco CLI 67f8db1, smoke/checkers/overlap-analyzer.ts and its layout parsers. Only per-hit conclusions are exposed.
+// Copyright (c) 2026 Huawei Device Co., Ltd. SPDX-License-Identifier: Apache-2.0
+// DevEco CLI 1c0955d. Modified for deveco-mcp: bundle only analyzeOverlap and its dependencies as an ES2022 module.
 // packages/cli/src/ui/layout/parsers.ts
 function normalizeHitTestBehavior(raw) {
   if (!raw || raw === "HitTestMode.Default") {
@@ -34,6 +34,9 @@ function parseBounds(raw) {
 }
 
 // packages/cli/src/smoke/checkers/overlap-analyzer.ts
+var CANVAS_TOUCH_CONFIDENCE = 0.5;
+var EMPTY_BOX_CONFIDENCE = 0.7;
+var CONTENT_COVER_CONFIDENCE = 0.9;
 var BUILTIN_TYPES = /* @__PURE__ */ new Set([
   "Blank",
   "Button",
@@ -66,6 +69,16 @@ var BUILTIN_TYPES = /* @__PURE__ */ new Set([
   "TextInput",
   "Toggle"
 ]);
+var PAINTED_TYPES = /* @__PURE__ */ new Set([
+  "Canvas",
+  "Circle",
+  "Ellipse",
+  "Image",
+  "Path",
+  "Rect",
+  "Shape",
+  "XComponent"
+]);
 var OverlapAnalyzer = class {
   analyze(raw) {
     const tree = LayoutTree.from(raw);
@@ -79,18 +92,24 @@ function analyzeOverlap(raw) {
   return new OverlapAnalyzer().analyze(raw);
 }
 var OverlapReport = class _OverlapReport {
+  constructor(hits = []) {
+    this.hits = hits;
+  }
+  static REASON_LIMIT = 3;
   static CANVAS_TOUCH_NOTE = "The layout tree does not show whether Canvas registers onTouch. Read the source to check onTouch and the cover hitTestBehavior before treating this as a real occlusion.";
+  format() {
+    return this.groups().slice(0, _OverlapReport.REASON_LIMIT).map((group) => this.reasonLine(group)).join("\n");
+  }
   conclusion(hit) {
     const cover = hit.cover;
     const name = this.coverTitle(cover);
     const who = this.affectedLabel(hit);
     const pct = this.percent(hit.coverRatio);
-    if (hit.confidence < 1) {
+    if (this.isCanvasHint(hit)) {
       return this.uncertainCanvas(
         who,
-        `"${name}" (hitTest=${this.hitTestLabel(cover)})`,
-        hit.confidence,
-        ` ${pct}%`
+        this.coverPhrase(cover, pct, hit.confidence),
+        ""
       );
     }
     const facts = [
@@ -102,16 +121,88 @@ var OverlapReport = class _OverlapReport {
     }
     const side = hit.direction ? ` (${hit.direction})` : "";
     const advice = hit.emptyBox ? "Yield the covered controls with margin/offset, or set hitTestBehavior(HitTestMode.None) on this empty box" : "Move the cover bounds off the covered controls with margin/offset";
-    return `cover "${name}" (${facts.join(", ")}) covers ${who} ${pct}%${side}. ${advice}`;
+    return `cover "${name}" (${facts.join(", ")}) covers ${who} ${pct}%${side}. ${advice} confidence=${hit.confidence}.`;
   }
-  uncertainCanvas(who, covers, confidence, leadingPct) {
-    return `${who} may be covered${leadingPct} by ${covers}, confidence=${confidence}. ` + _OverlapReport.CANVAS_TOUCH_NOTE;
+  /** Bare Canvas hints stay below an empty-box warning. */
+  isCanvasHint(hit) {
+    return hit.confidence < EMPTY_BOX_CONFIDENCE;
+  }
+  groups() {
+    const groups = [];
+    const indexByKey = /* @__PURE__ */ new Map();
+    for (const hit of this.hits) {
+      const key = this.coveredKey(hit);
+      const index = indexByKey.get(key);
+      if (index === void 0) {
+        indexByKey.set(key, groups.length);
+        groups.push([hit]);
+      } else {
+        groups[index].push(hit);
+      }
+    }
+    return groups;
+  }
+  coveredKey(hit) {
+    const covered = hit.covered;
+    const key = covered.id ? `id:${covered.id}` : covered.path ? `path:${covered.path}` : `type:${covered.type ?? ""}:${covered.text ?? ""}`;
+    return `${key}:confidence:${hit.confidence}`;
+  }
+  reasonLine(group) {
+    const first = group[0];
+    if (this.isCanvasHint(first)) {
+      return this.possibleCoverLine(group);
+    }
+    if (group.length === 1) {
+      return first.conclusion ?? this.legacyLine(first);
+    }
+    return this.coverGroupLine(group);
+  }
+  possibleCoverLine(group) {
+    const pcts = group.map((hit) => this.percent(hit.coverRatio));
+    const samePct = pcts.every((pct) => pct === pcts[0]);
+    const covers = group.map(
+      (hit, index) => this.coverPhrase(
+        hit.cover,
+        samePct ? void 0 : pcts[index],
+        hit.confidence
+      )
+    ).join(", ");
+    const leadingPct = samePct ? ` ${pcts[0]}%` : "";
+    return this.uncertainCanvas(
+      this.affectedLabel(group[0]),
+      covers,
+      leadingPct
+    );
+  }
+  /** Same control and tier: several covers share one confidence. */
+  coverGroupLine(group) {
+    const covers = group.map(
+      (hit) => `"${this.coverTitle(hit.cover)}" ${this.percent(hit.coverRatio)}% (confidence=${hit.confidence})`
+    ).join(", ");
+    return `${this.affectedLabel(group[0])} is covered by ${covers}.`;
+  }
+  uncertainCanvas(who, covers, leadingPct) {
+    return `${who} may be covered${leadingPct} by ${covers}. ` + _OverlapReport.CANVAS_TOUCH_NOTE;
+  }
+  coverPhrase(cover, pct, confidence) {
+    const name = this.coverTitle(cover);
+    const facts = [`hitTest=${this.hitTestLabel(cover)}`];
+    if (pct !== void 0) {
+      facts.push(`${pct}%`);
+    }
+    if (confidence !== void 0) {
+      facts.push(`confidence=${confidence}`);
+    }
+    return `"${name}" (${facts.join(", ")})`;
   }
   coverTitle(cover) {
     return cover.path || this.nodeLabel(cover);
   }
   hitTestLabel(cover) {
     return cover.hitTest ?? "Default";
+  }
+  legacyLine(hit) {
+    return `${this.nodeLabel(hit.covered)} is ${this.percent(hit.coverRatio)}% covered by ${this.nodeLabel(hit.cover)}`;
   }
   affectedLabel(hit) {
     const ids = hit.affectedIds ?? [];
@@ -150,39 +241,44 @@ var OverlapFinder = class _OverlapFinder {
     this.tree = tree;
   }
   static COVER_RATIO = 0.6;
-  /** Canvas geometry is observed; whether it registers onTouch is not. */
-  static CANVAS_TOUCH_CONFIDENCE = 0.5;
   static MAX_HITS = 5;
   static OVERLAY_WINDOW_RATIO = 0.85;
   static OVERLAY_MIN_TARGETS = 3;
   report = new OverlapReport();
+  paintedRects = /* @__PURE__ */ new Map();
   find() {
-    const kept = this.dropOverlays(this.collect());
+    const kept = this.collapseSameRegion(this.dropOverlays(this.collect()));
     kept.sort((a, b) => b.ratio - a.ratio);
     const limited = this.limitHits(kept);
     const idsByCover = this.affectedIds(limited);
-    return limited.map((draft) => this.toHit(draft, idsByCover.get(draft.cover) ?? []));
+    return limited.map(
+      (draft) => this.toHit(draft, idsByCover.get(draft.cover) ?? [])
+    );
   }
   /**
-   * Keep interaction-evidence hits before the report cap. A lower-ratio
-   * clickable target must survive when canvas hints would otherwise fill it.
+   * Keep the strongest evidence before the report cap: visible content, then
+   * empty boxes, then canvas hints. Within a tier the highest ratio wins.
    */
   limitHits(sorted) {
-    const confirmed = [];
-    const hints = [];
+    const tiers = [[], [], []];
     for (const hit of sorted) {
-      if (hit.confidence >= 1) {
-        confirmed.push(hit);
-      } else {
-        hints.push(hit);
-      }
+      tiers[this.tierOf(hit.confidence)].push(hit);
     }
-    const kept = confirmed.slice(0, _OverlapFinder.MAX_HITS);
-    const room = _OverlapFinder.MAX_HITS - kept.length;
-    if (room > 0) {
-      kept.push(...hints.slice(0, room));
+    const kept = [];
+    for (const tier of tiers) {
+      const room = _OverlapFinder.MAX_HITS - kept.length;
+      if (room <= 0) {
+        break;
+      }
+      kept.push(...tier.slice(0, room));
     }
     return kept;
+  }
+  tierOf(confidence) {
+    if (confidence >= CONTENT_COVER_CONFIDENCE) {
+      return 0;
+    }
+    return confidence >= EMPTY_BOX_CONFIDENCE ? 1 : 2;
   }
   collect() {
     const drafts = [];
@@ -202,6 +298,36 @@ var OverlapFinder = class _OverlapFinder {
     return drafts;
   }
   match(targetIndex, coverIndex, bareTouchSurface) {
+    const pair = this.overlapPair(targetIndex, coverIndex);
+    if (!pair) {
+      return void 0;
+    }
+    const { target, cover, overlap } = pair;
+    if (this.childrenFillCanvas(
+      cover,
+      target.visibleArea,
+      overlap,
+      bareTouchSurface
+    )) {
+      return void 0;
+    }
+    const ratio = overlap.area() / target.visibleArea;
+    const overlapArea = overlap.area();
+    const paintedArea = this.paintedOverlapArea(cover, overlap);
+    return {
+      target: targetIndex,
+      cover: coverIndex,
+      ratio,
+      overlap,
+      emptyBox: paintedArea / overlapArea < _OverlapFinder.COVER_RATIO,
+      confidence: this.confidenceFor(
+        bareTouchSurface,
+        paintedArea,
+        overlapArea
+      )
+    };
+  }
+  overlapPair(targetIndex, coverIndex) {
     if (coverIndex === targetIndex) {
       return void 0;
     }
@@ -217,17 +343,16 @@ var OverlapFinder = class _OverlapFinder {
     if (!overlap || !overlap.isSubstantial()) {
       return void 0;
     }
-    const ratio = overlap.area() / target.visibleArea;
-    if (ratio < _OverlapFinder.COVER_RATIO || this.childrenFillCanvas(cover, target.visibleArea, overlap, bareTouchSurface)) {
+    if (overlap.area() / target.visibleArea < _OverlapFinder.COVER_RATIO) {
       return void 0;
     }
-    return {
-      target: targetIndex,
-      cover: coverIndex,
-      ratio,
-      overlap,
-      confidence: bareTouchSurface ? _OverlapFinder.CANVAS_TOUCH_CONFIDENCE : 1
-    };
+    return { target, cover, overlap };
+  }
+  confidenceFor(bareTouchSurface, paintedArea, overlapArea) {
+    if (bareTouchSurface) {
+      return CANVAS_TOUCH_CONFIDENCE;
+    }
+    return paintedArea / overlapArea < _OverlapFinder.COVER_RATIO ? EMPTY_BOX_CONFIDENCE : CONTENT_COVER_CONFIDENCE;
   }
   childrenFillCanvas(cover, targetArea, overlap, bareTouchSurface) {
     if (!bareTouchSurface || !cover.contentBounds) {
@@ -235,18 +360,88 @@ var OverlapFinder = class _OverlapFinder {
     }
     return this.emptyCoverRatio(cover, targetArea, overlap) < _OverlapFinder.COVER_RATIO;
   }
+  /** Canvas exemption keeps its original descendant-geometry ratio. */
   emptyCoverRatio(cover, targetArea, overlap) {
     if (targetArea <= 0) {
       return 0;
     }
-    const empty = overlap.area() - this.contentOverlapArea(cover, overlap);
-    return Math.max(0, empty) / targetArea;
+    const content = cover.contentBounds?.intersect(overlap)?.area() ?? 0;
+    return Math.max(0, overlap.area() - content) / targetArea;
   }
-  contentOverlapArea(cover, overlap) {
-    if (!cover.contentBounds) {
+  /**
+   * Nested wrappers often cover the same region of one target. Group by
+   * target and region first, then keep one representative per ancestor chain:
+   * the stronger confidence, and the deepest node on a tie.
+   */
+  collapseSameRegion(drafts) {
+    const dropped = /* @__PURE__ */ new Set();
+    for (const group of this.groupByRegion(drafts).values()) {
+      this.dropOutrankedAncestors(drafts, group, dropped);
+    }
+    if (dropped.size === 0) {
+      return drafts;
+    }
+    return drafts.filter((_, index) => !dropped.has(index));
+  }
+  groupByRegion(drafts) {
+    const groups = /* @__PURE__ */ new Map();
+    for (let i = 0; i < drafts.length; i++) {
+      const draft = drafts[i];
+      const key = `${draft.target}:${draft.overlap.key()}`;
+      const group = groups.get(key);
+      if (group) {
+        group.push(i);
+      } else {
+        groups.set(key, [i]);
+      }
+    }
+    return groups;
+  }
+  dropOutrankedAncestors(drafts, group, dropped) {
+    if (group.length < 2) {
+      return;
+    }
+    const byCover = /* @__PURE__ */ new Map();
+    for (const index of group) {
+      byCover.set(drafts[index].cover, index);
+    }
+    for (const index of group) {
+      let cursor = this.tree.at(drafts[index].cover).parent;
+      while (cursor >= 0) {
+        const ancestor = byCover.get(cursor);
+        if (ancestor !== void 0) {
+          dropped.add(
+            drafts[index].confidence >= drafts[ancestor].confidence ? ancestor : index
+          );
+        }
+        cursor = this.tree.at(cursor).parent;
+      }
+    }
+  }
+  paintedOverlapArea(cover, overlap) {
+    if (cover.paintsOwnPixels()) {
       return overlap.area();
     }
-    return cover.contentBounds.intersect(overlap)?.area() ?? 0;
+    if (!cover.paintedBounds) {
+      return 0;
+    }
+    const clipped = [];
+    for (const rect of this.rectsFor(cover)) {
+      const hit = rect.intersect(overlap);
+      if (hit) {
+        clipped.push(hit);
+      }
+    }
+    return Bounds.unionArea(clipped);
+  }
+  rectsFor(cover) {
+    const cached = this.paintedRects.get(cover.nodeIndex);
+    if (cached) {
+      return cached;
+    }
+    const rects = this.tree.paintedRects(cover.nodeIndex);
+    this.paintedRects.set(cover.nodeIndex, rects);
+    return rects;
   }
   dropOverlays(drafts) {
     const dropped = /* @__PURE__ */ new Set([
@@ -332,25 +527,19 @@ var OverlapFinder = class _OverlapFinder {
         target.visible ?? draft.overlap,
         cover.bounds ?? draft.overlap
       ),
-      emptyBox: this.isEmptyBox(cover, draft.overlap),
+      emptyBox: draft.emptyBox,
       affectedIds: ids,
       confidence: draft.confidence
     };
     hit.conclusion = this.report.conclusion(hit);
     return hit;
   }
-  isEmptyBox(cover, overlap) {
-    const overlapArea = overlap.area();
-    if (overlapArea <= 0) {
-      return false;
-    }
-    return this.contentOverlapArea(cover, overlap) / overlapArea < _OverlapFinder.COVER_RATIO;
-  }
 };
 var LayoutTree = class _LayoutTree {
   constructor(nodes) {
     this.nodes = nodes;
   }
+  children = [];
   static from(raw) {
     const tree = new _LayoutTree(_LayoutTree.flatten(raw));
     tree.decorate();
@@ -361,6 +550,22 @@ var LayoutTree = class _LayoutTree {
   }
   at(index) {
     return this.nodes[index];
+  }
+  /** Visible rects painted by descendants, not by the node itself. */
+  paintedRects(index) {
+    const rects = [];
+    const stack = [...this.children[index]];
+    while (stack.length > 0) {
+      const child = stack.pop();
+      const node = this.at(child);
+      if (node.visible && node.visibleArea > 0 && node.paintsOwnPixels()) {
+        rects.push(node.visible);
+      }
+      for (const grand of this.children[child]) {
+        stack.push(grand);
+      }
+    }
+    return rects;
   }
   hasBounds() {
     return this.nodes.some((node) => node.bounds);
@@ -394,6 +599,7 @@ var LayoutTree = class _LayoutTree {
   }
   decorate() {
     const children = this.childLists();
+    this.children = children;
     for (let i = 0; i < this.nodes.length; i++) {
       const node = this.nodes[i];
       const located = this.locate(i);
@@ -401,6 +607,7 @@ var LayoutTree = class _LayoutTree {
       node.path = located.path;
       node.ancestors = located.ancestors;
       node.contentBounds = descendants.contentBounds;
+      node.paintedBounds = descendants.paintedBounds;
       node.descendantIds = descendants.ids;
       node.descendantTypes = descendants.types;
       node.hasInteractiveDescendant = descendants.interactive;
@@ -432,6 +639,7 @@ var LayoutTree = class _LayoutTree {
     const ids = [];
     const types = [];
     let contentBounds = null;
+    let paintedBounds = null;
     let interactive = false;
     let text;
     const stack = [...children[index]];
@@ -440,6 +648,9 @@ var LayoutTree = class _LayoutTree {
       const node = this.at(child);
       if (node.bounds) {
         contentBounds = contentBounds ? contentBounds.union(node.bounds) : node.bounds;
+      }
+      if (node.visible && node.visibleArea > 0 && node.paintsOwnPixels()) {
+        paintedBounds = paintedBounds ? paintedBounds.union(node.visible) : node.visible;
       }
       if (node.id) {
         LayoutNode.pushCapped(ids, node.id);
@@ -457,7 +668,7 @@ var LayoutTree = class _LayoutTree {
         stack.push(grand);
       }
     }
-    return { contentBounds, ids, types, interactive, text };
+    return { contentBounds, paintedBounds, ids, types, interactive, text };
   }
   lineageFromRoot(index) {
     const leafToRoot = [];
@@ -478,7 +689,15 @@ var LayoutTree = class _LayoutTree {
     const attrs = raw.attributes ?? {};
     const bounds = Bounds.fromDump(parseBounds(attrs.bounds));
     const index = out.length;
-    out.push(LayoutNode.fromAttrs(attrs, parent, childIndex, bounds, Bounds.clip(bounds, ancestorClip)));
+    const node = LayoutNode.fromAttrs(
+      attrs,
+      parent,
+      childIndex,
+      bounds,
+      Bounds.clip(bounds, ancestorClip)
+    );
+    node.nodeIndex = index;
+    out.push(node);
     const children = raw.children ?? [];
     const childClip = Bounds.clipChildren(attrs, bounds, ancestorClip);
     for (let i = 0; i < children.length; i++) {
@@ -504,6 +723,7 @@ var LayoutNode = class _LayoutNode {
     this.opacity = opacity;
     this.shown = shown;
     this.backgroundColor = backgroundColor;
+    this.ownText = text;
     this.text = text;
   }
   static MIN_TARGET_SIDE = 8;
@@ -512,12 +732,16 @@ var LayoutNode = class _LayoutNode {
   static DESCENDANT_NOTE_LIMIT = 8;
   path = "";
   ancestors = [];
+  nodeIndex = -1;
   contentBounds = null;
+  /** Union of the bounds actually painted by descendants. */
+  paintedBounds = null;
   descendantIds = [];
   descendantTypes = [];
   /** A descendant is a Button or has clickable / longClickable / checkable / scrollable. */
   hasInteractiveDescendant = false;
   text;
+  ownText;
   static fromAttrs(attrs, parent, childIndex, bounds, visible) {
     const hit = normalizeHitTestBehavior(asString(attrs.hitTestBehavior));
     const transparent = hit === "Transparent";
@@ -547,6 +771,29 @@ var LayoutNode = class _LayoutNode {
     if (list.length < _LayoutNode.DESCENDANT_NOTE_LIMIT && !list.includes(value)) {
       list.push(value);
     }
+  }
+  /**
+   * Whether this node itself draws pixels. Inherited text does not count;
+   * opacity 0 draws nothing. Descendants are tracked separately.
+   */
+  paintsOwnPixels() {
+    if (this.isFullyTransparent()) {
+      return false;
+    }
+    if (this.ownText) {
+      return true;
+    }
+    if (_LayoutNode.isOpaqueColor(this.backgroundColor)) {
+      return true;
+    }
+    return PAINTED_TYPES.has(this.type ?? "");
+  }
+  isFullyTransparent() {
+    if (!this.opacity) {
+      return false;
+    }
+    const opacity = Number(this.opacity);
+    return Number.isFinite(opacity) && opacity <= 0;
   }
   isOcclusionTarget() {
     if (!this.inComparison || !this.visible) {
@@ -597,6 +844,13 @@ var LayoutNode = class _LayoutNode {
   }
   isCanvas() {
     return this.type === "Canvas";
+  }
+  static isOpaqueColor(raw) {
+    if (!raw) {
+      return false;
+    }
+    const color = raw.trim().toLowerCase();
+    return color !== "transparent" && color !== "#00000000" && color !== "#0000";
   }
   static hasEvent(attrs) {
     return parseNullableBool(attrs.clickable) === true || parseNullableBool(attrs.longClickable) === true || parseNullableBool(attrs.checkable) === true || parseNullableBool(attrs.scrollable) === true;
@@ -679,8 +933,50 @@ var Bounds = class _Bounds {
       Math.max(this.bottom, other.bottom)
     );
   }
+  /** Area covered by at least one rect; overlaps count once. */
+  static unionArea(rects) {
+    if (rects.length <= 1) {
+      return rects[0]?.area() ?? 0;
+    }
+    const xs = [...new Set(rects.flatMap((rect) => [rect.left, rect.right]))];
+    xs.sort((a, b) => a - b);
+    let area = 0;
+    for (let i = 0; i + 1 < xs.length; i++) {
+      const left = xs[i];
+      const right = xs[i + 1];
+      if (right <= left) {
+        continue;
+      }
+      const spans = rects.filter((rect) => rect.left < right && rect.right > left).map((rect) => [rect.top, rect.bottom]);
+      area += (right - left) * _Bounds.unionLength(spans);
+    }
+    return area;
+  }
+  static unionLength(spans) {
+    if (spans.length === 0) {
+      return 0;
+    }
+    spans.sort((a, b) => a[0] - b[0]);
+    let total = 0;
+    let start = spans[0][0];
+    let end = spans[0][1];
+    for (let i = 1; i < spans.length; i++) {
+      const [nextStart, nextEnd] = spans[i];
+      if (nextStart > end) {
+        total += end - start;
+        start = nextStart;
+        end = nextEnd;
+      } else if (nextEnd > end) {
+        end = nextEnd;
+      }
+    }
+    return total + end - start;
+  }
   toTuple() {
     return [this.left, this.top, this.right, this.bottom];
+  }
+  key() {
+    return `${this.left},${this.top},${this.right},${this.bottom}`;
   }
   directionToward(covered, cover) {
     if (this.flush(cover.bottom, covered.bottom) && cover.top < covered.top - _Bounds.FLUSH_PX) {
@@ -689,14 +985,24 @@ var Bounds = class _Bounds {
     if (this.flush(cover.top, covered.top) && cover.bottom > covered.bottom + _Bounds.FLUSH_PX) {
       return "top";
     }
-    const vertical = this.spanRatio(this.top, this.bottom, covered.top, covered.bottom);
+    const vertical = this.spanRatio(
+      this.top,
+      this.bottom,
+      covered.top,
+      covered.bottom
+    );
     if (vertical >= _Bounds.BAND_HIGH) {
       return "bottom";
     }
     if (vertical <= _Bounds.BAND_LOW) {
       return "top";
     }
-    const horizontal = this.spanRatio(this.left, this.right, covered.left, covered.right);
+    const horizontal = this.spanRatio(
+      this.left,
+      this.right,
+      covered.left,
+      covered.right
+    );
     if (horizontal >= _Bounds.BAND_HIGH) {
       return "right";
     }

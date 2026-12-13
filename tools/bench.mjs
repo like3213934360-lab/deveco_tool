@@ -39,6 +39,17 @@ try {
   const list = await client.request("tools/list");
   const listMs = performance.now() - t;
   prompts = promptMetrics(init.result.instructions, list.result.tools);
+  const searchTimes = [];
+  let throughFirstSearch;
+  for (let i = 0; i <= 30; i++) {
+    const started = performance.now();
+    const found = await client.call("discover", { query: "快速滑动掉帧" });
+    if (!i) throughFirstSearch = performance.now() - client.started;
+    searchTimes.push(performance.now() - started);
+    if (found.isError || found.data.matches[0]?.id !== "ui.perf") throw new Error("Missing scroll discovery result");
+  }
+  const coldSearch = searchTimes.shift();
+  searchTimes.sort((a, b) => a - b);
   if (project && file) {
     const check = await client.call("code", { action: "check", project, files: [file] });
     if (check.isError || check.data.files !== 1) throw new Error(`Unable to benchmark ArkTS checking: ${JSON.stringify(check.data)}`);
@@ -58,7 +69,9 @@ try {
   const sorted = samples.sort((a, b) => a - b);
   report = {
     handshake_ms: { median: Math.round(sorted[2]), min: Math.round(sorted[0]), max: Math.round(sorted[4]) },
-    ...prompts, tools_list_ms: Math.round(listMs),
+    ...prompts, tools_list_ms: Number(listMs.toFixed(2)),
+    startup_through_first_discover_ms: Number(throughFirstSearch.toFixed(2)),
+    discover_ms: { first: Number(coldSearch.toFixed(2)), warm_median: Number(searchTimes[14].toFixed(2)), warm_p95: Number(searchTimes[28].toFixed(2)) },
     idle_cpu_10s: { before: cpuBefore, after: cpuAfter, changed: cpuBefore !== cpuAfter },
     idle_rss_mb: Math.round(parent.rss / 1024),
     idle_process_tree: { processes: after.length, rss_mib: Math.round(after.reduce((sum, child) => sum + child.rss, 0) / 1024), cpu_seconds: Number(treeCpu.toFixed(3)) },
@@ -69,7 +82,7 @@ try {
 }
 console.log(JSON.stringify(report, null, 2));
 // RSS: 70 MB baseline budget + user-authorized 20% growth (2026-10-10) = 84 MB.
-// v1.5 adds verification/scenario contracts to the same 15 tools: tools/list <= 44 KiB,
+// Default focused profile: tools/list <= 44 KiB, with repeated instructions <= 52 KiB,
 // matching integration/server.test.mjs. Latency/RSS/CPU budgets stay unchanged. cputime has 10 ms
 // resolution, so allow one tick of drift over 10 s idle.
 // Claude Code currently truncates each instruction/description at 2048 characters by default.
@@ -78,6 +91,7 @@ const budget = [
   [report.handshake_ms.median < 150, `handshake ${report.handshake_ms.median} ms >= 150`],
   [project || report.idle_rss_mb <= 84, `idle RSS ${report.idle_rss_mb} MB > 84`],
   [prompts.tools_list_bytes <= 44 * 1024, `tools/list ${prompts.tools_list_bytes} bytes > 44 KiB`],
+  [prompts.repeated_instructions_bytes <= 52 * 1024, `repeated instructions ${prompts.repeated_instructions_bytes} bytes > 52 KiB`],
   [prompts.instructions_chars <= 2048, `instructions ${prompts.instructions_chars} characters > 2048`],
   [prompts.longest_description_chars <= 2048, `tool description ${prompts.longest_description_chars} characters > 2048`],
   [project || treeCpu <= 0.011, `idle process tree CPU ${treeCpu.toFixed(3)} s > 0.011 s`],

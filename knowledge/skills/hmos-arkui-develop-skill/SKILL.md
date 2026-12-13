@@ -1,6 +1,6 @@
 ---
 name: hmos-arkui-develop-skill
-description: REQUIRED before writing the first .ets file of a session. Fatal gotchas list + API quick-reference for HarmonyOS ArkTS/ArkUI development. Load this skill when writing or modifying .ets files, porting TypeScript to ArkTS, or building any ArkUI page, component, layout, navigation, dialog, state-driven UI, or animation. Covers ArkTS linter rules, forbidden syntax, null safety, struct/@Component constraints, V1/V2 state management, rendering control, API parameter correctness, and UI quality. Triggers — .ets, ArkTS, ArkUI, HarmonyOS, struct, @Component, TS-to-ArkTS migration, ArkUI build error, runtime crash.
+description: 编写或修改 HarmonyOS .ets、ArkTS、ArkUI 页面和组件，迁移 TypeScript，修复编译报错或核对 API、状态管理、导航和布局约束时使用。纯运行时崩溃走 hmos-runtime-fix-skill，只有构建部署时走 deveco-mcp-workflow。
 ---
 
 # ArkTS/ArkUI 编码约束
@@ -10,7 +10,7 @@ description: REQUIRED before writing the first .ets file of a session. Fatal got
 ## API 和约束查表优先
 
 1. **写任何组件前，必须同时查两类文件**：
-   - **API 签名**：在 `references/quick-apis/_index.md` 定位组件所在文件，用 Grep 取卡片（勿整读大文件）。签名必须照搬，不得凭记忆改写、增减参数或改变参数类型
+   - **API 签名**：在 `references/quick-apis/_index.md` 定位组件所在文件，用 Grep 取卡片（勿整读大文件）。卡片仅作索引，用 knowledge search/read 核实文档，再用 code lsp op=hover/definition 查工程 SDK。签名冲突时以工程 SDK 和编译结果为准
    - **约束规则**：在 `references/quick-rules/_index.md` 按任务特征查对应规则文件，提前预防错误
 2. **组件→规则文件交叉索引**（写某组件时，必查对应的规则文件）：
 
@@ -84,6 +84,6 @@ description: REQUIRED before writing the first .ets file of a session. Fatal got
 
 ## 与 deveco MCP 配合
 
-- 写完或修改 `.ets` 后，用 `code action=check`（传改动的文件）做 ArkTS 静态检查，再 `project action=build`。
+- 只检查改动文件时用 `code action=check files=[...]`。构建直接用 `project action=build`，部署直接用 `run action=build_run`。两者已检查改动文件，避免重复检查。
 - 需要项目 SDK 下的精确签名时，用 `code action=lsp op=hover symbol=<名称>`；查官方文档用 `knowledge action=search`。
 - 编译错误码（如 10505001、10905202）可以在 `references/quick-apis/18-error-code.md` 查，也可以用 `diagnose action=build`。

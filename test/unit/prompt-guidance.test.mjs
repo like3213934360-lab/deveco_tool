@@ -9,13 +9,13 @@ import { promptMetrics } from "../support/prompts.mjs";
 
 test("guidance covers discovery, standalone tools, safe continuation and evidence rules", async () => {
   const state = temporaryDirectory("deveco-guidance-");
-  const client = connect({ DEVECO_STATE_DIR: state, DEVECO_CONFIG: path.join(state, "none.json") });
+  const client = connect({ DEVECO_TOOL_PROFILE: "full", DEVECO_STATE_DIR: state, DEVECO_CONFIG: path.join(state, "none.json") });
   try {
     const { instructions } = (await client.initialize()).result;
     const { tools } = (await client.request("tools/list")).result;
     const byName = Object.fromEntries(tools.map((t) => [t.name, t]));
-    assert.match(instructions, /onWindowStageCreate before loadContent/);
-    assert.ok(instructions.includes("@Env(SystemProperties.WINDOW_AVOID_AREA)"));
+    assert.match(byName.project.description, /onWindowStageCreate before loadContent/);
+    assert.ok(byName.project.description.includes("@Env(SystemProperties.WINDOW_AVOID_AREA)"));
     assert.match(byName.project.description, /window_setup/);
     const uiOps = byName.ui.inputSchema.properties.op;
     assert.equal(uiOps.$ref, undefined);
@@ -24,13 +24,15 @@ test("guidance covers discovery, standalone tools, safe continuation and evidenc
     const batchOps = byName.ui.inputSchema.properties.steps.items.properties.op;
     assert.deepEqual(batchOps.enum, [...uiOps.enum, "wait"]);
     assert.match(byName.project.inputSchema.properties.scope.description, /does not isolate entry imports/);
-    for (const rule of [/doctor.*unknown\/failing/, /absolute project paths/, /Before answering.*ArkTS\/ArkUI\/@kit.*knowledge action=search\/read/,
-      /exact signatures: code action=lsp op=hover\/definition.*project SDK/, /SDK declarations.*successful build > official docs > community hints/,
+    for (const rule of [/doctor.*unknown\/failing/, /absolute project paths/, /discover query=/,
       /job action=wait, never repeat/, /Inspect needs_input before resume/,
       /DEVICE_AMBIGUOUS\/TEAM_AMBIGUOUS: ask the user/, /Invalid parameters execute nothing/,
-      /summaries.*any returned artifact id.*job action=read artifact_id=<id>.*line\/limit.*grep.*tracked local exports expire after 24h/,
-      /consent and setup\/tours automatically.*preserving selected defaults/, /ui act steps=.*ui assert.*save_flow.*then_flow/,
-      /Skill placement and updates are user-managed/]) assert.match(instructions, rule);
+      /job action=read artifact_id=<id>/]) assert.match(instructions, rule);
+    assert.match(byName.knowledge.description, /Before answering.*ArkTS\/ArkUI\/@kit.*knowledge action=search\/read/);
+    assert.match(byName.knowledge.description, /exact signatures.*code action=lsp op=hover\/definition.*project SDK/);
+    assert.match(byName.job.description, /line\/limit.*grep.*tracked local exports expire after 24h/);
+    assert.match(byName.skills.description, /Skill placement and updates are user-managed/);
+    assert.match(byName.ui.description, /save_flow/);
     for (const t of tools) assert.ok(!t.description.includes(instructions), `${t.name}: server must not duplicate the global prefix`);
     for (const t of tools) {
       assert.match(instructions.slice(0, 512), new RegExp(`\\b${t.name}\\b`), `${t.name}: discoverable before tool loading`);
@@ -66,8 +68,8 @@ test("guidance covers discovery, standalone tools, safe continuation and evidenc
     assert.match(byName.ui.description, /selector\/visible\/hidden: objects, e.g. \{"text":"Hi"\}/);
     for (const name of ["selector", "visible", "hidden"]) {
       assert.equal(byName.ui.inputSchema.properties[name].type, "object");
-      assert.equal(byName.ui.inputSchema.properties[name].$ref, "#/$defs/Selector");
-      assert.equal(byName.ui.inputSchema.$defs.Selector.type, "object");
+      assert.equal(byName.ui.inputSchema.properties[name].$ref, undefined);
+      assert.equal(byName.ui.inputSchema.properties[name].properties.text.type, "string");
     }
     assert.match(byName.ui.description, /act steps=\[.*waits for each element.*stops at first failure/);
     assert.match(byName.ui.description, /after=.*no extra observe/);

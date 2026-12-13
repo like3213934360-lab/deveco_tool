@@ -1,6 +1,6 @@
 import path from "node:path";
 import { defineJob, type Step, type StepContext } from "./core/jobs.js";
-import { invariant } from "./core/errors.js";
+import { invariant, ToolError, errorResult } from "./core/errors.js";
 import type { BuildTask } from "./domains/project.js";
 
 /** Project model honouring `modules: ["name@target"]`, and the plain module names. */
@@ -270,6 +270,8 @@ const hotStep = {
     const { hp, project, target, module, modules, file, externalModules } = await hotContext(ctx);
     const state = hp.readState(file);
     if (!module || !project.bundleName) return { path: "full", fallback_reason: "no entry module to quick-fix" };
+    if (!state?.install || !state.build_identity)
+      return { path: "full", fallback_reason: "no quick-fix baseline yet (recorded from the second deploy on)" };
     const { installStamp, pidOf } = await import("./domains/device.js");
     const [install, pid] = await Promise.all([installStamp(target, project.bundleName, ctx.signal), pidOf(target, project.bundleName, ctx.signal)]);
     const { scanInputs } = await import("./domains/input-scan.js");
@@ -326,6 +328,11 @@ const baselineStep = {
       const previous = hp.readState(file);
       const iterating = !!previous?.last_full && Date.now() - previous.last_full < ITERATING_MS;
       const base = { product: project.product, moduleTarget: module.target, module: module.name, modules, moduleRoot: module.root, target, last_full: Date.now() };
+      const issue = ctx.outputs.build?.hot_input_issue ?? ctx.outputs.shared_package?.hot_input_issue;
+      if (issue) {
+        await hp.writeState(file, { ...base, install: "", sources: {}, inputs: {} });
+        return { recorded: false, error: issue };
+      }
       if (!iterating) {
         // First deploy: remember it; the baseline compile is only paid when a second deploy follows.
         await hp.writeState(file, { ...base, install: "", sources: {}, inputs: {} });
@@ -367,6 +374,43 @@ const flowStep = {
     }
   },
 };
+
+/** Validate an explicitly requested baseline before changing the installed app. Recheck on job resume. */
+async function deploymentInputs(ctx: Pick<StepContext<RunInput>, "input" | "outputs" | "signal">) {
+  const issue = ctx.outputs.build?.hot_input_issue ?? ctx.outputs.shared_package?.hot_input_issue;
+  invariant(!ctx.input.hot_reload || !issue, "BASELINE_INCOMPATIBLE", "Build inputs could not be verified before installation",
+    { reason: issue, installed: false }, "Resolve the reported input and rebuild, or deploy without hot_reload");
+  const { buildOutputs } = await import("./domains/project.js");
+  const { project } = await projectOf(ctx.input);
+  // Only packages of the selected modules: never ship the watch HAP to a phone (or vice versa).
+  const selected = project.modules.filter((m) => (ctx.outputs.select.modules as string[]).includes(m.name));
+  const haps = ctx.outputs.build?.artifacts?.length
+    ? (ctx.outputs.build.artifacts as { path: string; module?: string; sha256: string }[]).filter((a) => !a.module || selected.some((m) => m.name === a.module))
+    : await buildOutputs(project, "assembleHap", selected.filter((m) => m.type !== "shared"));
+  invariant(haps.length, "NOT_FOUND", `No built package for ${selected.map((m) => m.name).join(", ")}`, undefined,
+    "Use run action=build_run, or project action=build modules=[...] first");
+  // HSPs are only needed when this app actually has shared modules; ship the ones built for this product.
+  const hsp = await buildOutputs(project, "assembleHsp", project.modules.filter((m) => m.type === "shared"));
+  for (const name of [ctx.input.hot_reload_module ?? []].flat()) invariant([...haps, ...hsp].some((p) => p.module === name),
+    "NOT_FOUND", `No package from this build for hot_reload_module ${name}`);
+  const paths = [...new Set([...haps.map((p: { path: string }) => p.path), ...hsp.map((p) => p.path)])];
+  const unsigned = paths.filter((p) => /-unsigned\.h[as]p$/.test(p));
+  const { fileSha256 } = await import("./core/files.js");
+  const package_files = ctx.input.hot_reload || ctx.input.debug_line || autoMode(ctx.input) ? await Promise.all(paths.map(async (path) => {
+    const artifact = [...haps, ...hsp].find((p) => p.path === path)!;
+    const sha256 = await fileSha256(path);
+    invariant(sha256 === artifact.sha256, "CONFLICT", "Package changed before deployment", { path });
+    return { path, module: artifact.module, sha256 };
+  })) : undefined;
+  if (ctx.input.hot_reload) {
+    const hp = await import("./domains/hotpath.js");
+    const identity = hp.hotIdentity(await hp.scanHotProject(project, ctx.signal));
+    invariant(package_files?.every((pkg) => hp.matchesBuiltPackage(pkg, identity)), "BASELINE_INCOMPATIBLE",
+      "The current inputs do not match every package receipt. Installation skipped", { installed: false },
+      "Use run action=build_run hot_reload=true to build a fresh baseline");
+  }
+  return { project, paths, package_files, unsigned };
+}
 
 /**
  * Device first, then the modules that belong on it (phone vs watch entry), then build/install only those.
@@ -449,6 +493,7 @@ const baseRunSteps = (build: boolean): Step<RunInput>[] => [
       const { uninstall } = await import("./domains/device.js");
       const project = inspectProject(ctx.input.project, ctx.input.product);
       invariant(project.bundleName, "PROJECT_INVALID", "bundleName missing");
+      if (ctx.input.hot_reload) await deploymentInputs(ctx);
       return uninstall(ctx.outputs.target.target, project.bundleName, ctx.signal);
     },
   },
@@ -456,29 +501,8 @@ const baseRunSteps = (build: boolean): Step<RunInput>[] => [
     id: "install",
     ...once,
     async run(ctx: { input: RunInput; outputs: Record<string, any>; signal: AbortSignal }) {
-      const { buildOutputs } = await import("./domains/project.js");
       const { install, installStamp } = await import("./domains/device.js");
-      const { project } = await projectOf(ctx.input);
-      // Only packages of the selected modules: never ship the watch HAP to a phone (or vice versa).
-      const selected = project.modules.filter((m) => (ctx.outputs.select.modules as string[]).includes(m.name));
-      const haps = ctx.outputs.build?.artifacts?.length
-        ? (ctx.outputs.build.artifacts as { path: string; module?: string; sha256: string }[]).filter((a) => !a.module || selected.some((m) => m.name === a.module))
-        : await buildOutputs(project, "assembleHap", selected.filter((m) => m.type !== "shared"));
-      invariant(haps.length, "NOT_FOUND", `No built package for ${selected.map((m) => m.name).join(", ")}`, undefined,
-        "Use run action=build_run, or project action=build modules=[...] first");
-      // HSPs are only needed when this app actually has shared modules; ship the ones built for this product.
-      const hsp = await buildOutputs(project, "assembleHsp", project.modules.filter((m) => m.type === "shared"));
-      for (const name of [ctx.input.hot_reload_module ?? []].flat()) invariant([...haps, ...hsp].some((p) => p.module === name),
-        "NOT_FOUND", `No package from this build for hot_reload_module ${name}`);
-      const paths = [...new Set([...haps.map((p: { path: string }) => p.path), ...hsp.map((p) => p.path)])];
-      const unsigned = paths.filter((p) => /-unsigned\.h[as]p$/.test(p));
-      const { fileSha256 } = await import("./core/files.js");
-      const package_files = ctx.input.hot_reload || ctx.input.debug_line || autoMode(ctx.input) ? await Promise.all(paths.map(async (path) => {
-        const artifact = [...haps, ...hsp].find((p) => p.path === path)!;
-        const sha256 = await fileSha256(path);
-        invariant(sha256 === artifact.sha256, "CONFLICT", "Package changed before deployment", { path });
-        return { path, module: artifact.module, sha256 };
-      })) : undefined;
+      const { project, paths, package_files, unsigned } = await deploymentInputs(ctx);
       const installed = await install(ctx.outputs.target.target, paths, ctx.signal);
       const stamp = project.bundleName ? await installStamp(ctx.outputs.target.target, project.bundleName, ctx.signal) : undefined;
       return { ...installed, packages: paths.map((p) => p.split(/[\\/]/).pop()), package_files, stamp, ...(unsigned.length ? { unsigned: unsigned.length } : {}) };
@@ -504,8 +528,15 @@ const baseRunSteps = (build: boolean): Step<RunInput>[] => [
       }
       if (ctx.input.hot_reload) {
         const { recordBaseline } = await import("./domains/hotreload.js");
-        await recordBaseline(project, ctx.input.hot_reload_module ?? main.module, project.bundleName, ctx.outputs.target.target, ctx.signal, ctx.outputs.install?.package_files,
-          { installed: ctx.outputs.install?.stamp, debugLine: ctx.input.debug_line, launch: { module: main.module, ability: ctx.input.ability ?? main.ability } });
+        try {
+          await recordBaseline(project, ctx.input.hot_reload_module ?? main.module, project.bundleName, ctx.outputs.target.target, ctx.signal, ctx.outputs.install?.package_files,
+            { installed: ctx.outputs.install?.stamp, debugLine: ctx.input.debug_line, launch: { module: main.module, ability: ctx.input.ability ?? main.ability } });
+        } catch (error) {
+          ctx.signal.throwIfAborted();
+          const failure = errorResult(error);
+          throw new ToolError(failure.code, failure.message, { ...failure.details, installed: true, launched: true, baseline: false },
+            failure.hint ?? "App installed and launched. Fix the reported issue before using hot reload.");
+        }
       }
       return result;
     },
@@ -585,8 +616,9 @@ singleStepJob<import("./domains/project-test.js").ProjectTestInput>("project_tes
   (await import("./domains/project-test.js")).runProjectTests(ctx.input, ctx.signal, ctx.job_id), once);
 singleStepJob<import("./domains/memory-profiler.js").MemoryProfileOptions>("memory_profile", "analyze", async (ctx) =>
   (await import("./domains/memory-profiler.js")).analyzeMemory(ctx.input, ctx.signal, ctx.job_id));
-singleStepJob<import("./domains/profiler.js").ProfileOptions & { target?: string }>("device_profile", "profile", async (ctx) => {
+singleStepJob<import("./domains/profiler.js").ProfileOptions & { target?: string; capture?: import("./domains/memory-capture.js").CaptureKind }>("device_profile", "profile", async (ctx) => {
   const target = ctx.input.target ?? await (await import("./domains/device.js")).resolveTarget(ctx.input.target, ctx.signal);
+  if (ctx.input.capture) return (await import("./domains/memory-capture.js")).captureMemory(target, ctx.input.capture, ctx.input.bundle, ctx.input.seconds, ctx.signal, ctx.job_id);
   return (await import("./domains/profiler.js")).profileColdStart(target, ctx.input, ctx.signal, ctx.job_id);
 }, once);
 singleStepJob<import("./domains/verify.js").VerifyInput>("verify", "verify", async (ctx) =>

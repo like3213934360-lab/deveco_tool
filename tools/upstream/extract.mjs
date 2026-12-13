@@ -365,10 +365,13 @@ export function cliCommands(cmdFiles, entryFile, sharedChoices = new Map()) {
       if (ts.isIdentifier(expr.expression)) {
         const fn = functions.get(expr.expression.text), target = expr.arguments[0];
         const id = target && ts.isIdentifier(target) ? bindings.get(target.text) : undefined;
-        if (fn && id !== undefined && depth < 12) {
-          const args = new Map(), childValues = new Map(values);
+        // A helper can also capture its command from module scope, taking just the task name.
+        const closure = fn && typeof literal(target, values) === "string" && /\.command\s*\(/.test(fn.body.getText(src));
+        if (fn && (id !== undefined || closure) && depth < 12) {
+          const args = new Map(top), childValues = new Map(values);
           for (const [i, param] of fn.parameters.entries()) if (ts.isIdentifier(param.name)) {
             const arg = expr.arguments[i];
+            args.delete(param.name.text);
             if (arg && ts.isIdentifier(arg) && bindings.has(arg.text)) args.set(param.name.text, bindings.get(arg.text));
             childValues.set(param.name.text, literal(arg, values));
           }
@@ -417,6 +420,39 @@ export function cliCommands(cmdFiles, entryFile, sharedChoices = new Map()) {
     };
     const top = new Map([...vars].filter(([key]) => key.startsWith(`${file}:`)).map(([key, id]) => [key.slice(file.length + 1), id]));
     for (const s of src.statements) visit(s, top, new Map(), 0, false);
+
+    // Some roots dispatch by argument shape. Only follow reachable parseAsync calls on
+    // imported Commander instances. Other expressions inside action callbacks do not register tools.
+    const imports = new Map();
+    for (const s of src.statements) {
+      if (!ts.isImportDeclaration(s) || !s.importClause?.name || !ts.isStringLiteral(s.moduleSpecifier)) continue;
+      const target = files.get(path.resolve(path.dirname(file), s.moduleSpecifier.text.replace(/\.js$/, ".ts")));
+      const def = target && exportsByFile.get(target)?.def;
+      if (def) imports.set(s.importClause.name.text, vars.get(target + ":" + def));
+    }
+    for (const [name, init] of constants) {
+      const parent = top.get(name);
+      if (parent === undefined || !imports.size) continue;
+      const visited = new Set();
+      const routes = n => {
+        if (ts.isCallExpression(n)) {
+          const callee = n.expression;
+          if (ts.isIdentifier(callee) && functions.has(callee.text) && !visited.has(callee.text)) {
+            visited.add(callee.text);
+            routes(functions.get(callee.text).body);
+          }
+          if (ts.isPropertyAccessExpression(callee) && callee.name.text === "parseAsync" && ts.isIdentifier(callee.expression)) {
+            const child = imports.get(callee.expression.text);
+            if (child !== undefined && child !== parent) nodes.get(parent).children.push(child);
+          }
+        }
+        if (!ts.isFunctionLike(n)) ts.forEachChild(n, routes);
+      };
+      for (let expr = init; ts.isCallExpression(expr) && ts.isPropertyAccessExpression(expr.expression); expr = expr.expression.expression) {
+        const handler = expr.arguments[0];
+        if (expr.expression.name.text === "action" && handler && (ts.isArrowFunction(handler) || ts.isFunctionExpression(handler))) routes(handler.body);
+      }
+    }
     for (const [name, fn] of functions) {
       const ret = fn.body.statements.find(ts.isReturnStatement)?.expression;
       if (!ret || !ts.isIdentifier(ret) || !top.has(ret.text)) continue;
@@ -494,11 +530,22 @@ function cliMcp(root) {
   const dir = path.join(root, "packages/cli/mcp/src-server");
   for (const file of walk(dir, isSrc)) {
     const text = read(file);
+    // A named inputSchema can be shared by a registration loop or a direct .add call.
+    const namedParams = (name, prefix) => {
+      const decl = new RegExp("\\bconst\\s+" + name + "\\s*=\\s*(z\\.object\\()").exec(text);
+      if (!decl) return [];
+      const end = decl.index + decl[0].length;
+      return zodParams("inputSchema: " + text.slice(end - decl[1].length, matchBracket(text, end - 1) + 1), prefix);
+    };
+    const parameters = (def, prefix) => {
+      const ref = /\binputSchema:\s*(\w+)\s*[,}]/.exec(def)?.[1];
+      return ref ? namedParams(ref, prefix) : zodParams(def, prefix);
+    };
     // toolRouter.add({ name: 'x', ..., inputSchema: z.object({...}) }, handler)
     for (const m of text.matchAll(/\.add\(\s*\{\s*name:\s*['"`]([A-Za-z_]+)['"`]/g)) {
       const open = text.indexOf("{", m.index);
       const def = text.slice(open, matchBracket(text, open) + 1);
-      items.push(`climcp:tool:${m[1]}`, ...zodParams(def, `climcp:tool:${m[1]}`));
+      items.push(`climcp:tool:${m[1]}`, ...parameters(def, `climcp:tool:${m[1]}`));
     }
     // Array-driven registration: `for (const { name } of this.getX()) toolRouter.add({ name, ..., inputSchema: <var> })`
     // — tool names come from the returned array literal, parameters from the shared schema variable.
@@ -509,8 +556,7 @@ function cliMcp(root) {
       // Skip a return-type annotation (which may contain `{...}` / `<...>`) to the body's `{` at line end.
       const bodyOpen = text.slice(fn.index).search(/\{\s*\n/) + fn.index;
       const body = text.slice(bodyOpen, matchBracket(text, bodyOpen) + 1);
-      const schemaDecl = new RegExp(`const\\s+${loop[2]}\\s*=\\s*z\\.object\\(`).exec(text);
-      const params = schemaDecl ? zodParams(`inputSchema: ${text.slice(schemaDecl.index + schemaDecl[0].length - 9, matchBracket(text, schemaDecl.index + schemaDecl[0].length - 1) + 1)}`, "") : [];
+      const params = namedParams(loop[2], "");
       for (const f of body.matchAll(/name:\s*['"`]([A-Za-z_]+)['"`]/g)) {
         items.push(`climcp:tool:${f[1]}`, ...params.map((p) => `climcp:tool:${f[1]}${p}`));
       }
@@ -521,7 +567,7 @@ function cliMcp(root) {
       const open = text.lastIndexOf("{", m.index);
       const def = text.slice(open, matchBracket(text, open) + 1);
       if (!/inputSchema/.test(def)) continue;
-      items.push(`climcp:tool:${m[1]}`, ...zodParams(def, `climcp:tool:${m[1]}`));
+      items.push(`climcp:tool:${m[1]}`, ...parameters(def, `climcp:tool:${m[1]}`));
     }
   }
   return items;

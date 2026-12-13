@@ -62,10 +62,10 @@ export function matchesBuiltPackage(pkg: { path: string; sha256: string }, ident
  * code. Content-based like the source snapshot (an edit that is reverted is no change); each capture
  * reads the selected inputs, including external HAR files with unchanged timestamps.
  */
-export function inputsSnapshot(root: string, externalModules: string[] = [], check?: () => void): SourceSnapshot {
+export function inputsSnapshot(root: string, externalModules: string[] = [], check?: () => void, sources?: SourceSnapshot): SourceSnapshot {
   const skip = new Set(["node_modules", "oh_modules", "build", ".hvigor", ".git", ".idea", ".cxx", ".preview", ".arkpilot", ".local", ".scratch", ".agents", ".codex"]);
   const base = path.resolve(root);
-  const out: SourceSnapshot = {};
+  const out: SourceSnapshot = Object.create(null);
   const buffer = Buffer.allocUnsafe(64 * 1024);
   const stack = [base, ...new Set(externalModules)];
   while (stack.length) {
@@ -77,11 +77,27 @@ export function inputsSnapshot(root: string, externalModules: string[] = [], che
       const full = path.join(dir, e.name);
       if (e.isDirectory()) { stack.push(full); continue; }
       const rel = path.relative(base, full).replaceAll("\\", "/");
-      // Only the source snapshot's patchable files and SDK-generated profiles are excluded.
-      const local = !rel.startsWith("../") && !path.isAbsolute(rel);
-      if ((local && trackedSource(rel) && /\/src\/main\/ets\//.test(rel)) || e.name === "BuildProfile.ets") continue;
+      if (e.name === "BuildProfile.ets") continue;
+      const source = !rel.startsWith("../") && !path.isAbsolute(rel) && trackedSource(rel);
+      const patchable = source && /\/src\/main\/ets\//.test(rel);
+      if (e.isSymbolicLink()) {
+        // Native SDKs often contain library aliases. A link is a build input even under
+        // src/main/ets: changing the target must invalidate any existing patch baseline.
+        const link = fs.readlinkSync(full);
+        const real = fs.realpathSync(full);
+        if (!fs.statSync(real).isFile()) throw new Error(`Cannot prove build inputs for non-file link: ${full}`);
+        const value = snapshotFile(real, buffer, check);
+        if (fs.readlinkSync(full) !== link || fs.realpathSync(full) !== real)
+          throw new Error(`Build input link changed while scanning: ${full}`);
+        out[rel] = `link:${value.split(":")[1]}:${sha256(JSON.stringify([link, real, value]))}`;
+        if (source && sources) sources[rel] = value;
+        continue;
+      }
       if (!e.isFile()) throw new Error(`Cannot prove build inputs for non-regular file: ${full}`);
-      out[rel] = snapshotFile(full, buffer, check);
+      if (patchable && !sources) continue;
+      const value = snapshotFile(full, buffer, check);
+      if (source && sources) sources[rel] = value;
+      if (!patchable) out[rel] = value;
     }
   }
   return out;

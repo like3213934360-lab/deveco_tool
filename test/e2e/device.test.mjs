@@ -9,7 +9,7 @@ import { app, claimBaselines, required, session, sha } from "../support/acceptan
 import { waitJob } from "../support/mcp.mjs";
 
 test("launch smoke detects a covered control and clears the finding after repair", async (t) => {
-  const { job, project, target, file, defer } = await app(t);
+  const { job, project, target, file, defer, ui } = await app(t);
   const entry = path.join(project, file), original = fs.readFileSync(entry);
   const deploy = async () => (await job("run", { action: "build_run", project, target, run_mode: "full", wait: 0 })).result.launch;
   defer(async () => { fs.writeFileSync(entry, original); await deploy(); });
@@ -19,7 +19,7 @@ struct Index {
   @State last: string = 'Smoke probe';
   build() {
     Column() {
-      Text(this.last).fontSize(28)
+      Text(this.last).id('HitResult').fontSize(28)
       Stack() {
         Button('Covered control').id('Covered').width(180).height(60).onClick(() => { this.last = 'Covered'; })
         Button('Cover').id('Cover').width(180).height(60).onClick(() => { this.last = 'Cover'; })
@@ -28,13 +28,21 @@ struct Index {
   }
 }`;
   fs.writeFileSync(entry, blocked);
-  const failed = await deploy();
-  assert.equal(failed.smoke, "FAIL_UI_OVERLAP", JSON.stringify(failed));
-  assert.ok(failed.overlap.hits.some(hit => hit.covered.id === "Covered" && hit.cover.id === "Cover"));
+  const verifyHit = async (text) => {
+    await ui({ action: "act", op: "click", selector: { key: "Covered" } });
+    assert.equal((await ui({ action: "assert", visible: { key: "HitResult", text, exact: true } })).passed, true);
+  };
+  const warning = await deploy();
+  assert.equal(warning.smoke, "PASS", JSON.stringify(warning));
+  assert.ok(warning.overlap.warnings > 0);
+  assert.ok(warning.overlap.hits.some(hit => hit.covered.id === "Covered" && hit.cover.id === "Cover" && hit.confidence < 1));
+  await verifyHit("Cover");
   fs.writeFileSync(entry, blocked.replace("Stack()", "Column()"));
   const repaired = await deploy();
   assert.equal(repaired.smoke, "PASS", JSON.stringify(repaired));
   assert.equal(repaired.overlap.status, "passed");
+  assert.ok(!repaired.overlap.hits.some(hit => hit.covered.id === "Covered" && hit.cover.id === "Cover"));
+  await verifyHit("Covered");
 });
 
 test("device", async (t) => {

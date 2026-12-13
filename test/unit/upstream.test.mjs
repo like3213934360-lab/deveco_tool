@@ -135,3 +135,47 @@ test("every decision rule and item is well-formed", () => {
     else assert.ok(x.reason, `${id}: ${x.status} needs a reason`);
   }
 });
+
+test("collects captured task names, reachable CLI dispatch and named MCP schemas without invoking callbacks", (t) => {
+  const work = workspace("upstream-routes");
+  t.after(work.remove);
+  const cli = work.directory, src = path.join(cli, "packages/cli/src"), mcp = path.join(cli, "packages/cli/mcp/src-server");
+  fs.mkdirSync(src, { recursive: true });
+  fs.mkdirSync(mcp, { recursive: true });
+  fs.writeFileSync(path.join(src, "cli.ts"), [
+    "import parent from './parent.js';",
+    "program.addCommand(parent);",
+  ].join("\n"));
+  fs.writeFileSync(path.join(src, "parent.ts"), [
+    "import receiver, { other } from './receiver.js';",
+    "import unused from './unused.js';",
+    "function register(name: string) { parent.command(name).arguments('[args...]'); }",
+    "function invoke(args) { return receiver.parseAsync(args, {from:'user'}); }",
+    "function dispatch(args) { if (args.length) return invoke(args); }",
+    "function unreachable(args) { return unused.parseAsync(args); }",
+    "const parent = new Command('verify').action(async () => {",
+    "  parent.command('not-a-registration');",
+    "  await dispatch([]);",
+    "});",
+    "register('test');",
+    "register('onDeviceTest');",
+    "export default parent;",
+  ].join("\n"));
+  for (const name of ["receiver", "unused"]) {
+    fs.writeFileSync(path.join(src, name + ".ts"), "const route = new Command('" + name + "').argument('[bundle]').option('--template <id>');\nexport default route;");
+  }
+  fs.writeFileSync(path.join(mcp, "tools.ts"), [
+    "const mapArgsSchema = z.object({ target: z.string(), max: z.number() });",
+    "const queryArgsSchema = z.object({ includeCode: z.boolean().optional() });",
+    "router.add({ name: 'codebaseMap', inputSchema: mapArgsSchema }, handler);",
+    "router.add({ name: 'codebaseQuery', inputSchema: queryArgsSchema }, handler);",
+  ].join("\n"));
+  const keys = extract({ code: cli, cli });
+  assert.deepEqual(keys, [
+    "cli:cmd:verify", "cli:cmd:verify onDeviceTest", "cli:cmd:verify onDeviceTest:arg:args",
+    "cli:cmd:verify receiver", "cli:cmd:verify receiver:arg:bundle", "cli:cmd:verify receiver:opt:--template",
+    "cli:cmd:verify test", "cli:cmd:verify test:arg:args", "climcp:tool:codebaseMap",
+    "climcp:tool:codebaseMap:param:max", "climcp:tool:codebaseMap:param:target",
+    "climcp:tool:codebaseQuery", "climcp:tool:codebaseQuery:param:includeCode",
+  ]);
+});

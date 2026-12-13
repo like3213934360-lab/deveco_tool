@@ -1,11 +1,19 @@
 ---
 name: deveco-mcp-workflow
-description: 使用 DevEco MCP 进行鸿蒙开发、构建部署、测试和排错；选择工具、复用 UI 路径并核验结果。适用于鸿蒙开发任务或不确定工具调用顺序时。
+description: 鸿蒙工程构建、部署、热重载、工具选型和多步骤验证。需要在 DevEco MCP 中选操作、继续后台任务或查找制品时使用。单项 ArkUI 开发、性能分析、页面验收可直接用对应专项技能。
 ---
 
 # DevEco MCP 工作流
 
 优先使用 MCP 已有能力；具体参数以当前工具定义为准，不重复拼装同一套 SDK／HDC 流程。
+
+## 最短调用路径
+
+- 已知操作和参数就直接调用。不清楚选哪个时用 `discover query="快速滑动掉帧"`，知道操作但缺参数时用 `discover query="ui.perf"`。按第一项的 inputSchema 和示例组装，替换示例路径、设备和坐标。搜索不执行操作。
+- 下文用 `工具 操作` 简写，调用时操作写进 `action`。以当前宿主可见字段为准，专项字段按返回的结构放在 `options` 中。完整模式下直接平铺。不要把同一个参数传两遍。
+- 首次接手工程用 `code map`，按符号或资源找位置用 `code query`，核对修改波及的模块、测试和 Flow 用 `code impact files=[...]`。静态候选需复核，LSP 索引状态用 `code lsp op=status`。
+- 能用同一条调用完成时就合并。只需要简短列表可用支持的 `view=summary`。要排查工具本身慢、反复试错时用 `job metrics`。统计只覆盖当前进程最近的调用，后台作业另看 elapsed_ms。
+- 内置版本和项目副本独立。需要检查差异时用 `skills compare scope=project project=<root> host=codex`。更新位置由用户管理。
 
 ## 选工具
 
@@ -21,13 +29,13 @@ description: 使用 DevEco MCP 进行鸿蒙开发、构建部署、测试和排�
 | 多步验收 | 交互检查用 `ui test_start → test_step → review → test_finish`；工程已有验证计划用 `project action=verify plan=...`。`review` 先取图，实际审查后再提交结论 |
 | 编译错误或崩溃 | 按诊断与 `hint` 修复后重跑；启动失败先看 `crash.source`，其他崩溃读取 `hmos-runtime-fix-skill`，用 `diagnose action=crash project=<root> bundle=...` 定位 |
 | API 与文档 | `knowledge search/read`；精确签名用 `code action=lsp op=hover/definition` 查工程 SDK。C/C++ 先 `project build task=compileNative`；云端查询用 `knowledge source=cloud` |
-| 专项检查 | `ui visual/layout/perf/form` 分别用于画面对比、布局、滑动性能、卡片宿主；`device` 处理日志、文件和数据库。缺签名用 `auth/sign`，模拟器用 `emulator` |
+| 专项检查 | 掉帧、启动、内存用 `hmos-performance`。设计转页面用 `hmos-design-to-arkui`。界面和路径回归用 `hmos-ui-verification`。`device` 处理日志、文件和数据库。缺签名用 `auth/sign`，模拟器用 `emulator` |
 
 ## 复用 UI 路径
 
 重复进入同一页面、修复后重测或部署后返回目标页时，**先查已有 Flow，再决定是否手动走路径**，不必等用户说“录制”。
 
-1. `ui_flow action=list project=<root>`，对匹配目标的路径 `show id=<id>`。核对应用、步骤、最终断言、变量及起点：`restart` 会重启应用，`attach` 从当前页面继续。已有名字不保证适合当前界面；只执行本次任务授权的操作。
+1. `ui_flow action=list project=<root> query=<页面名或控件文案>`，对匹配目标的路径 `show id=<id>`。核对应用、步骤、最终断言、变量及起点：`restart` 会重启应用，`attach` 从当前页面继续。已有名字不保证适合当前界面；只执行本次任务授权的操作。
 2. 已有合适路径：单独进入用 `ui_flow action=replay project=<root> target=<device> id=<id>`；部署后返回用 `run action=build_run ... then_flow=<id>`，路径须适合应用启动后的页面。输入值按 `show` 的要求传 `variables` 或 `flow_variables`。
 3. 没有可复用路径：首次执行已知步骤时，加最终断言和 `save_flow`；保存默认按应用启动页回放，应从该页开始记录完整路径。例子中的选择器须替换为实际观察到的控件：
 

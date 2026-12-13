@@ -1,6 +1,6 @@
 import path from "node:path";
 import { parentPort } from "node:worker_threads";
-import { analysisInputs, sourceIdentity, comparePreflight, snapshotSources } from "./domains/preflight.js";
+import { analysisInputs, sourceIdentity, comparePreflight, type SourceSnapshot } from "./domains/preflight.js";
 import { inputsSnapshot } from "./domains/hotpath.js";
 import type { InputScan } from "./domains/input-scan.js";
 
@@ -10,9 +10,11 @@ port.on("message", ({ id, input, cancel }: { id: number; input: InputScan; cance
   const check = () => { if (Atomics.load(cancel, 0)) throw new Error("Source scan cancelled"); };
   const scan = () => {
     check();
-    if (input.kind === "hot") return {
-      sources: snapshotSources(input.project, check), inputs: inputsSnapshot(input.project, input.externalModules, check),
-    };
+    if (input.kind === "hot") {
+      const sources: SourceSnapshot = {};
+      const inputs = inputsSnapshot(input.project, input.externalModules, check, sources);
+      return { sources, inputs };
+    }
     if (input.kind === "key") {
       // An incomplete or over-budget snapshot has no reusable result. The real SDK still checks it.
       try {

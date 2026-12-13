@@ -1,6 +1,6 @@
 {
   "name": "deveco-mcp",
-  "version": "4.0.0",
+  "version": "5.0.0",
   "description": "Lean HarmonyOS MCP server: build, deploy, device UI, code intelligence and updatable knowledge packs for any MCP host.",
   "type": "module",
   "license": "MIT",
@@ -38,6 +38,7 @@
     "test:emulator-controls": "node tools/build.mjs && node --test --test-concurrency=1 --test-name-pattern=\"^disposable emulator system controls$\" test/e2e/device-controls.test.mjs",
     "test:model": "node test/model/eval.mjs",
     "test:models": "node test/model/matrix.mjs",
+    "test:model-skills": "node test/model/skill-eval.mjs",
     "test:model-report": "node test/model/report.mjs",
     "test:prompts": "node test/support/prompts.mjs",
     "test:recording": "node tools/build.mjs && node --test test/e2e/recording.test.mjs",

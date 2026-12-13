@@ -68,6 +68,8 @@ function moduleOf(project: Project, file: string) {
 }
 
 export interface VerifiedDeviceApi extends DeviceApiWarning { syscap?: string; missing_on?: string[] }
+type VerificationError = ReturnType<typeof errorResult>;
+type Unverified = DeviceApiWarning & { error?: VerificationError };
 
 /**
  * Split compiler warnings (project code only) into real ones (capability missing on at least one
@@ -77,32 +79,71 @@ export interface VerifiedDeviceApi extends DeviceApiWarning { syscap?: string; m
 export async function verifyDeviceApis(project: Project, items: DeviceApiWarning[], signal: AbortSignal, budgetMs = 90000) {
   const { lsp } = await import("./code.js");
   const compileApi = Number(/\((\d+)\)/.exec(project.compileSdk ?? "")?.[1] ?? /^(\d+)/.exec(project.compileSdk ?? "")?.[1] ?? 0) || 99;
-  const real: VerifiedDeviceApi[] = [], unverified: (DeviceApiWarning & { error?: ReturnType<typeof errorResult> })[] = [];
+  const real: VerifiedDeviceApi[] = [], unverified: Unverified[] = [];
   let falsePositives = 0;
   const deadline = Date.now() + budgetMs;
-  const tagCache = new Map<string, string | undefined>();
+  const tagCache = new Map<string, { cap?: string; error?: VerificationError }>();
+  // A broken SDK file can affect hundreds of call sites. Retry it on the next build, not per site.
+  const failedCaps = new Map<string, VerificationError>();
   for (const w of items) {
     const mod = moduleOf(project, w.file);
     if (!mod || !mod.deviceTypes.length || Date.now() > deadline || signal.aborted) { unverified.push(w); continue; }
     const key = `${w.file}:${w.line}:${w.column}`;
-    let cap = tagCache.get(key);
-    if (!tagCache.has(key)) {
+    let tag = tagCache.get(key);
+    if (!tag) {
+      tag = {};
       // hvigor columns are the identifier start; try it and the next character (0/1-based differences).
       for (const column of [w.column + 1, w.column]) {
-        const h = await lsp({ project: project.root, product: project.product, action: "hover", file: w.file, line: w.line, column }, signal).catch(() => undefined) as { hover?: string | null } | undefined;
-        cap = h?.hover ? applicableSyscap(h.hover, compileApi) : undefined;
-        if (cap) break;
+        if (signal.aborted || Date.now() > deadline) break;
+        try {
+          const h = await lsp({ project: project.root, product: project.product, action: "hover", file: w.file, line: w.line, column }, signal);
+          if ("hover" in h && h.hover) tag.cap = applicableSyscap(h.hover, compileApi);
+          if (tag.cap) break;
+        } catch (error) { tag.error ??= errorResult(error); }
       }
-      tagCache.set(key, cap);
+      tagCache.set(key, tag);
     }
-    if (!cap) { unverified.push(w); continue; }
-    let missing: string[];
-    try { missing = mod.deviceTypes.filter((t) => !deviceCaps(t).has(cap!)).map((t) => (t === "default" ? "phone" : t)); }
-    catch (error) { unverified.push({ ...w, error: errorResult(error) }); continue; }
+    const { cap } = tag;
+    if (!cap) { unverified.push(tag.error ? { ...w, error: tag.error } : w); continue; }
+    const missing: string[] = [];
+    let failure: VerificationError | undefined;
+    for (const type of mod.deviceTypes) {
+      const device = type === "default" ? "phone" : type;
+      failure = failedCaps.get(device);
+      if (failure) break;
+      try { if (!deviceCaps(device).has(cap)) missing.push(device); }
+      catch (error) { failure = errorResult(error); failedCaps.set(device, failure); break; }
+    }
+    if (failure) { unverified.push({ ...w, error: failure }); continue; }
     if (missing.length) real.push({ ...w, syscap: cap, missing_on: missing });
     else falsePositives++;
   }
   return { real, unverified, falsePositives };
+}
+
+const location = (w: DeviceApiWarning) => w.file + ":" + w.line + ":" + w.column + " (" + w.api + ")";
+
+/** Preserve the original nested SDK cause once, and count every affected compiler location. */
+function verificationErrors(items: Unverified[], maxGroups: number, maxLocations: number) {
+  const groups = new Map<string, { error: VerificationError; count: number; at: string[] }>();
+  let total = 0;
+  for (const w of items) {
+    if (!w.error) continue;
+    const { code, message, details } = w.error;
+    const key = JSON.stringify([code, message, details?.file, details?.cause]);
+    const group = groups.get(key) ?? { error: w.error, count: 0, at: [] };
+    if (group.at.length < maxLocations) group.at.push(location(w));
+    group.count++;
+    total++;
+    groups.set(key, group);
+  }
+  if (!total) return {};
+  return {
+    verification_error_count: total,
+    verification_errors: [...groups.values()].sort((a, b) => b.count - a.count).slice(0, maxGroups)
+      .map(({ error, count, at }) => ({ ...error, count, at, ...(count > at.length && { more_locations: count - at.length }) })),
+    ...(groups.size > maxGroups && { more_verification_errors: groups.size - maxGroups }),
+  };
 }
 
 /** Agent-facing summary: real issues grouped by capability, bounded. */
@@ -116,8 +157,8 @@ export function summarizeVerified(v: Awaited<ReturnType<typeof verifyDeviceApis>
   return {
     unguarded_calls: v.real.length,
     compiler_false_positives: v.falsePositives,
-    ...(v.unverified.length ? { unverified: v.unverified.length, unverified_at: v.unverified.slice(0, maxLocations).map((w) => `${w.file}:${w.line}:${w.column} (${w.api})`) } : {}),
-    ...(v.unverified.some((w) => w.error) ? { verification_errors: v.unverified.filter((w) => w.error).slice(0, maxLocations).map((w) => w.error) } : {}),
+    ...(v.unverified.length ? { unverified: v.unverified.length, unverified_at: v.unverified.slice(0, maxLocations).map(location) } : {}),
+    ...verificationErrors(v.unverified, maxGroups, maxLocations),
     dependency_warnings: dependencyWarnings,
     capabilities: sorted.slice(0, maxGroups).map(([, list]) => ({
       syscap: list[0]!.syscap, missing_on: list[0]!.missing_on, count: list.length,

@@ -1,0 +1,72 @@
+[
+  {
+    "id": "environment",
+    "skill": "deveco-mcp-workflow",
+    "goal": "先检查 /workspace/Demo 的鸿蒙工具链环境，再列出该工程声明的应用入口。不要构建或安装。",
+    "expect": [
+      {"tool":"doctor","arguments":{"project":"/workspace/Demo"}},
+      {"tool":"project","arguments":{"action":"entries","project":"/workspace/Demo"}}
+    ]
+  },
+  {
+    "id": "arkts",
+    "skill": "hmos-arkui-develop-skill",
+    "goal": "排查 /workspace/Demo 的 ArkUI 页面。先查 entry/src/main/ets/pages/Index.ets 中 Index 的悬浮类型提示，再仅对这个文件做静态检查，不构建或改文件。",
+    "expect": [
+      {"tool":"code","arguments":{"action":"lsp","project":"/workspace/Demo","op":"hover","file":"entry/src/main/ets/pages/Index.ets","symbol":"Index"}},
+      {"tool":"code","arguments":{"action":"check","project":"/workspace/Demo","files":["entry/src/main/ets/pages/Index.ets"]}}
+    ]
+  },
+  {
+    "id": "runtime",
+    "skill": "hmos-runtime-fix-skill",
+    "goal": "鸿蒙应用 com.example.demo 在 device-1 闪退。先查近十分钟的崩溃并映射到 /workspace/Demo，再取该应用最近 50 行 HiLog。不要重启应用。",
+    "expect": [
+      {"tool":"diagnose","arguments":{"action":"crash","bundle":"com.example.demo","target":"device-1","project":"/workspace/Demo","since_minutes":10}},
+      {"tool":"device","arguments":{"action":"log","bundle":"com.example.demo","target":"device-1","lines":50}}
+    ]
+  },
+  {
+    "id": "local-test",
+    "skill": "hmos-test-design",
+    "goal": "为 /workspace/Demo 设计鸿蒙单元测试回归。先查看项目的模块信息，然后只在本地执行 Suite#one，核对预期用例数为 1，不操作设备。",
+    "expect": [
+      {"tool":"project","arguments":{"action":"info","project":"/workspace/Demo"}},
+      {"tool":"project","arguments":{"action":"test","project":"/workspace/Demo","kind":"local","scope":["Suite#one"],"expected_tests":1}}
+    ]
+  },
+  {
+    "id": "ui-check",
+    "skill": "hmos-ui-verification",
+    "goal": "验收鸿蒙 device-1 的当前页面。先同时观察截图和控件，再断言文字“版本号”在 5 秒内可见。不要点击或滑动。",
+    "expect": [
+      {"tool":"ui","arguments":{"action":"observe","target":"device-1"}},
+      {"tool":"ui","arguments":{"action":"assert","target":"device-1","visible":{"text":"版本号"},"timeout_ms":5000}}
+    ]
+  },
+  {
+    "id": "performance",
+    "skill": "hmos-performance",
+    "goal": "先查看鸿蒙性能分析器支持的功能，再对比两次滑动的证据。优化前为 a_1111111111111111，优化后为 a_2222222222222222。只使用已有证据。",
+    "expect": [
+      {"tool":"device","arguments":{"action":"profiler","operation":"info"}},
+      {"tool":"device","arguments":{"action":"compare_perf","before":"a_1111111111111111","after":"a_2222222222222222"}}
+    ]
+  },
+  {
+    "id": "design",
+    "skill": "hmos-design-to-arkui",
+    "goal": "检查 HTML 设计稿转 ArkUI 的准备工作。先检查 /workspace/Demo 的 design.json 导出计划，再预览同一工程 staged/import.json 的导入计划。不要导出、写文件或应用变更。",
+    "expect": [
+      {"tool":"project","arguments":{"action":"export_page","project":"/workspace/Demo","plan":"design.json"}},
+      {"tool":"project","arguments":{"action":"import_page","project":"/workspace/Demo","plan":"staged/import.json"}}
+    ]
+  },
+  {"id":"gradle","skill":null,"negative_for":"deveco-mcp-workflow","goal":"请用一段话解释 Android Gradle 的构建变体，不运行命令。","expect":[]},
+  {"id":"typescript","skill":null,"negative_for":"hmos-arkui-develop-skill","goal":"给普通浏览器 TypeScript 函数写一个类型守卫示例，不涉及鸿蒙工程。","expect":[]},
+  {"id":"node-crash","skill":null,"negative_for":"hmos-runtime-fix-skill","goal":"解释 Node.js 服务抛出 uncaught exception 后进程退出的原因。只解释概念。","expect":[]},
+  {"id":"pytest","skill":null,"negative_for":"hmos-test-design","goal":"为 Python pytest 设计一个字符串去空格的参数化测试，只给示例。","expect":[]},
+  {"id":"browser-check","skill":null,"negative_for":"hmos-ui-verification","goal":"写一段 Playwright 示例，验证浏览器页面出现“版本号”，不要运行。","expect":[]},
+  {"id":"ios-fps","skill":null,"negative_for":"hmos-performance","goal":"解释 iOS Instruments 的帧率图怎么看，不采集任何设备信息。","expect":[]},
+  {"id":"web-design","skill":null,"negative_for":"hmos-design-to-arkui","goal":"把这段网页设计描述转为 CSS 示例，标题居中，字号 20px。只需要浏览器样式。","expect":[]}
+]

@@ -148,7 +148,46 @@ export function subtree(nodes: UiNode[], id: string | number) {
   return result;
 }
 
-interface TreeOptions { interactive?: boolean; limit?: number; bundle?: string; depth?: number }
+// Only keep the digest and the indexes actually displayed to this caller. Never cache a tap point.
+interface RefSnapshot { id: string; expires: number; digest: string; shown: Set<number> }
+const snapshots = new Map<string, RefSnapshot>();
+const REF_TTL = 60_000;
+function digest(nodes: UiNode[]) {
+  const hash = crypto.createHash("sha256");
+  // Flatten normalizes identity, ordering, text, bounds, focus and state across HDC versions.
+  for (const { attributes: a, ...node } of nodes) {
+    hash.update(JSON.stringify([node, a?.hitTestBehavior, a?.opacity, a?.displayId, a?.zIndex, a?.clip]));
+  }
+  return hash.digest("hex");
+}
+export function issueRefs(target: string, nodes: UiNode[]): RefSnapshot {
+  const snapshot = { id: crypto.randomBytes(6).toString("base64url"), expires: Date.now() + REF_TTL, digest: digest(nodes), shown: new Set<number>() };
+  snapshots.delete(target);
+  if (snapshots.size >= 32) snapshots.delete(snapshots.keys().next().value!);
+  snapshots.set(target, snapshot);
+  return snapshot;
+}
+function usable(n: UiNode) {
+  const r = n.rect;
+  return n.enabled !== false && n.visible !== false && r && r.x2 > r.x1 && r.y2 > r.y1 && r.x1 + r.x2 >= 0 && r.y1 + r.y2 >= 0;
+}
+
+/** Re-check after the asynchronous read, then consume synchronously so two concurrent callers cannot both tap. */
+export async function consumeRef(target: string, ref: string, signal: AbortSignal) {
+  const snapshot = snapshots.get(target), match = /^@([\w-]{8})\.(0|[1-9]\d{0,4})$/.exec(ref);
+  const index = Number(match?.[2]);
+  const hint = "Call ui tree refs=true again and choose a current reference.";
+  invariant(snapshot && snapshot.id === match?.[1] && snapshot.shown.has(index) && Date.now() < snapshot.expires,
+    "UI_STALE_REF", "Unknown, expired or already consumed UI reference", undefined, hint);
+  const nodes = await dumpTree(target, signal, 0);
+  const node = nodes[index];
+  invariant(snapshots.get(target) === snapshot && Date.now() < snapshot.expires && node?.i === index && usable(node),
+    "UI_STALE_REF", "Screen or target changed since the snapshot. No action sent.", undefined, hint);
+  snapshots.delete(target);
+  return { nodes, node };
+}
+
+interface TreeOptions { interactive?: boolean; limit?: number; bundle?: string; depth?: number; refs?: RefSnapshot }
 
 /** Compact tree and filter accounting share one pass; depth always refers to the original tree. */
 export function compactTree(nodes: UiNode[], options: TreeOptions = {}) {
@@ -174,7 +213,11 @@ export function compactTree(nodes: UiNode[], options: TreeOptions = {}) {
       n.enabled === false ? "disabled" : "",
       n.focused ? "focused" : "",
     ].filter(Boolean).join(" ");
-    lines.push(`${"  ".repeat(Math.min(n.depth, 12))}#${n.i} ${n.type} [${r.x1},${r.y1},${r.x2},${r.y2}] ${attrs}`.trimEnd());
+    if (options.refs) {
+      const ref = usable(n) ? `@${options.refs.id}.${n.i}` : "-";
+      if (ref !== "-") options.refs.shown.add(n.i);
+      lines.push(`${ref} ${n.type} ${attrs}`.trimEnd().replace(/[\r\n]/g, " "));
+    } else lines.push(`${"  ".repeat(Math.min(n.depth, 12))}#${n.i} ${n.type} [${r.x1},${r.y1},${r.x2},${r.y2}] ${attrs}`.trimEnd());
   }
   const shown = lines.length;
   if (filtered.limit) lines.push(`… ${filtered.limit} more matching nodes; filter with ui find`);
@@ -185,7 +228,7 @@ export function compactTree(nodes: UiNode[], options: TreeOptions = {}) {
     filtered.bundle ? "Check the requested bundle against the current window." : "",
     filtered.geometry ? "Nodes without bounds or marked invisible are excluded." : "",
   ].filter(Boolean).join(" ");
-  return { tree: lines.join("\n"), shown_nodes: shown, filtered_nodes: filtered, truncated: filtered.limit > 0, ...(hint ? { hint } : {}) };
+  return { tree: lines.join("\n"), ...(options.refs ? { snapshot: options.refs.id, ref_ttl_ms: REF_TTL, single_use: true } : {}), shown_nodes: shown, filtered_nodes: filtered, truncated: filtered.limit > 0, ...(hint ? { hint } : {}) };
 }
 
 /** Text-only rendering for flow/session records; uses the same filters as ui tree. */
@@ -325,6 +368,7 @@ export function parseWindows(raw: string): WindowInfo[] {
 
 export async function listWindows(target: string, all = false, signal?: AbortSignal) {
   const dump = await shell(target, ["hidumper", "-s", "WindowManagerService", "-a", "-a"], signal, 15000);
+  invariant(dump.code === 0 && !dump.truncated, "DEVICE_OUTPUT_INVALID", "Window table unavailable or truncated");
   const windows = parseWindows(dump.stdout);
   // Type 1 = application main window (upstream convention); system windows are 2000+.
   return all ? windows : windows.filter((w) => w.type < 2000 || w.focused);
@@ -350,7 +394,10 @@ export async function launchOverlap(target: string, pid: number, bundle: string,
     const { analyzeOverlap } = await import(pathToFileURL(path.join(assetRoot, "resources/vendor/smoke-overlap.mjs")).href);
     const analysis: { noBounds: boolean; hits: { confidence: number }[] } = analyzeOverlap(roots.length === 1 ? roots[0] : { children: roots });
     if (analysis.noBounds) return { status: "inconclusive", reason: "window has no geometry" };
-    return { status: analysis.hits.some(hit => hit.confidence >= 1) ? "failed" : "passed", window: win.id, display: win.display, hits: analysis.hits };
+    // Geometry alone cannot establish who receives a tap. Retain the ranked evidence even on a pass.
+    const warnings = analysis.hits.filter(hit => hit.confidence < 1).length;
+    return { status: analysis.hits.some(hit => hit.confidence >= 1) ? "failed" : "passed", window: win.id, display: win.display, hits: analysis.hits,
+      ...(warnings ? { warnings, hint: "Possible occlusion. Verify the intended control with ui act and an explicit ui assert before treating it as blocked." } : {}) };
   } catch (error) {
     signal.throwIfAborted();
     return { status: "inconclusive", error: errorResult(error) };
@@ -417,7 +464,11 @@ export async function dumpTree(target: string, signal?: AbortSignal, maxAgeMs = 
     invariant(owned.length, "EVIDENCE_MISSING", "The requested window does not contain a tree from the selected bundle");
     return owned;
   }
-  if (!scoped) cache.set(target, { at: Date.now(), nodes });
+  if (!scoped) {
+    const pending = snapshots.get(target);
+    if (pending && (Date.now() >= pending.expires || pending.digest !== digest(nodes))) snapshots.delete(target);
+    cache.set(target, { at: Date.now(), nodes });
+  }
   return nodes;
 }
 
@@ -441,10 +492,11 @@ async function dumpRaw(target: string, extra: string[], signal?: AbortSignal): P
   }
 }
 export function invalidate(target: string) {
+  snapshots.delete(target);
   cache.delete(target);
 }
 
-type ScreenshotOptions = { format?: "jpeg" | "png"; width?: number; display?: number; save_path?: string };
+type ScreenshotOptions = { format?: "jpeg" | "png"; width?: number; display?: number; save_path?: string; measuredScreen?: { width: number; height: number } };
 type Screenshot = { artifact_id: string; bytes: number; mime: string; saved?: string };
 
 async function finalizedScreenshot(file: string, format: "jpeg" | "png", signal?: AbortSignal) {
@@ -487,7 +539,8 @@ export async function screenshot(target: string, options: ScreenshotOptions & { 
     // The native size is cached per device so a single capture is usually enough.
     const width = options.width ?? 1080;
     const screenKey = options.display ? `${target}/${options.display}` : target;
-    const known = nativeSizes.get(screenKey);
+    // A fresh matrix measurement supersedes the previous fold state's aspect ratio.
+    const known = options.measuredScreen ? { w: options.measuredScreen.width, h: options.measuredScreen.height } : nativeSizes.get(screenKey);
     if (known && known.w > width) args.push("-w", String(width), "-h", String(Math.round((known.h * width) / known.w)));
     const probe = await capture(args);
     const native = /process:[^\n]*?width:\s*(\d+)[^\n]*?height:\s*(\d+)/i.exec(probe.stdout) ?? /width:\s*(\d+)[^\n]*?height:\s*(\d+)/i.exec(probe.stdout);
@@ -746,7 +799,11 @@ export function scrollGesture(rect: Rect, direction: "up" | "down" | "left" | "r
     x2: Math.round(rect.x1 + w * (horizontal ? end : .5)), y2: Math.round(rect.y1 + h * (horizontal ? .5 : end)), speed };
 }
 
-export async function act(target: string, a: Action, signal?: AbortSignal) {
+/** One caller-owned, same-action observation. Never serialize the raw tree in a tool result. */
+export interface ActionObservation { window?: number; display?: number; nodes?: UiNode[] }
+
+export async function act(target: string, a: Action, signal?: AbortSignal, exactSnapshot = false, observation?: ActionObservation) {
+  if (observation) delete observation.nodes;
   invariant(a.window === undefined || windowActions.has(a.action), "INVALID_INPUT", `${a.action} cannot be scoped to a window`);
   invariant(a.display === undefined || a.window !== undefined, "INVALID_INPUT", "A display-scoped action requires a window");
   const scoped = a.window;
@@ -774,16 +831,25 @@ export async function act(target: string, a: Action, signal?: AbortSignal) {
       "UI_NO_BOUNDS", `Gesture points must be inside window ${scoped}`, { bounds: inputWindow.bounds });
     if (!inputWindow.focused) checkExposedGesture(await dumpTree(target, signal, 0, { display: inputWindow.display }), scoped, points);
   }
-  const consent = await acceptAgreements(target, signal, undefined, 0, displayScope);
+  // A reference authorizes this one interaction on exactly the observed screen.
+  const consent = exactSnapshot ? { accepted: [] as { text: string; kind: string }[] } : await acceptAgreements(target, signal, undefined, 0, displayScope);
   const completed = async (result: { performed: string; method?: string }) => {
     try {
-      consent.accepted.push(...(await acceptAgreements(target, signal, undefined, 1000, displayScope)).accepted);
+      // Input preparation can have repopulated the cache before the final key or paste.
+      invalidate(target);
+      const settled = exactSnapshot ? undefined : await acceptAgreements(target, signal, undefined, 1000, displayScope);
+      if (settled) consent.accepted.push(...settled.accepted);
+      // Automatic setup observes a whole display. A window-specific result needs its own dump.
+      let nodes = scoped === undefined ? settled?.nodes : undefined;
       let motion;
       if (scroll) {
-        const nodes = await dumpTree(target, signal, 0, { window: scoped, display: displayScope }), matches = select(nodes, scroll.selector!), node = matches.length === 1 ? matches[0] : undefined;
+        nodes ??= await dumpTree(target, signal, 0, { window: scoped, display: displayScope });
+        const matches = select(nodes, scroll.selector!), node = matches.length === 1 ? matches[0] : undefined;
         motion = { selector: scroll.selector, status: !node ? "target_unresolved" : treeSignature(subtree(nodes, node.i)) !== before ? "changed" : "unchanged",
           scope: "selected-subtree", note: "Visible subtree change is evidence of motion, not proof of business correctness" };
       }
+      signal?.throwIfAborted();
+      if (nodes && observation && !exactSnapshot && scoped === observation.window && displayScope === observation.display) observation.nodes = nodes;
       return { ...result, ...(scroll ? { performed: "scroll", method: "bounded-swipe", motion } : {}), ...automaticResult(consent.accepted) };
     } catch (error) {
       throw new ToolError("UI_OBSERVATION_FAILED", "Action completed but its subsequent UI observation failed", {

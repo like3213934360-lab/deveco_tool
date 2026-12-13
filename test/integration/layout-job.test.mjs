@@ -18,14 +18,22 @@ const m = await importFixture(bundle, { stdin: { contents: `export { uiTool } fr
     b.onLoad({ filter: /.*/, namespace: "fixture" }, (a) => ({ contents: {
       jobs: `export async function startJob(kind,input){globalThis.__devecoLayoutFixture.job={kind,input}; return {job_id:'owned',deduplicated:false}};export async function waitJob(){return {status:'running',job_id:'owned'}};`,
       routing: `export async function resolveTarget(){const e=new Error('Several devices connected');e.code='DEVICE_AMBIGUOUS';throw e};`,
-      flows: `export async function replayFlow(){return {passed:false,steps:1,error:{code:"ASSERT_FAILED"}}};`,
-      project: `export function inspectProject(root,product){globalThis.__devecoLayoutFixture.product=product;return {root,product,bundleName:'com.test.layout',modules:[{name:'entry',type:'entry',deviceTypes:['phone']}]}};export function mainAbility(){return {ability:'EntryAbility',module:'entry'}};export async function buildOutputs(_p,task){return task==='assembleHap'?[{path:'/fake.hap'}]:[]};`,
-      emulator: `const f=()=>globalThis.__devecoLayoutFixture;export async function requireScopedStop(){if(f().unsupportedStop)throw Object.assign(new Error("no scoped stop"),{code:"CAPABILITY_UNAVAILABLE"})};export async function images(){return {images:[{downloaded:true,device_type:'foldable',os_version:'HarmonyOS 7.0.0(26)'}]}};export async function listEmulators(){return f().instances};
+      flows: `export function readFlow(){return {app:{bundleName:"com.test.layout"},variables:{},assert:{visible:{text:"app"}}}}; export async function replayFlow(){
+        const state = globalThis.__devecoLayoutFixture;
+        if (state.successfulReplays !== undefined) { state.successfulReplays++; return {passed:true} }
+        return {passed:false,steps:1,error:{code:"ASSERT_FAILED"}}
+      };`,
+      project: `export function inspectProject(root,product){globalThis.__devecoLayoutFixture.product=product;return {root,product,bundleName:'com.test.layout',modules:[{name:'entry',type:'entry',deviceTypes:globalThis.__devecoLayoutFixture.supported??['phone']}]}};export function mainAbility(){return {ability:'EntryAbility',module:'entry'}};export async function buildOutputs(_p,task){return task==='assembleHap'?[{path:'/fake.hap'}]:[]};`,
+      emulator: `const f=()=>globalThis.__devecoLayoutFixture;export async function requireScopedStop(){if(f().unsupportedStop)throw Object.assign(new Error("no scoped stop"),{code:"CAPABILITY_UNAVAILABLE"})};export async function images(){return {images:['foldable','phone','tablet'].map(device_type => ({downloaded:true,device_type,os_version:'HarmonyOS 7.0.0(26)'}))}};export async function listEmulators(){return f().instances};
         export async function createEmulator(input){f().mutations.push(['create',input]);f().instances.push({name:input.name,running:false})};export async function startEmulator(name,options){f().mutations.push(['start',name,options]);f().instances.find(e=>e.name===name).running=true;return {target:'owned-target'}};
         export async function stopEmulator(name,signal){if(signal.aborted)throw new Error('cleanup signal aborted');f().mutations.push(['stop',name]);f().instances.find(e=>e.name===name).running=false};export async function deleteEmulator(name){f().mutations.push(['delete',name]);if(f().rejectDelete)throw new Error('delete blocked');f().instances=f().instances.filter(e=>e.name!==name)};
-        export async function scenario(_name,s){if(f().rejectFold&&s.state==='close')throw new Error('unsupported fold')};`,
-      device: `export async function install(){};export async function forceStop(){};export async function launch(){};export async function deviceInfo(){return {model:'fixture',screen:{width:1000,height:2000}}};export async function shell(){return {stdout:'VirtualPixelRatio: 3'}};`,
-      ui: `export async function dumpTree(){return globalThis.__devecoLayoutFixture.nodes??[{i:0,parent:null,type:'Text',text:'app',bundle:'com.test.layout',rect:{x1:0,y1:0,x2:300,y2:100}}]};export async function acceptAgreements(_t,_s,nodes){return {nodes,accepted:[]}};export function select(){return []};export function center(){return {x:1,y:1}};export async function act(){};export function invalidate(){};export async function listWindows(){return globalThis.__devecoLayoutFixture.windows??[{type:1,visible:true,name:'app',bounds:[0,0,1000,2000]}]};export async function saveTree(){return {artifact_id:'fixture'}};export async function screenshot(){return undefined};`,
+        export async function scenario(_name,s){if(!/foldable/.test(_name))throw new Error('fixed form folded'); if(f().rejectFold&&s.state==='close')throw new Error('unsupported fold')};`,
+      device: `export async function install(){};export async function forceStop(){};export async function launch(){};export async function deviceScreen(){
+        const f = globalThis.__devecoLayoutFixture;
+        if(f.pages) f.nodes = [{i:0,parent:null,type:"Text",text:f.pages.shift(),bundle:"com.test.layout",rect:{x1:0,y1:0,x2:300,y2:100}}];
+        return f.sizes?.shift() ?? {density:3,screen:{width:1000,height:2000}}
+      };`,
+      ui: `export async function dumpTree(){return globalThis.__devecoLayoutFixture.nodes??[{i:0,parent:null,type:'Text',text:'app',bundle:'com.test.layout',rect:{x1:0,y1:0,x2:300,y2:100}}]};export async function acceptAgreements(_t,_s,nodes){return {nodes,accepted:[]}};export function select(nodes,selector){return nodes.filter(n=>n.text===selector.text)};export function center(){return {x:1,y:1}};export async function act(){};export function invalidate(){};export async function listWindows(){return globalThis.__devecoLayoutFixture.windows??[{type:1,visible:true,name:'app',bounds:[0,0,1000,2000]}]};export async function saveTree(){return {artifact_id:'fixture'}};export async function screenshot(){if(globalThis.__devecoLayoutFixture.noShot)throw new Error('no image');return {artifact_id:'shot'}};`,
     }[a.path], loader: "js" }));
   } }] });
 after(() => { fs.rmSync(bundle, { force: true }); fs.rmSync(work, { recursive: true, force: true }); delete globalThis.__devecoLayoutFixture; });
@@ -84,7 +92,7 @@ test('disposable targets require the installed image and clean after failed/canc
 test("a required navigation flow failure makes the whole layout check fail", async () => {
   fixture.rejectFold = false;
   const r = await m.layoutCheck({ project: "/p", forms: ["foldable"], then_flow: "required-path" }, new AbortController().signal, () => {}, "j_flow_failed");
-  assert.equal(r.passed, false); assert.ok(r.failed.length > 0);
+  assert.equal(r.passed, false); assert.deepEqual(r.failed, ['foldable/open']); assert.equal(r.checked_states, 0); assert.equal(r.forms[0].results.length, 1);
   assert.ok(r.forms.flatMap((form) => form.results).some((row) => row.passed === false && row.flow?.passed === false));
 });
 
@@ -102,4 +110,53 @@ test('forms preserve explicit target rules from tool entry through the job input
     fixture.unsupportedStop=true;await assert.rejects(m.withOwnedEmulator({owner:'unsupported',purpose:'x',device_type:'foldable',os_version:'HarmonyOS 7.0.0(26)'},ctx.signal,()=>{}),{code:'CAPABILITY_UNAVAILABLE'});
     assert.equal(fixture.mutations.length,count);
   }finally{delete fixture.nodes;delete fixture.unsupportedStop}
+});
+
+test("fixed-size forms compare measured vp windows and never fold or reuse an incompatible image", async () => {
+  const ctx = { signal: new AbortController().signal };
+  const input = { action: "layout", project: "/p", forms: ["phone", "tablet"] };
+  assert.ok(m.uiTool.schema.safeParse(input).success);
+  assert.ok(!m.uiTool.schema.safeParse({ ...input, forms: ["phone", "phone"] }).success);
+  const unsupported = await m.layoutCheck(input, ctx.signal, () => {}, "j_phone");
+  assert.equal(unsupported.passed, false);
+  assert.match(unsupported.forms[1].skipped, /exclude tablet/);
+  fixture.supported = ["phone", "tablet"];
+  fixture.sizes = [{ screen: { width: 720, height: 1440 }, density: 2 }, { screen: { width: 1920, height: 1200 }, density: 2 }];
+  fixture.nodes = [{ i: 0, parent: null, type: "Text", text: "app", bundle: "com.test.layout", rect: { x1: 10, y1: 20, x2: 900, y2: 100 } }];
+  try {
+    const r = await m.layoutCheck(input, ctx.signal, () => {}, "j_compare");
+    assert.equal(r.checked_states, 2);
+    assert.deepEqual(r.failed, ["phone/default"]);
+    assert.deepEqual(r.comparison, { baseline: "phone/default", viewport_vp: { w: 360, h: 720 },
+      changes: [{ sample: "tablet/default", viewport_vp: { w: 960, h: 600 }, issue_count_delta: { offscreen: -1 } }] });
+    assert.ok(r.forms.every(f => f.results[0].tree && f.results[0].screenshot));
+  } finally { delete fixture.supported; delete fixture.sizes; delete fixture.nodes; }
+});
+
+test("matrix retains the tree but fails when the screenshot did not complete", async () => {
+  fixture.noShot = true;
+  try {
+    const r = await m.layoutCheck({ project: "/p", forms: ["phone"] }, new AbortController().signal, () => {}, "j_no_shot");
+    assert.equal(r.passed, false);
+    const result = r.forms[0].results[0];
+    assert.equal(result.tree, "fixture");
+    assert.equal(result.error.code, "EVIDENCE_MISSING");
+    assert.equal(result.error.screenshot.message, "no image");
+  } finally { delete fixture.noShot; }
+});
+
+
+test("folding rechecks the destination instead of silently comparing another page or repeating a mutation", async () => {
+  fixture.rejectFold = false;
+  fixture.pages = ["app", "different page"];
+  fixture.successfulReplays = 0;
+  try {
+    const result = await m.layoutCheck({ project: "/p", forms: ["foldable"], then_flow: "navigate" },
+      new AbortController().signal, () => {}, "j_changed_page");
+    assert.equal(fixture.successfulReplays, 1);
+    assert.equal(result.passed, false);
+    assert.deepEqual(result.failed, ["foldable/close"]);
+    assert.deepEqual(result.forms[0].results.map(row => row.assertion_passed), [true, false]);
+    assert.equal(result.comparison, undefined);
+  } finally { delete fixture.successfulReplays; delete fixture.nodes; delete fixture.pages; }
 });

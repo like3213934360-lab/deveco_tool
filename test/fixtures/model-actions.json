@@ -108,5 +108,17 @@
   {"id":"device-font-info","goal":"读取 device-1 上本机 /tmp/owned.ttf 字体文件的字体名称。","expect":[{"tool":"device","arguments":{"action":"font","operation":"info","local":"/tmp/owned.ttf","target":"device-1"}}]},
   {"id":"project-build-signing","goal":"构建 /tmp/demo，单次选择已有签名配置 release，构建后恢复配置。","expect":[{"tool":"project","arguments":{"action":"build","project":"/tmp/demo","signing_config":"release"}}]},
   {"id":"sign-auto-release","goal":"已授权个人团队 team-1，为 /tmp/demo 自动生成 Release 签名材料；保留默认 debug 配置。","expect":[{"tool":"sign","arguments":{"action":"auto","type":"release","project":"/tmp/demo","team":"team-1"}}]},
-  {"id":"ui-find-xpath-regex","goal":"在 device-1 查找 XPath //Button 且文本匹配正则 ^保存 的控件。","expect":[{"tool":"ui","arguments":{"action":"find","target":"device-1","selector":{"xpath":"//Button","regex":{"text":"^保存"}}}}]}
+  {"id":"ui-find-xpath-regex","goal":"在 device-1 查找 XPath //Button 且文本匹配正则 ^保存 的控件。","expect":[{"tool":"ui","arguments":{"action":"find","target":"device-1","selector":{"xpath":"//Button","regex":{"text":"^保存"}}}}]},
+  {"id":"job-metrics","goal":"查看当前 MCP 的调用耗时分位数、重复请求及错误统计。","expect":[{"tool":"job","arguments":{"action":"metrics"}}]},
+  {"id":"skills-compare","goal":"只读对比 Codex 在 /workspace/Demo 内的技能副本与内置版本。","expect":[{"tool":"skills","arguments":{"action":"compare","host":"codex","scope":"project","project":"/workspace/Demo"}}]},
+  {"id":"code-map","goal":"查看 /workspace/Demo 的工程结构和模块画像。","expect":[{"tool":"code","arguments":{"action":"map","project":"/workspace/Demo"}}]},
+  {"id":"code-query","goal":"在 /workspace/Demo 静态搜索 HomePage 符号，不启动语言服务。","expect":[{"tool":"code","arguments":{"action":"query","project":"/workspace/Demo","query":"HomePage"}}]},
+  {"id":"code-impact","goal":"估算 /workspace/Demo 的 entry/src/main/ets/pages/Index.ets 变更影响哪些测试和页面路径。","expect":[{"tool":"code","arguments":{"action":"impact","project":"/workspace/Demo","files":["entry/src/main/ets/pages/Index.ets"]}}]},
+  {"id":"code-lsp-status","goal":"查看 /workspace/Demo 语言服务当前索引进度。","expect":[{"tool":"code","arguments":{"action":"lsp","op":"status","project":"/workspace/Demo"}}]},
+  {"id":"device-profiler","goal":"只查看性能分析器的缓存状态，不清理。","expect":[{"tool":"device","arguments":{"action":"profiler","operation":"status"}}]},
+  {"id":"device-compare","goal":"对比两次滑动性能制品 a_0000000000000000 和 a_1111111111111111，前一个是优化前。","expect":[{"tool":"device","arguments":{"action":"compare_perf","before":"a_0000000000000000","after":"a_1111111111111111"}}]},
+  {"id":"device-heap","goal":"在 device-1 上抓取 com.example.demo 的内存快照。","expect":[{"tool":"device","arguments":{"action":"profile","target":"device-1","bundle":"com.example.demo","capture":"snapshot"}}]},
+  {"id":"ui-inspector","goal":"在 device-1 查 ArkUI 组件与调试源码行，深度为 4。","expect":[{"tool":"ui","arguments":{"action":"inspector","target":"device-1","depth":4}}]},
+  {"id":"ui-ref","goal":"在 device-1 单次点击刚才快照中仍有效的 @abcdef12.3。","expect":[{"tool":"ui","arguments":{"action":"act","target":"device-1","op":"click","ref":"@abcdef12.3"}}]},
+  {"id":"flow-search","goal":"在 /workspace/Demo 找出已保存的设置流程，不执行。","expect":[{"tool":"ui_flow","arguments":{"action":"list","query":"设置","project":"/workspace/Demo"}}]}
 ]

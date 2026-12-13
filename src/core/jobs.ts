@@ -186,12 +186,102 @@ function execute(id: string) {
   handle.done = done.catch((error: unknown) => { process.stderr.write(`[jobs] Could not persist terminal state for ${id}: ${String(error)}\n`); });
 }
 
+// Apply only at a public boundary. The durable input, step journal and effect receipts must
+// retain their original values for deduplication, reconciliation and resume.
+function publicField(key: string, value: unknown) {
+  if (!key || value === null || value === undefined) return value;
+  if (/^(?:flow_?)?variables$/i.test(key)) {
+    return typeof value === "object" && !Array.isArray(value)
+      ? Object.fromEntries(Object.keys(value).map(name => [name, "[redacted]"])) : "[redacted]";
+  }
+  return /(?:password|passphrase|pwd|secret|private[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|^token|^authorization|^cookies?|^credentials?)$/i.test(key)
+    ? "[redacted]" : value;
+}
+
+const detailBudget = 64 * 1024;
 /** Large results go to an artifact so job rows and responses stay small. */
 async function boundedJson(value: unknown, jobId: string) {
-  const json = JSON.stringify(value ?? null);
-  if (json.length <= 64 * 1024) return json;
+  const json = JSON.stringify(value ?? null, publicField);
+  if (Buffer.byteLength(json) <= detailBudget) return json;
   const artifact = await saveArtifact(json, "application/json", jobId);
   return JSON.stringify({ result_artifact: artifact.artifact_id, note: "Result too large; read it with job read" });
+}
+
+// Complete small receipts first, even if an earlier step returned a massive UI tree.
+// No new artifacts are written by status polling. The normal result and error retain their evidence.
+const receiptKeys = new Set(["project", "target", "install", "cleanup", "compensation", "reachability", "preflight",
+  "stamp", "package_files", "source_identity", "error", "errors", "passed", "status"]);
+function preview(fields: Record<string, unknown>, budget: number, depth = 0) {
+  const priority = (key: string) => receiptKeys.has(key) || /artifact(?:_id)?$/.test(key);
+  const entries = Object.entries(fields).map(([key, value]) => ({
+    key, value, bytes: Buffer.byteLength(JSON.stringify({ [key]: value })),
+  })).sort((a, b) => Number(priority(b.key)) - Number(priority(a.key)) || a.bytes - b.bytes);
+  let remaining = budget - 2;
+  const kept: [string, unknown][] = [];
+  for (const [index, { key, value, bytes }] of entries.entries()) {
+    // Reserve one omission marker per remaining checkpoint, even when the previous value just fits.
+    const available = remaining - (!depth ? Math.min(remaining / 2, 128 * (entries.length - index - 1)) : 0);
+    if (bytes <= available) {
+      kept.push([key, value]);
+      remaining -= bytes;
+    } else if (!depth) {
+      const summary = value && typeof value === "object" && !Array.isArray(value)
+        ? preview(value as Record<string, unknown>, Math.min(available - 128, 4096), 1) : {};
+      const marker = { ...summary, detail_omitted: true, bytes };
+      const size = Buffer.byteLength(JSON.stringify({ [key]: marker }));
+      if (size <= remaining) { kept.push([key, marker]); remaining -= size; }
+    }
+  }
+  return Object.fromEntries(kept);
+}
+
+// Single-step jobs return outputs[step] directly. Multi-step summaries also lift or rename
+// individual fields. Index only those two levels, comparing the exact public JSON, never hashes.
+// A JSON Pointer is local to this response. The result and durable checkpoint remain unchanged.
+const shareAt = 4096;
+function referenceResult(outputs: Record<string, unknown>, result: unknown) {
+  const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+  const pointers = new Map<string, string>();
+  function index(value: unknown, path: string, depth: number) {
+    const json = JSON.stringify(value);
+    if (Buffer.byteLength(json) < shareAt) return;
+    if (!pointers.has(json)) pointers.set(json, path);
+    if (depth < 2 && object(value)) for (const [key, child] of Object.entries(value)) {
+      const token = key.replaceAll("~", "~0").replaceAll("/", "~1");
+      if (token.length < 256) index(child, `${path}/${token}`, depth + 1);
+    }
+  }
+  index(result, "/result", 0);
+  function compact(fields: Record<string, unknown>, depth: number) {
+    for (const [key, value] of Object.entries(fields)) {
+      if (receiptKeys.has(key) || key === "assert" || object(value) && (value.error || value.passed === false || value.status === "failed")) continue;
+      const json = JSON.stringify(value);
+      const same_as = pointers.get(json);
+      if (same_as) fields[key] = { same_as, bytes: Buffer.byteLength(json) };
+      else if (!depth && object(value) && Buffer.byteLength(json) >= shareAt) compact(value, 1);
+    }
+  }
+  compact(outputs, 0);
+}
+
+function publicDetail(row: JobRow, result: unknown) {
+  const input = JSON.parse(row.input, publicField), outputs = JSON.parse(row.outputs, publicField);
+  if (row.kind === "auto_sign") {
+    for (const receipt of [outputs.certificate, outputs.profile]) if (receipt?.object) receipt.object = "[redacted]";
+  }
+  const largeInput = Buffer.byteLength(row.input) > detailBudget || Buffer.byteLength(JSON.stringify(input)) > detailBudget;
+  // Avoid a second pass over giant checkpoints. Near the limit, deduplicate before deciding
+  // whether anything needs to be omitted (the journal wrapper alone can push a result over).
+  const oversize = Buffer.byteLength(row.outputs) > detailBudget * 2;
+  const visible = oversize ? preview(outputs, detailBudget) : outputs;
+  if (row.status === "succeeded" && row.result && Buffer.byteLength(row.result) >= shareAt) referenceResult(visible, result);
+  const largeOutputs = !oversize && Buffer.byteLength(JSON.stringify(visible)) > detailBudget;
+  return {
+    input: largeInput ? preview(input, detailBudget) : input,
+    outputs: largeOutputs ? preview(visible, detailBudget) : visible,
+    ...(largeInput || largeOutputs || oversize ? { detail_omitted: { input: largeInput, outputs: largeOutputs || oversize,
+      note: "Large checkpoint values omitted from this view. Resume data is unchanged." } } : {}),
+  };
 }
 
 function isOrphan({ id, owner }: Pick<JobRow, "id" | "owner">) {
@@ -216,22 +306,32 @@ async function settleOrphan(id: string, known?: JobState): Promise<JobState> {
   return current;
 }
 
+type StatusRow = JobState & Pick<JobRow, "result" | "error">;
+async function statusRow(id: string, detail: boolean): Promise<StatusRow | JobRow> {
+  if (detail) return row(id);
+  const current = (await database()).prepare(`SELECT ${stateColumns},result,error FROM jobs WHERE id=?`).get(id) as
+    StatusRow | undefined;
+  invariant(current, "NOT_FOUND", `Job ${id} does not exist`);
+  return current;
+}
+
 export async function jobStatus(id: string, detail = false) {
-  let current = await row(id);
-  if (await settleOrphan(id, current) !== current) current = await row(id);
+  let current = await statusRow(id, detail);
+  if (await settleOrphan(id, current) !== current) current = await statusRow(id, detail);
   const events = (await database())
     .prepare("SELECT at,message FROM events WHERE job_id=? ORDER BY id DESC LIMIT ?")
     .all(id, detail ? 50 : 5) as { at: number; message: string }[];
+  const result = current.result ? JSON.parse(current.result, publicField) : undefined;
   const base = {
     job_id: current.id,
     kind: current.kind,
     status: current.status,
     ...(current.step ? { step: current.step } : {}),
     elapsed_ms: (["queued", "running"].includes(current.status) ? Date.now() : current.updated) - current.created,
-    ...(current.result ? { result: JSON.parse(current.result) } : {}),
-    ...(current.error ? { error: JSON.parse(current.error) } : {}),
+    ...(current.result ? { result } : {}),
+    ...(current.error ? { error: JSON.parse(current.error, publicField) } : {}),
     recent_events: events.reverse().map((e) => e.message),
-    ...(detail ? { input: JSON.parse(current.input), outputs: JSON.parse(current.outputs) } : {}),
+    ...("outputs" in current ? publicDetail(current, result) : {}),
   };
   if (current.status === "needs_input" || current.status === "interrupted")
     return { ...base, next: { tool: "job", action: "resume", job_id: id } };

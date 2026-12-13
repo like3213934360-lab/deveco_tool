@@ -45,7 +45,7 @@ async function main() {
   switch (command) {
     case "mcp": {
       const { serve } = await import("./server.js");
-      await serve();
+      await serve(typeof __DEVECO_BUILD__ === "undefined" ? undefined : new URL(".", import.meta.url));
       return;
     }
     case "verify": {

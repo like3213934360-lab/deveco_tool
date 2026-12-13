@@ -1,3 +1,5 @@
+import { debugOps } from "../core/action-fields.js";
+export { debugOps };
 import crypto from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs";
@@ -14,7 +16,7 @@ import { buildOutputs, buildProject, inspectProject, mainAbility, runnableDevice
 import { locate, mapBreakpoint } from "./sourcemap.js";
 import { evaluateCondition, memberPath, parseCondition, type Primitive } from "./debug-condition.js";
 
-export const debugOps = ["attach", "status", "stop", "threads", "pause", "resume", "step_into", "step_over", "step_out", "stack", "vars", "eval", "set", "break_add", "break_remove", "break_list", "break_enable", "break_disable", "events"] as const;
+
 type DebugOp = (typeof debugOps)[number];
 type Json = Record<string, unknown>;
 type LogLevel = "debug" | "info" | "warn" | "error";

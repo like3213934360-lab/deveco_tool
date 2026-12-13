@@ -246,12 +246,51 @@ interface LspSession {
   language: "arkts" | "cpp";
   ready: Promise<void>;
   indexed: boolean;
+  initialized: boolean;
+  product?: string;
+  progress?: { token: unknown; title?: string; percentage?: number };
+  lastFile?: { file: string; state: string };
   opened: Map<string, { version: number; hash: string }>;
   diagnostics: Map<string, { version: number; items: any[] }>;
   nextVersion: number;
   close(): Promise<void>;
 }
 const sessions = pool<LspSession>(3, () => Math.min(config().session_idle_minutes, 3) * 60000);
+
+/**
+ * Status reads must work while the pool is still awaiting initialization and must never launch a server.
+ * A clangd file ready notification is not proof of a complete workspace index.
+ */
+const active = new Map<string, LspSession>();
+function status(session: LspSession) {
+  return {
+    language: session.language, product: session.product, initialized: session.initialized, indexed: session.indexed,
+    phase: !session.initialized ? "initializing" : session.language === "cpp" ? "file_index" : session.indexed ? "modules_loaded" : "loading_modules",
+    opened: session.opened.size,
+    ...(session.progress && { progress: { title: session.progress.title, percentage: session.progress.percentage } }),
+    ...(session.language === "cpp" && { background_index: false, last_file: session.lastFile }),
+  };
+}
+
+export function lspStatus(project: string, language: "arkts" | "cpp" | "all" = "all", product?: string) {
+  invariant(language !== "cpp" || product === undefined, "INVALID_INPUT", "C++ sessions are not product-specific");
+  const root = path.resolve(project);
+  const servers = [];
+  for (const side of ["arkts", "cpp"] as const) {
+    if (language !== "all" && language !== side) continue;
+    const running = [...active.values()].filter(s => s.root === root && s.language === side && (side === "cpp" || product === undefined || s.product === product));
+    if (running.length) servers.push(...running.map(status));
+    else servers.push({ language: side, phase: "not_started", initialized: false, indexed: false });
+  }
+  return { servers, scope: "Current MCP process. ArkTS indexed means module initialization completed. C++ indexes opened files and their headers only." };
+}
+
+function coverage(session: LspSession, truncated: boolean) {
+  return { partial: !session.indexed || truncated, truncated, server: status(session),
+    ...(!session.indexed && { scope: session.language === "cpp"
+      ? "Background index disabled. Results may omit unopened translation units. Use code query to locate other candidate files."
+      : "ArkTS module initialization has not been confirmed. Check code lsp op=status and retry." }) };
+}
 
 /**
  * Command line of the SDK language server (shared by MCP sessions and `serve-lsp`).
@@ -284,9 +323,22 @@ async function startLsp(root: string, language: "arkts" | "cpp", signal: AbortSi
   const client = new LspClient(child);
   const session: LspSession = {
     client, root, language, opened: new Map(), diagnostics: new Map(), nextVersion: 0,
-    ready: Promise.resolve(), indexed: false,
+    ready: Promise.resolve(), indexed: false, initialized: false, product,
     close: () => client.close(),
   };
+  active.set(key, session);
+  child.once("close", () => { if (active.get(key) === session) active.delete(key); });
+  client.onNotification("$/progress", params => {
+    const value = params?.value;
+    if (value?.kind === "begin") session.progress = { token: params.token, title: typeof value.title === "string" ? value.title.slice(0, 120) : undefined };
+    if (!session.progress || session.progress.token !== params?.token) return;
+    if (value?.kind === "end") session.progress = undefined;
+    else if (typeof value?.percentage === "number" && value.percentage >= 0 && value.percentage <= 100) session.progress.percentage = value.percentage;
+  });
+  client.onNotification("textDocument/clangd.fileStatus", params => {
+    if (language !== "cpp" || !session.opened.has(params?.uri) || typeof params?.state !== "string") return;
+    session.lastFile = { file: path.relative(root, fileURLToPath(params.uri)), state: params.state.slice(0, 120) };
+  });
   // A crashed server leaves the pool so the next request starts a fresh one instead of failing.
   child.once("exit", () => void sessions.closeIf(key, session));
   client.onNotification("textDocument/publishDiagnostics", (params: { uri: string; diagnostics: any[]; version?: number }) => {
@@ -298,6 +350,7 @@ async function startLsp(root: string, language: "arkts" | "cpp", signal: AbortSi
   let modulesLoaded!: () => void;
   const moduleInit = new Promise<void>((r) => { modulesLoaded = r; });
   client.onNotification("aceProject/onModuleInitFinish", () => {
+    if (language !== "arkts") return;
     session.indexed = true;
     modulesLoaded();
   });
@@ -307,6 +360,7 @@ async function startLsp(root: string, language: "arkts" | "cpp", signal: AbortSi
       rootUri: pathToFileURL(root).href,
       workspaceFolders: [{ uri: pathToFileURL(root).href, name: path.basename(root) }],
       capabilities: {
+        window: { workDoneProgress: true },
         general: { positionEncodings: ["utf-16"] },
         textDocument: {
           publishDiagnostics: { relatedInformation: true, versionSupport: true },
@@ -321,9 +375,10 @@ async function startLsp(root: string, language: "arkts" | "cpp", signal: AbortSi
       // ArkTS: full project model (modules, SDK/HMS paths, resolved ohpm deps) so kits and @module imports resolve.
       initializationOptions: language === "arkts"
         ? (await import("./arktsModules.js")).arktsInitializationOptions(root, toolchain().sdk, stateDir(), component("arkts", toolchain()), product)
-        : {},
+        : { clangdFileStatus: true },
     }, 120000, signal);
     client.notify("initialized", {});
+    session.initialized = true;
     // Bounded wait (large projects index for a while; results are still useful, just less complete).
     if (language === "arkts") {
       const timer = new AbortController();
@@ -499,7 +554,8 @@ export async function lsp(input: {
 }, signal: AbortSignal) {
   invariant(input.action !== "diagnostics" || !input.files || input.files.length <= 20, "INVALID_INPUT", "LSP diagnostics accepts at most 20 files per call; split the explicit file list");
   const root = path.resolve(input.project);
-  const language = input.language ?? (input.file && /\.(c|cc|cpp|h|hpp)$/.test(input.file) ? "cpp" : "arkts");
+  const probeFile = input.file ?? input.files?.[0];
+  const language = input.language ?? (probeFile && /\.(?:c|cc|cpp|cxx|c\+\+|h|hh|hpp|hxx|h\+\+|ixx|inl|inc|tpp)$/i.test(probeFile) ? "cpp" : "arkts");
   invariant(language !== "cpp" || input.product === undefined, "CAPABILITY_UNAVAILABLE", "C++ language service cannot bind compile_commands.json to a requested product");
   const product = language === "arkts" && (input.product !== undefined || isFile(path.join(root, "build-profile.json5")))
     ? (await import("./project.js")).inspectProject(root, input.product).product : undefined;
@@ -510,7 +566,7 @@ export async function lsp(input: {
     if (input.action === "workspace_symbols") {
       invariant(input.query, "INVALID_INPUT", "query is required");
       const result = await session.client.request<any[]>("workspace/symbol", { query: input.query }, 20000, signal);
-      return { symbols: (result ?? []).slice(0, limit).map((s) => ({ name: s.name, container: s.containerName, ...location(s.location, root, false) })) };
+      return { ...coverage(session, (result?.length ?? 0) > limit), total: result?.length ?? 0, symbols: (result ?? []).slice(0, limit).map((s) => ({ name: s.name, container: s.containerName, ...location(s.location, root, false) })) };
     }
     if (input.action === "diagnostics") {
       const files = (input.files ?? (input.file ? [input.file] : [])).map((f) => path.resolve(root, f));
@@ -579,7 +635,7 @@ export async function lsp(input: {
       case "implementation": {
         const result = await session.client.request<any>(`textDocument/${input.action}`, params, 20000, signal);
         const list = (Array.isArray(result) ? result : result ? [result] : []).slice(0, 10);
-        return { locations: list.map((l) => location(l, root, true)) };
+        return { ...coverage(session, Array.isArray(result) && result.length > list.length), locations: list.map((l) => location(l, root, true)) };
       }
       case "call_hierarchy": {
         const direction = input.direction ?? "incoming";
@@ -587,10 +643,11 @@ export async function lsp(input: {
           throw new ToolError("CAPABILITY_UNAVAILABLE", "clangd supports incoming calls only", undefined, "Use direction=incoming for C/C++");
         const items = await session.client.request<any[]>("textDocument/prepareCallHierarchy", params, 20000, signal);
         const item = items?.[0];
-        if (!item) return { calls: [], hint: "No function at this position; point symbol at a function or method name" };
+        if (!item) return { ...coverage(session, false), calls: [], hint: "No function at this position; point symbol at a function or method name" };
         const calls = await session.client.request<any[]>(`callHierarchy/${direction}Calls`, { item }, 30000, signal) ?? [];
         const other = (c: any) => (direction === "incoming" ? c.from : c.to);
         return {
+          ...coverage(session, calls.length > limit || items.length > 1),
           function: { name: item.name, ...location({ uri: item.uri, range: item.selectionRange ?? item.range }, root, false) },
           direction, total: calls.length,
           calls: calls.slice(0, limit).map((c) => ({ name: other(c).name, detail: other(c).detail, ...location({ uri: other(c).uri, range: other(c).selectionRange ?? other(c).range }, root, false), sites: c.fromRanges?.length ?? 0 })),
@@ -599,7 +656,7 @@ export async function lsp(input: {
       case "references": {
         const result = await session.client.request<any[]>("textDocument/references", { ...params, context: { includeDeclaration: false } }, 30000, signal);
         const list = result ?? [];
-        return { total: list.length, references: list.slice(0, limit).map((l) => location(l, root, false)) };
+        return { ...coverage(session, list.length > limit), total: list.length, references: list.slice(0, limit).map((l) => location(l, root, false)) };
       }
       case "completion": {
         const result = await session.client.request<any>("textDocument/completion", params, 20000, signal);

@@ -76,7 +76,7 @@ function callInput(check: Check, input: VerifyInput, bundle: string | undefined)
   if ((["project", "run"].includes(tool) || ["diagnostics", "lint", "form", "profile"].includes(check.type)) && input.product) args.product = input.product;
   if (checkNeedsDevice(check)) args.target = input.target;
   if (["perf", "layout", "crash", "profile"].includes(check.type)) args.bundle ??= bundle;
-  if (check.type === "profile") invariant(args.local === undefined, "INVALID_INPUT", "Verification profile checks measure the selected device");
+  if (check.type === "profile") invariant(args.local === undefined && args.capture === undefined, "INVALID_INPUT", "Verification profile checks measure the selected device");
   if (check.type === "visual" && args.reference_image === undefined) { args.require_baseline = input.baseline_mode !== "record"; args.update = input.baseline_mode === "record"; }
   if (check.type === "diagnostics") invariant(!args.fix, "INVALID_INPUT", "Verification diagnostics cannot fix sources");
   if (check.type === "crash") args.strict = true;

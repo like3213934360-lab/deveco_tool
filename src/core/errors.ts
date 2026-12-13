@@ -23,6 +23,7 @@ const categories: Record<string, ErrorCategory> = {
   PROJECT_INVALID: "project",
   ASSERTION_FAILED: "evidence",
   EFFECT_UNCERTAIN: "evidence",
+  UI_STALE_REF: "evidence",
   UI_OBSERVATION_FAILED: "evidence",
 };
 
