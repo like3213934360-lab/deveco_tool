@@ -22,7 +22,7 @@ const guides: Record<string, [string, Args?, string?]> = {
   "project.build":["编译构建打包 无需先检查 build compile hap", {project,wait:20000}],
   "project.test":["本地单元测试 仪器测试 hypium local instrument test",{project,kind:"local"},"Instrument uninstalls the app. Explicit data reset consent required."],
   "project.testing":["DevEco Testing 服务稳定性测试",{operation:"services"}], "project.verify":["工程验收 增量验收 测试计划 输出证据包 regression verify",{project,plan:"/absolute/plan.json",output:"/new/evidence"}],
-  "project.preview":["ArkUI 预览 本地预览 电脑渲染 多尺寸布局 Previewer",{project,page:"pages/Index",wait:20000},"Local SDK renders images without a device. Optional viewport and preview_steps support taps and resizing."],
+  "project.preview":["ArkUI 预览 本地预览 电脑渲染 多尺寸布局 多设备预览 自动布局检查 组件预览 Previewer",{project,page:"pages/Index",wait:20000},"Local SDK. Choose page or component {source,name}. variants share compatible builds. For component samples declare previewData: string. Review saved frames with job.read. Continue or close an open session with project and session_id."],
   "project.export_page":["本地 HTML 设计稿 转换 ArkUI 页面还原 导出 dark light theme",{project,plan:"/absolute/design.json"},"HTML needs source.viewport {width,height}. Omit output for a summary. Export to a new directory, review candidate_page, then export arkts_plan to another new directory for the import plan."],
   "project.import_page":["导入页面 ArkTS 导入预览",{project,plan:"/absolute/import.json"},"Review preview before apply."],
   "run.build_run":["编译安装 构建并运行 部署后回到页面 部署后返回页面 运行应用 真机部署运行 启动 自动热更新 deploy build and run",{project,target,wait:20000},"Already checks edits. Revisit via then_flow after checking ui_flow show. Flow failure stops the job before the final assertion."],
@@ -110,7 +110,7 @@ function skillFor(id: string) {
   return "deveco-mcp-workflow";
 }
 const required: Record<string,string> = {
-  "project.verify":"project plan output", "project.preview":"project page", "project.export_page":"project plan","project.import_page":"project plan",
+  "project.verify":"project plan output", "project.preview":"project", "project.export_page":"project plan","project.import_page":"project plan",
   "project.create":"project app_name bundle_name","project.testing":"operation","code.impact":"project files","code.lsp":"project op",
   "ui_flow.record":"id","ui_flow.show":"id","ui_flow.replay":"id","ui_flow.delete":"id","ui.test_start":"plan","ui.test_export":"test_id directory",
   "ui.diagnose":"bundle","device.memory":"memory","device.compare_perf":"before after","device.shell":"command",

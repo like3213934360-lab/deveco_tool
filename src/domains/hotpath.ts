@@ -102,17 +102,23 @@ export function buildSnapshot(root: string, externalModules: string[] = [], chec
   return { sources, inputs };
 }
 
-// Use the SDK's ArkTS parser in this short-lived worker, never the project's dependencies.
-// Only the values of literal state writes inside inline ArkUI click handlers may vary.
-function clickShape(file: string, text: string) {
+// Load the SDK parser on demand. Never execute the project's own parser dependencies.
+export function parseArkSource(file: string, text: string) {
   const sdk = createRequire(component("etsLoader"));
   const ark = sdk("../node_modules/typescript") as typeof ts & {
     isEtsComponentExpression(node: ts.Node): boolean;
+    isStructDeclaration(node: ts.Node): node is ts.ClassDeclaration;
     createSourceFile(file: string, text: string, target: ts.ScriptTarget, parents: boolean, kind: undefined,
       options: { ets: { components: string[] } }): ts.SourceFile & { parseDiagnostics: unknown[] };
   };
   const components = [...sdk("./component_map.js").INNER_COMPONENT_NAMES];
   const tree = ark.createSourceFile(file, text, ark.ScriptTarget.Latest, true, undefined, { ets: { components } });
+  return { ark, tree };
+}
+
+// Only the values of literal state writes inside inline ArkUI click handlers may vary.
+function clickShape(file: string, text: string) {
+  const { ark, tree } = parseArkSource(file, text);
   if (tree.parseDiagnostics.length) return;
   const parts: (string | number)[] = [];
   let start = 0;

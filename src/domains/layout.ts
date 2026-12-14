@@ -16,33 +16,40 @@ import type { UiNode, WindowInfo } from "./ui.js";
  *   tiny_target - clickable element smaller than 32x32 vp (hard to tap; WCAG/HarmonyOS guidance is 40+ vp)
  */
 
-interface LayoutIssue { rule: "offscreen" | "overlap" | "clipped" | "collapsed" | "tiny_target"; element: string; bounds: number[]; other?: string; detail?: string }
+// Previewer can report text presence without retaining the content in a job receipt.
+export type LayoutNode = Pick<UiNode, "i" | "parent" | "type" | "key" | "rect" | "clickable" | "visible"> &
+  { text: string | boolean; bundle?: string | null };
+export interface LayoutIssue { rule: "offscreen" | "overlap" | "clipped" | "collapsed" | "tiny_target"; element: string; bounds: number[]; other?: string; other_bounds?: number[]; detail?: string }
 
 const SCROLL = /^(Scroll|List|ListItem|ListItemGroup|Grid|GridItem|WaterFlow|FlowItem|Swiper|Tabs|TabContent|Refresh|ArcList)$/;
-const label = (n: UiNode) => `${n.type}${n.text ? ` "${n.text.slice(0, 30)}"` : n.key ? ` key=${n.key}` : ` #${n.i}`}`;
-const box = (n: UiNode) => [n.rect!.x1, n.rect!.y1, n.rect!.x2, n.rect!.y2];
+export const isScrollContainer = (type: string) => SCROLL.test(type);
+function label(n: LayoutNode) {
+  if (typeof n.text === "boolean") return `${n.type} ${n.key}`;
+  return `${n.type}${n.text ? ` "${n.text.slice(0, 30)}"` : n.key ? ` key=${n.key}` : ` #${n.i}`}`;
+}
+const box = (n: LayoutNode) => [n.rect!.x1, n.rect!.y1, n.rect!.x2, n.rect!.y2];
 const area = (r: { x1: number; y1: number; x2: number; y2: number }) => Math.max(0, r.x2 - r.x1) * Math.max(0, r.y2 - r.y1);
 
 /**
  * screen: window size in px; density: px per vp (deviceInfo VirtualPixelRatio, e.g. 3.5).
  * bundle: only the app's own elements (system bars and launcher are not the app's layout). Pure.
  */
-export function checkLayout(nodes: UiNode[], screen: { w: number; h: number; x?: number; y?: number }, options: { bundle?: string; density?: number; limit?: number; min_target_vp?: number; strict_targets?: boolean } = {}) {
+export function checkLayout(nodes: LayoutNode[], screen: { w: number; h: number; x?: number; y?: number }, options: { bundle?: string; density?: number; limit?: number; min_target_vp?: number; strict_targets?: boolean } = {}) {
   const byIndex = new Map(nodes.map((n) => [n.i, n]));
   const own = nodes.filter((n) => n.rect && n.visible !== false && (!options.bundle || n.bundle === options.bundle));
-  const inScroll = (n: UiNode) => {
-    for (let p = n.parent; p !== null; p = byIndex.get(p)?.parent ?? null) if (SCROLL.test(byIndex.get(p)?.type ?? "")) return true;
+  const inScroll = (n: LayoutNode) => {
+    for (let p = n.parent; p !== null; p = byIndex.get(p)?.parent ?? null) if (isScrollContainer(byIndex.get(p)?.type ?? "")) return true;
     return false;
   };
   const issues: LayoutIssue[] = [];
   const counts: Partial<Record<LayoutIssue["rule"], number>> = {};
   const limit = options.limit ?? 20;
   let total = 0;
-  function report(rule: LayoutIssue["rule"], node: UiNode, other?: UiNode, detail?: string) {
+  function report(rule: LayoutIssue["rule"], node: LayoutNode, other?: LayoutNode, detail?: string) {
     total++;
     counts[rule] = (counts[rule] ?? 0) + 1;
     if (issues.length < limit || limit < 0)
-      issues.push({ rule, element: label(node), bounds: box(node), ...(other && { other: label(other) }), ...(detail && { detail }) });
+      issues.push({ rule, element: label(node), bounds: box(node), ...(other && { other: label(other), other_bounds: box(other) }), ...(detail && { detail }) });
   }
   const interesting = own.filter((n) => n.text || n.clickable);
   const density = options.density && Number.isFinite(options.density) && options.density > 0 ? options.density : undefined;
@@ -62,7 +69,7 @@ export function checkLayout(nodes: UiNode[], screen: { w: number; h: number; x?:
   }
 
   // Overlapping tap targets: siblings-or-cousins only (a clickable child inside a clickable card is normal).
-  const ancestor = (a: UiNode, b: UiNode) => {
+  const ancestor = (a: LayoutNode, b: LayoutNode) => {
     for (let p = b.parent; p !== null; p = byIndex.get(p)?.parent ?? null) if (p === a.i) return true;
     return false;
   };
@@ -108,7 +115,7 @@ export function checkLayout(nodes: UiNode[], screen: { w: number; h: number; x?:
   }
 
   // Nothing of the app on screen (covered by a system dialog, still starting, crashed): no verdict.
-  if (!interesting.length) return { passed: false, checked: 0, counts, issues: [], error: "No elements of the app on screen (covered by a dialog, still loading, or not in front): nothing was checked" };
+  if (!interesting.length) return { passed: false, checked: 0, counts, issues, error: "No elements of the app on screen (covered by a dialog, still loading, or not in front): nothing was checked" };
   const missingDensity = !density && interesting.some(n => n.clickable && n.type !== "Text");
   return { passed: !(missingDensity && options.strict_targets) && (total === 0 || (!options.strict_targets && total === counts.tiny_target)),
     checked: interesting.length, checked_unit: "nodes", density_source: density ? "device" : "unavailable", counts,

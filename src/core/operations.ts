@@ -51,11 +51,20 @@ export async function operationResources(name: string, input: Record<string, any
   const keys: string[] = [];
   if (job === "testing_service" || job === "testing_run") keys.push("testing:services");
   if (input.project && job !== "form_matrix" && (job || (["project", "run", "code", "ui_flow", "sign"].includes(name) || name === "ui" && ["visual", "test_start", "test_export"].includes(action)))) keys.push(projectResource(input.project));
-  if (input.project && (["sync", "preview", "build", "build_run", "deploy", "project_clean", "project_test", "verify", "lsp_resync", "ark_debug_start"].includes(job ?? "")
+  if (input.project && (job === "preview" && input.session !== "close"
+    || ["sync", "build", "build_run", "deploy", "project_clean", "project_test", "verify", "lsp_resync", "ark_debug_start"].includes(job ?? "")
     || hot || name === "project" && action === "stop_daemon" || name === "code" && action === "check" && input.fix)) {
     const { externalModuleRoots, projectFor } = await import("../domains/project.js");
     const profile = path.resolve(input.project, "build-profile.json5");
-    if (fs.existsSync(profile)) keys.push(...externalModuleRoots(projectFor(input as { project: string; product?: string; modules?: string[] }).project).map(projectResource));
+    if (fs.existsSync(profile)) {
+      // Product-specific modules can point outside the project. Reserve their union atomically.
+      const selections = job === "preview" && input.variants
+        ? [...new Set<string | undefined>(input.variants.map((v: { product?: string }) => v.product ?? input.product))]
+          .map(product => ({ project: input.project, product }))
+        : [input as { project: string; product?: string; modules?: string[] }];
+      const roots = selections.flatMap(selection => externalModuleRoots(projectFor(selection).project));
+      keys.push(...new Set(roots.map(projectResource)));
+    }
   }
   if (hot) keys.push(`device:${hot.target}`);
   if (name === "code" && action === "debug" && input.session_id) {

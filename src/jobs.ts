@@ -15,7 +15,7 @@ function singleStepJob<I>(kind: string, id: string, run: Step<I>["run"], policy?
 }
 
 const once = { effect: true, replay: false } as const;
-singleStepJob<import("./domains/preview.js").PreviewInput>("preview", "render", async ({ input, signal, job_id }) =>
+singleStepJob<import("./domains/preview-input.js").PreviewInput>("preview", "render", async ({ input, signal, job_id }) =>
   (await import("./domains/preview.js")).previewPage(input, signal, job_id), once);
 singleStepJob<{ operation: "install" | "update"; service: string }>("testing_service", "maintain", async ({ input, signal }) =>
   (await import("./domains/testing-console.js")).maintainTestingService(input.operation, input.service, signal), once);

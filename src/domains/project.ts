@@ -17,6 +17,7 @@ export interface Module {
   target: string;
   /** module.json5 deviceTypes ("phone", "wearable", "default" = phone...) */
   deviceTypes: string[];
+  applicableTargets?: string[];
   permissions: string[];
 }
 export interface Project {
@@ -106,6 +107,7 @@ export function inspectProject(projectPath: string, productName?: string, target
     invariant(!external || manifest, "PROJECT_INVALID", `External module ${item.name} has no module.json5`, { module_path: moduleRoot });
     invariant(!external || manifest?.name === item.name, "PROJECT_INVALID", `External module ${item.name} has a different manifest name`, { module_path: moduleRoot, manifest_name: manifest?.name });
     modules.push({ name: item.name, root: moduleRoot, type: manifest?.type ?? "unknown", target: target.name,
+      ...(applicable.length > 1 && { applicableTargets: applicable.map(t => t.name) }),
       deviceTypes: manifest?.deviceTypes ?? [], permissions: manifest?.permissions ?? [] });
   }
   let bundleName: string | undefined;
@@ -540,7 +542,7 @@ function compile(project: Project, args: string[], signal: AbortSignal, jobId: s
 
 export function compilePreview(project: Project, mod: Module, signal: AbortSignal, jobId: string) {
   const args = ["--mode", "module", "-p", `module=${mod.name}@${mod.target}`, "-p", `product=${project.product}`,
-    "-p", "buildMode=debug", `${mod.target}@CompileArkTS`];
+    "-p", "buildMode=debug", "-p", "debugLine=true", `${mod.target}@CompileArkTS`];
   return compile(project, args, signal, jobId, captureProfiles(project));
 }
 

@@ -23,9 +23,11 @@ export class SessionPool<T extends Closable> {
     private readonly idleMs = () => config().session_idle_minutes * 60000,
   ) {}
 
-  async use<R>(key: string, create: () => Promise<T>, fn: (value: T) => Promise<R>): Promise<R> {
+  /** Omit create to require an existing session in this MCP process. */
+  async use<R>(key: string, create: (() => Promise<T>) | undefined, fn: (value: T) => Promise<R>): Promise<R> {
     let entry = this.entries.get(key);
     if (!entry) {
+      if (!create) throw new ToolError("NOT_FOUND", "Session expired, closed or owned by another MCP process");
       // Reserve synchronously, before awaiting an eviction or starting the process.
       const retired = this.evict();
       entry = { value: retired.then(create), active: 0 };
@@ -80,7 +82,7 @@ export class SessionPool<T extends Closable> {
     const closing = [...this.retiring.values()];
     if (this.entries.size >= this.limit) {
       const idle = [...this.entries].find(([, e]) => e.active === 0);
-      if (!idle) throw new ToolError("RESOURCE_BUSY", "All language-service sessions are in use", { limit: this.limit }, "Wait for an active request to finish before opening another project", true);
+      if (!idle) throw new ToolError("RESOURCE_BUSY", "All sessions are in use", { limit: this.limit }, "Wait for an active request to finish before opening another session", true);
       closing.push(this.close(idle[0]));
     }
     return closing.length ? finishClosing(closing) : Promise.resolve();

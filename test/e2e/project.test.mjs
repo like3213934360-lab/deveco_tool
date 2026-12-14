@@ -6,7 +6,7 @@ import path from "node:path";
 import JSON5 from "json5";
 import { openPromise } from "yauzl";
 import { test } from "node:test";
-import { session, sha } from "../support/acceptance.mjs";
+import { hashes, session, sha } from "../support/acceptance.mjs";
 import { importFixture } from "../support/bundle.mjs";
 import { waitJob as terminal } from "../support/mcp.mjs";
 import { workspace } from "../support/workspace.mjs";
@@ -90,6 +90,37 @@ test("Chrome isolates successive and concurrent designs and releases the process
   assert.throws(() => process.kill(singlePid, 0), { code: "ESRCH" });
 });
 
+async function readPreviewImage(raw, frame) {
+  const result = await raw("job", { action: "read", artifact_id: frame.artifact_id });
+  assert.equal(result.images.length, 1);
+  assert.equal(result.images[0].bytes, frame.bytes);
+  return result.content.find(item => item.type === "image").data;
+}
+
+async function decodePreviewFrames(directory, signal, captures) {
+  // Decode independently of Previewer's header and verify the page state at each size.
+  const { withDesignContext } = await importFixture(path.join(directory, "decode.mjs"), {
+    entryPoints: [path.resolve("src/domains/design-browser.ts")],
+  });
+  return withDesignContext({ width: 100, height: 100 }, 1, signal, "standalone", async context => {
+    const tab = await context.newPage();
+    return tab.evaluate(async images => {
+      const canvas = document.createElement("canvas"), ctx = canvas.getContext("2d");
+      const frames = [];
+      for (const data of images) {
+        const image = new Image();
+        image.src = "data:image/jpeg;base64," + data;
+        await image.decode();
+        ctx.drawImage(image, 0, 0, 100, 100);
+        const rgb = Array.from(ctx.getImageData(50, 50, 1, 1).data).slice(0, 3);
+        const primary = rgb.findIndex((c, i) => c > 95 && rgb.every((v, j) => i === j || v < 40));
+        frames.push([image.width, image.height, primary]);
+      }
+      return frames;
+    }, captures);
+  });
+}
+
 test("ArkUI preview compiles a fresh page, taps and resizes in one offline SDK session", async (t) => {
   const { call, raw, directory } = await session(t);
   const project = path.join(directory, "LocalPreview"), page = "pages/Index";
@@ -107,7 +138,7 @@ struct Index {
   }
 }`;
   fs.writeFileSync(source, code);
-  const input = { action: "preview", project, page, wait: 55000 };
+  const input = { action: "preview", project, page, screenshots: "all", wait: 55000 };
   const resize = { op: "resize", width: 854, height: 480, dpi: 240 };
   const preview = await raw("project", { ...input, preview_steps: [{ op: "tap", x: 270, y: 540 }, resize] });
   assert.equal(preview.data.status, "succeeded", JSON.stringify(preview.data));
@@ -117,38 +148,32 @@ struct Index {
   assert.equal(frames[1].jpeg_changed, true);
   assert.equal(fs.existsSync(path.join(project, "entry/build/default/outputs/default/entry-default-signed.hap")), false);
   const captures = [];
-  for (const frame of frames) {
-    const result = await raw("job", { action: "read", artifact_id: frame.artifact_id });
-    assert.equal(result.images[0].bytes, frame.bytes);
-    captures.push(result.content.find(item => item.type === "image").data);
-  }
+  for (const frame of frames) captures.push(await readPreviewImage(raw, frame));
   assert.equal(preview.content.find(item => item.type === "image").data, captures[2]);
   fs.writeFileSync(source, code.replace("Color.Red", "Color.Blue"));
   const next = await call("project", { ...input, wait: 0 });
   const updated = await raw("job", { action: "wait", job_id: next.job_id, wait: 55000 });
   assert.equal(updated.data.status, "succeeded", JSON.stringify(updated.data));
   captures.push(updated.content.find(item => item.type === "image").data);
-  // Decode independently of Previewer's header and verify the page state at each size.
-  const { withDesignContext } = await importFixture(path.join(directory, "decode.mjs"), {
-    entryPoints: [path.resolve("src/domains/design-browser.ts")],
-  });
-  const decoded = await withDesignContext({ width: 100, height: 100 }, 1, t.signal, "standalone", async context => {
-    const tab = await context.newPage();
-    return tab.evaluate(async images => {
-      const canvas = document.createElement("canvas"), ctx = canvas.getContext("2d");
-      const frames = [];
-      for (const data of images) {
-        const image = new Image();
-        image.src = "data:image/jpeg;base64," + data;
-        await image.decode();
-        ctx.drawImage(image, 0, 0, 100, 100);
-        const rgb = Array.from(ctx.getImageData(50, 50, 1, 1).data).slice(0, 3);
-        frames.push([image.width, image.height, rgb.findIndex(c => c > 95)]);
-      }
-      return frames;
-    }, captures);
-  });
+  const decoded = await decodePreviewFrames(directory, t.signal, captures);
   assert.deepEqual(decoded, [[540, 1080, 0], [540, 1080, 1], [854, 480, 1], [540, 1080, 2]]);
+  // List can still be creating rows when JPEG updates stop. The first inspection must see the settled list.
+  fs.writeFileSync(source, `@Entry
+@Component
+struct Index {
+  rows: number[] = Array.from<number, number>({ length: 60 }, (_: number, i: number) => i)
+  build() {
+    List() {
+      ForEach(this.rows, (i: number) => {
+        ListItem() { Text('Row ' + i).height(48) }
+      }, (i: number) => i.toString())
+    }.height(360).width('90%')
+  }
+}`);
+  const list = await call("project", input);
+  assert.equal(list.status, "succeeded", JSON.stringify(list));
+  assert.ok(list.result.frames[0].layout.checked >= 7);
+  assert.equal(list.result.frames[0].layout.anomaly, false);
   fs.writeFileSync(path.join(project, "entry/src/main/ets/pages/Unused.ets"), code);
   const missing = await raw("project", { ...input, page: "pages/Unused" });
   assert.equal(missing.data.error.code, "INVALID_INPUT");
@@ -742,9 +767,7 @@ test("SDK kits and dependency changes", async (t) => {
   }
 });
 
-test("phone and wearable entry builds remain independently selectable", async (t) => {
-  const { call, job, directory } = await session(t), project = path.join(directory, "Entries");
-  await call("project", { action: "create", project, app_name: "Entries", bundle_name: "com.devecomcp.entries" });
+function addWearableModule(project) {
   fs.cpSync(path.join(project, "entry"), path.join(project, "watch"), { recursive: true });
   const profile = path.join(project, "build-profile.json5"), data = JSON5.parse(fs.readFileSync(profile, "utf8"));
   data.modules.push({ name: "watch", srcPath: "./watch", targets: [{ name: "default", applyToProducts: ["default"] }] });
@@ -752,6 +775,13 @@ test("phone and wearable entry builds remain independently selectable", async (t
   const manifest = path.join(project, "watch/src/main/module.json5"), watch = JSON5.parse(fs.readFileSync(manifest, "utf8"));
   watch.module.name = "watch"; watch.module.deviceTypes = ["wearable"];
   fs.writeFileSync(manifest, JSON.stringify(watch, null, 2));
+  return { profile, config: data, watch: path.join(project, "watch") };
+}
+
+test("phone and wearable entry builds remain independently selectable", async (t) => {
+  const { call, job, directory } = await session(t), project = path.join(directory, "Entries");
+  await call("project", { action: "create", project, app_name: "Entries", bundle_name: "com.devecomcp.entries" });
+  addWearableModule(project);
   const info = await call("project", { action: "info", project });
   assert.deepEqual(info.modules.filter((m) => m.type === "entry").map((m) => m.name).sort(), ["entry", "watch"]);
   for (const name of ["entry", "watch"]) {
@@ -795,4 +825,267 @@ test("local SDK runtime labels do not establish a native failure", async (t) => 
     if (["queued", "running"].includes(failed.status)) await call("job", { action: "cancel", job_id: failed.job_id });
     fs.writeFileSync(file, positive);
   }
+});
+
+test("ArkUI preview sessions isolate clicks, release project locks and reject closed or stale state", async t => {
+  const { call, raw, directory } = await session(t);
+  const project = path.join(directory, "PreviewSessions"), page = "pages/Index";
+  await call("project", { action: "create", project, app_name: "Sessions", bundle_name: "com.devecomcp.sessions" });
+  const preview = options => raw("project", { action: "preview", project, wait: 55000, ...options });
+  const render = async options => {
+    const { data, images } = await preview(options);
+    assert.equal(data.status, "succeeded", JSON.stringify(data));
+    assert.equal(data.result.build_count, options.session === "open" ? 1 : 0);
+    assert.equal(images.length, 1);
+    return { id: data.result.session_id, image: images[0].sha256, frame: data.result.frames.at(-1) };
+  };
+  const first = await render({ session: "open", page }), second = await render({ session: "open", page });
+  assert.ok(first.id && second.id && first.id !== second.id);
+  assert.equal(second.image, first.image);
+  const resources = await call("job", { action: "resources" }), root = fs.realpathSync.native(project);
+  assert.ok(!resources.some(r => r.resource === "project:" + (process.platform === "win32" ? root.toLowerCase() : root)));
+  const current = session_id => ({ session: "continue", session_id });
+  const clicked = await render({ ...current(first.id), preview_steps: [{ op: "tap", x: 270, y: 540 }] });
+  assert.equal(clicked.frame.jpeg_changed, true);
+  assert.notEqual(clicked.image, first.image);
+  assert.equal((await render(current(second.id))).image, second.image);
+  assert.equal((await render(current(first.id))).image, clicked.image);
+  const closed = await preview({ session: "close", session_id: first.id });
+  assert.equal(closed.data.result.closed, true);
+  assert.equal(closed.images.length, 0);
+  assert.equal((await preview(current(first.id))).data.error.code, "NOT_FOUND");
+
+  const replaced = await render({ session: "open", page });
+  const abc = path.join(project, "entry/build/default/intermediates/loader_out/default/ets/modules.abc");
+  const bytes = fs.readFileSync(abc);
+  fs.writeFileSync(abc, "damaged");
+  try {
+    const staleBuild = await preview(current(replaced.id));
+    assert.equal(staleBuild.data.error.code, "PREVIEW_STALE");
+    assert.equal(staleBuild.images.length, 0);
+  } finally { fs.writeFileSync(abc, bytes); }
+
+  const source = path.join(project, "entry/src/main/ets/pages/Index.ets");
+  const original = fs.readFileSync(source, "utf8"), edited = original.replace("Welcome", "New result");
+  assert.notEqual(edited, original);
+  fs.writeFileSync(source, edited);
+  const stale = await preview(current(second.id));
+  assert.equal(stale.data.error.code, "PREVIEW_STALE");
+  assert.equal(stale.images.length, 0);
+  assert.equal((await preview(current(second.id))).data.error.code, "NOT_FOUND");
+});
+
+test("ArkUI preview retains six finals, two flagged intermediate steps or all thirty frames on request", async t => {
+  const state = workspace("preview-retention");
+  t.after(state.remove);
+  const { call, raw, job, directory } = await session(t, { DEVECO_STATE_DIR: state.directory });
+  const project = path.join(directory, "PreviewMatrix"), device_types = ["phone", "tablet", "wearable"];
+  await call("project", { action: "create", project, app_name: "Matrix", bundle_name: "com.devecomcp.matrix", device_types });
+  const source = path.join(project, "entry/src/main/ets/pages/Index.ets");
+  fs.writeFileSync(source, `@Entry
+@Component
+struct Index {
+  @State taps: number = 0
+  @State collapse: boolean = false
+  build() {
+    Column() {
+      Text('Count ' + this.taps).height(this.collapse ? 0 : 28)
+    }
+    .width('100%').height('100%')
+    .backgroundColor(this.taps % 3 === 0 ? Color.Red : this.taps % 3 === 1 ? Color.Green : Color.Blue)
+    .onClick((event: ClickEvent) => {
+      this.taps++
+      this.collapse = event.x < 50 && this.getUIContext().getMediaQuery().matchMediaSync('(device-type: phone)').matches
+    })
+  }
+}`);
+  const variants = device_types.flatMap(device => ["light", "dark"].map(theme => ({ id: device + "-" + theme, device, theme })));
+  const tap = { op: "tap", x: 270, y: 540 };
+  const captures = [], expected = [];
+  for (const count of [6, 8, 30]) {
+    const preview_steps = [tap, count === 6 ? tap : { ...tap, x: 30 }, tap, tap];
+    const { job_id, result } = await job("project", { action: "preview", project, page: "pages/Index", variants, preview_steps,
+      ...(count === 30 && { screenshots: "all" }), wait: 55000 });
+    assert.equal(result.build_count, 1);
+    assert.deepEqual(result.builds[0].variants, variants.map(v => v.id));
+    assert.equal(result.frames.length, 30);
+    let saved = 0;
+    for (const [i, frame] of result.frames.entries()) {
+      const step = i % 5, variant = variants[Math.floor(i / 5)];
+      const flagged = count !== 6 && step === 2 && variant.device === "phone";
+      assert.deepEqual([frame.variant, frame.step, frame.layout.checked, frame.layout.anomaly], [variant.id, step, 1, flagged]);
+      if (flagged) assert.equal(frame.layout.review[0].rule, "collapsed");
+      if (count !== 30 && step !== 4 && !flagged) {
+        assert.equal(frame.artifact_id, undefined);
+        assert.equal(frame.bytes, undefined);
+        continue;
+      }
+      captures.push(await readPreviewImage(raw, frame));
+      expected.push([540, 1080, [0, 1, 2, 0, 1][step]]);
+      saved++;
+    }
+    assert.equal(saved, count);
+    const again = await raw("job", { action: "wait", job_id });
+    assert.equal(again.content.find(item => item.type === "image").data, captures.at(-1));
+    assert.equal(fs.readdirSync(path.join(state.directory, "artifacts")).filter(f => f.endsWith(".jpg")).length, captures.length);
+  }
+  assert.deepEqual(await decodePreviewFrames(directory, t.signal, captures), expected);
+});
+
+test("ArkUI @Preview selects a named component and injects isolated samples without rebuilding", async t => {
+  const scratch = workspace("preview-components");
+  t.after(scratch.remove);
+  const state = path.join(scratch.directory, "state");
+  const { client, call, raw, directory } = await session(t, {
+    DEVECO_STATE_DIR: state, TMPDIR: scratch.directory, TEMP: scratch.directory, TMP: scratch.directory,
+  });
+  const project = path.join(directory, "Components");
+  await call("project", { action: "create", project, app_name: "Components", bundle_name: "com.devecomcp.components" });
+  const source = "components/Samples", file = path.join(project, "entry/src/main/ets", source + ".ets");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, `interface Sample {
+  title: string
+  items: string[]
+}
+@Preview
+@Component
+struct StaticPanel {
+  build() {
+    Column() {}.width('100%').height('100%').backgroundColor(Color.Blue)
+  }
+}
+
+@Preview
+@Component
+struct SampleCard {
+  previewData: string = '{"title":"project","items":[]}'
+  shade(): Color {
+    const sample = JSON.parse(this.previewData) as Sample
+    if (typeof sample.title !== 'string') {
+      throw new Error(this.previewData)
+    }
+    if (sample.title === 'project') { return Color.Red }
+    if (sample.items.length === 0) { return Color.Blue }
+    if (sample.items.length > 100 && sample.title.endsWith('长🌶')) { return Color.Red }
+    return Color.Green
+  }
+  build() {
+    Column() {}.width('100%').height('100%').backgroundColor(this.shade())
+  }
+}
+`);
+  fs.writeFileSync(path.join(path.dirname(file), "NeedsParent.ets"), `@Preview
+@Component
+struct NeedsParent {
+  @Link value: string
+  build() {
+    Text(this.value)
+  }
+}
+`);
+  const before = hashes(project);
+  const sample = "runtime-only-组件-" + crypto.randomUUID();
+  const input = { action: "preview", project, component: { source, name: "SampleCard" }, wait: 55000 };
+  // Call the transport directly so the acceptance client's argument trace never contains the sample.
+  const preview = async args => {
+    const reply = await client.call("project", { ...input, ...args });
+    assert.ok(!JSON.stringify(reply.data).includes(sample));
+    assert.deepEqual(fs.readdirSync(scratch.directory).filter(f => f.startsWith("deveco-preview-")), []);
+    return reply;
+  };
+  const batch = await preview({ variants: [
+    { id: "preset" },
+    { id: "empty", data: { title: sample, items: [] } },
+    { id: "one", data: { title: sample, items: ["工程"] } },
+    { id: "long", data: { title: sample + "长".repeat(3000) + "🌶", items: Array(200).fill("一") } },
+    { id: "fresh" },
+  ] });
+  assert.equal(batch.data.status, "succeeded", JSON.stringify(batch.data));
+  assert.equal(batch.data.result.build_count, 1);
+  const images = [];
+  for (const frame of batch.data.result.frames) images.push(await readPreviewImage(raw, frame));
+  const component = { source, name: "StaticPanel" };
+  const other = await preview({ component });
+  assert.equal(other.data.status, "succeeded", JSON.stringify(other.data));
+  images.push(other.content.find(item => item.type === "image").data);
+  assert.deepEqual(await decodePreviewFrames(directory, t.signal, images), [0, 2, 1, 0, 0, 2].map(c => [540, 1080, c]));
+
+  for (const [args, code] of [
+    [{ component: { source, name: "Missing" } }, "INVALID_INPUT"],
+    [{ component: { source: "components/NeedsParent", name: "NeedsParent" } }, "BUILD_FAILED"],
+    [{ component, data: { title: sample } }, "INVALID_INPUT"],
+    [{ data: { title: sample.repeat(1000) } }, "INVALID_INPUT"],
+    [{ data: { items: [sample] } }, "PREVIEW_FAILED"],
+  ]) {
+    const failed = await preview(args);
+    assert.equal(failed.data.error?.code, code, JSON.stringify(failed.data));
+    assert.equal(failed.content.some(item => item.type === "image"), false);
+  }
+  assert.deepEqual(hashes(project), before);
+  assert.ok(!client.stderr.includes(sample));
+  for (const name of fs.readdirSync(state, { recursive: true })) {
+    const file = path.join(state, name);
+    if (fs.statSync(file).isFile()) assert.ok(!fs.readFileSync(file).includes(sample), name);
+  }
+});
+
+test("ArkUI groups compatible devices, uses qualified resources and stops at a failed build", async t => {
+  const { call, raw, job, directory } = await session(t);
+  const project = path.join(directory, "Devices");
+  await call("project", { action: "create", project, app_name: "Devices", bundle_name: "com.devecomcp.devices",
+    device_types: ["phone", "tablet", "2in1"] });
+  const { profile, config, watch } = addWearableModule(project);
+  const entry = path.join(project, "entry/src/main");
+  for (const [type, value] of Object.entries({ base: "#FFFFFF", phone: "#FF0000", tablet: "#00FF00", "2in1": "#0000FF" })) {
+    const dir = path.join(entry, "resources", type, "element");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "probe.json"), JSON.stringify({ color: [{ name: "device_probe", value }] }));
+  }
+  const page = "pages/Index", file = "src/main/ets/" + page + ".ets";
+  fs.writeFileSync(path.join(project, "entry", file), `@Entry
+@Component
+struct Index {
+  build() {
+    Column() {}.width('100%').height('100%').backgroundColor($r('app.color.device_probe'))
+  }
+}`);
+  for (const [mode, value] of [["base", "#0000FF"], ["dark", "#FF0000"]]) {
+    const dir = path.join(watch, "src/main/resources", mode, "element");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "theme.json"), JSON.stringify({ color: [{ name: "theme_probe", value }] }));
+  }
+  const watchPage = path.join(watch, file);
+  fs.writeFileSync(watchPage, `@Entry
+@Component
+struct Index {
+  build() {
+    Column() {}.width('100%').height('100%')
+      .backgroundColor(this.getUIContext().getMediaQuery().matchMediaSync('(device-type: wearable)').matches ? $r('app.color.theme_probe') : Color.White)
+  }
+}`);
+  const variants = ["phone", "wearable", "tablet", "2in1"].map(device => ({ id: device, device }));
+  variants.push({ id: "night", device: "wearable", theme: "dark" });
+  const request = { action: "preview", project, page, variants, wait: 55000 };
+  const { result } = await job("project", request);
+  assert.equal(result.build_count, 2);
+  assert.deepEqual(result.builds.map(b => [b.module, b.variants]), [["entry", ["phone", "tablet", "2in1"]], ["watch", ["wearable", "night"]]]);
+  assert.equal(new Set(result.builds.map(b => b.sha256)).size, 2);
+  assert.deepEqual(result.frames.map(f => f.variant), variants.map(v => v.id));
+  const images = [];
+  for (const frame of result.frames) images.push(await readPreviewImage(raw, frame));
+  assert.deepEqual(await decodePreviewFrames(directory, t.signal, images), [0, 2, 1, 2, 0].map(c => [540, 1080, c]));
+  fs.appendFileSync(watchPage, "\nlet invalid: number = 'bad';\n");
+  const failed = await raw("project", { ...request, variants: variants.slice(0, 2) });
+  assert.equal(failed.data.error?.code, "BUILD_FAILED", JSON.stringify(failed.data));
+  assert.deepEqual(failed.data.error.details.failed_group, ["wearable"]);
+  assert.deepEqual(failed.data.error.details.completed.map(v => v.id), ["phone"]);
+  assert.equal(failed.images.length, 0);
+  const wrong = await raw("project", { ...request, modules: ["entry"] });
+  assert.equal(wrong.data.error.code, "DEVICE_MISMATCH");
+  assert.equal(wrong.images.length, 0);
+  config.modules[0].targets.push({ name: "other", applyToProducts: ["default"] });
+  fs.writeFileSync(profile, JSON.stringify(config));
+  const ambiguous = await raw("project", { ...request, variants: [variants[0]] });
+  assert.equal(ambiguous.data.error.code, "INVALID_INPUT");
+  assert.deepEqual(ambiguous.data.error.details.targets, ["default", "other"]);
 });

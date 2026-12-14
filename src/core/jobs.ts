@@ -75,7 +75,12 @@ async function event(id: string, message: string) {
 export async function startJob<I>(kind: string, input: I, key?: string, signal?: AbortSignal) {
   signal?.throwIfAborted();
   invariant(definitions.has(kind), "INVALID_INPUT", `Unknown job kind ${kind}`);
-  const payload = JSON.stringify(input);
+  // Snapshot before awaiting the database. Preview samples are execution-only, including
+  // per-variant samples. Their canonical digest still binds a request_key to one intent.
+  const snapshot = JSON.stringify(input);
+  const payload = kind === "preview" ? JSON.stringify(input, (name, value) =>
+    name === "data" && value !== undefined
+      ? { sha256: crypto.createHash("sha256").update(canonicalJson(value)).digest("hex") } : value) : snapshot;
   const id = `j_${Date.now().toString(36)}${crypto.randomBytes(3).toString("hex")}`;
   launching.add(id);
   try {
@@ -93,7 +98,7 @@ export async function startJob<I>(kind: string, input: I, key?: string, signal?:
         .run(id, kind, key ?? null, "queued", payload, now, now, process.pid);
       return { job_id: id, deduplicated: false };
     }, signal);
-    if (!result.deduplicated) execute(result.job_id);
+    if (!result.deduplicated) execute(result.job_id, payload === snapshot ? undefined : snapshot);
     return result;
   } finally { launching.delete(id); }
 }
@@ -104,13 +109,17 @@ function jobIntent(payload: string) {
     delete data.wait;
     delete data.request_key;
   }
+  return canonicalJson(data);
+}
+
+function canonicalJson(data: unknown) {
   return JSON.stringify(data, (_key, value: unknown) => {
     if (!value || typeof value !== "object" || Array.isArray(value)) return value;
     return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
   });
 }
 
-function execute(id: string) {
+function execute(id: string, temporaryInput?: string) {
   invariant(!running.has(id), "CONFLICT", "Job is already running");
   const controller = new AbortController();
   const handle = { controller, done: Promise.resolve() };
@@ -121,7 +130,7 @@ function execute(id: string) {
       const current = await row(id);
       const definition = definitions.get(current.kind);
       invariant(definition, "INTERNAL", `Job kind ${current.kind} is not registered`);
-      const input = JSON.parse(current.input);
+      const input = JSON.parse(temporaryInput ?? current.input);
       outputs = JSON.parse(current.outputs);
       await update(id, { status: "running", owner: process.pid, error: null });
       input._job_id = id;
@@ -166,7 +175,7 @@ function execute(id: string) {
           }
           controller.signal.throwIfAborted();
           const result = definition.summarize ? definition.summarize(outputs, input) : outputs;
-          await update(id, { status: "succeeded", step: null, result: await boundedJson(result, id) });
+          await update(id, { status: "succeeded", step: null, result: await boundedJson(result, id, current.kind) });
         } catch (error) {
           try { await definition.onFailure?.(ctx, error); } catch (compensationError) { error = compensationError; }
           throw error;
@@ -200,11 +209,19 @@ function publicField(key: string, value: unknown) {
 
 const detailBudget = 64 * 1024;
 /** Large results go to an artifact so job rows and responses stay small. */
-async function boundedJson(value: unknown, jobId: string) {
+async function boundedJson(value: unknown, jobId: string, kind: string) {
   const json = JSON.stringify(value ?? null, publicField);
   if (Buffer.byteLength(json) <= detailBudget) return json;
   const artifact = await saveArtifact(json, "application/json", jobId);
-  return JSON.stringify({ result_artifact: artifact.artifact_id, note: "Result too large; read it with job read" });
+  const receipt = { result_artifact: artifact.artifact_id, note: "Result too large; read it with job read" };
+  if (kind !== "preview") return JSON.stringify(receipt);
+  // Keep a bounded index of saved frames. Polling needn't parse the full layout report
+  // or write any new evidence, even when the caller wants the final image inline.
+  const { frames, session_id, idle_ms } = JSON.parse(json);
+  invariant(frames?.at(-1)?.artifact_id, "EVIDENCE_MISSING", "Missing final preview image reference");
+  const images = frames.filter((f: { artifact_id?: string }) => f.artifact_id)
+    .map(({ variant, step, artifact_id }: Record<string, unknown>) => ({ variant, step, artifact_id }));
+  return JSON.stringify({ ...receipt, session_id, idle_ms, frame_count: frames.length, frames: images });
 }
 
 // Complete small receipts first, even if an earlier step returned a massive UI tree.
@@ -333,8 +350,10 @@ export async function jobStatus(id: string, detail = false) {
     recent_events: events.reverse().map((e) => e.message),
     ...("outputs" in current ? publicDetail(current, result) : {}),
   };
-  if (current.status === "needs_input" || current.status === "interrupted")
+  if (current.status === "needs_input" || current.status === "interrupted") {
+    if (await transientPreview(current)) return { ...base, resume_blocked: transientReason };
     return { ...base, next: { tool: "job", action: "resume", job_id: id } };
+  }
   if (current.status === "queued" || current.status === "running")
     return { ...base, next: { tool: "job", action: "wait", job_id: id } };
   return base;
@@ -374,11 +393,20 @@ export async function cancelJob(id: string) {
   return jobStatus(id);
 }
 
+const transientReason = "Preview samples and live sessions cannot be resumed. Submit a new preview with its original inputs.";
+async function transientPreview(current: JobState) {
+  if (current.kind !== "preview") return false;
+  const row = (await database()).prepare("SELECT input FROM jobs WHERE id=?").get(current.id) as { input: string };
+  const input = JSON.parse(row.input);
+  return Boolean(input.session || input.data || input.variants?.some((v: { data?: unknown }) => v.data));
+}
+
 export async function resumeJob(id: string, force = false) {
   const current = await settleOrphan(id);
   invariant(!running.has(id) && !launching.has(id), "CONFLICT", "Job is already running");
   invariant(["interrupted", "needs_input", "failed"].includes(current.status), "INVALID_INPUT", `Job is ${current.status}; only interrupted, needs_input or failed jobs can resume`);
   invariant(definitions.has(current.kind), "INVALID_INPUT", `Job kind ${current.kind} is not registered`);
+  invariant(!await transientPreview(current), "INVALID_INPUT", transientReason);
   launching.add(id);
   try {
     await writeState((db) => {

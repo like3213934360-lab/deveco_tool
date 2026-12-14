@@ -49,6 +49,8 @@ function concise(value: unknown, field: string): unknown {
   if (!isRecord(value)) return value;
   const result: Schema = {};
   for (const [k, v] of Object.entries(value)) {
+    // Pattern constraints (including map keys) remain in discover and the validator.
+    if (k === "pattern" && typeof v === "string" || k === "propertyNames" && isRecord(v) && v.type === "string" && !v.enum) continue;
     if (k === "description" && typeof v === "string" && !explain.has(field)) continue;
     if (typeof v === "number" && bounds.has(k) && !["timeout_ms", "wait", "duration_ms", "limit"].includes(field)) continue;
     result[k] = concise(v, k);

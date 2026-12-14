@@ -14,7 +14,8 @@ after(() => fs.rmSync(out, { recursive: true, force: true }));
 const entry = path.join(out, "entry.ts");
 fs.writeFileSync(entry, [
   `export { LspMessages } from ${JSON.stringify(path.join(root, "src/core/lsp-client.ts"))};`,
-  `export { previewFrame, validatePreview } from ${JSON.stringify(path.join(root, "src/domains/preview.ts"))};`,
+  `export { previewFrame } from ${JSON.stringify(path.join(root, "src/domains/previewer.ts"))};`,
+  `export { validatePreview, scenarios } from ${JSON.stringify(path.join(root, "src/domains/preview-input.ts"))};`,
   `export { pngGray, blankScore } from ${JSON.stringify(path.join(root, "src/domains/ui-media.ts"))};`,
   `export { parseWindows, select, flatten, compactTree } from ${JSON.stringify(path.join(root, "src/domains/ui.ts"))};`,
   `export { checklist } from ${JSON.stringify(path.join(root, "src/domains/uitest.ts"))};`,
@@ -54,9 +55,27 @@ test("preview rejects malformed streams and mismatched JPEG dimensions", () => {
 test("preview validates all tap coordinates against the viewport at that step", () => {
   const resize = { op: "resize", width: 600, height: 400, dpi: 240 };
   const tap = { op: "tap", x: 599, y: 399 };
-  m.validatePreview({ preview_steps: [resize, tap] });
+  m.validatePreview({ page: "pages/Index", preview_steps: [resize, tap] });
   for (const steps of [[tap], [resize, { ...tap, y: 400 }], [resize, resize]])
-    assert.throws(() => m.validatePreview({ preview_steps: steps }), { code: "INVALID_INPUT" });
+    assert.throws(() => m.validatePreview({ page: "pages/Index", preview_steps: steps }), { code: "INVALID_INPUT" });
+});
+
+test("preview validates independent scenarios and the boundaries of live requests", () => {
+  const page = "pages/Index", component = { source: "cards/Preview", name: "Card" };
+  const tap = { op: "tap", x: 400, y: 300 };
+  const small = { id: "small", viewport: { width: 300, height: 500, dpi: 160 } };
+  const input = { page, product: "main", modules: ["app"], theme: "dark", preview_steps: [tap],
+    variants: [{ ...small, preview_steps: [] }, { id: "b", module: "app@large", product: "tablet" }] };
+  m.validatePreview(input);
+  assert.deepEqual(m.scenarios(input).map(v => [v.product, v.modules, v.steps, v.theme]),
+    [["main", ["app"], [], "dark"], ["tablet", ["app@large"], [tap], "dark"]]);
+  const session_id = "selected";
+  for (const invalid of [{}, { page, component }, { page, data: {} }, { page, variants: [{ id: "a", data: {} }] },
+    { page, variants: [small, small] }, { page, preview_steps: [tap], variants: [small] }, { page, modules: ["a", "b"] }, { page, modules: ["entry@"] },
+    { page, session: "open", variants: [small] }, { component, session: "open" }, { page, session_id },
+    { session: "continue" }, { session: "continue", session_id, viewport: small.viewport },
+    { session: "close", session_id, preview_steps: [] }])
+    assert.throws(() => m.validatePreview(invalid), { code: "INVALID_INPUT" });
 });
 
 test("LSP framing preserves message order and content across every pair of cuts", () => {

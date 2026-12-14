@@ -20,6 +20,8 @@ process.env.DEVECO_COORDINATION_DIR = path.join(out, "coordination");
 const harness = path.join(out, "harness.ts");
 fs.writeFileSync(harness, `
 export * from ${JSON.stringify(path.resolve("src/core/jobs.ts"))};
+export { startAndWait, jobTool } from ${JSON.stringify(path.resolve("src/tools/jobs.ts"))};
+export { encodePng } from ${JSON.stringify(path.resolve("src/domains/visual.ts"))};
 export * from ${JSON.stringify(path.resolve("src/core/artifacts.ts"))};
 export * from ${JSON.stringify(path.resolve("src/core/db.ts"))};
 export * from ${JSON.stringify(path.resolve("src/core/storage.ts"))};
@@ -1097,4 +1099,53 @@ test('job list and wait project only state until the final status response',asyn
     queries.length=0;await m.jobStatus(id,true);
     assert.equal(queries.filter(q=>/SELECT \* FROM jobs/.test(q)).length,1,"explicit detail loads the durable checkpoints");
   }finally{mock.mock.restore();db.prepare('DELETE FROM jobs WHERE id=?').run(id)}
+});
+
+test("preview inputs stay out of SQLite and large receipts preserve saved images for direct and deferred waits", async () => {
+  const signal = new AbortController().signal, db = await m.database();
+  const data = { title: "private-preview-sample-alpha", count: 12 };
+  const variants = [{ id: "first", data: { title: "private-preview-sample-beta" } }, { id: "second" }];
+  const final = m.encodePng(2, 2, Uint8Array.of(1, 2, 3, 4)), intermediate = m.encodePng(2, 2, Uint8Array.of(5, 6, 7, 8));
+  // Exercise the real journal, artifact store and both tool wait paths without a platform SDK.
+  m.defineJob({ kind: "preview", steps: [{ id: "render", effect: true, replay: false, async run({ input, job_id }) {
+    if (input.session === "close") return { session_id: input.session_id, closed: true };
+    assert.deepEqual(input.data, data);
+    assert.deepEqual(input.variants, variants);
+    return { frames: [
+      { variant: "first", step: 0 },
+      { variant: "first", step: 1, ...await m.saveArtifact(intermediate, "image/png", job_id) },
+      { variant: "second", step: 0, ...await m.saveArtifact(final, "image/png", job_id), findings: "界".repeat(input.large ? 24000 : 1) },
+    ] };
+  } }], summarize: outputs => outputs.render });
+  const wait = job_id => m.jobTool.handler({ action: "wait", job_id, wait: 5000 }, { signal });
+  for (const large of [false, true]) {
+    const key = "preview-key-" + large, input = { data, variants, large };
+    const direct = await m.startAndWait("preview", input, key, 5000, signal);
+    assert.equal(direct.status, "succeeded");
+    assert.equal(direct._image.data, final.toString("base64"));
+    assert.equal(Boolean(direct.result.result_artifact), large);
+    assert.deepEqual(direct.result.frames.filter(f => f.artifact_id).map(f => [f.variant, f.step]), [["first", 1], ["second", 0]]);
+    const first = direct.result.frames.find(f => f.variant === "first" && f.step === 1);
+    assert.equal((await m.readArtifact(first.artifact_id)).image, intermediate.toString("base64"));
+    const { job_id } = direct;
+    assert.equal((await m.startJob("preview", { ...input, data: { count: data.count, title: data.title } }, key)).deduplicated, true);
+    await assert.rejects(m.startJob("preview", { ...input, data: { ...data, count: 13 } }, key), { code: "CONFLICT" });
+    await assert.rejects(m.startJob("preview", { ...input, variants: [{ ...variants[0], data: {} }] }, key), { code: "CONFLICT" });
+    for (let i = 0; i < 2; i++) {
+      const deferred = await wait(job_id);
+      assert.deepEqual(deferred.result, direct.result);
+      assert.deepEqual(deferred._image, direct._image);
+    }
+    assert.equal(db.prepare("SELECT count(*) n FROM artifacts WHERE job_id=?").get(job_id).n, large ? 3 : 2);
+    db.prepare("UPDATE jobs SET status='interrupted' WHERE id=?").run(job_id);
+    const interrupted = await m.jobStatus(job_id, true);
+    assert.doesNotMatch(JSON.stringify(interrupted), /private-preview-sample/);
+    assert.equal(interrupted.next, undefined);
+    assert.match(interrupted.resume_blocked, /cannot be resumed/);
+    await assert.rejects(m.resumeJob(job_id, true), { code: "INVALID_INPUT" });
+  }
+  const closed = await m.startAndWait("preview", { session: "close", session_id: "demo" }, undefined, 5000, signal);
+  assert.equal(closed.result.closed, true);
+  assert.equal((await wait(closed.job_id))._image, undefined);
+  for (const file of ["state.db", "state.db-wal"]) assert.ok(!fs.readFileSync(path.join(out, file)).includes("private-preview-sample"));
 });

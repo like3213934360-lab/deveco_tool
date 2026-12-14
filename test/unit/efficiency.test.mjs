@@ -26,6 +26,7 @@ fs.writeFileSync(entry, [
   `export { encodePng, compareGray, annotate, baselinePath } from ${src("domains/visual.ts")};`,
   `export { pngGray } from ${src("domains/ui-media.ts")};`,
   `export { checkLayout } from ${src("domains/layout.ts")};`,
+  `export { checkPreviewLayout } from ${src("domains/preview-layout.ts")};`,
   `export { designSkeleton } from ${src("domains/design-skeleton.ts")};`,
   `export { parseComposerFps, mergeFrames, frameStats, perfVerdict, parsePss, composerCoverage } from ${src("domains/perf.ts")};`,
   `export { buildFailureHints, parseCrash } from ${src("domains/diagnose.ts")};`,
@@ -537,6 +538,78 @@ test("layout rules: off-screen, overlapping targets, clipped/collapsed text; scr
   // tiny targets alone are advice, not a failure; other bundles are ignored.
   assert.equal(m.checkLayout([root, nodes.at(-1)], screen, { density: 3 }).passed, true);
   assert.equal(m.checkLayout(nodes, screen, { bundle: "com.other" }).issues.length, 0);
+});
+
+const previewViewport = { width: 540, height: 1080, dpi: 240 };
+const previewTree = (...$children) => ({ $type: "root", width: "540.000000", height: "1080.000000", $resolution: "1.500000", $children });
+const previewNode = ($ID, $type, $rect, attrs = {}, ...$children) => ({
+  $ID, $type, $rect, $children,
+  $debugLine: JSON.stringify({ $line: `entry/src/main/ets/pages/Index.ets(${$ID}:5)`, $packageName: "entry" }),
+  $attrs: { visibility: "Visibility.Visible", opacity: 1, enabled: true, touchable: true,
+    hitTestBehavior: "HitTestMode.Default", responseRegion: [], id: "private sample id", content: "private sample label", ...attrs },
+});
+
+test("Previewer measures visible boxes, flags ambiguous zeros and edge crops for review and retains no sample text", () => {
+  const tree = previewTree(
+    previewNode(7, "Row", "195,40,150,90", { clip: "true" }, previewNode(8, "Text", "195,63,300,45")),
+    previewNode(12, "Text", "0,0,0,0"),
+    previewNode(14, "Button", "246,274,48,36"),
+    previewNode(19, "Button", "227,370,86,60"), previewNode(21, "Button", "230,370,81,60"),
+    previewNode(23, "Text", "465,442,75,28", { width: "100.00vp" }));
+  const result = m.checkPreviewLayout(tree, previewViewport, true);
+  assert.equal(result.checked, 6);
+  assert.equal(result.anomaly, true);
+  assert.deepEqual(result.geometry.map(x => x.rule), ["tiny_target", "overlap", "clipped"]);
+  assert.equal(result.geometry[0].detail, "32x24 vp");
+  assert.deepEqual(result.geometry[1].other_bounds, [230, 370, 311, 430]);
+  assert.deepEqual(result.geometry[2].bounds, [195, 63, 495, 108]);
+  assert.equal(result.geometry[2].element, "Text #8 entry/src/main/ets/pages/Index.ets(8:5)");
+  assert.deepEqual(result.review.map(x => x.rule), ["collapsed", "offscreen"]);
+  assert.deepEqual(result.unverified, ["unclipped_bounds", "hit_regions", "glyph_clipping"]);
+  assert.doesNotMatch(JSON.stringify(result), /private sample|passed/);
+});
+
+test("Previewer ignores hidden and scrolling controls, explicit ellipses, custom hit areas and parent-child stacking", () => {
+  const tree = previewTree(
+    previewNode(1, "Row", "0,0,300,40", { visibility: "Visibility.Hidden" }, previewNode(2, "Text", "0,0,0,0")),
+    previewNode(3, "Text", "0,0,0,0", { visibility: "Visibility.None" }),
+    previewNode(4, "Text", "0,0,0,0", { opacity: 0 }),
+    previewNode(5, "List", "0,300,540,200", {}, previewNode(6, "Text", "501,450,39,100", { width: "120vp" }), previewNode(7, "Text", "0,0,0,0")),
+    previewNode(8, "Text", "240,234,60,28", { maxLines: "1", textOverflow: "TextOverflow.Ellipsis" }),
+    previewNode(9, "Button", "205,120,30,30", { responseRegion: [JSON.stringify({ width: "44vp", height: "44vp" })] }),
+    previewNode(10, "Button", "200,100,100,100", {}, previewNode(11, "Button", "200,100,70,70")),
+    previewNode(12, "Button", "200,100,48,48", { enabled: false }));
+  const result = m.checkPreviewLayout(tree, previewViewport, true);
+  assert.equal(result.checked, 4);
+  assert.equal(result.anomaly, false);
+  assert.equal(result.geometry, undefined);
+  assert.equal(result.review, undefined);
+});
+
+test("Previewer bounds the receipt and distinguishes unverified layout evidence from malformed responses", () => {
+  const text = previewNode(1, "Text", "10,100,50,20");
+  const tree = previewTree(text);
+  for (const [input, sync, reason] of [
+    [tree, false, "frame_sync"], [{ ...tree, height: "540" }, true, "viewport_mismatch"],
+    [{ ...tree, $resolution: "2" }, true, "density_mismatch"], [previewTree(), true, "no_nodes"],
+    [previewTree(previewNode(2, "Text", "0,0,0,0", { isLayoutDirtyMarked: true })), true, "pending_render"],
+  ]) {
+    const result = m.checkPreviewLayout(input, previewViewport, sync);
+    assert.equal(result.checked, 0);
+    assert.deepEqual(result.unverified, [reason]);
+    assert.equal(result.passed, undefined);
+  }
+  const uncertain = m.checkPreviewLayout({ ...previewTree(previewNode(2, "Button", "0,0,25,20"),
+    previewNode(3, "Text", "0,0,0,0", { visibility: undefined }), { ...text, $rect: undefined }), $resolution: undefined }, previewViewport, true);
+  assert.equal(uncertain.anomaly, false);
+  assert.ok(uncertain.unverified.includes("density") && uncertain.unverified.includes("incomplete_nodes"));
+  for (const invalid of [{}, { ...tree, $children: {} }, previewTree(null),
+    previewTree({ ...text, $rect: "0,0,-1,0" }), previewTree({ ...text, $rect: "0,0,,20" })])
+    assert.throws(() => m.checkPreviewLayout(invalid, previewViewport, true), { code: "PREVIEW_TREE_INVALID" });
+  const many = previewTree(...Array.from({ length: 11 }, (_, i) => previewNode(i, "Text", "0,0,0,0")));
+  const limited = m.checkPreviewLayout(many, previewViewport, true);
+  assert.equal(limited.review.length, 8);
+  assert.equal(limited.more, 3);
 });
 
 test("layout overlap agrees with occupied pixels and preserves the ordered issue prefix", () => {

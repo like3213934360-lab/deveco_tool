@@ -9,8 +9,9 @@ function ensureJobs() {
 }
 async function waitResult(id: string, ms: number, signal: AbortSignal) {
   const status = await (await import("../core/jobs.js")).waitJob(id, ms, signal);
-  if (status.kind !== "preview" || status.status !== "succeeded") return status;
-  const artifact = status.result.frames.at(-1);
+  if (status.kind !== "preview" || status.status !== "succeeded" || status.result?.closed === true) return status;
+  const artifact = status.result?.frames?.at(-1);
+  invariant(artifact?.artifact_id, "EVIDENCE_MISSING", "Missing final preview image reference");
   const { readArtifact } = await import("../core/artifacts.js");
   const result = await readArtifact(artifact.artifact_id, {}, signal);
   invariant("image" in result && result.image, "EVIDENCE_MISSING", "Missing final preview image");

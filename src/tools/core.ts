@@ -1,3 +1,4 @@
+import { previewFields, validatePreview } from "../domains/preview-input.js";
 import { lspOperations, debugOps } from "../core/action-fields.js";
 import { z } from "zod";
 import { assertSchema } from "../domains/ui-input.js";
@@ -21,16 +22,13 @@ export const doctorTool = tool({
   },
 });
 
-const previewSide = z.number().int().min(100).max(3000);
-const previewViewport = z.object({ width: previewSide, height: previewSide, dpi: z.number().int().min(120).max(640) }).strict();
-
 export const projectTool = tool({
   name: "project",
   title: "Project create/sync/build",
   description: [
     "Fullscreen: await setWindowLayoutFullScreen(true) in UIAbility.onWindowStageCreate before loadContent. V2 API 23+: @Env(SystemProperties.WINDOW_AVOID_AREA) in vp. Inset foreground once.",
     "info/templates/clean/sync/create(app_name,bundle_name). build restores signing_config. Build already checks edited files: no code check first.",
-    "preview: local SDK ArkUI page (pages/Index). Optional viewport in px + dpi, preview_steps tap/resize. Returns last image and frame artifacts.",
+    "preview: local SDK ArkUI page (pages/Index) or @Preview component. variants override defaults. Pixel viewport + dpi, preview_steps tap/resize. Last image inline, job.read for layout review. Session continue/close needs session_id.",
     "test: instrument needs allow_data_reset. testing: vendor operation. verify: JSON plan. entries: static graph. stop_daemon: stop project hvigor.",
     "export_page: HTML needs source.viewport. Edge-to-edge: set source.fullscreen and source.system_bars (status/gesture IDs); apply window_setup in UIAbility before loadContent. Omit output for summary. Export to a new directory, review candidate_page and light/dark flags. Export arkts_plan to another new directory. Preview its plan with import_page, apply with review_sha256. request_key/wait: sync/build/preview/clean/test/verify/export_page/testing start/install/update only.",
   ].join(" "),
@@ -43,12 +41,7 @@ export const projectTool = tool({
     project: fields.project.optional(),
     product: fields.product,
     modules: fields.modules,
-    page: z.string().max(240).regex(/^[\p{L}\p{N}_-]+(?:\/[\p{L}\p{N}_-]+)*$/u).optional(),
-    viewport: previewViewport.optional(),
-    preview_steps: z.array(z.discriminatedUnion("op", [
-      z.object({ op: z.literal("tap"), x: z.number().int().nonnegative(), y: z.number().int().nonnegative() }).strict(),
-      previewViewport.extend({ op: z.literal("resize") }),
-    ])).min(1).max(10).optional(),
+    ...previewFields,
     execution_mode: z.enum(["module", "project"]).optional(),
     kind: z.enum(["local", "instrument"]).optional(),
     scope: z.array(z.string()).min(1).max(100).optional().describe("test: suite[#method]; does not isolate entry imports"),
@@ -85,7 +78,7 @@ export const projectTool = tool({
     testing: ["operation", "service", "plan", "target", "task_id", "update_service", "request_key", "wait"],
     templates: [],
     info: ["project", "product"], entries: ["project", "product"], stop_daemon: ["project", "product"],
-    preview: ["project", "product", "modules", "page", "viewport", "preview_steps", "request_key", "wait"],
+    preview: ["project", "product", "modules", ...Object.keys(previewFields), "request_key", "wait"],
     export_page: ["project", "product", "plan", "output", "request_key", "wait"],
     import_page: ["project", "product", "plan", "review_sha256"],
     test: ["project", "product", "kind", "modules", "scope", "coverage", "target", "timeout_ms", "allow_data_reset", "expected_tests", "request_key", "wait"],
@@ -123,11 +116,11 @@ export const projectTool = tool({
       case "stop_daemon": return (await import("../domains/hotreload.js")).stopDaemon(project.inspectProject(input.project, input.product), ctx.signal);
       case "entries": return (await import("../domains/entries.js")).entryGraph(input.project, input.product);
       case "preview": {
-        invariant(input.page, "INVALID_INPUT", "preview requires page, e.g. pages/Index");
-        const { product, modules, page, viewport, preview_steps, request_key, wait } = input;
-        const args = { project: input.project, product, modules, page, viewport, preview_steps };
-        (await import("../domains/preview.js")).validatePreview(args);
-        return startAndWait("preview", args, request_key, wait ?? 20000, ctx.signal);
+        const { action, request_key, wait, ...options } = input;
+        const args = { ...options, project: input.project };
+        validatePreview(args);
+        const { preparePreview } = await import("../domains/preview.js");
+        return startAndWait("preview", await preparePreview(args, ctx.signal), request_key, wait ?? 20000, ctx.signal);
       }
       case "export_page": {
         invariant(input.plan && input.output !== "", "INVALID_INPUT", "export_page requires a design plan");

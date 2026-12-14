@@ -113,26 +113,39 @@ MCP 运行时按文件到期时间清理；退出或电脑休眠期间不能执�
 | `sign` | `auto`（工程已配置签名时拒绝执行、不做任何修改，`force` 时先准备并验证新材料，再原子切换配置；保留旧材料和证书，需要空闲证书名额；否则一键为真机生成调试签名：密钥库、证书、设备注册、Profile，ACL 权限从 `module.json5` 自动推导，并写入工程的 `signingConfigs`）/ `sign` / `verify` / AppGallery Connect 证书和设备管理 / 逐项操作 `keypair`、`csr`、`certificate_create`、`profile_create`、`profile_delete`。账号属于多个开发者团队时，会在 AGC 新建或删除东西的操作必须指定 `team`（否则列出团队让 AI 先问用户） |
 | `emulator` | `list`（`details`）/ `start`（`boot_mode`、`hdc_port`、`window`）/ `stop`（`name` 或多个 `names`；启动会核验实例、端口及开机完成）/ `create`（`screen_profile` 或自定义 `screen`、`hot_boot`、`instance_path`、`image_root`、`force`）/ `delete` / `images`（按行返回设备类型和系统版本；默认已下载，`all` 全部）/ `install_image`（`force` 重新下载；返回路径、大小、耗时）/ `remove_image` / `license`（接受）/ `license_view`（只读查看）/ `scenario`（电量和充电状态 `battery_status`、GPS、光照/湿度/温度/步数/心率传感器、旋转、折叠、运动场景等）。启动、创建、下载镜像时，如果许可协议还没同意，会自动同意并在结果中注明（`auto_accept_license=false` 可关闭） |
 
-### 本地预览 ArkUI 页面
+### 本地预览 ArkUI 页面和组件
 
-有 SDK Previewer 和已准备好依赖的 Stage 工程时，可直接调用 `project`。指定已注册的页面路径，省略 `.ets` 后缀。多个候选模块时用 `modules:["entry"]` 选择一个。预览执行工程构建脚本和页面代码，适用于可信工程。
+在有 SDK Previewer、依赖已就绪的可信 Stage 工程中调用 `project`。预览会执行工程构建脚本和页面代码，跳过打包、签名、安装和真机通信。单页只需 `action`、`project` 和已注册的 `page`，路径相对模块的 `src/main/ets`，省略 `.ets`。
 
 ```json
 {
   "action": "preview",
   "project": "/absolute/project",
   "page": "pages/Index",
-  "viewport": { "width": 540, "height": 1080, "dpi": 240 },
-  "preview_steps": [
-    { "op": "tap", "x": 270, "y": 540 },
-    { "op": "resize", "width": 854, "height": 480, "dpi": 240 }
+  "variants": [
+    {
+      "id": "phone",
+      "preview_steps": [
+        { "op": "tap", "x": 270, "y": 540 },
+        { "op": "resize", "width": 854, "height": 480, "dpi": 240 }
+      ]
+    },
+    {
+      "id": "tablet-dark",
+      "device": "tablet",
+      "theme": "dark",
+      "viewport": { "width": 1280, "height": 800, "dpi": 240 }
+    }
   ]
 }
 ```
 
-只看首屏时省略 `preview_steps`，默认视口同上。尺寸及坐标单位为像素，按当前视口检查坐标。每次最多 10 步，一次编译，在同一预览进程中顺序操作。使用 SDK 手机预览环境，跳过打包、签名、安装和真机通信。只支持编译产物中存在页面清单和资源的模块。系统权限、原生库、跨模块依赖及设备性能需要单独验证。
-
-默认等待 20 秒。若仍在执行，用 `job wait` 等待同一任务，停止任务用 `job cancel`。成功返回末帧图像，可用 `job read` 按 `result.frames[].artifact_id` 查看各步画面。修改源码后为新请求使用新键或省略 `request_key`。仅记录收到新帧后连续 150 毫秒未观察到画面变化的截图，`jpeg_changed` 表示与上一张截图的编码内容有差异。没有新帧、持续动画未稳定、SDK 断开或命令被拒绝均报错。判断交互效果时请核对实际画面。
+- **独立场景**　最多 12 个 `variants`，每个用唯一 `id`。场景继承顶层设置，可单独指定 `product`、`module`、`device`、`theme`、`viewport`、`preview_steps`、`data`。默认手机、浅色、540 × 1080 像素、240 dpi。模块或目标有多个候选时用顶层 `modules:["entry@default"]` 或场景内 `module:"entry@default"`。同一请求按产品、模块和构建目标分组，每组一次编译，最多同时渲染两个独立场景。结果按请求顺序返回，`builds` 给出分组和编译产物摘要。失败停止执行，已完成场景、取消和未渲染项分别列出。
+- **设备和尺寸**　`device` 支持工程声明的 `phone`、`tablet`、`wearable`、`2in1`，`theme` 支持 `light`、`dark`。设备参数选择 SDK 的设备配置。二合一仅验证了专属资源，不保证媒体查询能识别为 PC。手表使用矩形视口。每个场景可连续点击、调整尺寸共 10 步，像素坐标按当前视口计算。调整宽高保留交互状态，不切换设备类型。折叠状态、系统大字体、读屏顺序、原生库和实际性能需另行验证。
+- **布局和截图**　每步在画面稳定 150 毫秒后比对两次组件树。没有稳定新帧、SDK 断开或拒绝命令时直接报错。`frames[].layout` 中 `geometry` 给出可测量的框关系，`review` 提示待复核异常，`unverified` 说明缺少哪些证据。SDK 可能裁切坐标，按钮检查限默认命中区域的可用原生 Button。无法从框推断真实点击、文字完整显示或业务正确性。树图不一致时不做几何判定。
+- **视觉复核**　默认只保存各场景末帧和异常帧，`screenshots:"all"` 保存每一步。返回最后一个场景的末图。按 `variant` 和 `step` 找到有 `artifact_id` 的帧，用 `job` 的 `read` 查看图片后再给出视觉判断。首帧为第 0 步，`jpeg_changed` 只比较相邻画面的编码。大结果按 `result_artifact` 读取完整检查。默认等待 20 秒，仍在运行时用 `job wait`，取消用 `job cancel`。
+- **独立组件**　把 `page` 换成 `component:{"source":"components/Card","name":"CardPreview"}`。在自包含的工程中用独立文件声明 `@Preview`，同文件可有多个组件，但不能同时有 `@Entry`。需要父级状态时请提供工程预览容器。MCP 在临时副本中生成入口，结束后删除副本。默认使用工程样例。容器可声明 `previewData: string = '{}'`，自行解析和校验 JSON。此时可传 `data:{"title":"示例","items":[]}`，每份最多 16 KiB。样例在运行时传递，任务库只记摘要，截图和工程代码可能显示或记录样例，勿传秘密。
+- **短时会话**　单页首个请求加 `session:"open"`，后续用同一 MCP 实例、同一 `project` 和原 `product`，传 `session:"continue"`、`session_id` 和新步骤。结束时传 `project`、`session:"close"` 和 `session_id`。每个实例最多两个会话，空闲 120 秒回收，满额会淘汰空闲会话。普通请求结束即释放。改码或产物变化后旧会话失效，重新预览时沿用 Hvigor 增量编译，状态从头开始。每次新操作请换用新的 `request_key` 或省略它。临时样例和会话任务不能用 `job resume` 恢复。
 
 ### 设备界面检查
 
@@ -447,7 +460,8 @@ Call a known action directly. When unsure, ask `discover` with a Chinese or Engl
 
 Pass every tool parameter at the top level, e.g. `{"action":"query","project":"/absolute/project","query":"HomePage","include_code":true}` on `code`. The default `DEVECO_TOOL_PROFILE=focused` shortens the advertised schema. Use `full` for more descriptions and bounds. Both profiles expose the same fields, enforce the same rules and reject a tool-level `options` wrapper. Look up action-specific fields with `discover`. [Verification plans](docs/VERIFY.md) use `checks[].options` in the plan file.
 
-- For local ArkUI rendering, call `project` with `{"action":"preview","project":"/absolute/project","page":"pages/Index"}`. Use a trusted Stage project with installed dependencies and an SDK Previewer. Optional `preview_steps` (up to 10) accept pixel taps and viewport resizes. The result includes the final image and frame artifacts. Use `job wait` if still running. The captured frame is visual evidence only. Validate system features and performance on a device.
+- For local ArkUI rendering, call `project` with `{"action":"preview","project":"/absolute/project","page":"pages/Index"}`. Use a trusted Stage project with installed dependencies and SDK Previewer. Up to 12 independent `variants` share compatible builds. Override device, theme, viewport or up to 10 tap/resize steps per variant. Default screenshots include finals and anomalies. Inspect saved frames via `job read` before visual review. Geometry checks cannot prove touch or text visibility. Use `screenshots:"all"` to keep every frame.
+- For a standalone `@Preview` use `component:{"source":"components/Card","name":"CardPreview"}` instead of page. Temporary JSON `data` (16 KiB) needs a `previewData: string` field. Avoid sensitive data in images or application logs. Single pages can use `session:"open"`, then `continue` or `close` with the same project and session_id. Idle expiry is 120 seconds. Start a new preview after edits.
 - For a new single-entry hot reload baseline, `run patch` accepts `restart="auto"`. It keeps the process for verified literal edits to inline click assignments and selects a restart for other supported changes.
 - Use `code map` for structure, globs and file outlines, `code query` for symbols, resources or literals, and `code impact` for possible dependents, tests and flows. Confirm candidates with the SDK. Inspect the current language service with `code lsp op=status`.
 - Rank flows with `ui_flow list query=...` and inspect them before replay. On the default screen, `ui tree/observe refs=true` issues single-use references for one `act`, valid for up to 60 seconds. Refresh stale observations. Save flows with selectors. In `ui test_start/test_step`, set limit to shorten the reply and read elements_artifact for the original matching nodes. `ui inspector` can expose debug source lines, `ui layout` compares phone, tablet and foldable states, and `ui test_export` includes a standalone HTML report with embedded screenshots.

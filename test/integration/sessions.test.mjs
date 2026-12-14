@@ -6,7 +6,10 @@ import { importFixture } from "../support/bundle.mjs";
 import { temporaryDirectory } from "../support/workspace.mjs";
 
 const work = temporaryDirectory("deveco-sessions-"), bundle = path.join(work, "sessions.mjs");
-const { SessionPool } = await importFixture(bundle, { entryPoints: [path.resolve("src/core/sessions.ts")] });
+const { SessionPool, PreviewSessions, closeAllSessions, operationResources, projectResource } = await importFixture(bundle, { stdin: {
+  contents: 'export * from "./src/core/sessions.ts"; export * from "./src/domains/preview-session.ts"; export { operationResources, projectResource } from "./src/core/operations.ts";',
+  resolveDir: process.cwd(),
+} });
 after(() => fs.rmSync(work, { recursive: true, force: true }));
 
 test("concurrent callers share creation and a busy pool has a hard resource bound", async () => {
@@ -81,4 +84,84 @@ test("shutdown also closes a same-key replacement queued during retirement", asy
     await Promise.all([retiring, next, shutdown]);
     assert.deepEqual(events, ["created", "closed"]);
   } finally { await pool.closeAll(); }
+});
+
+test("preview sessions bind owner and instance, exclude concurrent commands and never recreate old ids", async (t) => {
+  const sessions = new PreviewSessions(), other = new PreviewSessions();
+  t.after(closeAllSessions);
+  let closes = 0;
+  const id = await sessions.open(work, async () => ({ clicks: 0, close() { closes++; } }), async (live, id) => {
+    live.clicks++; return id;
+  });
+  await assert.rejects(other.continue(id, work, assert.fail), { code: "NOT_FOUND" });
+  await assert.rejects(sessions.continue(id, work + "-other", assert.fail), { code: "CONFLICT" });
+  await assert.rejects(sessions.close(id, work + "-other"), { code: "CONFLICT" });
+  await sessions.continue(id, work, async live => {
+    await assert.rejects(sessions.continue(id, work, assert.fail), { code: "RESOURCE_BUSY" });
+    await assert.rejects(sessions.close(id, work), { code: "RESOURCE_BUSY" });
+    assert.equal(live.clicks, 1);
+    assert.equal(closes, 0);
+  });
+  await sessions.close(id, work);
+  await assert.rejects(sessions.continue(id, work, assert.fail), { code: "NOT_FOUND" });
+  await assert.rejects(sessions.close(id, work), { code: "NOT_FOUND" });
+  assert.equal(closes, 1);
+});
+
+test("preview sessions expire only when idle, evict bounded resources and close on shutdown", async (t) => {
+  t.after(closeAllSessions);
+  const sessions = new PreviewSessions(20), closed = [];
+  const open = name => sessions.open(work, async () => ({ close() { closed.push(name); } }), async (_, id) => id);
+  const one = await open("one"), two = await open("two"), three = await open("three");
+  assert.deepEqual(closed, ["one"]);
+  await assert.rejects(sessions.continue(one, work, assert.fail), { code: "NOT_FOUND" });
+  await sessions.continue(three, work, async () => {
+    await new Promise(resolve => setTimeout(resolve, 60));
+    assert.deepEqual(closed, ["one", "two"]);
+  });
+  await assert.rejects(sessions.continue(two, work, assert.fail), { code: "NOT_FOUND" });
+  await closeAllSessions();
+  assert.deepEqual(closed, ["one", "two", "three"]);
+  await assert.rejects(sessions.continue(three, work, assert.fail), { code: "NOT_FOUND" });
+});
+
+test("failed preview steps and dead renderers invalidate sessions, cleanup errors remain visible", async (t) => {
+  t.after(closeAllSessions);
+  const sessions = new PreviewSessions(), exit = new AbortController();
+  let closes = 0, broken = false;
+  const create = async () => ({ failure: exit.signal, close() { closes++; if (broken) throw new Error("cleanup failed"); } });
+  const open = () => sessions.open(work, create, async (_, id) => id);
+  await assert.rejects(sessions.open(work, create, async () => { throw new Error("cancelled"); }), /cancelled/);
+  const id = await open();
+  await assert.rejects(sessions.continue(id, work, async () => { throw new Error("timeout"); }), /timeout/);
+  await assert.rejects(sessions.continue(id, work, assert.fail), { code: "NOT_FOUND" });
+  assert.equal(closes, 2);
+  const bad = await open();
+  broken = true;
+  try {
+    await assert.rejects(sessions.close(bad, work), /cleanup failed/);
+    await assert.rejects(sessions.continue(bad, work, assert.fail), { code: "NOT_FOUND" });
+  } finally { broken = false; await sessions.close(bad, work); }
+  const dead = await open();
+  exit.abort(new Error("exited"));
+  await new Promise(resolve => setImmediate(resolve));
+  await assert.rejects(sessions.continue(dead, work, assert.fail), { code: "NOT_FOUND" });
+  assert.equal(closes, 5);
+});
+
+test("preview reserves external modules across all products, closing still works with a broken profile", async () => {
+  const project = path.join(work, "project"), profile = path.join(project, "build-profile.json5");
+  fs.mkdirSync(project);
+  const modules = ["phone", "pad"].map(name => {
+    const root = path.join(work, name, "src/main");
+    fs.mkdirSync(root, { recursive: true });
+    fs.writeFileSync(path.join(root, "module.json5"), JSON.stringify({ module: { name, type: "entry" } }));
+    return { name, srcPath: "../" + name, targets: [{ name: "default", applyToProducts: [name] }] };
+  });
+  fs.writeFileSync(profile, JSON.stringify({ app: { products: modules.map(({ name }) => ({ name })) }, modules }));
+  const reserve = input => operationResources("job:preview", { project, ...input }, new AbortController().signal);
+  const { keys } = await reserve({ product: "phone", variants: [{}, { product: "pad" }, { product: "phone" }] });
+  assert.deepEqual(keys.sort(), [project, path.join(work, "phone"), path.join(work, "pad")].map(projectResource).sort());
+  fs.writeFileSync(profile, "{");
+  assert.deepEqual((await reserve({ session: "close" })).keys, [projectResource(project)]);
 });
