@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { invariant } from "../core/errors.js";
 import { fields, tool } from "../registry.js";
-import { startAndWait } from "./core.js";
+import { startAndWait } from "./jobs.js";
 
 export const signTool = tool({
   name: "sign",
@@ -47,6 +47,7 @@ export const signTool = tool({
   },
   async handler(input, ctx) {
     const sign = await import("../domains/sign.js");
+    const team = (mode: "read" | "write") => sign.teamId(input.team, mode, ctx.signal);
     switch (input.action) {
       case "auto": {
         invariant(input.project, "INVALID_INPUT", "project is required");
@@ -56,13 +57,13 @@ export const signTool = tool({
         invariant(input.file && input.out, "INVALID_INPUT", "file and out are required");
         return sign.signPackage({ ...input, file: input.file, out: input.out }, ctx.signal);
       case "verify": invariant(input.file, "INVALID_INPUT", "file is required"); return sign.verifyPackage(input.file, ctx.signal);
-      case "certificates": return { certificates: await sign.listCertificates(await sign.teamId(input.team), ctx.signal) };
-      case "devices": return { devices: await sign.listDevices(await sign.teamId(input.team), ctx.signal) };
+      case "certificates": return { certificates: await sign.listCertificates(await team("read"), ctx.signal) };
+      case "devices": return { devices: await sign.listDevices(await team("read"), ctx.signal) };
       case "register_device": {
         const { resolveTarget } = await import("../domains/device.js");
-        return sign.registerDevice(await sign.teamId(input.team, true), await resolveTarget(input.target, ctx.signal), ctx.signal);
+        return sign.registerDevice(await team("write"), await resolveTarget(input.target, ctx.signal), ctx.signal);
       }
-      case "delete_certificate": invariant(input.id, "INVALID_INPUT", "id is required"); return sign.deleteCertificate(await sign.teamId(input.team, true), input.id, ctx.signal);
+      case "delete_certificate": invariant(input.id, "INVALID_INPUT", "id is required"); return sign.deleteCertificate(await team("write"), input.id, ctx.signal);
       case "keypair":
         invariant(input.out && input.keystore_password, "INVALID_INPUT", "out and keystore_password are required");
         return sign.generateKeypair({ out: input.out, password: input.keystore_password, alias: input.key_alias }, ctx.signal);
@@ -71,7 +72,7 @@ export const signTool = tool({
         return sign.generateCsr({ keystore: input.keystore, password: input.keystore_password, key_password: input.key_password, alias: input.key_alias, out: input.out, subject: input.subject }, ctx.signal);
       case "certificate_create":
         invariant(input.csr && input.name && input.out, "INVALID_INPUT", "csr, name and out are required");
-        return sign.createCertificate(await sign.teamId(input.team, true), { csr: input.csr, name: input.name, type: input.type ?? "debug", out: input.out }, ctx.signal);
+        return sign.createCertificate(await team("write"), { csr: input.csr, name: input.name, type: input.type ?? "debug", out: input.out }, ctx.signal);
       case "profile_create": {
         invariant(input.id && input.out, "INVALID_INPUT", "id (certificate id) and out are required");
         let bundle = input.bundle, acl = input.acl;
@@ -82,9 +83,9 @@ export const signTool = tool({
           acl = [...new Set([...sign.projectAclPermissions(project.modules).acl, ...(acl ?? [])])];
         }
         invariant(bundle, "INVALID_INPUT", "bundle (or project) is required");
-        return sign.createProfile(await sign.teamId(input.team, true), { bundle, certificate: input.id, type: input.type ?? "debug", name: input.name, acl, out: input.out }, ctx.signal);
+        return sign.createProfile(await team("write"), { bundle, certificate: input.id, type: input.type ?? "debug", name: input.name, acl, out: input.out }, ctx.signal);
       }
-      case "profile_delete": invariant(input.id, "INVALID_INPUT", "id is required"); return sign.deleteProfile(await sign.teamId(input.team, true), input.id, ctx.signal);
+      case "profile_delete": invariant(input.id, "INVALID_INPUT", "id is required"); return sign.deleteProfile(await team("write"), input.id, ctx.signal);
     }
   },
 });
@@ -183,35 +184,5 @@ export const emulatorTool = tool({
         return emu.scenario(name(), spec as import("../domains/emulator.js").Scenario, ctx.signal);
       }
     }
-  },
-});
-
-export const hotReloadTool = tool({
-  name: "hot_reload",
-  title: "Hot reload",
-  description: "apply: HQF after build_run hot_reload=true. reset: reinstall baseline packages, keep data, verify patch=0. stop_daemon: stop hvigor.",
-  schema: z.object({
-    action: z.enum(["apply", "reset", "stop_daemon"]),
-    files: z.array(z.string()).max(500).optional().describe("apply: code/rawfile/resfile; default auto-detect"),
-    restart: z.boolean().optional().describe("apply: relaunch after patching to execute startup code"),
-    project: fields.project,
-    product: fields.product,
-    target: fields.target,
-    module: z.string().optional().describe("Default entry"),
-  }),
-  params: {
-    apply: ["files", "restart", "project", "product", "target", "module"],
-    reset: ["project", "product", "target", "module"],
-    stop_daemon: ["project", "product"],
-  },
-  async handler(input, ctx) {
-    const { inspectProject } = await import("../domains/project.js");
-    const { applyHotReload, resetHotReload, hotReloadSelection } = await import("../domains/hotreload.js");
-    const project = inspectProject(input.project, input.product);
-    if (input.action === "stop_daemon") return (await import("../domains/hotreload.js")).stopDaemon(project, ctx.signal);
-    // Recheck after acquiring project/device ownership; never operate on a newly redirected baseline.
-    const { module, target } = await hotReloadSelection(project, input.module, input.target, ctx.signal);
-    if (input.action === "reset") return resetHotReload(project, module, target, ctx.signal);
-    return applyHotReload(project, module, ctx.signal, () => {}, { target, files: input.files, restart: input.restart });
   },
 });

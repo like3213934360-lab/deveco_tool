@@ -49,7 +49,7 @@ before(async () => {
   server = http.createServer((req, res) => {
     if (req.url === "/@test%2Fkb") {
       res.setHeader("content-type", "application/json");
-      res.end(JSON.stringify({ "dist-tags": { latest: "2.0.0" }, versions: Object.fromEntries(Object.entries(packs).map(([v, p]) => [v, { dist: { tarball: `${url}/t/${v}.tgz`, integrity: p.integrity }, kbSchema: 1 }])) }));
+      res.end(JSON.stringify({ "dist-tags": { latest: "2.0.0" }, versions: Object.fromEntries(Object.entries(packs).map(([v, p]) => [v, { version: v, dist: { tarball: `${url}/t/${v}.tgz`, integrity: p.integrity }, kbSchema: 1 }])) }));
     } else if (req.url === "/tamper") { tamper = true; res.end("ok"); }
     else if (req.url?.startsWith("/t/")) {
       const version = req.url.slice(3, -4);
@@ -61,7 +61,7 @@ before(async () => {
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   url = `http://127.0.0.1:${server.address().port}`;
   const config = path.join(work, "config.json");
-  fs.writeFileSync(config, JSON.stringify({ kb_package: "@test/kb", npm_registry: url }));
+  fs.writeFileSync(config, JSON.stringify({ kb_package: "@test/kb", kb_source: "pack", npm_registry: url }));
   client = connect({ DEVECO_STATE_DIR: path.join(work, "state"), DEVECO_CONFIG: config });
   await client.initialize();
 });

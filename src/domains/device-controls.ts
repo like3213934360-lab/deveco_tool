@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { invariant, ToolError } from "../core/errors.js";
-import { shell, deviceInfo, forceStop, uninstall, wantArgs, sendFile } from "./device.js";
+import { shell, installedBundle, deviceScreen, forceStop, uninstall, wantArgs, sendFile } from "./device.js";
 import { systemScenario } from "./scenario.js";
 import { displayControl, dumpTree, listWindows, invalidate } from "./ui.js";
 
@@ -68,15 +68,6 @@ export async function checkedCommand(target: string, args: string[], signal?: Ab
   return content ? result.stdout : result.stdout.trim();
 }
 
-export function parseBundleInfo(output: string) {
-  const start = output.indexOf("{");
-  invariant(start >= 0, "DEVICE_OUTPUT_INVALID", "Bundle manager returned no JSON object");
-  let data: Record<string, unknown>;
-  try { data = JSON.parse(output.slice(start)); }
-  catch { throw new ToolError("DEVICE_OUTPUT_INVALID", "Bundle manager returned invalid JSON"); }
-  invariant(data && typeof data === "object" && !Array.isArray(data), "DEVICE_OUTPUT_INVALID", "Expected bundle object");
-  return data;
-}
 export function parseForeground(output: string) {
   invariant(/AbilityRecord|Mission|User ID|user ID|mission list|no ability/i.test(output), "DEVICE_OUTPUT_INVALID", "Unrecognized ability manager output", { output: output.slice(0, 1000) });
   return output.split(/(?=AbilityRecord ID #)/).filter((s) => /^\s*state #FOREGROUND\b/im.test(s)).map((s) => {
@@ -85,7 +76,7 @@ export function parseForeground(output: string) {
     return { bundle, ability };
   });
 }
-export interface AppInput {
+interface AppInput {
   operation: string; bundle?: string; ability?: string; module?: string;
   want?: { uri?: string; action?: string; parameters?: Record<string, string | number | boolean> };
   allow_data_reset?: boolean; offset?: number; limit?: number;
@@ -113,9 +104,9 @@ export async function appControl(target: string, input: AppInput, signal: AbortS
   }
   identifier(input.bundle, "bundle");
   if (operation === "info") {
-    const data = parseBundleInfo(await checkedCommand(target, ["bm", "dump", "-n", input.bundle], signal));
+    const data = await installedBundle(target, input.bundle!, signal);
     return { target, bundle: data.name ?? input.bundle, version_name: data.versionName, version_code: data.versionCode, entry_module: data.entryModuleName,
-      modules: Array.isArray(data.hapModuleInfos) ? data.hapModuleInfos.filter((m) => m && typeof m === "object").map((m: Record<string, unknown>) => ({ name: m.moduleName ?? m.name, main_ability: m.mainAbility, device_types: m.deviceTypes })) : [],
+      modules: (data.hapModuleInfos ?? []).map(m => ({ name: m.moduleName ?? m.name, main_ability: m.mainElementName ?? m.mainAbility, device_types: m.deviceTypes })),
       next: { tool: "device", action: "shell", target, command: `bm dump -n ${input.bundle}` } };
   }
   if (operation === "stop") { await forceStop(target, input.bundle, signal); return { target, bundle: input.bundle, command_confirmed: true }; }
@@ -173,19 +164,11 @@ export async function clipboard(target: string, operation: string, text: string 
 }
 
 async function readViewMode(target: string, signal: AbortSignal) {
-  try {
-    const current = await checkedCommand(target, ["param", "get", "persist.ace.darkmode"], signal);
-    invariant(["dark", "light"].includes(current), "CAPABILITY_UNAVAILABLE", "Device does not expose a recognized viewmode", { output: current });
-    return { target, value: current, source: "persist.ace.darkmode" };
-  } catch (error) {
-    if (!(error instanceof ToolError) || error.code !== "CAPABILITY_UNAVAILABLE" ||
-      error.details?.output !== 'Get parameter "persist.ace.darkmode" fail! errNum is:1002!') throw error;
-  }
   // AbilityRecord::DumpClientInfo appends AppScheduler::GetConfiguration after the client dump.
   const dump = async (options: string) => {
     const result = await shell(target, ["hidumper", "-s", "AbilityManagerService", "-a", options], signal, 15000);
     invariant(!result.truncated, "DEVICE_OUTPUT_INVALID", "Incomplete AbilityManagerService dump");
-    invariant(result.code === 0 && /^-+AbilityManagerService-+\r?$/m.test(result.stdout),
+    invariant(result.code === 0 && !result.stderr.trim() && /^-+AbilityManagerService-+\r?$/m.test(result.stdout),
       "CAPABILITY_UNAVAILABLE", "Device did not expose AbilityManagerService diagnostics");
     return result.stdout;
   };
@@ -208,13 +191,11 @@ async function readViewMode(target: string, signal: AbortSignal) {
 }
 
 export async function screenControl(target: string, operation: string, value: number | boolean | string | undefined, signal: AbortSignal) {
-  if (operation === "size") return { target, screen: (await deviceInfo(target, signal)).screen };
+  if (operation === "size") return { target, screen: (await deviceScreen(target, signal)).screen };
   if (["rotation", "rotate", "rotation_lock"].includes(operation)) return displayControl(target, operation, value, signal);
   if (operation === "viewmode") {
     invariant(value === undefined || value === "dark" || value === "light", "INVALID_INPUT", "viewmode value must be dark|light; omit to query");
     if (value === undefined) return readViewMode(target, signal);
-    // The system getter used by testhelper is independent of the optional legacy parameter.
-    // In particular, a missing persist.ace.darkmode must not prevent a supported setter.
     const result = await shell(target, ["testhelper", "set-viewmode", value], signal, 15000);
     invariant(!result.truncated, "DEVICE_OUTPUT_INVALID", "Incomplete testhelper viewmode response");
     const output = `${result.stdout}\n${result.stderr}`.trim();
@@ -222,7 +203,7 @@ export async function screenControl(target: string, operation: string, value: nu
     const unchanged = output === `Error: View mode is already set to ${value}.`;
     invariant(unchanged || result.code === 0 && output === `Set view mode to ${value} successfully.`, "DEVICE_COMMAND_FAILED", "testhelper did not confirm viewmode", { output, exit_code: result.code });
     return { target, requested: value, command_confirmed: true, unchanged, state_verified: unchanged,
-      ...(unchanged ? { value, source: "testhelper system getter" } : { note: "Setter accepted; verify application Configuration.colorMode or the system UI. The legacy parameter may be absent." }) };
+      ...(unchanged ? { value, source: "testhelper system getter" } : { note: "Setter accepted; verify application Configuration.colorMode or the system UI." }) };
   }
   if (operation === "sleeptime") {
     invariant(value === "restore" || typeof value === "number" && (value === -1 || Number.isInteger(value) && value >= 5000 && value <= 3600000), "INVALID_INPUT", "sleeptime value: -1, 5000..3600000 ms, or restore");
@@ -260,8 +241,7 @@ export async function systemControl(target: string, operation: string, value: st
   const type = await checkedCommand(target, ["param", "get", "const.product.devicetype"], signal);
   invariant(["phone", "tablet"].includes(type), "CAPABILITY_UNAVAILABLE", "System gestures are supported only on phone/tablet", { device_type: type });
   if (operation === "unlock") await screenControl(target, "wake", undefined, signal);
-  const screen = (await deviceInfo(target, signal)).screen;
-  invariant(screen, "CAPABILITY_UNAVAILABLE", "Cannot determine display bounds");
+  const screen = (await deviceScreen(target, signal)).screen;
   const before = await listWindows(target, true, signal);
   const x = Math.round(screen.width * (operation === "unlock" ? .5 : operation === "control_center" ? .8 : .2));
   await checkedCommand(target, ["uitest", "uiInput", "swipe", String(x), String(Math.round(screen.height * (operation === "unlock" ? .98 : .02))), String(x), String(Math.round(screen.height * (operation === "unlock" ? .48 : .35))), "6000"], signal);

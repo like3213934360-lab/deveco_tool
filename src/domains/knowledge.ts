@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { Readable, Transform } from "node:stream";
+import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createRequire } from "node:module";
 import { crc32 } from "node:zlib";
@@ -10,7 +10,7 @@ import { config, packageRoot, stateDir } from "../core/config.js";
 import { invariant, ToolError } from "../core/errors.js";
 import { run } from "../core/proc.js";
 import { atomicWrite, fileSha256 } from "../core/files.js";
-import { storageGuard, pinStorage, temporaryStorage, removeStorage, collectStorage, reportCleanup, requestStorageCleanup } from "../core/storage.js";
+import { knowledgeVersion, readKnowledgePointer, storageGuard, pinStorage, temporaryStorage, removeStorage, collectStorage, reportCleanup, requestStorageCleanup } from "../core/storage.js";
 import { scheduleCleanup } from "../core/artifacts.js";
 
 /*
@@ -36,7 +36,7 @@ export interface Manifest {
 }
 
 export const catalogs = ["harmonyos-guides", "harmonyos-references", "best-practices", "harmonyos-faqs", "harmonyos-releases", "harmonyos-roadmap", "rules", "errors", "runtime", "skills"] as const;
-export type Catalog = (typeof catalogs)[number];
+type Catalog = (typeof catalogs)[number];
 
 function kbRoot() {
   const dir = path.join(stateDir(), "kb");
@@ -44,13 +44,17 @@ function kbRoot() {
   return dir;
 }
 
-function readManifest(dir: string): Manifest | undefined {
+function readManifest(dir: string): Manifest {
+  const message = `Incomplete or invalid schema ${KB_SCHEMA} knowledge pack at ${dir} (manifest.json + index.db + docs.zip required)`;
   try {
     const manifest = JSON.parse(fs.readFileSync(path.join(dir, "manifest.json"), "utf8")) as Manifest;
-    return manifest.schema === KB_SCHEMA && typeof manifest.version === "string" && typeof manifest.created_at === "string"
-      && record(manifest.sources) && fs.statSync(path.join(dir, "index.db")).isFile() && fs.statSync(path.join(dir, "docs.zip")).isFile() ? manifest : undefined;
-  } catch {
-    return undefined;
+    invariant(manifest?.schema === KB_SCHEMA && knowledgeVersion(manifest.version) && typeof manifest.created_at === "string"
+      && record(manifest.sources) && fs.statSync(path.join(dir, "index.db")).isFile() && fs.statSync(path.join(dir, "docs.zip")).isFile(),
+      "INVALID_INPUT", message);
+    return manifest;
+  } catch (error) {
+    if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === "ENOENT") throw new ToolError("INVALID_INPUT", message);
+    throw error;
   }
 }
 
@@ -105,22 +109,19 @@ function bundledDir(): string | undefined {
   try {
     const require = createRequire(path.join(packageRoot, "package.json"));
     return path.dirname(require.resolve(`${name}/package.json`));
-  } catch {
-    const local = path.join(packageRoot, "kb-dist", "current");
-    return fs.existsSync(local) ? local : undefined;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "MODULE_NOT_FOUND") throw error;
+    return undefined;
   }
 }
 
 export function activePack(): { dir: string; manifest: Manifest; origin: "updated" | "bundled" } | undefined {
-  try {
-    const current = JSON.parse(fs.readFileSync(path.join(kbRoot(), "current.json"), "utf8")) as { version: string; directory?: string };
-    const dir = path.join(kbRoot(), current.directory ?? current.version);
-    const manifest = readManifest(dir);
-    if (manifest) return { dir, manifest, origin: "updated" };
-  } catch { /* fall through */ }
-  const bundled = bundledDir();
-  const manifest = bundled ? readManifest(bundled) : undefined;
-  return bundled && manifest ? { dir: bundled, manifest, origin: "bundled" } : undefined;
+  const root = kbRoot(), current = readKnowledgePointer(root);
+  const dir = current ? path.join(root, current.directory) : bundledDir();
+  if (!dir) return;
+  const manifest = readManifest(dir);
+  invariant(!current || current.version === manifest.version, "INVALID_INPUT", "Knowledge pointer and installed manifest versions differ");
+  return { dir, manifest, origin: current ? "updated" : "bundled" };
 }
 
 /* --------------------------------- search --------------------------------- */
@@ -248,7 +249,7 @@ function tokenizeRaw(query: string, vocab: Set<string>): string[] {
  * text, which repeats case variants and splits words ("[client] [Client] [id] [ID]"). Centred on the
  * first query term found; falls back to the index snippet only when a segment has no lead text.
  */
-export function readableSnippet(lead: string | undefined, indexSnippet: string, tokens: string[], max = 300) {
+function readableSnippet(lead: string | undefined, indexSnippet: string, tokens: string[], max = 300) {
   const text = (lead ?? "").replace(/\s+/g, " ").trim();
   if (!text) return indexSnippet.replace(/\s+/g, " ").slice(0, max);
   const lower = text.toLowerCase();
@@ -274,13 +275,12 @@ async function officialDocIds(handle: KnowledgeHandle, text: string, limit = 4) 
   return [...new Set(rows.map((r) => r.id))].slice(0, limit);
 }
 
-export async function search(query: string, options: { catalog?: Catalog | "all"; kind?: "docs" | "rules" | "all"; limit?: number; offset?: number } = {}) {
+export async function search(query: string, options: { catalog?: Catalog | "all"; kind?: "docs" | "rules" | "all"; match?: "all_terms" | "any_term"; limit?: number; offset?: number } = {}) {
   const trimmed = query.trim();
   invariant(trimmed, "INVALID_INPUT", "query must not be empty");
   return withKnowledge(async (handle) => {
     const vocab = vocabulary(handle.db, handle);
-    let tokens = tokenize(trimmed, vocab);
-    if (!tokens.length) tokens = tokenizeRaw(trimmed, vocab);
+    const tokens = tokenize(trimmed, vocab);
     invariant(tokens.length, "INVALID_INPUT", "query has no searchable terms");
     const limit = Math.min(options.limit ?? 8, 30);
     const offset = options.offset ?? 0;
@@ -293,13 +293,10 @@ export async function search(query: string, options: { catalog?: Catalog | "all"
       FROM segments_fts JOIN segments s ON s.id = segments_fts.rowid JOIN documents d ON d.id = s.doc_id
       WHERE segments_fts MATCH ? AND (? IS NULL OR d.catalog_id = ?) AND ${kindFilter}
       ORDER BY score LIMIT ?`;
-    // AND first for precision; fall back to OR for recall.
-    let rows = handle.db.prepare(sql).all(quoted.join(" AND "), catalogId, catalogId, 200) as { id: string; title: string; catalog: number; section: string; lead: string; snippet: string; score: number }[];
-    let mode = "all_terms";
-    if (rows.length < 3 && quoted.length > 1) {
-      rows = handle.db.prepare(sql).all(quoted.join(" OR "), catalogId, catalogId, 200) as typeof rows;
-      mode = "any_term";
-    }
+    const mode = options.match ?? "all_terms";
+    const rows = handle.db.prepare(sql).all(quoted.join(mode === "all_terms" ? " AND " : " OR "), catalogId, catalogId, 200) as {
+      id: string; title: string; catalog: number; section: string; lead: string; snippet: string; score: number;
+    }[];
     // Collapse segments to documents, boosting title hits (the upstream reranker's main signal).
     const q = trimmed.toLowerCase();
     const best = new Map<string, (typeof rows)[number] & { rank: number }>();
@@ -318,7 +315,7 @@ export async function search(query: string, options: { catalog?: Catalog | "all"
       })),
       next: ranked.length > offset + limit ? { offset: offset + limit } : null,
       pack_built: handle.pack.manifest.created_at,
-      hint: ranked.length ? "Read a result with knowledge action=read id=<id>. For exact signatures and @since levels, the project SDK (code action=lsp op=hover) is authoritative." : "No match: try fewer or English API terms, or source=cloud",
+      hint: ranked.length ? "Read a result with knowledge action=read id=<id>. For exact signatures and @since levels, the project SDK (code action=lsp op=hover) is authoritative." : "No match: try fewer API terms or explicitly set match=any_term",
     };
   });
 }
@@ -404,7 +401,7 @@ export async function catalog() {
 export const UPSTREAM_API_VERSION = 1;
 type RemoteEntry = { version?: string; apiVersion?: number; kbSchema?: number; dist: { tarball: string; integrity: string } };
 type RegistryMeta = { "dist-tags": Record<string, string>; versions: Record<string, RemoteEntry> };
-export type UpdateOptions = { version?: string; source?: string; force?: boolean };
+type UpdateOptions = { version?: string; source?: string; force?: boolean };
 
 function record(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
@@ -447,7 +444,7 @@ function validateEntry(meta: RegistryMeta, version: string): RemoteEntry {
   versionParts(version);
   const entry = meta.versions[version];
   invariant(record(entry), "NOT_FOUND", `Knowledge version ${version} not found`);
-  invariant(entry.version === undefined || entry.version === version, "INVALID_INPUT", `Registry version mismatch for ${version}`);
+  invariant(entry.version === version, "INVALID_INPUT", `Registry version mismatch for ${version}`);
   invariant(record(entry.dist) && typeof entry.dist.tarball === "string" && /^https?:\/\//.test(entry.dist.tarball)
     && typeof entry.dist.integrity === "string" && /^sha512-[A-Za-z0-9+/]{86}==$/.test(entry.dist.integrity), "INVALID_INPUT", `Missing or invalid SHA512 dist metadata for ${version}`);
   try { new URL(entry.dist.tarball); } catch { throw new ToolError("INVALID_INPUT", `Invalid tarball URL for ${version}`); }
@@ -468,32 +465,17 @@ async function resolveRemote(options: UpdateOptions, signal?: AbortSignal) {
   const latest = meta["dist-tags"][tag];
   invariant(typeof latest === "string" && latest.length, "INVALID_INPUT", `Registry has no ${tag} tag for ${name}`);
   const tagged = validateEntry(meta, latest);
-  let version = options.version ?? latest;
-  let entry = options.version ? validateEntry(meta, version) : tagged;
-  const compatible = (candidate: RemoteEntry) => {
-    if (source === "pack") {
-      invariant(candidate.kbSchema === undefined || Number.isInteger(candidate.kbSchema), "INVALID_INPUT", "Invalid kbSchema metadata");
-      return (candidate.kbSchema ?? KB_SCHEMA) === KB_SCHEMA;
-    }
-    invariant(Number.isInteger(candidate.apiVersion) && candidate.apiVersion! >= 1, "INVALID_INPUT", "Upstream metadata must declare a positive apiVersion");
-    return candidate.apiVersion === UPSTREAM_API_VERSION;
-  };
-  const taggedCompatible = compatible(tagged);
-  if (!compatible(entry)) {
-    invariant(!options.version && source === "upstream", "INVALID_INPUT", `Knowledge version ${version} is incompatible`, { apiVersion: entry.apiVersion, kbSchema: entry.kbSchema, supported_api_version: UPSTREAM_API_VERSION });
-    // Never follow a newer daily version when the selected latest tag is incompatible.
-    const candidates = Object.keys(meta.versions).filter((v) => compareVersions(v, latest) < 0)
-      .sort((a, b) => compareVersions(b, a));
-    const found = candidates.find((v) => compatible(validateEntry(meta, v)));
-    invariant(found, "INVALID_INPUT", `No upstream version supports apiVersion ${UPSTREAM_API_VERSION}`, { latest, tag });
-    version = found;
-    entry = validateEntry(meta, version);
-  }
+  const version = options.version ?? latest;
+  const entry = version === latest ? tagged : validateEntry(meta, version);
+  const schema = (value: RemoteEntry) => source === "upstream" ? value.apiVersion : value.kbSchema;
+  const supported = source === "upstream" ? UPSTREAM_API_VERSION : KB_SCHEMA;
+  invariant(schema(entry) === supported, "INVALID_INPUT", `Knowledge version ${version} is incompatible or lacks schema metadata`,
+    { package: name, version, tag, latest, apiVersion: entry.apiVersion, kbSchema: entry.kbSchema, supported },
+    "Keep the current pack or explicitly select a supported version.");
   return {
     source, package: name, tag, latest, available_version: version, entry,
-    compatibility: { supported_api_version: source === "upstream" ? UPSTREAM_API_VERSION : undefined, latest_compatible: taggedCompatible,
-      selected_compatible: true, fallback: !options.version && version !== latest,
-      reason: !options.version && version !== latest ? `${tag} ${latest} requires apiVersion ${tagged.apiVersion}; selected highest compatible historical version ${version}` : "Selected version is compatible" },
+    compatibility: { supported_api_version: source === "upstream" ? UPSTREAM_API_VERSION : undefined,
+      latest_compatible: schema(tagged) === supported, selected_compatible: true },
   };
 }
 
@@ -513,7 +495,6 @@ function upstreamNeedsUpdate(remote: Awaited<ReturnType<typeof resolveRemote>>, 
   return explicit ? remote.available_version !== installed.version : compareVersions(remote.available_version, installed.version) > 0;
 }
 
-// The first two arguments retain the original API; check-only callers pass file/version as options.
 export async function status(checkRemote = false, signal?: AbortSignal, options: UpdateOptions = {}) {
   const pack = activePack();
   const installed = pack ? { version: pack.manifest.version, origin: pack.origin, created_at: pack.manifest.created_at, sdk_api_range: pack.manifest.sdk_api_range, counts: pack.manifest.counts, upstream_version: installedUpstream(pack)?.version } : null;
@@ -534,128 +515,115 @@ function downloadFailure(error: unknown, signal: AbortSignal): never {
   throw error;
 }
 
-/** Download, verify, convert (upstream only), and atomically install. */
-export async function update(options: UpdateOptions, signal: AbortSignal): Promise<{ updated: boolean; version: string; reason?: string; previous?: string | null; counts?: Record<string, number>; source?: string; tag?: string; latest?: string; available_version?: string; compatibility?: Awaited<ReturnType<typeof resolveRemote>>["compatibility"] }> {
-  const root = kbRoot();
-  let tarball: string;
-  let releaseDownload: (() => Promise<void>) | undefined;
-  let integrity: string | undefined;
-  let expectedVersion: string | undefined;
+type Remote = Awaited<ReturnType<typeof resolveRemote>>;
+
+async function download(url: string, work: string, signal: AbortSignal, integrity?: string) {
+  const file = path.join(work, "download.tgz");
+  const response = await fetch(url, { signal: AbortSignal.any([signal, AbortSignal.timeout(30 * 60000)]) })
+    .catch((error) => downloadFailure(error, signal));
+  invariant(response.ok && response.body, "HTTP_ERROR", `Download failed with HTTP ${response.status}`);
+  const hash = integrity && crypto.createHash("sha512");
+  const verify = new Transform({ transform(chunk, _encoding, done) {
+    if (hash) hash.update(chunk);
+    done(null, chunk);
+  } });
+  await pipeline(response.body, verify, fs.createWriteStream(file), { signal }).catch((error) => downloadFailure(error, signal));
+  if (hash) invariant(`sha512-${hash.digest("base64")}` === integrity, "INTEGRITY_FAILED", "Downloaded archive failed integrity verification");
+  return file;
+}
+
+async function preparePack(work: string, source: string, signal: AbortSignal, remote?: Remote) {
+  const tarball = /^https?:\/\//.test(source) ? await download(source, work, signal, remote?.entry.dist.integrity) : path.resolve(source);
+  const input = path.join(work, "input");
+  fs.mkdirSync(input);
+  const result = await run({ file: "tar", args: ["-xzf", tarball, "-C", input] }, { signal, timeoutMs: 600000, allowFailure: true });
+  invariant(result.code === 0, "INVALID_INPUT", "Not a knowledge pack archive (.tgz expected)", { tail: result.stderr.slice(-300) });
+  if (remote?.source === "upstream") {
+    const { stageKnowledgePack, upstreamInput } = await import("./kb-build.js");
+    return stageKnowledgePack(upstreamInput({ upstream: input }, remote), work, signal);
+  }
+  const dir = fs.existsSync(path.join(input, "package")) ? path.join(input, "package") : input;
+  const manifest = readManifest(dir);
+  invariant(!remote || manifest.version === remote.available_version, "INVALID_INPUT", "Archive version does not match the requested registry version");
+  await validatePack(dir, manifest, signal);
+  return { dir, manifest };
+}
+
+async function installPack(root: string, dir: string, manifest: Manifest, signal: AbortSignal) {
+  const directory = `${manifest.version}-${crypto.randomBytes(8).toString("hex")}`;
+  const destination = path.join(root, directory);
+  let previous, moved = false;
+  try {
+    previous = await storageGuard(() => {
+      signal.throwIfAborted();
+      const current = activePack();
+      fs.renameSync(dir, destination);
+      moved = true;
+      atomicWrite(path.join(root, "current.json"), JSON.stringify({ version: manifest.version, directory,
+        previous: current?.origin === "updated" ? path.basename(current.dir) : null, at: new Date().toISOString() }));
+      return current;
+    });
+  } catch (error) {
+    if (moved) reportCleanup(await removeStorage(destination));
+    throw error;
+  }
+  await closeKnowledge();
+  requestStorageCleanup();
+  reportCleanup(await collectStorage(true));
+  return { updated: true, version: manifest.version, previous: previous ? `${previous.manifest.version} (${previous.origin})` : null, counts: manifest.counts };
+}
+
+/** Select an input before downloading. All sources share one staging area and one atomic switch. */
+export async function update(options: UpdateOptions, signal: AbortSignal): Promise<{
+  updated: boolean; version: string; reason?: string; previous?: string | null; counts?: Record<string, number>;
+} & Partial<Omit<Remote, "entry">>> {
   const kind = sourceKind(options);
   invariant(kind !== "file" || !options.version, "INVALID_INPUT", "version is only supported for registry sources, not a file or URL");
-  if (kind === "upstream") {
-    const remote = await resolveRemote(options, signal);
-    const { entry, ...details } = remote;
-    const current = activePack();
-    const local = await localContentStatus(current);
-    if (!options.force && !upstreamNeedsUpdate(remote, current, !!options.version) && local.local_content.state === "unchanged")
-      return { updated: false, version: current!.manifest.version, reason: "upstream and local content already installed", ...details };
-    const dir = path.join(root, `.upstream-${crypto.randomBytes(4).toString("hex")}`);
-    return temporaryStorage(dir, async () => {
-      const file = path.join(dir, "upstream.tgz");
-      const response = await fetch(entry.dist.tarball, { signal: AbortSignal.any([signal, AbortSignal.timeout(30 * 60000)]) }).catch((error) => downloadFailure(error, signal));
-      invariant(response.ok && response.body, "HTTP_ERROR", `Upstream download failed with HTTP ${response.status}`);
-      const hash = crypto.createHash("sha512");
-      await pipeline(Readable.fromWeb(response.body as any), new Transform({ transform(chunk, _encoding, done) { hash.update(chunk); done(null, chunk); } }), fs.createWriteStream(file), { signal }).catch((error) => downloadFailure(error, signal));
-      invariant(`sha512-${hash.digest("base64")}` === entry.dist.integrity, "INTEGRITY_FAILED", "Upstream docs package failed integrity verification");
-      await run({ file: "tar", args: ["-xzf", file, "-C", dir] }, { signal, timeoutMs: 600000 });
-      const upstreamDir = path.join(dir, "package");
-      const pkg = JSON.parse(fs.readFileSync(path.join(upstreamDir, "package.json"), "utf8"));
-      invariant(pkg.name === remote.package && pkg.version === remote.available_version && pkg.apiVersion === UPSTREAM_API_VERSION, "INVALID_INPUT", "Upstream archive metadata does not match the selected compatible registry version");
-      const { buildKnowledgePack } = await import("./kb-build.js");
-      const built = await buildKnowledgePack({ upstream: upstreamDir, out: path.join(dir, "out") });
-      signal.throwIfAborted();
-      return { ...await update({ source: built.tarball }, signal), ...details };
-    });
-  } else if (kind === "file" && options.source && fs.existsSync(options.source)) {
-    tarball = path.resolve(options.source);
-  } else {
-    let url = options.source;
-    if (kind === "pack") {
-      const remote = await resolveRemote(options, signal);
-      url = remote.entry.dist.tarball;
-      integrity = remote.entry.dist.integrity;
-      expectedVersion = remote.available_version;
-      const current = activePack();
-      if (!options.force && current?.manifest.version === remote.available_version) return { updated: false, version: remote.available_version, reason: "already installed" };
-    } else {
-      invariant(url && /^https?:\/\//.test(url), "INVALID_INPUT", "source must be upstream, pack, an existing local tarball or an HTTP(S) URL");
-    }
-    tarball = path.join(root, `.download-${crypto.randomBytes(4).toString("hex")}.tgz`);
-    releaseDownload = await storageGuard((db) => pinStorage(db, tarball));
-    try {
-      const response = await fetch(url!, { signal: AbortSignal.any([signal, AbortSignal.timeout(30 * 60000)]) }).catch((error) => downloadFailure(error, signal));
-      invariant(response.ok && response.body, "HTTP_ERROR", `Download failed with HTTP ${response.status}`);
-      await pipeline(Readable.fromWeb(response.body as any), fs.createWriteStream(tarball), { signal }).catch((error) => downloadFailure(error, signal));
-    } catch (error) {
-      await releaseDownload();
-      reportCleanup(await removeStorage(tarball));
-      throw error;
-    }
+  const current = activePack();
+  const remote = kind === "file" ? undefined : await resolveRemote(options, signal);
+  const source = remote?.entry.dist.tarball ?? options.source;
+  invariant(source && (/^https?:\/\//.test(source) || fs.existsSync(source)), "INVALID_INPUT", "source must be upstream, pack, an existing local tarball or an HTTP(S) URL");
+  let details;
+  if (remote?.source === "upstream") {
+    const { entry, ...metadata } = remote;
+    details = metadata;
+    if (!options.force && current && !upstreamNeedsUpdate(remote, current, !!options.version)
+      && (await localContentStatus(current)).local_content.state === "unchanged")
+      return { updated: false, version: current.manifest.version, reason: "upstream and local content already installed", ...details };
+  } else if (remote && !options.force && current?.manifest.version === remote.available_version) {
+    return { updated: false, version: remote.available_version, reason: "already installed" };
   }
+  const root = kbRoot(), work = path.join(root, `.tmp-${crypto.randomBytes(8).toString("hex")}`);
   try {
-    if (integrity) {
-      const [algo, expected] = [integrity.slice(0, integrity.indexOf("-")), integrity.slice(integrity.indexOf("-") + 1)];
-      const hash = crypto.createHash(algo);
-      for await (const chunk of fs.createReadStream(tarball)) hash.update(chunk as Buffer);
-      invariant(hash.digest("base64") === expected, "INTEGRITY_FAILED", "Downloaded knowledge pack failed integrity verification");
-    }
-    const temp = path.join(root, `.tmp-${crypto.randomBytes(4).toString("hex")}`);
-    return await temporaryStorage(temp, async () => {
-      const extracted0 = await run({ file: "tar", args: ["-xzf", tarball, "-C", temp] }, { signal, timeoutMs: 600000, allowFailure: true });
-      invariant(extracted0.code === 0, "INVALID_INPUT", "Not a knowledge pack archive (.tgz expected)", { tail: extracted0.stderr.slice(-300) });
-      const extracted = fs.existsSync(path.join(temp, "package")) ? path.join(temp, "package") : temp;
-      const manifest = readManifest(extracted);
-      invariant(manifest, "INVALID_INPUT", `Archive is not a schema ${KB_SCHEMA} knowledge pack (manifest.json + index.db + docs.zip required)`);
-      invariant(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(manifest.version), "INVALID_INPUT", "Knowledge pack version is not a safe directory name");
-      invariant(!expectedVersion || manifest.version === expectedVersion, "INVALID_INPUT", "Archive version does not match the requested registry version");
-      await validatePack(extracted, manifest, signal);
-      signal.throwIfAborted();
-      const directory = `${manifest.version}-${crypto.randomBytes(8).toString("hex")}`;
-      const destination = path.join(root, directory);
-      let previous;
-      try {
-        previous = await storageGuard(() => {
-          const current = activePack();
-          fs.renameSync(extracted, destination);
-          atomicWrite(path.join(root, "current.json"), JSON.stringify({ version: manifest.version, directory,
-            previous: current?.origin === "updated" ? path.basename(current.dir) : null, at: new Date().toISOString() }));
-          return current;
-        });
-      } catch (error) { reportCleanup(await removeStorage(destination)); throw error; }
-      await closeKnowledge();
-      requestStorageCleanup();
-      reportCleanup(await collectStorage(true));
-      return { updated: true, version: manifest.version, previous: previous ? `${previous.manifest.version} (${previous.origin})` : null, counts: manifest.counts };
+    return await temporaryStorage(work, async () => {
+      const { dir, manifest } = await preparePack(work, source, signal, remote);
+      return { ...await installPack(root, dir, manifest, signal), ...details };
     });
-  } finally {
-    if (releaseDownload) { await releaseDownload(); reportCleanup(await removeStorage(tarball)); }
-    scheduleCleanup(1000);
-  }
+  } finally { scheduleCleanup(1000); }
 }
 
 export async function rollback() {
   const pointer = path.join(kbRoot(), "current.json");
   const { before, candidate, release } = await storageGuard((db) => {
-    invariant(fs.existsSync(pointer), "NOT_FOUND", "No updated pack to roll back from");
-    const before = fs.readFileSync(pointer, "utf8");
-    const candidate = JSON.parse(before).previous as string | null;
-    return { before, candidate, release: candidate ? pinStorage(db, path.join(kbRoot(), candidate)) : () => {} };
+    const current = readKnowledgePointer(kbRoot());
+    invariant(current, "NOT_FOUND", "No updated pack to roll back from");
+    const candidate = current.previous;
+    return { before: current.raw, candidate, release: candidate ? pinStorage(db, path.join(kbRoot(), candidate)) : undefined };
   });
   try {
     if (candidate) {
       const dir = path.join(kbRoot(), candidate), manifest = readManifest(dir);
-      invariant(manifest, "INVALID_INPUT", "Rollback pack is incomplete");
+      invariant(candidate.slice(0, -17) === manifest.version, "INVALID_INPUT", "Rollback directory version does not match its manifest");
       await validatePack(dir, manifest);
     }
     await storageGuard(() => {
       invariant(fs.readFileSync(pointer, "utf8") === before, "CONFLICT", "Knowledge pack changed while validating rollback");
       if (candidate) {
-        const manifest = readManifest(path.join(kbRoot(), candidate))!;
+        const manifest = readManifest(path.join(kbRoot(), candidate));
         atomicWrite(pointer, JSON.stringify({ version: manifest.version, directory: candidate, previous: null, at: new Date().toISOString() }));
       } else fs.rmSync(pointer);
     });
-  } finally { await release(); }
+  } finally { await release?.(); }
   await closeKnowledge();
   requestStorageCleanup();
   reportCleanup(await collectStorage(true));
@@ -668,36 +636,36 @@ export async function rollback() {
 
 export async function cloudSearch(query: string, signal: AbortSignal) {
   const { credentials, serviceBase } = await import("./auth.js");
-  let data: any;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const auth = await credentials("codegenie", attempt > 0, signal);
-    const base = await serviceBase(auth.region, "spaceintroduce", signal);
-    const response = await fetch(base + "/codeGenie/bigSearch", {
-      method: "POST", redirect: "error", headers: { Authorization: auth.access, "Content-Type": "application/json" },
-      body: JSON.stringify({ question: query }), signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]),
-    });
-    invariant(response.ok, "HTTP_ERROR", `Cloud knowledge returned HTTP ${response.status}`);
-    data = await response.json();
-    if (data?.error_code !== 4016) break;
-  }
+  const auth = await credentials("codegenie", signal);
+  const base = await serviceBase(auth.region, "spaceintroduce", signal);
+  const response = await fetch(base + "/codeGenie/bigSearch", {
+    method: "POST", redirect: "error", headers: { Authorization: auth.access, "Content-Type": "application/json" },
+    body: JSON.stringify({ question: query }), signal: AbortSignal.any([signal, AbortSignal.timeout(30000)]),
+  });
+  invariant(response.ok, response.status === 401 ? "AUTH_REQUIRED" : "HTTP_ERROR", `Cloud knowledge returned HTTP ${response.status}`);
+  const data = await response.json();
+  invariant(data?.error_code !== 4016, "AUTH_REQUIRED", "Cloud knowledge login expired", undefined, "Use auth action=login provider=codegenie");
   const prompt: string | undefined = data?.body?.answer?.prompt;
   invariant(data?.code === 200 && typeof prompt === "string", "HTTP_ERROR", "Cloud knowledge returned no answer");
   const marker = "【检索信息】：";
   const content = prompt.includes(marker) ? prompt.slice(prompt.indexOf(marker) + marker.length) : prompt;
   const labelStart = Date.now();
-  const labelled = await withKnowledge(async (handle) => labelCloudSources(content, await officialLookup(handle))).catch((error) => {
-    if (error.code === "KB_MISSING") return labelCloudSources(content, undefined);
-    throw error;
-  });
+  const labelled = activePack()
+    ? await withKnowledge(async (handle) => labelCloudSources(content, await officialLookup(handle)))
+    : await labelCloudSources(content, undefined);
   const labelMs = Date.now() - labelStart;
   const packed = packCloudSections(labelled.sections, 12000);
   // Nothing is dropped: the complete labelled answer (every section, untruncated) is saved as an
   // artifact, and each source records the line where its section starts, so any section that is
   // shortened or not shown inline can be read in full with job action=read.
-  const full = labelled.sections.map((x) => x.text.endsWith("\n") ? x.text : `${x.text}\n`).join("");
   const lines = new Map<number, number>();
   let line = 0;
-  for (const x of labelled.sections) { lines.set(x.n, line); line += (x.text.endsWith("\n") ? x.text : `${x.text}\n`).split("\n").length - 1; }
+  const full = labelled.sections.map(({ n, text }) => {
+    lines.set(n, line);
+    const section = text.endsWith("\n") ? text : text + "\n";
+    line += section.split("\n").length - 1;
+    return section;
+  }).join("");
   const { saveArtifact } = await import("../core/artifacts.js");
   const artifact = await saveArtifact(full);
   const incomplete = packed.omitted > 0 || packed.clipped.size > 0;
@@ -705,7 +673,7 @@ export async function cloudSearch(query: string, signal: AbortSignal) {
     source: "cloud",
     label_ms: labelMs,
     authority: AUTHORITY,
-    counts: Object.fromEntries((["official", "official_other_platform", "community", "unverified"] as const).map((o) => [o, labelled.sources.filter((s) => s.origin === o).length])),
+    counts: Object.fromEntries((["official", "official_other_platform", "unverified"] as const).map((o) => [o, labelled.sources.filter((s) => s.origin === o).length])),
     // Every section CodeGenie returned: shown full / excerpt / omitted inline, and where to read it whole.
     sources: labelled.sources.map(({ why: _why, ...s }) => ({ ...s, title: s.title.slice(0, 60), shown: packed.shown.has(s.n) ? (packed.clipped.has(s.n) ? "excerpt" : "full") : "omitted", line: lines.get(s.n) })),
     content: packed.content,
@@ -716,18 +684,18 @@ export async function cloudSearch(query: string, signal: AbortSignal) {
 
 /**
  * Inline view within `budget` characters: official sections first (in CodeGenie's order, an even
- * share each), then short community excerpts. CodeGenie returns dozens of sections; taking the first
+ * share each), then short unverified excerpts. CodeGenie returns dozens of sections; taking the first
  * N characters used to show mostly blog posts. The full answer is always saved as an artifact.
  */
 export function packCloudSections(sections: { n: number; origin: CloudOrigin; text: string; doc?: string }[], budget: number) {
   const shown = new Set<number>(), clipped = new Set<number>();
   const out: string[] = [];
   let used = 0;
-  const rank: Record<CloudOrigin, number> = { official: 0, official_other_platform: 1, unverified: 2, community: 3 };
+  const rank: Record<CloudOrigin, number> = { official: 0, official_other_platform: 1, unverified: 2 };
   const ordered = [...sections].sort((a, b) => rank[a.origin] - rank[b.origin]);
   const seenDocs = new Set<string>();
   // Room for a short excerpt of every official page before any gets its full share, and a few
-  // community excerpts (flagged, as leads only) after them.
+  // unverified excerpts (flagged, as leads only) after them.
   const officialCount = ordered.filter((s) => s.origin === "official").length;
   const officialCap = Math.max(1200, Math.min(3000, Math.floor((budget * 0.85) / Math.max(1, officialCount))));
   for (const s of ordered) {
@@ -753,7 +721,7 @@ export function packCloudSections(sections: { n: number; origin: CloudOrigin; te
 export const AUTHORITY = "When sources disagree: 1) the project's SDK declarations (code action=lsp op=hover/definition) and a successful build win; "
   + "2) official docs: local pack results and matching cloud text (read local_doc and prefer the project's API level). Cloud official labels verify text overlap, not the page's publisher; "
   + "official_other_platform matches text for Android/Java (HMS Core) or Cangjie, not ArkTS API; "
-  + "3) cloud sections marked community or unverified: never use them as the API contract, only as hints to verify.";
+  + "3) cloud sections marked unverified: never use them as the API contract, only as hints to verify.";
 
 /** Official doc titles of the local pack -> document ids. */
 async function officialTitleIndex(handle: KnowledgeHandle) {
@@ -775,33 +743,26 @@ const normTitle = (t: string) => t.replace(/\s+/g, "").toLowerCase();
 async function officialLookup(handle: KnowledgeHandle): Promise<OfficialLookup> {
   const titles = await officialTitleIndex(handle);
   const cache = new Map<string, Set<string>>();
-  // Indexed once per document (the same docs come back for many sections).
-  const docText = async (id: string) => {
-    if (!cache.has(id)) cache.set(id, windows(normText(await readZipEntry(handle, `${id}.md`))));
-    return cache.get(id)!;
-  };
-  return async (title, body) => {
-    const out: { id: string; text: Set<string> }[] = [];
+  return async function* (title, body) {
     const seen = new Set<string>();
-    const sh = shingles(body);
-    let settled = false;
-    const add = async (id: string) => {
-      if (seen.has(id) || seen.size >= 16) return;
-      seen.add(id);
-      const text = await docText(id);
-      out.push({ id, text });
-      if (!settled && textOverlap(sh, text) >= 0.5) settled = true;
+    const candidates = async (ids: Iterable<string>) => {
+      const group = new Map<string, Set<string>>();
+      for (const id of ids) {
+        if (seen.size === 16) break;
+        if (seen.has(id)) continue;
+        seen.add(id);
+        if (!cache.has(id)) cache.set(id, windows(await readZipEntry(handle, `${id}.md`)));
+        group.set(id, cache.get(id)!);
+      }
+      return group;
     };
-    for (const c of [title, title.replace(/^[\w\s]*?(Kit|服务|Service)\s*[-－:：]?\s*/i, ""), title.replace(/^.*?[-－]/, "")])
-      for (const id of (c && titles.get(normTitle(c))) || []) await add(id);
-    // A same-title doc that already contains the section's text settles it; otherwise search by content.
-    if (settled) return out;
+    const names = [title, title.replace(/^[\w\s]*?(Kit|服务|Service)\s*[-－:：]?\s*/i, ""), title.replace(/^.*?[-－]/, "")];
+    yield await candidates(names.filter(Boolean).flatMap((c) => titles.get(normTitle(c)) ?? []));
     const sentences = body.replace(/[#*`>|]/g, " ").split(/[。！？\n]/).map((s) => s.trim()).filter((s) => s.length >= 16).sort((a, b) => b.length - a.length);
     for (const q of [title, ...sentences.slice(0, 2).map((s) => s.slice(0, 60))]) {
-      for (const id of await officialDocIds(handle, q)) await add(id);
-      if (settled) break;
+      if (seen.size === 16) break;
+      yield await candidates(await officialDocIds(handle, q));
     }
-    return out;
   };
 }
 
@@ -810,38 +771,22 @@ async function officialLookup(handle: KnowledgeHandle): Promise<OfficialLookup> 
  *   overlap, not by title). This verifies matching text, not the cloud page's publisher;
  * official_other_platform: official Huawei text for another platform/language (HMS Core Android/Java,
  *   Cangjie) — authoritative for that platform, not for ArkTS;
- * community: retained for response compatibility; a local search miss cannot establish provenance;
- * unverified: no verified local match, insufficient text, or failed verification.
+ * unverified: no verified local match or insufficient text.
  */
-export type CloudOrigin = "official" | "official_other_platform" | "community" | "unverified";
-export interface CloudSource { n: number; title: string; origin: CloudOrigin; local_doc?: string; overlap?: number; verification_error?: string; why: string }
+type CloudOrigin = "official" | "official_other_platform" | "unverified";
+interface CloudSource { n: number; title: string; origin: CloudOrigin; local_doc?: string; overlap?: number; why: string }
 
-/** Distinctive 12-character shingles of a text (markup and whitespace removed). */
-export function shingles(text: string, n = 12, step = 6) {
+/** Sample the section every six characters and index every window of each candidate document. */
+export function windows(text: string, step = 1) {
   const t = text.replace(/[#*`>|\-[\]()\s]/g, "");
   const out = new Set<string>();
-  for (let i = 0; i + n <= t.length; i += step) out.add(t.slice(i, i + n));
+  for (let i = 0; i + 12 <= t.length; i += step) out.add(t.slice(i, i + 12));
   return out;
 }
-const normText = (t: string) => t.replace(/[#*`>|\-[\]()\s]/g, "");
-/** Every 12-character window of a normalised text: O(1) membership instead of a substring scan. */
-export function windows(normalised: string, n = 12) {
-  const out = new Set<string>();
-  for (let i = 0; i + n <= normalised.length; i++) out.add(normalised.slice(i, i + n));
-  return out;
-}
-/** Share of `section` shingles that occur in `doc` (0..1). `doc` is raw text or a windows() set. */
-export function textOverlap(section: Set<string>, doc: string | Set<string>) {
-  if (!section.size) return 0;
-  let hit = 0;
-  if (typeof doc === "string") { const d = normText(doc); for (const s of section) if (d.includes(s)) hit++; }
-  else for (const s of section) if (doc.has(s)) hit++;
-  return hit / section.size;
-}
+
 const OTHER_PLATFORM = /AbilitySlice|HiLogLabel|\bEMUI\b|HMS Core（APK）|HMS Core\(APK\)|onNewToken|public class \w+ extends|```(java|kotlin)|```cangjie|import kit\.\w+\.\*|仓颉API/;
 
-/** Finds official docs for a section: same-title docs plus docs matching a distinctive sentence (text: raw, or windows()). */
-export type OfficialLookup = (title: string, body: string) => Promise<{ id: string; text: string | Set<string> }[]>;
+type OfficialLookup = (title: string, body: string) => AsyncIterable<Map<string, Set<string>>>;
 
 /**
  * CodeGenie returns numbered sections "[n]网页标题：T|||网页时间：|||网页分类：|||网页内容：..." that mix Huawei's
@@ -850,63 +795,45 @@ export type OfficialLookup = (title: string, body: string) => Promise<{ id: stri
  * generic titles), so each section is judged by its text: shared text with an official document of
  * the local pack (>= 50% of its 12-character shingles) makes it official, and that document becomes
  * local_doc. A Codelab mention, platform-specific code, or a local search miss cannot identify the
- * publisher; unmatched text stays unverified. Failed verification remains explicit in why.
+ * publisher; unmatched text stays unverified. A failed lookup aborts the search.
  */
 export async function labelCloudSources(content: string, lookup: OfficialLookup | undefined) {
   const sources: CloudSource[] = [];
   const sections: { n: number; origin: CloudOrigin; text: string; doc?: string }[] = [];
   const header = /^\[(\d+)\]网页标题：(.*?)\|\|\|网页时间：(.*?)\|\|\|网页分类：(.*?)\|\|\|网页内容：/;
-  const parts = content.split(/(?=^\[\d+\]网页标题：)/m);
-  // Candidate lookups are independent: resolve them up front, a few at a time.
-  const bests = new Map<number, { id: string; overlap: number }>();
-  const failures = new Map<number, string>();
-  if (lookup) {
-    const jobs = parts.map((part, i) => ({ i, m: header.exec(part), part })).filter((j) => j.m);
-    let next = 0;
-    await Promise.all(Array.from({ length: 2 }, async () => {
-      while (next < jobs.length) {
-        const { i, m, part } = jobs[next++]!;
-        const body = part.slice(m![0].length);
-        const sh = shingles(body);
-        if (sh.size < 5) continue;
-        try {
-          for (const cand of await lookup(m![2]!.trim(), body)) {
-            const overlap = textOverlap(sh, cand.text);
-            const prev = bests.get(i);
-            if (!prev || overlap > prev.overlap) bests.set(i, { id: cand.id, overlap });
-          }
-        } catch (error) { failures.set(i, String(error).slice(0, 400)); }
-      }
-    }));
-  }
-  const out: string[] = [];
-  for (const [i, part] of parts.entries()) {
+  const seen = new Set<number>();
+  for (const part of content.trimStart().split(/(?=^\[\d+\]网页标题：)/m)) {
     const m = header.exec(part);
-    if (!m) { out.push(part); continue; }
-    const [, n, rawTitle] = m;
-    const title = rawTitle!.trim();
-    const body = part.slice(m[0].length);
-    const sh = shingles(body);
-    const best = bests.get(i);
-    const overlap = best ? Math.round(best.overlap * 100) / 100 : 0;
-    const otherPlatform = OTHER_PLATFORM.test(body);
-    let origin: CloudOrigin, why: string;
-    if (best && best.overlap >= 0.5) { origin = otherPlatform ? "official_other_platform" : "official"; why = `text found in official doc ${best.id} (${Math.round(best.overlap * 100)}% shared)`; }
-    else {
-      origin = "unverified";
-      why = failures.has(i) ? `Local verification failed: ${failures.get(i)}` : sh.size < 5 ? "too short to verify"
-        : !lookup ? "local pack unavailable" : best ? `insufficient text overlap with official doc (${Math.round(overlap * 100)}%); publisher unverified`
-          : "no matching text verified in the local official pack; publisher unverified";
+    invariant(m, "HTTP_ERROR", "Malformed cloud knowledge section");
+    const n = Number(m[1]), title = m[2]!.trim(), body = part.slice(m[0].length);
+    invariant(Number.isSafeInteger(n) && !seen.has(n) && title && body.trim(), "HTTP_ERROR", "Invalid or duplicate cloud knowledge section");
+    seen.add(n);
+    const sh = windows(body, 6);
+    let best: { id: string; overlap: number } | undefined;
+    if (lookup && sh.size >= 5) {
+      for await (const group of lookup(title, body)) {
+        for (const [id, doc] of group) {
+          let hits = 0;
+          for (const snippet of sh) if (doc.has(snippet)) hits++;
+          const overlap = hits / sh.size;
+          if (!best || overlap > best.overlap) best = { id, overlap };
+        }
+        if (best && best.overlap >= 0.5) break;
+      }
     }
-    const doc = origin === "official" || origin === "official_other_platform" ? (best && best.overlap >= 0.5 ? best.id : undefined) : undefined;
-    sources.push({ n: Number(n), title, origin, ...(doc ? { local_doc: doc } : {}), ...(best ? { overlap } : {}),
-      ...(failures.has(i) ? { verification_error: failures.get(i) } : {}), why });
+    const overlap = best ? Math.round(best.overlap * 100) / 100 : 0;
+    const doc = best && best.overlap >= 0.5 ? best.id : undefined;
+    const origin = doc ? (OTHER_PLATFORM.test(body) ? "official_other_platform" : "official") : "unverified";
+    const why = doc ? `text found in official doc ${doc} (${Math.round(overlap * 100)}% shared)`
+      : sh.size < 5 ? "too short to verify"
+      : !lookup ? "local pack unavailable" : best ? `insufficient text overlap with official doc (${Math.round(overlap * 100)}%); publisher unverified`
+      : "no matching text verified in the local official pack; publisher unverified";
+    sources.push({ n, title, origin, ...(doc ? { local_doc: doc } : {}), ...(best ? { overlap } : {}), why });
     const label = origin === "official" ? "官方文档/official — 正文匹配本地文档，发布者未核实"
       : origin === "official_other_platform" ? "官方文档·非 ArkTS 平台/official_other_platform — 正文匹配，仅适用于该平台，发布者未核实"
       : "未确认来源/unverified — 需自行核实，不能作为 API 依据";
-    const text = part.replace(header, `[${n}]【${label}】网页标题：${title}|||网页内容：`);
-    sections.push({ n: Number(n), origin, text, ...(doc ? { doc } : {}) });
-    out.push(text);
+    const text = `[${n}]【${label}】网页标题：${title}|||网页内容：${body}`;
+    sections.push({ n, origin, text, ...(doc ? { doc } : {}) });
   }
-  return { sources, sections, content: out.join("") };
+  return { sources, sections, content: sections.map((s) => s.text).join("") };
 }

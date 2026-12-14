@@ -12,7 +12,7 @@ import { atomicWrite } from "../core/files.js";
  * Paths follow the upstream deveco-cli table (config/mcp.ts).
  */
 
-export const SERVER_NAME = "deveco";
+const SERVER_NAME = "deveco";
 type Format = "standard" | "opencode" | "codex";
 interface Host { global: string; project: string; format: Format }
 
@@ -31,10 +31,10 @@ export const hosts: Record<string, Host> = {
   pi: { global: path.join(os.homedir(), ".pi", "agent", "mcp.json"), project: ".pi/mcp.json", format: "standard" },
 };
 
-export interface ServerSpec { command: string; args: string[]; env: Record<string, string> }
+interface ServerSpec { command: string; args: string[]; env: Record<string, string> }
 
 /** How the host should launch this server: current node + this package's CLI. */
-export function defaultSpec(options: { config?: string } = {}): ServerSpec {
+function defaultSpec(options: { config?: string } = {}): ServerSpec {
   const env: Record<string, string> = {};
   const config = options.config ?? process.env.DEVECO_CONFIG;
   if (config) env.DEVECO_CONFIG = path.resolve(config);

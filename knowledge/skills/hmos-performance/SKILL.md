@@ -5,11 +5,11 @@ description: 分析鸿蒙应用快速滑动掉帧、帧率、首帧慢、冷启�
 
 # 鸿蒙性能验证
 
-先确定要测的页面、包名、设备、版本和复现动作。以下写法省略 action=，按 `discover query="ui.perf"` 等给出的结构传参，专项字段可能在 `options` 中。
+先确定要测的页面、包名、设备、版本和复现动作。以下写法省略 action=，参数直接放在顶层，具体字段用 `discover query="ui.perf"` 等查询。
 
 ## 滑动与掉帧
 
-1. 查看 `ui_flow list` 和匹配项的 `show`，确认起点和最终断言。回到目标页后用 `ui assert` 确认列表存在。用 `ui displays options.all=true` 读取屏幕尺寸和当前刷新率，用控件树确认可滚区域。
+1. 查看 `ui_flow list` 和匹配项的 `show`，确认起点和最终断言。回到目标页后用 `ui assert` 确认列表存在。用 `ui displays all=true` 读取屏幕尺寸和当前刷新率，用控件树确认可滚区域。
 2. 用 `ui perf` 传 target、bundle、steps、repeat。用户要求快速连续滑动时，用连续 swipe 或 fling，明确起终点、speed、次数和方向。避免撞到列表底部或系统手势区。优化前后保持同设备、同一内容和滚动位置、相同手势、速度、距离和采样条件。
 3. 确认实际发生滚动，检查采样覆盖和帧数据。保留两次 diagnostic_artifact，交给 `device compare_perf` 的 before/after。报告平均 FPS、帧耗时 P95、卡顿率、样本范围和差值。遇到 `unattributed_gaps` 时，说明长间隔可能来自静止、卡顿或采样缺口，不能直接计算提速。缺帧数据或滑动无效时说明无法判断。两次观测不能定位根因。
 

@@ -4,6 +4,19 @@ import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { connect, waitJob } from "../support/mcp.mjs";
+import { checkDevice } from "../support/acceptance.mjs";
+
+test("network acceptance requires an explicit, matching physical target and cannot satisfy USB", () => {
+  const phone = { target: "192.0.2.1:5432", model: "Phone" };
+  checkDevice("tcp", phone.target, phone);
+  checkDevice("usb", "serial", { ...phone, target: "serial" });
+  assert.throws(() => checkDevice("usb", phone.target, phone));
+  assert.throws(() => checkDevice("tcp", "192.0.2.2:5432", phone));
+  assert.throws(() => checkDevice("tcp", phone.target, { ...phone, emulator: { name: "test" } }));
+  for (const target of ["127.0.0.1:1234", "0.0.0.0:5555", "192.0.2.1:65536", "alias", "serial"]) {
+    assert.throws(() => checkDevice("tcp", target, { ...phone, target }));
+  }
+});
 
 function server(t, body) {
   const directory = temporaryDirectory("deveco-client-"), entry = path.join(directory, "server.mjs");

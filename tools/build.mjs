@@ -5,28 +5,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { atomicWrite, digest, packageInfo, leaseMarker, sourceFingerprint, verifyBuild, withBuildLock, collectBuilds } from "../bin/runtime.mjs";
-
-function ensureBridge(dist) {
-  const bridge = path.join(dist, "cli.js"), text = '#!/usr/bin/env node\nimport "../bin/deveco-mcp.mjs";\n';
-  if (!fs.existsSync(bridge) || fs.readFileSync(bridge, "utf8") !== text) atomicWrite(bridge, text);
-  fs.chmodSync(bridge, 0o755);
-}
+import { atomicWrite, checkoutBuild, digest, packageInfo, leaseMarker, sourceFingerprint, verifyBuild, withBuildLock, collectBuilds } from "../bin/runtime.mjs";
 
 export async function buildPackage(root) {
   const dist = path.join(root, "dist");
-  fs.mkdirSync(path.join(dist, "builds"), { recursive: true });
+  fs.mkdirSync(dist, { recursive: true });
   return withBuildLock(root, async () => {
-    let current;
-    try { current = verifyBuild(root, sourceFingerprint(root)); }
-    catch (error) {
-      // Missing, stale or damaged outputs are the launcher's existing rebuild contract.
-      // Filesystem permission/I/O errors must not be reinterpreted as a cache miss.
-      if (error.code && error.code !== "ENOENT") throw error;
-      if (!error.code && !/^(Compiled build does not match|Incomplete build manifest|Invalid build output|Missing or changed build output)/.test(error.message) && !(error instanceof SyntaxError)) throw error;
-    }
-    if (current) { ensureBridge(dist); collectBuilds(root, current); return current; }
-    current = await compilePackage(root, dist);
+    const current = checkoutBuild(root) ?? await compilePackage(root, dist);
     collectBuilds(root, current);
     return current;
   });
@@ -66,8 +51,6 @@ async function compilePackage(root, dist) {
     const manifest = { schema: 1, version, input_hash, entry: `${generation}/cli.js`, files };
     fs.renameSync(staging, path.join(dist, generation));
     atomicWrite(path.join(dist, "current.json"), JSON.stringify(manifest, null, 2) + "\n");
-    // Existing hosts pointing at dist/cli.js enter the same gate without editing their settings.
-    ensureBridge(dist);
     return verifyBuild(root, input_hash);
   } finally {
     fs.rmSync(staging, { recursive: true, force: true });

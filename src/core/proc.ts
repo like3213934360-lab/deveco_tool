@@ -17,6 +17,8 @@ export interface RunOptions {
   keepBytes?: number;
   logFile?: string;
   input?: string | Buffer;
+  /** Bounded decoded tail, including progress markers emitted without a newline. */
+  onOutput?: (tail: string, stream: "stdout" | "stderr") => void;
   onLine?: (line: string, stream: "stdout" | "stderr") => void;
   allowFailure?: boolean;
 }
@@ -31,16 +33,39 @@ export interface RunResult {
 
 const live = new Set<ChildProcess>();
 
-/** Kill the whole process tree: POSIX via process group, Windows via taskkill /T. */
-export function killTree(child: ChildProcess, sig: NodeJS.Signals = "SIGTERM") {
-  if (child.pid === undefined) return;
-  if (process.platform === "win32" && (child.exitCode !== null || child.signalCode !== null)) return;
-  try {
-    if (process.platform === "win32") spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
-    else process.kill(-child.pid, sig);
-  } catch {
-    try { child.kill(sig); } catch { /* already gone */ }
+/** Managed children own their process group. Never turn a group failure into a single-PID kill. */
+export function killTree(child: ChildProcess, sig: NodeJS.Signals = "SIGTERM",
+  failed: (error: ToolError) => void = error => process.stderr.write(`[cleanup] ${error.message} ${JSON.stringify(error.details)}\n`)) {
+  const pid = child.pid;
+  if (pid === undefined) return;
+  const report = (cause: unknown) => failed(new ToolError("PROCESS_CLEANUP_FAILED", "Could not terminate the process group", { pid, sig, cause }));
+  if (process.platform === "win32") {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    const task = spawn("taskkill", ["/pid", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+    task.once("error", error => report((error as NodeJS.ErrnoException).code));
+    task.once("exit", (code, signal) => { if (code !== 0 && child.exitCode === null && child.signalCode === null) report(code ?? signal); });
+    return;
   }
+  try { process.kill(-pid, sig); }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "ESRCH") report(code);
+  }
+}
+
+/** Observe from startup so shutdown also sees a child that has already closed all its pipes. */
+export function watchClose(child: ChildProcess, code: string) {
+  const closed = new Promise<void>(resolve => child.once("close", () => resolve()));
+  return async (graceMs: number) => {
+    const { promise: failed, reject } = Promise.withResolvers<never>();
+    const terminate = setTimeout(() => killTree(child, "SIGKILL", reject), graceMs);
+    const deadline = setTimeout(() => {
+      child.stdin?.destroy(); child.stdout?.destroy(); child.stderr?.destroy();
+      reject(new ToolError(code, "Process pipes remained open after termination", { pid: child.pid }));
+    }, graceMs + 2000);
+    try { await Promise.race([closed, failed]); }
+    finally { clearTimeout(terminate); clearTimeout(deadline); }
+  };
 }
 
 export function spawnManaged(cmd: Command, stdio: "pipe" | "ignore" = "pipe"): ChildProcess {
@@ -143,6 +168,10 @@ export async function run(cmd: Command, options: RunOptions = {}): Promise<RunRe
     if (log && !log.write(chunk)) { child.stdout?.pause(); child.stderr?.pause(); }
     const text = decoders[name].write(chunk);
     retain(name, text);
+    if (options.onOutput) {
+      try { options.onOutput(out[name], name); }
+      catch (error) { failOutput("PROCESS_OUTPUT_FAILED", error); return; }
+    }
     if (options.onLine) {
       pending[name] += text;
       let index: number;
@@ -162,13 +191,12 @@ export async function run(cmd: Command, options: RunOptions = {}): Promise<RunRe
 
   let timedOut = false;
   let escalation: NodeJS.Timeout | undefined, drain: NodeJS.Timeout | undefined;
-  let cleanupFailed!: (error: ToolError) => void;
-  const cleanup = new Promise<never>((_resolve, reject) => { cleanupFailed = reject; });
+  const { promise: cleanup, reject: cleanupFailed } = Promise.withResolvers<never>();
   const terminate = () => {
     if (escalation) return;
-    killTree(child);
+    killTree(child, "SIGTERM", cleanupFailed);
     escalation = setTimeout(() => {
-      killTree(child, "SIGKILL");
+      killTree(child, "SIGKILL", cleanupFailed);
       drain = setTimeout(() => {
         child.stdout?.destroy(); child.stderr?.destroy(); child.stdin?.destroy();
         cleanupFailed(new ToolError("PROCESS_CLEANUP_FAILED", "Process pipes remained open after terminating its process group", { pid: child.pid }));
@@ -176,7 +204,7 @@ export async function run(cmd: Command, options: RunOptions = {}): Promise<RunRe
     }, 3000);
   };
   // A parent can exit before its descendants, including descendants without inherited pipes.
-  const parentExited = () => { if (timedOut || outputError || options.signal?.aborted) killTree(child, "SIGKILL"); };
+  const parentExited = () => { if (timedOut || outputError || options.signal?.aborted) killTree(child, "SIGKILL", cleanupFailed); };
   child.once("exit", parentExited);
   const timer = options.timeoutMs ? setTimeout(() => { timedOut = true; terminate(); }, options.timeoutMs) : undefined;
   const onAbort = () => terminate();
@@ -199,8 +227,12 @@ export async function run(cmd: Command, options: RunOptions = {}): Promise<RunRe
       }
     }
     const result: RunResult = { code, signal: sig, ...out, truncated, elapsedMs: Math.round(performance.now() - started) };
-    if (options.signal?.aborted) throw new ToolError("CANCELLED", "Cancelled", undefined, undefined, true);
-    if (timedOut) throw new ToolError("TIMEOUT", `${cmd.file} timed out after ${options.timeoutMs} ms`, { tail: tail(result) }, undefined, true);
+    if (options.signal?.aborted || timedOut) {
+      // Killing the local process cannot roll back a command already sent to a device or service.
+      const cancelled = options.signal?.aborted;
+      throw new ToolError(cancelled ? "CANCELLED" : "TIMEOUT", cancelled ? "Cancelled" : `${cmd.file} timed out after ${options.timeoutMs} ms`,
+        { outcome: "unknown", ...(!cancelled ? { tail: tail(result) } : {}) }, "Check the current state before repeating this command");
+    }
     if (code !== 0 && !options.allowFailure)
       throw new ToolError("PROCESS_FAILED", `${shortName(cmd)} exited with ${code ?? sig}`, { code, tail: tail(result) });
     return result;

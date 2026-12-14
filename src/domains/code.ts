@@ -2,47 +2,47 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
-import { artifactPath, commitArtifact, saveArtifact } from "../core/artifacts.js";
+import { z } from "zod";
+import { saveArtifact, withCommandLog } from "../core/artifacts.js";
 import { assetRoot, config, stateDir } from "../core/config.js";
 import { invariant, ToolError } from "../core/errors.js";
-import { isFile, sha256, walk } from "../core/files.js";
+import { isFile, sha256, sourceLines, walk } from "../core/files.js";
 import { LspClient } from "../core/lsp-client.js";
-import { killTree, run, spawnManaged } from "../core/proc.js";
+import { killTree, run, spawnManaged, watchClose } from "../core/proc.js";
 import { pool } from "../core/sessions.js";
 import { component, toolCommand, toolchain } from "../core/toolchain.js";
 import { buildFailureHints } from "./diagnose.js";
+import { findCompileCommands, hasNativeCode } from "./native.js";
 import { scanInputs } from "./input-scan.js";
 
 /* ------------------------------ ArkTS static check ------------------------------ */
 
-export interface CheckIssue { file: string; line: number; column: number; severity: string; message: string; rule?: string }
+interface CheckIssue { file: string; line: number; column: number; severity: string; message: string; rule?: string }
 
 interface CheckerProcess {
   child: ReturnType<typeof spawnManaged>;
-  pending: Map<number, (value: any) => void>;
+  pending: Map<number, (value: unknown) => void>;
   nextId: number;
-  close(): void;
+  close(): Promise<void>;
 }
 
-/**
- * Warm checker daemon (vendored upstream arkts-check.cjs --serve): the first
- * check pays ~6s to build the SDK type graph, later checks ~2s. Pooled per
- * toolchain and closed after the idle timeout.
- */
+// Keep the SDK type graph warm for this loader until the idle timeout.
 const checkers = pool<CheckerProcess>(1, () => Math.min(config().session_idle_minutes, 1) * 60000);
 
-function startChecker(signal: AbortSignal): Promise<CheckerProcess> {
+function startChecker(node: string, loader: string, signal: AbortSignal): Promise<CheckerProcess> {
   signal.throwIfAborted();
-  const tc = toolchain();
   const script = path.join(assetRoot, "resources/vendor/arkts-check.cjs");
   const child = spawnManaged({
-    file: component("node", tc),
-    args: ["--max-old-space-size=2048", "--expose-gc", script, "--serve"],
-    env: { ...process.env, DEVECO_HOME: tc.content },
+    file: node,
+    args: ["--max-old-space-size=2048", "--expose-gc", script, loader],
   });
+  const waitForClose = watchClose(child, "CHECK_CLEANUP_FAILED");
   const proc: CheckerProcess = {
     child, pending: new Map(), nextId: 1,
-    close: () => { try { child.stdin?.end(JSON.stringify({ shutdown: true }) + "\n"); } catch { /* ignore */ } setTimeout(() => child.kill("SIGKILL"), 2000).unref(); },
+    close() {
+      if (child.stdin?.writable) child.stdin.end(JSON.stringify({ shutdown: true }) + "\n");
+      return waitForClose(2000);
+    },
   };
   return new Promise((resolve, reject) => {
     let buffer = "";
@@ -70,21 +70,36 @@ function startChecker(signal: AbortSignal): Promise<CheckerProcess> {
         const line = buffer.slice(0, index).trim();
         buffer = buffer.slice(index + 1);
         if (!line) continue;
-        let message: { ready?: boolean; id?: number; result?: unknown };
+        let message: { ready?: boolean; pid?: number; loader?: string; id?: number; result?: unknown; shutdown?: boolean };
         try {
           message = JSON.parse(line);
           if (!message || typeof message !== "object") throw new Error("Expected an object");
         } catch { fail(new ToolError("CHECK_FAILED", "Invalid ArkTS checker response")); return; }
-        if (message.ready && !ready) { ready = true; clearStartup(); resolve(proc); continue; }
-        if (message.id !== undefined) { proc.pending.get(message.id)?.(message.result); proc.pending.delete(message.id); }
+        if (!ready) {
+          if (message.ready !== true || message.pid !== child.pid || message.loader !== loader) {
+            fail(new ToolError("CHECK_FAILED", "Invalid ArkTS checker startup identity"));
+            return;
+          }
+          ready = true;
+          clearStartup();
+          resolve(proc);
+          continue;
+        }
+        if (message.shutdown === true && child.stdin!.writableEnded) continue;
+        if (message.ready !== undefined || message.id === undefined || !proc.pending.has(message.id)) {
+          fail(new ToolError("CHECK_FAILED", "Unmatched ArkTS checker response"));
+          return;
+        }
+        proc.pending.get(message.id)!(message.result);
+        proc.pending.delete(message.id);
       }
     });
     child.stderr?.resume();
     child.once("exit", () => {
       clearStartup();
       // A dead daemon must leave the pool, or every later check would write into a closed pipe and wait forever.
-      void checkers.closeIf(tc.root, proc);
-      for (const done of proc.pending.values()) done({ success: false, error: "ArkTS checker exited", errors: [], summary: { errorCount: 0, warnCount: 0 } });
+      void checkers.closeIf(loader, proc);
+      for (const done of proc.pending.values()) done({ error: "ArkTS checker exited" });
       proc.pending.clear();
       if (!ready) reject(new ToolError("CHECK_FAILED", "ArkTS checker failed to start"));
     });
@@ -100,27 +115,56 @@ interface CheckerRequest {
   targets?: Record<string, string>;
 }
 
-const recentChecks = new Map<string, any>();
+const count = z.int().nonnegative();
+const diagnostic = z.strictObject({
+  file: z.string(), line: count, column: count, severity: z.enum(["error", "warning"]),
+  message: z.string().min(1), rule: z.string(),
+});
+const report = z.strictObject({
+  success: z.boolean(), errors: z.array(diagnostic), checkedFiles: z.array(z.string().min(1)),
+  fixed: z.array(diagnostic), alsoModified: z.array(z.string().min(1)),
+  summary: z.strictObject({ errorCount: count, warnCount: count, fileCount: count, fixedCount: count, checkerDiagCount: count }),
+});
+type CheckReport = z.infer<typeof report>;
+const recentChecks = new Map<string, CheckReport>();
+
+function checkReport(raw: unknown, request: CheckerRequest): CheckReport {
+  if (raw && typeof raw === "object" && "error" in raw) {
+    const error = raw as { error: string; errorCode?: string; details?: Record<string, unknown> };
+    throw new ToolError(error.errorCode ?? "CHECK_FAILED", `ArkTS check could not run: ${error.error}`, error.details);
+  }
+  const parsed = report.safeParse(raw);
+  invariant(parsed.success, "CHECK_FAILED", "Incomplete ArkTS checker response", { field: parsed.error?.issues[0]?.path });
+  const result = parsed.data, { summary } = result;
+  const checked = new Set(result.checkedFiles.map((file) => path.resolve(request.project, file)));
+  const requested = request.files && new Set(request.files);
+  invariant(checked.size === result.checkedFiles.length && summary.fileCount === checked.size
+    && (!requested || (requested.size > 0 && requested.size === checked.size && [...requested].every((file) => checked.has(file)))),
+    "CHECK_FAILED", "ArkTS checker did not check the requested files");
+  const errors = result.errors.filter((issue) => issue.severity === "error").length;
+  invariant(result.success === (errors === 0) && summary.errorCount === errors && summary.warnCount === result.errors.length - errors
+    && summary.fixedCount === result.fixed.length && (request.fix || (!result.fixed.length && !result.alsoModified.length)),
+    "CHECK_FAILED", "ArkTS checker counts or edits do not match the request and diagnostics");
+  return result;
+}
 
 export async function arktsCheck(projectRoot: string, files: string[] | undefined, signal: AbortSignal, fix = false, selection: Pick<CheckerRequest, "product" | "targets"> = {}, reuse = true) {
   signal.throwIfAborted();
   const tc = toolchain();
-  invariant(tc.components.etsLoader, "CAPABILITY_UNAVAILABLE", "SDK ets-loader not found; ArkTS check needs a full SDK");
+  const loader = component("etsLoader", tc);
   const root = path.resolve(projectRoot);
   const request = { project: root, files: files?.map((f) => path.resolve(root, f)), fix, ...selection };
   if (fix) recentChecks.clear();
   const checkKey = () => scanInputs({ kind: "key", project: root, files: request.files, selection: request, sdk: tc }, signal);
   const key = !fix && reuse ? await checkKey() : undefined;
   if (key && recentChecks.has(key)) {
-    const result = recentChecks.get(key);
+    const result = recentChecks.get(key)!;
     recentChecks.delete(key);
     recentChecks.set(key, result);
     return formatCheck(result, root, false, files !== undefined);
   }
-  let result = await checkOnce(tc.root, request, signal);
-  // The warm daemon died (killed along with a cancelled job, OOM): one retry on a fresh daemon.
-  if (result?.error === "ArkTS checker exited") result = await checkOnce(tc.root, request, signal);
-  invariant(!result?.error, result?.errorCode ?? "CHECK_FAILED", `ArkTS check could not run: ${result?.error}`, result?.details);
+  // A checker may have already applied fixes when it exits. Never resend this request.
+  const result = checkReport(await checkOnce(component("node", tc), loader, request, signal), request);
   if (key && Buffer.byteLength(JSON.stringify(result)) <= 256 * 1024 && key === await checkKey()) {
     recentChecks.set(key, result);
     if (recentChecks.size > 4) recentChecks.delete(recentChecks.keys().next().value!);
@@ -128,15 +172,15 @@ export async function arktsCheck(projectRoot: string, files: string[] | undefine
   return formatCheck(result, root, fix, files !== undefined);
 }
 
-function checkOnce(key: string, request: CheckerRequest, signal: AbortSignal): Promise<any> {
+function checkOnce(node: string, loader: string, request: CheckerRequest, signal: AbortSignal): Promise<unknown> {
   signal.throwIfAborted();
-  return checkers.use(key, () => startChecker(signal), (proc) => new Promise<any>((resolve, reject) => {
+  // The parent also owns cleanup when a cancelled or crashed checker cannot run its finally block.
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "deveco-arkts-"));
+  return checkers.use(loader, () => startChecker(node, loader, signal), (proc) => new Promise<unknown>((resolve, reject) => {
     signal.throwIfAborted();
-    // Pooled daemon died since the last use (killed with a cancelled job's process group, OOM...):
-    // report it as retryable instead of writing into a closed pipe and waiting forever.
     if (proc.child.exitCode !== null || proc.child.signalCode !== null || !proc.child.stdin?.writable) {
-      void checkers.closeIf(key, proc);
-      return resolve({ error: "ArkTS checker exited" });
+      void checkers.closeIf(loader, proc);
+      return reject(new ToolError("CHECK_FAILED", "ArkTS checker exited before the request"));
     }
     const id = proc.nextId++;
     // The daemon handles requests one at a time and cannot abort one midway: an abandoned request
@@ -145,35 +189,31 @@ function checkOnce(key: string, request: CheckerRequest, signal: AbortSignal): P
     const abandon = (error: ToolError) => {
       cleanup();
       if (!proc.pending.delete(id)) return;
-      void checkers.closeIf(key, proc);
-      reject(error);
+      void checkers.closeIf(loader, proc).then(() => reject(error), reject);
     };
     const onAbort = () => abandon(new ToolError("CANCELLED", "Cancelled"));
     const cleanup = () => { clearTimeout(timer); signal.removeEventListener("abort", onAbort); };
     const timer = setTimeout(() => abandon(new ToolError("TIMEOUT", "ArkTS check timed out after 180s")), 180000);
     signal.addEventListener("abort", onAbort, { once: true });
     proc.pending.set(id, (value) => { cleanup(); resolve(value); });
-    proc.child.stdin!.write(JSON.stringify({ id, ...request }) + "\n", (error) => {
+    proc.child.stdin!.write(JSON.stringify({ id, ...request, scratch }) + "\n", (error) => {
       if (error) abandon(new ToolError("CHECK_FAILED", `ArkTS checker write failed: ${error.message}`));
     });
-  }));
+  })).finally(() => fs.rmSync(scratch, { recursive: true, force: true }));
 }
 
-export async function formatCheck(result: any, root: string, fix: boolean, explicit: boolean) {
-  const issues: CheckIssue[] = (result.errors ?? []).map((e: Record<string, unknown>) => ({
-    // The checker reports paths relative to the project; make them relative to the project, never to our cwd.
-    file: (() => { const f = String(e.file ?? e.filePath ?? ""); return path.relative(root, path.isAbsolute(f) ? f : path.join(root, f)); })(),
-    line: Number(e.line ?? 0), column: Number(e.column ?? e.col ?? 0),
-    severity: String(e.severity ?? "error"), message: String(e.message ?? ""), rule: e.rule ? String(e.rule) : e.code ? String(e.code) : undefined,
+export async function formatCheck(result: CheckReport, root: string, fix: boolean, explicit: boolean) {
+  const issues = result.errors.map((issue) => ({
+    ...issue, file: issue.file ? path.relative(root, path.resolve(root, issue.file)) : "",
   }));
   issues.sort((a, b) => (a.severity === "error" ? -1 : 1) - (b.severity === "error" ? -1 : 1));
   const checked = new Set<string>(result.checkedFiles);
   const diagnosticFiles = new Set(issues.map((i) => i.file).filter(Boolean));
   const summary = {
-    passed: result.summary?.errorCount === 0,
-    errors: result.summary?.errorCount ?? 0,
-    warnings: result.summary?.warnCount ?? 0,
-    files: result.summary?.fileCount,
+    passed: result.summary.errorCount === 0,
+    errors: result.summary.errorCount,
+    warnings: result.summary.warnCount,
+    files: result.summary.fileCount,
     scope: {
       mode: explicit ? "files" : "project",
       requested_files: explicit ? checked.size : null,
@@ -182,7 +222,7 @@ export async function formatCheck(result: any, root: string, fix: boolean, expli
       unlocated_issues: issues.filter((i) => !i.file).length,
     },
     total: issues.length,
-    ...(fix ? { fixed: result.fixed ?? [], also_modified: result.alsoModified ?? [] } : {}),
+    ...(fix ? { fixed: result.fixed, also_modified: result.alsoModified } : {}),
     hints: buildFailureHints(issues.filter((i) => i.severity === "error").map((i) => ({ code: i.rule, message: i.message }))),
     note: "files counts input roots; scope.additional_files counts diagnostic files outside those roots, including dependencies. Static preflight; a successful build is the final proof of compilation",
   };
@@ -246,6 +286,7 @@ interface LspSession {
   language: "arkts" | "cpp";
   ready: Promise<void>;
   indexed: boolean;
+  pullDiagnostics: boolean;
   initialized: boolean;
   product?: string;
   progress?: { token: unknown; title?: string; percentage?: number };
@@ -323,7 +364,7 @@ async function startLsp(root: string, language: "arkts" | "cpp", signal: AbortSi
   const client = new LspClient(child);
   const session: LspSession = {
     client, root, language, opened: new Map(), diagnostics: new Map(), nextVersion: 0,
-    ready: Promise.resolve(), indexed: false, initialized: false, product,
+    ready: Promise.resolve(), indexed: false, initialized: false, pullDiagnostics: false, product,
     close: () => client.close(),
   };
   active.set(key, session);
@@ -355,7 +396,7 @@ async function startLsp(root: string, language: "arkts" | "cpp", signal: AbortSi
     modulesLoaded();
   });
   session.ready = (async () => {
-    await client.request("initialize", {
+    const initialized = await client.request<{ capabilities?: { diagnosticProvider?: object | boolean } }>("initialize", {
       processId: process.pid,
       rootUri: pathToFileURL(root).href,
       workspaceFolders: [{ uri: pathToFileURL(root).href, name: path.basename(root) }],
@@ -363,6 +404,7 @@ async function startLsp(root: string, language: "arkts" | "cpp", signal: AbortSi
         window: { workDoneProgress: true },
         general: { positionEncodings: ["utf-16"] },
         textDocument: {
+          ...(language === "arkts" ? { diagnostic: { dynamicRegistration: false } } : {}),
           publishDiagnostics: { relatedInformation: true, versionSupport: true },
           hover: { contentFormat: ["markdown", "plaintext"] },
           definition: { linkSupport: true }, declaration: { linkSupport: true }, implementation: { linkSupport: true }, references: {}, callHierarchy: {},
@@ -377,6 +419,9 @@ async function startLsp(root: string, language: "arkts" | "cpp", signal: AbortSi
         ? (await import("./arktsModules.js")).arktsInitializationOptions(root, toolchain().sdk, stateDir(), component("arkts", toolchain()), product)
         : { clangdFileStatus: true },
     }, 120000, signal);
+    invariant(initialized?.capabilities && typeof initialized.capabilities === "object",
+      "LSP_PROTOCOL_ERROR", "Language server returned no capabilities");
+    session.pullDiagnostics = language === "arkts" && !!initialized.capabilities.diagnosticProvider;
     client.notify("initialized", {});
     session.initialized = true;
     // Bounded wait (large projects index for a while; results are still useful, just less complete).
@@ -387,16 +432,8 @@ async function startLsp(root: string, language: "arkts" | "cpp", signal: AbortSi
     }
   })();
   try { await session.ready; signal.throwIfAborted(); return session; }
-  catch (error) { killTree(child, "SIGKILL"); await client.close(); throw error; }
-}
-
-function findCompileCommands(root: string): string | undefined {
-  const central = path.join(root, ".idea", ".deveco", "cxx", "compile_commands.json");
-  if (isFile(central)) return central;
-  for (const file of walk(root, new Set(["node_modules", "oh_modules", ".git", ".hvigor"]))) {
-    if (path.basename(file) === "compile_commands.json") return file;
-  }
-  return undefined;
+  // A failed initialize never established a session that could acknowledge shutdown.
+  catch (error) { await client.close("terminate"); throw error; }
 }
 
 async function sync(session: LspSession, file: string, refresh = false) {
@@ -486,28 +523,21 @@ export function maskNonCode(lines: string[]) {
   });
 }
 
-function snippet(file: string, line: number, context = 3) {
-  try {
-    const lines = fs.readFileSync(file, "utf8").split("\n");
-    const from = Math.max(0, line - context);
-    return lines.slice(from, line + context + 1).map((l, i) => `${from + i + 1}${from + i === line ? ">" : ":"} ${l}`).join("\n");
-  } catch {
-    return undefined;
-  }
-}
-
 function location(loc: any, root: string, withSnippet: boolean) {
   const uri = loc.targetUri ?? loc.uri;
   const range = loc.targetSelectionRange ?? loc.range;
   const file = uri.startsWith("file:") ? fileURLToPath(uri) : uri;
   // clangd reports realpaths (/private/var/... on macOS): compare against the real project root too.
   let rel = path.relative(root, file);
-  if (rel.startsWith("..")) { try { rel = path.relative(fs.realpathSync(root), file); } catch { /* keep */ } }
+  if (rel.startsWith("..") && fs.existsSync(root)) rel = path.relative(fs.realpathSync(root), file);
+  const line: number = range.start.line + 1;
+  const code = withSnippet && uri.startsWith("file:")
+    ? sourceLines(file, line).map(row => `${row.number}${row.number === line ? ">" : ":"} ${row.text}`).join("\n")
+    : undefined;
   return {
     file: rel.startsWith("..") ? file : rel,
-    line: range.start.line + 1,
-    column: range.start.character + 1,
-    ...(withSnippet ? { code: snippet(file, range.start.line) } : {}),
+    line, column: range.start.character + 1,
+    ...(code ? { code } : {}),
   };
 }
 
@@ -516,12 +546,13 @@ function hoverText(result: any): string {
   const c = result.contents;
   const raw = typeof c === "string" ? c : Array.isArray(c) ? c.map((x) => (typeof x === "string" ? x : x.value)).join("\n") : c.value ?? "";
   // ArkTS ace-server returns a JSON payload {info:[{code:{value}, data:[{document, tags}]}]}; flatten it.
-  if (raw.startsWith("{") && raw.includes('"info"')) {
+  if (raw.trimStart().startsWith("{") && raw.includes('"info"')) {
     try {
       const parsed = JSON.parse(raw) as { info?: { code?: { value?: string }; data?: { document?: string; tags?: string[] }[] }[] };
       // The server HTML-escapes code (Promise&lt;string&gt;); agents need the literal signature.
       const unescape = (s: string) => s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, "&");
-      return (parsed.info ?? []).map((i) => [
+      invariant(Array.isArray(parsed.info), "LSP_PROTOCOL_ERROR", "Invalid ArkTS hover info");
+      return parsed.info.map((i) => [
         i.code?.value ? "```ts\n" + unescape(i.code.value) + "\n```" : "",
         // Keep version/support tags even when a long @throws list precedes them.
         ...(i.data ?? []).map((d) => {
@@ -531,7 +562,10 @@ function hoverText(result: any): string {
           return [d.document, ...rest, ...key].filter(Boolean).join("\n");
         }),
       ].filter(Boolean).join("\n")).join("\n\n").slice(0, 6000);
-    } catch { /* fall through */ }
+    } catch (error) {
+      if (error instanceof ToolError) throw error;
+      throw new ToolError("LSP_PROTOCOL_ERROR", "Invalid structured ArkTS hover response");
+    }
   }
   return raw.slice(0, 6000);
 }
@@ -547,7 +581,7 @@ function flattenSymbols(items: any[], out: any[] = [], depth = 0): any[] {
   return out;
 }
 
-export type LspAction = "hover" | "definition" | "declaration" | "implementation" | "references" | "symbols" | "workspace_symbols" | "diagnostics" | "completion" | "signature" | "call_hierarchy";
+type LspAction = "hover" | "definition" | "declaration" | "implementation" | "references" | "symbols" | "workspace_symbols" | "diagnostics" | "completion" | "signature" | "call_hierarchy";
 
 export async function lsp(input: {
   project: string; product?: string; action: LspAction; file?: string; files?: string[]; symbol?: string; line?: number; column?: number; query?: string; language?: "arkts" | "cpp"; limit?: number; direction?: "incoming" | "outgoing";
@@ -577,14 +611,13 @@ export async function lsp(input: {
       for (const file of files) {
         const { uri, text } = await sync(session, file, true);
         const version = session.opened.get(uri)!.version;
-        // Pull diagnostics first (what DevEco Studio / deveco-cli use for ArkTS: the ets-lint result
-        // with module resolution done by the server); push notifications are the fallback (clangd).
-        let items: any[] | undefined;
-        if (language === "arkts") {
-          const pulled = await session.client.request<any>("textDocument/diagnostic", { textDocument: { uri } }, 30000, signal).catch((error) => { if (error.code !== "CAPABILITY_UNAVAILABLE") throw error; return undefined; });
-          if (Array.isArray(pulled?.items)) items = pulled.items;
-        }
-        if (!items) {
+        // Select the protocol once during initialization. A failed pull is never evidence of a clean file.
+        let items: any[];
+        if (session.pullDiagnostics) {
+          const pulled = await session.client.request<{ items?: unknown }>("textDocument/diagnostic", { textDocument: { uri } }, 30000, signal);
+          invariant(Array.isArray(pulled?.items), "LSP_PROTOCOL_ERROR", "Language server returned incomplete diagnostics");
+          items = pulled.items;
+        } else {
           const deadline = Date.now() + 15000;
           let entry = session.diagnostics.get(uri);
           while ((!entry || entry.version !== version) && Date.now() < deadline) {
@@ -669,11 +702,12 @@ export async function lsp(input: {
         const paren = line.indexOf("(", position.character);
         const inside = paren >= 0 ? { line: position.line, character: paren + 1 } : position;
         const result = await session.client.request<any>("textDocument/signatureHelp", { textDocument: { uri }, position: inside }, 20000, signal);
-        const signatures = (result?.signatures ?? []).slice(0, 5).map((s: any) => ({ label: s.label, doc: typeof s.documentation === "string" ? s.documentation : s.documentation?.value }));
-        if (signatures.length) return { signatures };
-        // Fallback: hover carries the full signature for ArkTS methods.
-        const hover = hoverText(await session.client.request("textDocument/hover", params, 20000, signal));
-        return { signatures: hover ? [{ label: hover.split("\n```")[0]!.replace(/^```ts\n/, ""), doc: hover }] : [] };
+        if (result === null) return { signatures: [] };
+        invariant(Array.isArray(result?.signatures) && result.signatures.every((s: any) => typeof s?.label === "string" && s.label.trim()),
+          "LSP_PROTOCOL_ERROR", "Invalid signatureHelp response");
+        return { signatures: result.signatures.slice(0, 5).map((s: any) => ({
+          label: s.label, doc: typeof s.documentation === "string" ? s.documentation : s.documentation?.value,
+        })) };
       }
     }
     throw new ToolError("INVALID_INPUT", `Unsupported action ${input.action}`);
@@ -690,7 +724,7 @@ export async function restartLsp(project: string, language: "arkts" | "cpp" | "a
 export async function resyncLsp(root: string, language: "arkts" | "cpp" | "all", product: string | undefined, signal: AbortSignal, jobId: string) {
   const { inspectProject, syncProject, buildProject } = await import("./project.js");
   const project = inspectProject(root, product);
-  const native = project.modules.some((module) => fs.existsSync(path.join(module.root, "src/main/cpp")));
+  const native = hasNativeCode(project);
   invariant(native || language !== "cpp", "CAPABILITY_UNAVAILABLE", "Selected project has no C/C++ sources");
   await restartLsp(project.root, language);
   const sync = await syncProject(project, signal, true, jobId);
@@ -735,7 +769,9 @@ export async function cppCheck(project: string, files: string[], signal: AbortSi
 /** Versions the installed scanner knows (HarmonyOS_x.y.z(api)_Release ...). */
 export function apiVersions(): string[] {
   const dir = path.join(path.dirname(component("apiscan")), "resources/apiChange");
-  const files = fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => /^HarmonyOS_.+\.json$/.test(f)).map((f) => f.slice(0, -5)) : [];
+  const files = fs.readdirSync(dir, { withFileTypes: true }).filter((f) => f.isFile() && /^HarmonyOS_.+\.json$/.test(f.name)).map((f) => f.name.slice(0, -5));
+  invariant(files.length, "CAPABILITY_UNAVAILABLE", "The API scanner has no version metadata", { dir });
+  // The scanner accepts API 12 as a built-in starting point without an apiChange file.
   return [...new Set(["HarmonyOS_5.0.0(12)_Release", ...files])].sort((a, b) => a.localeCompare(b, "en", { numeric: true }));
 }
 
@@ -746,12 +782,15 @@ export async function apiScan(project: string, options: { from?: string; to?: st
   const to = options.to ?? versions.at(-1);
   invariant(from && to && versions.includes(from) && versions.includes(to) && versions.indexOf(to) > versions.indexOf(from),
     "INVALID_INPUT", "from/to must be known scanner versions with to later than from", { versions });
-  const { id, file } = artifactPath("text/plain");
   const out = fs.mkdtempSync(path.join(os.tmpdir(), "deveco-apiscan-"));
   try {
     const args = ["--startVersion", from, "--endVersion", to, "--outputPath", out, "--sdkPath", tc.sdk, "--nodePath", component("node", tc)];
     if (options.files?.length) {
-      const files = options.files.map((f) => path.resolve(project, f));
+      const files = options.files.map((f) => {
+        const file = path.resolve(project, f);
+        invariant(!file.includes(",") && isFile(file), "INVALID_INPUT", "Expected an existing API scan file without commas", { file });
+        return file;
+      });
       const ets = files.filter((f) => f.endsWith(".ets"));
       const cpp = files.filter((f) => /\.(c|cpp)$/.test(f));
       if (ets.length) args.push("--arkTsFiles", ets.join(","));
@@ -762,6 +801,7 @@ export async function apiScan(project: string, options: { from?: string; to?: st
       const paths = options.modules.map((name) => {
         const m = known.find((k) => k.name === name);
         invariant(m, "INVALID_INPUT", `Unknown module ${name}`, { modules: known.map((k) => k.name) });
+        invariant(!m.root.includes(","), "INVALID_INPUT", "API scanner cannot delimit module paths containing commas", { module: name });
         return m.root;
       });
       args.push("--modulePaths", paths.join(","));
@@ -771,16 +811,19 @@ export async function apiScan(project: string, options: { from?: string; to?: st
     const scratch = path.join(out, "tmp");
     fs.mkdirSync(scratch);
     const tmpEnv = { TMPDIR: scratch, TMP: scratch, TEMP: scratch };
-    const result = await run(toolCommand("apiscan", args, path.dirname(component("apiscan", tc)), tmpEnv), { signal, timeoutMs: 600000, allowFailure: true, logFile: file });
-    await commitArtifact(id, file, "text/plain");
-    const csv = [...walk(out, new Set(["tmp"]))].find((f) => f.endsWith(".csv"));
-    invariant(csv, "CHECK_FAILED", "API scan produced no report", { exit_code: result.code, log_artifact: id, tail: (result.stderr || result.stdout).slice(-1500) });
-    const content = fs.readFileSync(csv, "utf8");
+    const result = await withCommandLog(({ file }) => run(toolCommand("apiscan", args, path.dirname(component("apiscan", tc)), tmpEnv), { signal, timeoutMs: 600000, allowFailure: true, logFile: file }));
+    const details = { exit_code: result.code, log_artifact: result.log_artifact, tail: (result.stderr || result.stdout).slice(-1500) };
+    invariant(result.code === 0, "CHECK_FAILED", "API scanner failed", details);
+    const reports = [...walk(out, new Set(["tmp"]))].filter((f) => f.endsWith(".csv"));
+    invariant(reports.length === 1, "CHECK_FAILED", "Expected one API scan report", { ...details, reports: reports.length });
+    const content = fs.readFileSync(reports[0]!, "utf8");
     const rows = content.split(/\r?\n/).filter(Boolean);
+    invariant(rows[0]?.trim() === "Api Definition,Language,ChangeId,Changed in SDK,Affected Versions,Title,Code Location,Change Type",
+      "CHECK_FAILED", "Missing or invalid API scan header", details);
     const artifact = await saveArtifact(content, "text/plain");
     const saved = options.output_path ? exportReport(content, options.output_path) : undefined;
-    return { from, to, ...(saved ? { saved } : {}), findings: Math.max(0, rows.length - 1), exit_code: result.code,
-      preview: rows.slice(0, 31).join("\n"), report_artifact: artifact.artifact_id, log_artifact: id };
+    return { from, to, ...(saved ? { saved } : {}), findings: rows.length - 1, exit_code: result.code,
+      preview: rows.slice(0, 31).join("\n"), report_artifact: artifact.artifact_id, log_artifact: result.log_artifact };
   } finally {
     fs.rmSync(out, { recursive: true, force: true });
   }

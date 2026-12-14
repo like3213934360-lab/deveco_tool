@@ -15,10 +15,17 @@ const m = await importFixture(entry, { entryPoints: [path.join(root, "src/domain
     artifacts: `export async function saveArtifact(raw){globalThis.__devecoPerf.artifact=JSON.parse(raw);return {artifact_id:'diagnostic'}}`,
     ui: `import { setTimeout as delay } from 'node:timers/promises';
       export async function dumpTree(){const f=globalThis.__devecoPerf;f.reads++;return [{frame:f.still?0:f.gestures}]}
+      export async function acceptAgreements(){
+        const f=globalThis.__devecoPerf;
+        return {nodes:f.setup?await dumpTree():undefined,accepted:f.consent?[{kind:'agreement'}]:[]};
+      }
+      export function automaticActions(accepted){return accepted??[]}
       export function treeSignature(nodes){return JSON.stringify(nodes)}
       export async function act(_t,_g,signal,_exact,observation){
         const f=globalThis.__devecoPerf;signal.throwIfAborted();f.gestures++;
-        if(!f.samplerStarted)throw new Error('sampling did not begin before gestures');
+        if(!f.composerCalls)throw new Error('sampling did not begin before gestures');
+        if(_g.action!=='scroll'&&observation.nodes?.[0].frame!==(f.still?0:f.gestures-1))throw new Error('stale baseline');
+        delete observation.nodes;
         if(f.failGesture)throw new Error('gesture failed');if(f.cancel)f.controller.abort();
         f.inGesture=true;
         try { if(f.gestureMs)await delay(f.gestureMs,undefined,{signal}); }
@@ -29,94 +36,104 @@ const m = await importFixture(entry, { entryPoints: [path.join(root, "src/domain
     device: `export async function shell(_t,args,signal){
       const f=globalThis.__devecoPerf;signal.throwIfAborted();f.commands.push(args);
       const out={code:0,stdout:'',stderr:'',truncated:false,elapsedMs:1};
-      if(args.includes('-profilerfps')){
-        f.samplerStarted=true;
-        if(f.waitSampler)await new Promise((r,j)=>signal.addEventListener('abort',()=>{f.samplerAborted=true;j(new Error('sampler aborted'))},{once:true}));
-        return {...out,...f.profiler};
-      }
-      if(args[0].includes('fpsClear'))return {...out,...f.clear};
+      if(args[0].includes('fpsClear'))return {...out,stdout:'The fps info of screen [Id:0] is cleared.',...f.clear};
       if(args[0].includes('composer fps')){
-        if(!f.baselineRead){f.baselineRead=true;return {...out,stdout:'999000000000',...f.baseline};}
+        const dump = value => ({...out,...value,stdout:'The fps of screen [Id:0] is:\\n'+value.stdout});
+        if(!f.baselineRead){f.baselineRead=true;return dump({stdout:'999000000000',...f.baseline});}
         f.composerCalls++;if(f.inGesture)f.pollsDuringGestures++;
-        return {...out,...(typeof f.composer==='function'?await f.composer(signal):f.composer)};
+        return dump(typeof f.composer==='function'?await f.composer(signal):f.composer);
       }
-      return {...out,stdout:'order:1 refreshrate=60'};
+      if(args[0]!=='SP_daemon'||args.includes('-profilerfps'))throw Error('unexpected secondary sampler');
+      return {...out,stdout:args.includes('-f')?'order:1 refreshrate=60\\norder:2 pss=400':'order:1 pss=500',...f.metrics};
     }`,
   }[a.path] }));
 } }] });
 after(() => { fs.rmSync(work, { recursive: true, force: true }); delete globalThis.__devecoPerf; });
 function reset(values = {}) {
   for (const k of Object.keys(f)) delete f[k];
-  Object.assign(f, { commands: [], reads: 0, gestures: 0, composerCalls: 0, pollsDuringGestures: 0, profiler: { stdout: 'fps:0|1\nfps:0|2\n' }, composer: { stdout: 'RenderService fps unavailable' }, ...values });
+  Object.assign(f, { commands: [], reads: 0, gestures: 0, composerCalls: 0, pollsDuringGestures: 0, composer: { stdout: '0\n0' }, ...values });
   return new AbortController().signal;
 }
-test("empty/zero FPS is inconclusive with raw evidence, never a claim that the UI did not animate", async () => {
-  const r = await m.measureScroll('fixture', { repeat: 1 }, reset());
-  assert.equal(r.verdict, 'inconclusive'); assert.equal(r.source, 'none');
-  assert.equal(r.diagnostics.profilerfps.valid_samples, 0); assert.equal(r.diagnostics.profilerfps.zero_samples, 2);
-  assert.equal(r.diagnostics.profilerfps.reason, 'all_zero_samples');
-  assert.equal(r.diagnostic_artifact, 'diagnostic'); assert.equal(f.gestures, 2);
-  assert.ok(f.artifact.captures.some(c => c.stdout === 'fps:0|1\nfps:0|2\n' && c.code === 0));
+const screen = { w: 1080, h: 2400 };
+test("empty FPS stays inconclusive with raw evidence and no alternate source", async () => {
+  const r = await m.measureScroll("fixture", { screen, repeat: 1 }, reset());
+  assert.equal(r.verdict, "inconclusive"); assert.equal(r.source, "none");
+  assert.equal(r.avg_fps, undefined);
+  assert.equal(r.diagnostic_artifact, "diagnostic"); assert.equal(f.gestures, 2);
+  assert.ok(f.artifact.captures.some(c => c.stdout.endsWith("0\n0") && c.code === 0));
   assert.doesNotMatch(r.note, /screen did not animate|nothing scrollable/);
 });
-test("profiler is sampled during the original gestures, never repeats them for fallback", async () => {
-  const r = await m.measureScroll('fixture', { repeat: 2 }, reset({ profiler: { stdout: 'fps:60|1\nfps:0|2\nfps:30|3\n' } }));
-  assert.equal(f.gestures, 4); assert.equal(r.gestures, 4); assert.equal(r.avg_fps, 45);
-  assert.equal(r.verdict, 'fps_only'); assert.equal(r.diagnostics.profilerfps.zero_samples, 1);
+test("independent refresh and memory measurements share one initial request without replaying gestures", async () => {
+  const r = await m.measureScroll("fixture", { screen, repeat: 2, bundle: "example.app" }, reset());
+  assert.equal(f.gestures, 4); assert.equal(r.gestures, 4);
+  assert.deepEqual(r.memory, { pss_kb_before: 400, pss_kb_after: 500, delta_kb: 100 });
+  assert.deepEqual(f.commands.filter(c => c[0] === "SP_daemon"), [
+    ["SP_daemon", "-N", "1", "-PKG", "example.app", "-r", "-f"],
+    ["SP_daemon", "-N", "1", "-PKG", "example.app", "-r"],
+  ]);
 });
 test("valid composer frames preserve frame statistics and verdict", async () => {
   const stdout = Array.from({ length: 61 }, (_, i) => String(Math.round(1e12 + i * 1e9 / 60))).join('\n');
-  const r = await m.measureScroll('fixture', { repeat: 1 }, reset({ composer: { stdout } }));
+  const r = await m.measureScroll('fixture', { screen, repeat: 1 }, reset({ composer: { stdout } }));
   assert.equal(r.source, 'composer'); assert.equal(r.verdict, 'smooth'); assert.equal(r.avg_fps, 60);
   assert.equal(r.frame_ms.p95, 16.67); assert.equal(f.gestures, 2);
   assert.deepEqual(r.reasons, []);
 });
 test("valid frame timestamps alone do not prove scrolling occurred", async () => {
   const stdout = Array.from({ length: 61 }, (_, i) => String(Math.round(1e12 + i * 1e9 / 60))).join('\n');
-  const r = await m.measureScroll('fixture', { repeat: 1 }, reset({ still: true, composer: { stdout } }));
+  const r = await m.measureScroll('fixture', { screen, repeat: 1 }, reset({ still: true, composer: { stdout } }));
   assert.equal(r.avg_fps, 60); assert.equal(r.activity_verified, false); assert.equal(r.verdict, 'inconclusive');
   assert.deepEqual(r.reasons.map(r=>r.code), ['activity_unverified']);
   assert.deepEqual(r.reasons[0].gesture_indexes, [0,1]);
   assert.deepEqual(f.artifact.reasons, r.reasons);
 });
-test("permission/exit failures remain explicit and their raw streams are retained", async () => {
-  const r = await m.measureScroll('fixture', { repeat: 1 }, reset({ composer: { code: 1, stderr: 'Permission denied' }, profiler: { code: 127, stderr: 'SP_daemon: command not found' } }));
-  assert.equal(r.verdict, 'inconclusive');
-  assert.equal(r.diagnostics.composer.reason, 'permission_denied');
-  assert.equal(r.diagnostics.profilerfps.reason, 'unsupported_command');
-  assert.ok(r.reasons.some(r=>r.code==='composer_failed'&&r.message.includes('permission_denied')));
-  assert.ok(r.reasons.some(r=>r.code==='frame_data_insufficient'));
-  assert.ok(f.artifact.captures.some(c => c.code === 127 && c.stderr.includes('not found')));
+test("permission, exit and output failures preserve raw evidence and stop before gestures", async () => {
+  for (const [fixture, reason] of [
+    [{ composer: { code: 1, stderr: "Permission denied" } }, "permission_denied"],
+    [{ metrics: { code: 127, stderr: "SP_daemon: command not found" } }, "unsupported_command"],
+    [{ composer: { stdout: "fps:60|1", truncated: true } }, "output_truncated"],
+    [{ composer: { stdout: "fps:60|1" } }, "unrecognized_output"],
+    [{ metrics: { stdout: "order:2 refreshrate=60" } }, "unrecognized_output"],
+    [{ baseline: { code: 1, stderr: "Permission denied" } }, "permission_denied"],
+  ]) {
+    await assert.rejects(m.measureScroll("fixture", { screen, repeat: 1, bundle: "example.app" }, reset(fixture)), err => {
+      assert.equal(err.code, "PERF_CAPTURE_FAILED");
+      assert.equal(err.details.reason, reason);
+      assert.equal(err.details.diagnostic_artifact, "diagnostic");
+      assert.equal(err.details.completed_gestures, 0);
+      return true;
+    });
+    assert.equal(f.gestures, 0);
+    const failure = Object.values(fixture)[0];
+    const saved = f.artifact.captures.at(-1);
+    if (failure.stderr) assert.equal(saved.stderr, failure.stderr);
+    if (failure.stdout) assert.ok(saved.stdout.includes(failure.stdout));
+    assert.equal(saved.code, failure.code ?? 0);
+    assert.equal(f.artifact.failure.reason, reason);
+  }
 });
 test("incomplete or failed clear evidence cannot certify stale composer timestamps", async () => {
-  const stdout = Array.from({ length: 61 }, (_, i) => String(Math.round(1e12 + i * 1e9 / 60))).join('\n');
-  for (const clear of [{ code: 1 }, { truncated: true, stdout: "Done" }, { stdout: "unknown command" }, { stderr: "Access denied" }]) {
-    const r = await m.measureScroll('fixture', { repeat: 1 }, reset({ clear, composer: { stdout } }));
-    assert.equal(r.verdict, 'inconclusive', JSON.stringify(clear));
-    assert.equal(r.diagnostics.composer.reason, 'clear_failed');
-    assert.ok(r.reasons.some(r=>r.code==='clear_failed'));
+  for (const clear of [{ code: 1 }, { truncated: true }, { stdout: "unknown command" }, { stderr: "Access denied" }, { stdout: "" }, { stdout: "unconfirmed" }]) {
+    await assert.rejects(m.measureScroll("fixture", { screen, repeat: 1 }, reset({ clear })), { code: "PERF_CAPTURE_FAILED" });
+    assert.equal(f.artifact.failure.stage, "frame history clear");
+    assert.equal(f.gestures, 0);
     assert.equal(f.composerCalls, 0);
   }
 });
-test("gesture failure cancels the concurrent sampler and is not swallowed", async () => {
-  const signal = reset({ failGesture: true, waitSampler: true });
-  await assert.rejects(m.measureScroll('fixture', { repeat: 1 }, signal), /gesture failed/);
-  assert.equal(f.samplerAborted, true); assert.equal(f.artifact, undefined);
+test("gesture failure stops the sampler without a final read", async () => {
+  await assert.rejects(m.measureScroll("fixture", { screen, repeat: 1 }, reset({ failGesture: true })), /gesture failed/);
+  assert.equal(f.composerCalls, 1); assert.equal(f.artifact, undefined);
 });
 test("caller cancellation cancels sampling and never emits a successful result", async () => {
-  reset({ cancel: true, waitSampler: true }); f.controller = new AbortController();
-  await assert.rejects(m.measureScroll('fixture', { repeat: 1 }, f.controller.signal));
-  assert.equal(f.samplerAborted, true); assert.equal(f.artifact, undefined);
+  reset({ cancel: true }); f.controller = new AbortController();
+  await assert.rejects(m.measureScroll("fixture", { screen, repeat: 1 }, f.controller.signal));
+  assert.equal(f.composerCalls, 1); assert.equal(f.artifact, undefined);
 });
-
-
-test("composer zero records and truncated profiler output remain diagnostic, not valid frame data", async () => {
-  const r = await m.measureScroll('fixture', { repeat: 1 }, reset({ composer: { stdout: 'The fps of screen [Id:0] is:\n0\n0\n0\n' }, profiler: { stdout: 'fps:60|1', truncated: true } }));
-  assert.equal(r.verdict, 'inconclusive'); assert.equal(r.diagnostics.composer.zero_records, 6);
-  assert.equal(r.diagnostics.composer.reason, 'all_zero_timestamps');
-  assert.equal(r.diagnostics.profilerfps.reason, 'output_truncated');
+test("composer zero records remain diagnostic, not valid frame data", async () => {
+  const r = await m.measureScroll("fixture", { screen, repeat: 1 }, reset({ composer: { stdout: "0\n0\n0\n" } }));
+  assert.equal(r.verdict, "inconclusive"); assert.equal(r.diagnostics.composer.zero_records, 6);
+  assert.equal(r.diagnostics.composer.reason, "all_zero_timestamps");
 });
-
 test("long gestures cannot outrun the bounded frame history between composer reads", async () => {
   const started = Date.now();
   const signal = reset({ gestureMs: 3500, composer: () => {
@@ -124,7 +141,7 @@ test("long gestures cannot outrun the bounded frame history between composer rea
     const first = Math.max(0, last - 383);
     return { stdout: Array.from({ length: last - first + 1 }, (_, i) => String(Math.round(1e12 + (first + i) * 1e9 / 120))).join('\n') };
   } });
-  const r = await m.measureScroll('fixture', { repeat: 1 }, signal);
+  const r = await m.measureScroll('fixture', { screen, repeat: 1 }, signal);
   assert.ok(f.pollsDuringGestures >= 5, 'sample while act() is awaiting the device');
   assert.equal(r.sampling.status, 'overlapping'); assert.deepEqual(r.sampling.gaps, []);
   assert.equal(r.verdict, 'smooth'); assert.deepEqual(r.excluded_intervals, []);
@@ -136,7 +153,7 @@ test("long gestures cannot outrun the bounded frame history between composer rea
 
 test("disjoint windows stay inconclusive even when the missing interval is below the long-gap threshold", async () => {
   const signal = reset({ composer: () => ({ stdout: Array.from({ length: 61 }, (_, i) => String(Math.round(1e12 + (f.composerCalls - 1) * 1.05e9 + i * 1e9 / 60))).join('\n') }) });
-  const r = await m.measureScroll('fixture', { repeat: 1 }, signal);
+  const r = await m.measureScroll('fixture', { screen, repeat: 1 }, signal);
   assert.equal(r.source, 'composer'); assert.deepEqual(r.excluded_intervals, []);
   assert.equal(r.sampling.status, 'gaps'); assert.equal(r.sampling.gaps[0].reason, 'non_overlapping_windows');
   assert.equal(r.verdict, 'inconclusive');
@@ -145,21 +162,22 @@ test("disjoint windows stay inconclusive even when the missing interval is below
 
 test("a composer read failure stops that sampler without retrying at the end", async () => {
   const stdout = Array.from({ length: 61 }, (_, i) => String(Math.round(1e12 + i * 1e9 / 60))).join('\n');
-  const r = await m.measureScroll('fixture', { repeat: 1 }, reset({ gestureMs: 800, composer: () => f.composerCalls === 1 ? { stdout } : { code: 1, stderr: 'Permission denied' } }));
-  assert.equal(f.composerCalls, 2); assert.equal(r.verdict, 'inconclusive');
-  assert.equal(r.diagnostics.composer.reason, 'permission_denied');
+  const signal = reset({ gestureMs: 3000, composer: () => f.composerCalls === 1 ? { stdout } : { code: 1, stderr: 'Permission denied' } });
+  await assert.rejects(m.measureScroll("fixture", { screen, repeat: 1 }, signal), { code: "PERF_CAPTURE_FAILED" });
+  assert.equal(f.composerCalls, 2); assert.equal(f.gestures, 1);
+  assert.equal(f.artifact.failure.reason, "permission_denied");
 });
 
 test("cancellation aborts an in-flight composer read and leaves no background polling", async () => {
   const controller = new AbortController();
   reset({ gestureMs: 3000, composer: async signal => {
-    if (f.composerCalls === 1) return { stdout: 'The fps of screen [Id:0] is:\n' };
+    if (f.composerCalls === 1) return { stdout: '0' };
     await new Promise((_resolve, reject) => {
       signal.addEventListener('abort', () => { f.composerAborted = true; reject(new Error('composer aborted')); }, { once: true });
       controller.abort();
     });
   } });
-  await assert.rejects(m.measureScroll('fixture', { repeat: 1 }, controller.signal));
+  await assert.rejects(m.measureScroll('fixture', { screen, repeat: 1 }, controller.signal));
   assert.equal(f.composerAborted, true); assert.equal(f.composerCalls, 2); assert.equal(f.artifact, undefined);
 });
 
@@ -167,23 +185,16 @@ test("cancellation aborts an in-flight composer read and leaves no background po
 test("timestamps resurfacing after successful clear cannot contaminate the current measurement", async () => {
   const fresh = Array.from({length: 61}, (_, i) => String(Math.round(2e12 + i * 1e9 / 60))).join('\n');
   const old = '1000000000000\n1000016666667';
-  const result = await m.measureScroll('fixture', { repeat: 1 }, reset({ baseline: { stdout: old }, composer: { stdout: old + '\n' + fresh } }));
+  const result = await m.measureScroll('fixture', { screen, repeat: 1 }, reset({ baseline: { stdout: old }, composer: { stdout: old + '\n' + fresh } }));
   assert.equal(result.verdict, 'smooth'); assert.equal(result.frames, 61);
   assert.equal(result.diagnostics.composer.boundary.stale_timestamps, 2);
   assert.deepEqual(result.excluded_intervals, []);
-  assert.ok(f.artifact.captures.some(c => c.stdout === old + '\n' + fresh), 'raw history remains available');
-});
-
-test("unavailable watermark cannot turn an unbounded history into a quality verdict", async () => {
-  const stdout = Array.from({length: 61}, (_, i) => String(Math.round(2e12 + i * 1e9 / 60))).join('\n');
-  const result = await m.measureScroll('fixture', {repeat: 1}, reset({baseline: {code: 1, stderr: 'Permission denied'}, composer: {stdout}}));
-  assert.equal(result.verdict, 'inconclusive');
-  assert.equal(result.diagnostics.composer.boundary.error, 'permission_denied');
+  assert.ok(f.artifact.captures.some(c => c.stdout === 'The fps of screen [Id:0] is:\n' + old + '\n' + fresh), 'raw history remains available');
 });
 
 test("new long gaps remain inconclusive after old timestamps are removed", async () => {
   const frames = [...Array.from({length: 20}, (_, i) => 2e12 + i * 1e9 / 60), ...Array.from({length: 20}, (_, i) => 2e12 + 2e9 + i * 1e9 / 60)];
-  const result = await m.measureScroll('fixture', {repeat: 1}, reset({baseline: {stdout: '1000000000000'}, composer: {stdout: frames.map(Math.round).join('\n')}}));
+  const result = await m.measureScroll('fixture', {screen, repeat: 1}, reset({baseline: {stdout: '1000000000000'}, composer: {stdout: frames.map(Math.round).join('\n')}}));
   assert.equal(result.verdict, 'inconclusive'); assert.equal(result.excluded_intervals.length, 1);
   assert.ok(result.reasons.some(r=>r.code==='unattributed_gaps'));
 });
@@ -191,7 +202,7 @@ test("new long gaps remain inconclusive after old timestamps are removed", async
 
 test("zero pre-run records do not prove subsequently returned timestamps are fresh", async () => {
   const stdout = Array.from({length: 61}, (_, i) => String(Math.round(2e12 + i * 1e9 / 60))).join('\n');
-  const result = await m.measureScroll('fixture', {repeat: 1}, reset({baseline: {stdout: 'The fps of screen [Id:0] is:\n0\n0'}, composer: {stdout}}));
+  const result = await m.measureScroll('fixture', {screen, repeat: 1}, reset({baseline: {stdout: '0\n0'}, composer: {stdout}}));
   assert.equal(result.verdict, 'inconclusive');
   assert.equal(result.diagnostics.composer.boundary.error, 'no_pre_run_timestamps');
 });
@@ -207,10 +218,16 @@ test("explicit gesture sequences honor repeat, preserve speed and record actual 
 });
 
 test("settled observations save exactly one tree per gesture without reusing the previous gesture's end frame", async () => {
-  const direct = await m.measureScroll("fixture", {}, reset());
+  const direct = await m.measureScroll("fixture", { screen }, reset());
   assert.equal(f.reads, 12);
-  const reused = await m.measureScroll("fixture", {}, reset({ settled: true }));
+  const reused = await m.measureScroll("fixture", { screen }, reset({ settled: true }));
   assert.equal(f.reads, 6);
   assert.deepEqual(reused.activity.map(item => item.status), direct.activity.map(item => item.status));
   assert.equal(reused.activity_verified, true);
+  const prepared = await m.measureScroll("fixture", { screen }, reset({ settled: true, setup: true }));
+  assert.equal(f.reads, 6);
+  assert.deepEqual(prepared.activity.map(a => a.status), direct.activity.map(a => a.status));
+  const changed = await m.measureScroll("fixture", { screen, repeat: 1 }, reset({ setup: true, consent: true }));
+  assert.equal(changed.activity_verified, false);
+  assert.ok(changed.activity.every(a => a.status === "setup_changed"));
 });

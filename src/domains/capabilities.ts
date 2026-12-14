@@ -3,7 +3,7 @@ import path from "node:path";
 import { inspectProject } from "./project.js";
 import { toolchain, sdkInfo } from "../core/toolchain.js";
 import { errorResult } from "../core/errors.js";
-import { resourceStatus, coordinationDirectory } from "../core/operations.js";
+import { resourceStatus, coordinationDirectory } from "../core/coordination.js";
 import { testingRuntime } from "./testing-runtime.js";
 
 /** Preflight facts are separate from execution evidence and unsupported platform features. */
@@ -15,8 +15,13 @@ export async function capabilities(projectPath: string | undefined, targets: str
   try { if (projectPath) project = inspectProject(projectPath); } catch (e) { add("project", "blocked", errorResult(e).message); }
   const appanalyzer = components?.appanalyzer;
   add("runtime.appanalyzer", appanalyzer ? "unprobed" : "blocked", appanalyzer ? "CLT executable found" : "AppAnalyzer CLI was not found", "Set appanalyzer_clt to a Command Line Tools installation containing bin/appanalyzer");
-  const profiler = (await import("./profiler.js")).profilerRuntime();
-  add("runtime.profiler", profiler ? "unprobed" : "blocked", profiler ? `Profiler engine available: ${profiler.engine}` : "Neither CLT profiler-cli JAR nor Studio trace_streamer was found", "Set profiler_clt to a CLT with profiler/lib/profiler-cli-*.jar or configure DevEco Studio");
+  const { profilerRuntime } = await import("./profiler.js");
+  let profiler: ReturnType<typeof profilerRuntime> = null;
+  try {
+    profiler = profilerRuntime();
+    add("runtime.profiler", profiler ? "unprobed" : "blocked", profiler ? `Profiler engine available: ${profiler.engine}` : "No profiler in the selected tools",
+      "Set profiler_clt to a CLT 26.1+ with profiler/lib/profiler-cli-*.jar or configure DevEco Studio");
+  } catch (error) { add("runtime.profiler", "blocked", errorResult(error).message); }
   const memoryAnalyzer = (await import("./memory-profiler.js")).memoryAnalyzerRuntime();
   add("device.memory", memoryAnalyzer ? "unprobed" : "blocked", memoryAnalyzer ? "Native mem-analyzer found" : "CLT mem-analyzer was not found", "Set profiler_clt to a CLT containing tool/memanalyzer or set DEVECO_MEM_ANALYZER_HOME");
   let testing: ReturnType<typeof testingRuntime>;
@@ -32,6 +37,8 @@ export async function capabilities(projectPath: string | undefined, targets: str
   }
   add("device.selection", (target ? targets.includes(target) : targets.length === 1) ? "ready_for_attempt" : "blocked", `${targets.length} targets connected`, "Pass exact target when multiple devices are connected");
   for (const action of ["device.app", "device.file", "device.clipboard", "device.font", "device.screen", "device.system", "device.databases", "device.fixture", "device.scenario:permissions", "device.scenario:clear_data", "device.trace", "ui.perf"]) add(action, "unprobed", "Availability depends on selected device, debug package, privileges and returned evidence; never inferred from device presence");
+  add("project.preview", components?.previewer && components.hvigor && project ? "ready_for_attempt" : "blocked",
+    "Local ArkUI page with SDK Previewer, debug Stage module and installed project dependencies. No device.");
   add("project.entries", project ? "ready_for_attempt" : "blocked", "Manifest/form configuration inspection only; not a lifecycle or host-rendering verdict");
   add("ui.form:desktop", "unprobed", "Bounded desktop inventory, system card center, owned attachment/removal and explicit matrix; recognized host controls required", "Probe inventory/catalog on the selected unlocked device; unknown host structures and size controls are unsupported");
   add("ui.form:disposable", "unprobed", "Matrix emulator cases require an explicitly selected installed device_type/os_version image and a buildable project; only owned instances are removed", "List installed images; no image download or license acceptance is automatic");
@@ -46,7 +53,7 @@ export async function capabilities(projectPath: string | undefined, targets: str
     add(action, blocked ? "blocked" : "unprobed", reason, `Select a supported device (API ${api}+) and a running debug app.`);
   }
   add("code.map", project ? "ready_for_attempt" : "blocked", "Static project overview. Use code query or impact for source matches.", "Pass a valid project root");
-  add("device.compare_perf", "unprobed", "Requires two compatible v5 launch or scroll artifacts.");
+  add("device.compare_perf", "unprobed", "Requires two comparable launch or scroll artifacts.");
   add("perf.source", "unsupported", "Composer FPS does not identify ArkTS calls", "device trace exports official raw events for analysis with matching debug metadata");
   add("scenario.http_mock", "unprobed", "Project-owned prepare/check/cleanup commands may expose test endpoints; no system proxy is installed", "Use reviewed verify commands with allow_commands=true");
   for (const action of ["form.standalone_host", "distributed.device_farm", "release.agc"]) add(action, "unsupported", "No implementation in this release");

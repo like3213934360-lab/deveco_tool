@@ -1,6 +1,10 @@
-import crypto from "node:crypto";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
+import type ts from "typescript";
+import { component } from "../core/toolchain.js";
+import { stateDir } from "../core/config.js";
+import { ToolError } from "../core/errors.js";
 import { atomicWrite, sha256 } from "../core/files.js";
 import { diffSources, snapshotFile, sourceIdentity, trackedSource, type SourceSnapshot } from "./preflight.js";
 import { pinStorage, storageGuard } from "../core/storage.js";
@@ -13,10 +17,10 @@ import type { Project } from "./project.js";
  *   - resource and dependency changes follow the full path; explicit hot_reload can patch supported resources and HAR inputs;
  *   - the patch is only valid against the exact install the baseline was recorded for
  *     (bm dump installTime/updateTime).
- * Every rule that cannot be proven falls back to the full path; the reason is reported.
+ * Choose the path before execution. A failed patch must not trigger another deployment.
  */
 
-export interface HotState {
+interface HotState {
   product: string;
   moduleTarget: string;
   modules: { name: string; target: string }[];
@@ -25,6 +29,7 @@ export interface HotState {
   target: string;
   install: string;
   build_identity?: string;
+  pending?: true;
   sources: SourceSnapshot;
   inputs: SourceSnapshot;
   /** time of the last full deploy (the baseline compile is paid only from the second deploy on) */
@@ -40,8 +45,7 @@ export function hotIdentity(snapshot: { sources: SourceSnapshot; inputs: SourceS
   let inputs = snapshot.inputs;
   // The signing wrapper separately verifies and restores its one temporary configuration edit.
   if (restoredProfile !== undefined) {
-    const digest = crypto.createHash("sha1").update(restoredProfile).digest("hex").slice(0, 16);
-    inputs = { ...inputs, "build-profile.json5": `content:${Buffer.byteLength(restoredProfile)}:${digest}` };
+    inputs = { ...inputs, "build-profile.json5": sha256(restoredProfile) };
   }
   return sha256(sourceIdentity(snapshot.sources) + sourceIdentity(inputs));
 }
@@ -57,15 +61,11 @@ export function matchesBuiltPackage(pkg: { path: string; sha256: string }, ident
   return receipt.package === path.basename(pkg.path) && receipt.sha256 === pkg.sha256 && receipt.inputs === identity;
 }
 
-/**
- * Everything except .ets/.ts that changes what the app is: resources, manifests, dependencies, native
- * code. Content-based like the source snapshot (an edit that is reverted is no change); each capture
- * reads the selected inputs, including external HAR files with unchanged timestamps.
- */
-export function inputsSnapshot(root: string, externalModules: string[] = [], check?: () => void, sources?: SourceSnapshot): SourceSnapshot {
+/** One traversal captures both editable sources and inputs that require a rebuild, including external HARs. */
+export function buildSnapshot(root: string, externalModules: string[] = [], check?: () => void) {
   const skip = new Set(["node_modules", "oh_modules", "build", ".hvigor", ".git", ".idea", ".cxx", ".preview", ".arkpilot", ".local", ".scratch", ".agents", ".codex"]);
   const base = path.resolve(root);
-  const out: SourceSnapshot = Object.create(null);
+  const sources: SourceSnapshot = Object.create(null), inputs: SourceSnapshot = Object.create(null);
   const buffer = Buffer.allocUnsafe(64 * 1024);
   const stack = [base, ...new Set(externalModules)];
   while (stack.length) {
@@ -89,27 +89,71 @@ export function inputsSnapshot(root: string, externalModules: string[] = [], che
         const value = snapshotFile(real, buffer, check);
         if (fs.readlinkSync(full) !== link || fs.realpathSync(full) !== real)
           throw new Error(`Build input link changed while scanning: ${full}`);
-        out[rel] = `link:${value.split(":")[1]}:${sha256(JSON.stringify([link, real, value]))}`;
-        if (source && sources) sources[rel] = value;
+        inputs[rel] = `link:${sha256(JSON.stringify([link, real, value]))}`;
+        if (source) sources[rel] = value;
         continue;
       }
       if (!e.isFile()) throw new Error(`Cannot prove build inputs for non-regular file: ${full}`);
-      if (patchable && !sources) continue;
       const value = snapshotFile(full, buffer, check);
-      if (source && sources) sources[rel] = value;
-      if (!patchable) out[rel] = value;
+      if (source) sources[rel] = value;
+      if (!patchable) inputs[rel] = value;
     }
   }
-  return out;
+  return { sources, inputs };
 }
 
-/** Inputs whose content changed, appeared or disappeared. Pure. */
-export function changedInputs(previous: SourceSnapshot, current: SourceSnapshot) {
-  const keys = new Set([...Object.keys(previous), ...Object.keys(current)]);
-  return [...keys].filter((k) => previous[k]?.split(":")[2] !== current[k]?.split(":")[2]).sort();
+// Use the SDK's ArkTS parser in this short-lived worker, never the project's dependencies.
+// Only the values of literal state writes inside inline ArkUI click handlers may vary.
+function clickShape(file: string, text: string) {
+  const sdk = createRequire(component("etsLoader"));
+  const ark = sdk("../node_modules/typescript") as typeof ts & {
+    isEtsComponentExpression(node: ts.Node): boolean;
+    createSourceFile(file: string, text: string, target: ts.ScriptTarget, parents: boolean, kind: undefined,
+      options: { ets: { components: string[] } }): ts.SourceFile & { parseDiagnostics: unknown[] };
+  };
+  const components = [...sdk("./component_map.js").INNER_COMPONENT_NAMES];
+  const tree = ark.createSourceFile(file, text, ark.ScriptTarget.Latest, true, undefined, { ets: { components } });
+  if (tree.parseDiagnostics.length) return;
+  const parts: (string | number)[] = [];
+  let start = 0;
+  function visit(node: ts.Node) {
+    if (ark.isCallExpression(node) && ark.isPropertyAccessExpression(node.expression) && node.expression.name.text === "onClick") {
+      let base = node.expression.expression;
+      while (ark.isCallExpression(base) && ark.isPropertyAccessExpression(base.expression)) base = base.expression.expression;
+      const handler = node.arguments[0];
+      if (ark.isEtsComponentExpression(base) && handler && ark.isArrowFunction(handler) && ark.isBlock(handler.body)) {
+        for (const statement of handler.body.statements) {
+          if (!ark.isExpressionStatement(statement)) continue;
+          const op = statement.expression;
+          if (!ark.isBinaryExpression(op) || op.operatorToken.kind !== ark.SyntaxKind.EqualsToken ||
+            !ark.isPropertyAccessExpression(op.left) || op.left.expression.kind !== ark.SyntaxKind.ThisKeyword ||
+            !(ark.isStringLiteral(op.right) || ark.isNumericLiteral(op.right))) continue;
+          parts.push(text.slice(start, op.right.getStart(tree)), op.right.kind);
+          start = op.right.end;
+        }
+        return;
+      }
+    }
+    ark.forEachChild(node, visit);
+  }
+  visit(tree);
+  if (parts.length) return sha256(JSON.stringify([...parts, text.slice(start)]));
 }
 
-export type HotDecision = { hot: true; files: string[] } | { hot: false; reason: string; unchanged?: boolean };
+export function handlerDigests(files: SourceSnapshot, check: () => void) {
+  const result: SourceSnapshot = {};
+  for (const [file, digest] of Object.entries(files)) {
+    check();
+    const source = fs.readFileSync(file);
+    if (sha256(source) !== digest) throw new Error(`Changed during handler scan: ${file}`);
+    if (!source.includes("onClick")) continue;
+    const shape = clickShape(file, source.toString("utf8"));
+    if (shape) result[file] = shape;
+  }
+  return result;
+}
+
+type HotDecision = { hot: true; files: string[] } | { hot: false; reason: string; unchanged?: boolean };
 
 /** Decide whether a quick fix is equivalent to a redeploy. Pure (given the snapshots). */
 export function decideHot(state: HotState | undefined, now: { product: string; module: string; moduleTarget: string; modules: HotState["modules"]; target: string; install?: string; running: boolean; sources: SourceSnapshot; inputs: SourceSnapshot; moduleRel: string }): HotDecision {
@@ -119,19 +163,17 @@ export function decideHot(state: HotState | undefined, now: { product: string; m
     return { hot: false, reason: "build product, module or module target changed" };
   const selection = (modules: HotState["modules"]) => JSON.stringify(modules.map((m) => [m.name, m.target] as const).sort(([a, at], [b, bt]) => a.localeCompare(b) || at.localeCompare(bt)));
   if (selection(state.modules) !== selection(now.modules)) return { hot: false, reason: "build module selection or module target changed" };
-  const inputs = changedInputs(state.inputs, now.inputs);
+  const inputs = diffSources(state.inputs, now.inputs);
+  const changed = diffSources(state.sources, now.sources);
   // Nothing changed and the same copy is running: relaunching it is all a deploy would achieve.
-  if (state.target === now.target && now.install === state.install && !inputs.length && !diffSources(state.sources, now.sources).length
-    && Object.keys(state.sources).length === Object.keys(now.sources).length) return { hot: false, reason: "unchanged", unchanged: true };
+  if (state.target === now.target && now.install === state.install && !inputs.length && !changed.length) return { hot: false, reason: "unchanged", unchanged: true };
   if (state.target !== now.target) return { hot: false, reason: "baseline belongs to another device" };
   if (!now.install || state.install !== now.install) return { hot: false, reason: "the app was reinstalled since the baseline" };
   if (!now.running) return { hot: false, reason: "the app is not running" };
   if (inputs.length) return { hot: false, reason: `resources, manifests or dependencies changed (${inputs.slice(0, 2).join(", ")})` };
-  const added = Object.keys(now.sources).filter((f) => !state.sources[f]);
-  const removed = Object.keys(state.sources).filter((f) => !now.sources[f]);
+  const added = changed.filter(f => !Object.hasOwn(state.sources, f));
+  const removed = changed.filter(f => !Object.hasOwn(now.sources, f));
   if (added.length || removed.length) return { hot: false, reason: `files were ${added.length ? "added" : "deleted"}: ${[...added, ...removed].slice(0, 3).join(", ")}` };
-  const changed = diffSources(state.sources, now.sources);
-  if (!changed.length) return { hot: false, reason: "no source changes since the baseline" };
   const prefix = `${now.moduleRel.replace(/\/$/, "")}/src/main/ets/`;
   const outside = changed.filter((f) => !f.startsWith(prefix));
   if (outside.length) return { hot: false, reason: `changes outside module ${state.module} (e.g. ${outside[0]}) cannot be quick-fixed` };
@@ -139,11 +181,35 @@ export function decideHot(state: HotState | undefined, now: { product: string; m
 }
 
 export function stateFile(stateDir: string, project: string, target: string) {
-  const id = crypto.createHash("sha256").update(`${path.resolve(project)}|${target}`).digest("hex").slice(0, 16);
+  const id = sha256(`${path.resolve(project)}|${target}`).slice(0, 16);
   return path.join(stateDir, "hotpath", `${id}.json`);
 }
+
+/** A successful explicit reinstall or reset replaces the installation tracked by auto mode. */
+export function clearState(project: string, target: string) {
+  fs.rmSync(stateFile(stateDir(), project, target), { force: true });
+}
+
+export function validDigests(value: unknown, links = false): value is SourceSnapshot {
+  const pattern = links ? /^(?:link:)?[a-f0-9]{64}$/ : /^[a-f0-9]{64}$/;
+  return !!value && typeof value === "object" && !Array.isArray(value) &&
+    Object.values(value).every(hash => typeof hash === "string" && pattern.test(hash));
+}
 export function readState(file: string): HotState | undefined {
-  try { return JSON.parse(fs.readFileSync(file, "utf8")) as HotState; } catch { return undefined; }
+  try {
+    const state = JSON.parse(fs.readFileSync(file, "utf8"));
+    const name = (value: unknown) => typeof value === "string" && value.length > 0;
+    if (typeof state?.install !== "string" || ![state.product, state.moduleTarget, state.module, state.moduleRoot, state.target].every(name) ||
+      !Number.isSafeInteger(state.last_full) || !validDigests(state.sources) || !validDigests(state.inputs, true) ||
+      !Array.isArray(state.modules) || !state.modules.length || !state.modules.every((m: { name?: unknown; target?: unknown }) => name(m?.name) && name(m.target)) ||
+      (state.pending !== undefined && state.pending !== true) ||
+      (state.install ? !/^[a-f0-9]{64}$/.test(state.build_identity) : state.build_identity !== undefined || state.pending))
+      throw new Error("Invalid quick-fix state");
+    return state as HotState;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw new ToolError("BASELINE_INVALID", (error as Error).message, { file }, "Use run build_run run_mode=full to replace this deployment explicitly");
+  }
 }
 export async function writeState(file: string, state: HotState) {
   const release = await storageGuard((db) => pinStorage(db, file));

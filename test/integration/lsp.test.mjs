@@ -3,9 +3,8 @@ import { temporaryDirectory } from "../support/workspace.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
 import { after, test } from "node:test";
-import { build } from "esbuild";
+import { buildFixture, importFixture } from "../support/bundle.mjs";
 import { once } from "node:events";
 
 const root = path.resolve(import.meta.dirname, "../.."), work = temporaryDirectory("deveco-lsp-");
@@ -15,11 +14,17 @@ fs.writeFileSync(server, String.raw`#!/usr/bin/env node
 const fs=require('node:fs');fs.appendFileSync(${JSON.stringify(trace)},'started\n');fs.appendFileSync(${JSON.stringify(trace+'.pids')},process.pid+'\n');let buffer=Buffer.alloc(0);const docs=new Map();
 const send=(m)=>{const body=Buffer.from(JSON.stringify({jsonrpc:'2.0',...m}));process.stdout.write(Buffer.concat([Buffer.from('Content-Length: '+body.length+'\r\n\r\n'),body]))};
 process.stdin.on('data',chunk=>{buffer=Buffer.concat([buffer,chunk]);for(;;){const h=buffer.indexOf('\r\n\r\n');if(h<0)return;const n=Number(/Content-Length:\s*(\d+)/i.exec(buffer.subarray(0,h).toString())[1]);if(buffer.length<h+4+n)return;const m=JSON.parse(buffer.subarray(h+4,h+4+n));buffer=buffer.subarray(h+4+n);
-if(m.method==='initialize'){if(process.argv.some(x=>x.startsWith('--compile-commands-dir='))&&!m.params.initializationOptions.clangdFileStatus)throw new Error("missing file status option");const mode=fs.existsSync(${JSON.stringify(trace+'.mode')})?fs.readFileSync(${JSON.stringify(trace+'.mode')},'utf8'):'';if(mode==='hang')continue;if(mode==='error')send({id:m.id,error:{code:-32000,message:'initialize rejected'}});else send({id:m.id,result:{capabilities:{}}})}
+if(m.method==='initialize'){if(process.argv.some(x=>x.startsWith('--compile-commands-dir='))&&!m.params.initializationOptions.clangdFileStatus)throw new Error("missing file status option");const mode=fs.existsSync(${JSON.stringify(trace+'.mode')})?fs.readFileSync(${JSON.stringify(trace+'.mode')},'utf8'):'';if(mode==='hang')continue;if(mode==='error')send({id:m.id,error:{code:-32000,message:'initialize rejected'}});else send({id:m.id,result:{capabilities:mode==='pull'?{diagnosticProvider:{}}:{}}})}
 else if(m.method==='initialized')send({method:'aceProject/onModuleInitFinish',params:{}});
 else if(m.method==='workspace/symbol')send({id:m.id,result:[]});
+else if(m.method==='textDocument/signatureHelp'){
+ const text=docs.get(m.params.textDocument.uri);
+ send({id:m.id,result:text.includes('INVALID')?{signatures:[{label:3}]}:text.includes('NULL')?null:{signatures:[]}});
+}
 else if(m.method==='textDocument/hover'){
+ fs.appendFileSync(${JSON.stringify(trace+'.hover')},'request\n');
  if(docs.get(m.params.textDocument.uri)?.includes('HOVER_FAIL'))send({id:m.id,error:{code:-32001,message:'hover unavailable'}});
+ else if(docs.get(m.params.textDocument.uri)?.includes('BAD_HOVER'))send({id:m.id,result:{contents:'{"info":['}});
  else send({id:m.id,result:{contents:'@syscap SystemCapability.Test'}});
 }
 else if(m.method==='textDocument/references')send({id:m.id,result:[]});
@@ -31,18 +36,23 @@ else if(m.method==='textDocument/didOpen'||m.method==='textDocument/didChange'){
  if(text.includes('SILENT'))continue;
  if(text.includes('STALE')){publish(d.version-1,[]);setTimeout(()=>publish(d.version,errors),30)}
  else publish(text.includes('UNVERSIONED')?undefined:d.version,text.includes('ERROR')?errors:[]);
-}else if(m.method==='textDocument/diagnostic')send({id:m.id,error:{code:docs.get(m.params.textDocument.uri)?.includes('PULL_FAIL')?-32001:-32601,message:'fixture pull rejection'}});
+ }else if(m.method==='textDocument/diagnostic'){
+ fs.appendFileSync(${JSON.stringify(trace+'.pull')},'request\n');
+ const text=docs.get(m.params.textDocument.uri);
+ if(text.includes('PULL_FAIL')||text.includes('NO_METHOD'))send({id:m.id,error:{code:text.includes('PULL_FAIL')?-32001:-32601,message:'fixture pull rejection'}});
+ else send({id:m.id,result:text.includes('INCOMPLETE')?{}:{items:[]}});
+}
 else if(m.method==='shutdown')send({id:m.id,result:null});else if(m.method==='exit'){
  const mode=fs.existsSync(${JSON.stringify(trace+'.exit-mode')})?fs.readFileSync(${JSON.stringify(trace+'.exit-mode')},'utf8'):'';
  if(mode==='delay')setTimeout(()=>process.exit(0),200);else if(mode!=='hang')process.exit(0);
 }
 }});`);
-await build({stdin:{contents:`export {lsp,cppCheck,restartLsp,lspStatus} from './src/domains/code.ts';export {verifyDeviceApis,summarizeVerified} from './src/domains/syscap.ts';export {killAll,spawnManaged} from './src/core/proc.ts';export {LspClient} from './src/core/lsp-client.ts';`,resolveDir:root},outfile:bundle,bundle:true,format:'esm',platform:'node',packages:'external',logLevel:'error',plugins:[{name:'offline-sdk',setup(b){
+const m = await importFixture(bundle, {stdin:{contents:`export {lsp,cppCheck,restartLsp,lspStatus} from './src/domains/code.ts';export {verifyDeviceApis,summarizeVerified} from './src/domains/syscap.ts';export {killAll,spawnManaged} from './src/core/proc.ts';export {LspClient} from './src/core/lsp-client.ts';`,resolveDir:root},plugins:[{name:'offline-sdk',setup(b){
   b.onResolve({filter:/toolchain\.js$/},()=>({path:'toolchain',namespace:'fixture'}));
   b.onResolve({filter:/arktsModules\.js$/},()=>({path:'modules',namespace:'fixture'}));
   b.onLoad({filter:/.*/,namespace:'fixture'},a=>({contents:a.path==='modules'?`export const arktsInitializationOptions=()=>({});`:`export const sdkInfo=()=>({});export const toolchain=()=>({sdk:${JSON.stringify(work)}});export const component=(name)=>name==='node'?${JSON.stringify(process.execPath)}:${JSON.stringify(server)};export const toolCommand=()=>{throw new Error('unexpected SDK command')};`}));
 }}]});
-const m=await import(pathToFileURL(bundle).href), signal=new AbortController().signal;
+const signal = new AbortController().signal;
 after(async()=>{await m.restartLsp(work);m.killAll();fs.rmSync(bundle,{force:true});fs.rmSync(work,{recursive:true,force:true})});
 const source=(name,text)=>{const file=path.join(work,name);fs.writeFileSync(file,text);return file};
 const diagnostics=(files,abort=signal)=>m.lsp({project:work,action:'diagnostics',files},abort);
@@ -88,7 +98,24 @@ test('old versions and late unversioned diagnostics cannot certify changed code'
   fs.writeFileSync(file,'STALE ERROR');assert.equal((await diagnostics([file])).errors,1);
   fs.writeFileSync(file,'UNVERSIONED');await assert.rejects(diagnostics([file],AbortSignal.timeout(200)),{name:'TimeoutError'});
   fs.writeFileSync(file,'SILENT');await assert.rejects(diagnostics([file]),{code:'EVIDENCE_MISSING'});
-  fs.writeFileSync(file,'PULL_FAIL');await assert.rejects(diagnostics([file]),{code:'LSP_ERROR'});
+  assert.equal(fs.existsSync(trace+'.pull'),false,"a server without diagnosticProvider must never receive pull requests");
+});
+
+test("advertised diagnostic pulls cannot degrade to a successful push on protocol or server errors",async()=>{
+  await m.restartLsp(work);
+  fs.writeFileSync(trace+'.mode','pull');
+  try {
+    const file=source('Pull.ets','clean');
+    assert.equal((await diagnostics([file])).errors,0);
+    for (const [value,code] of [['PULL_FAIL','LSP_ERROR'],['NO_METHOD','CAPABILITY_UNAVAILABLE'],['INCOMPLETE','LSP_PROTOCOL_ERROR']]) {
+      fs.writeFileSync(file,value);
+      await assert.rejects(diagnostics([file]),{code});
+    }
+    assert.equal(fs.readFileSync(trace+'.pull','utf8').trim().split('\n').length,4);
+  } finally {
+    await m.restartLsp(work);
+    fs.rmSync(trace+'.mode');
+  }
 });
 
 test('malformed and oversized LSP messages reject pending calls and terminate the owned process', async () => {
@@ -146,7 +173,7 @@ test('serve-lsp frames exit, reports invalid input and cleans descendants after 
   const {spawn,execFileSync}=await import('node:child_process'), cli=path.join(work,'cli.mjs'), serverFile=path.join(work,'proxy-server.cjs'), pidFile=path.join(work,'proxy-grandchild.pid');
   const descendant="process.on('SIGTERM',()=>{});require('node:fs').writeFileSync(process.argv[1],String(process.pid));console.log('ready');setInterval(()=>{},1000)";
   fs.writeFileSync(serverFile,"require('node:child_process').spawn(process.execPath,['-e',"+JSON.stringify(descendant)+","+JSON.stringify(pidFile)+"],{stdio:'inherit'});process.stdin.resume();process.on('SIGTERM',()=>process.exit(0));setInterval(()=>{},1000)");
-  await build({entryPoints:[path.join(root,'src/cli.ts')],outfile:cli,bundle:true,format:'esm',platform:'node',packages:'external',logLevel:'error',plugins:[{name:'lsp-command',setup(b){
+  await buildFixture(cli, {entryPoints:[path.join(root,'src/cli.ts')],plugins:[{name:'lsp-command',setup(b){
     b.onResolve({filter:/domains\/code\.js$/},a=>a.importer.endsWith('/cli.ts')?{path:'command',namespace:'fixture'}:undefined);
     b.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:'export const lspCommand=()=>({file:'+JSON.stringify(process.execPath)+',args:['+JSON.stringify(serverFile)+'],cwd:'+JSON.stringify(work)+'})'}));
   }}]});
@@ -210,4 +237,18 @@ test('syscap failures group by SDK path and cause, preserving counts and retryin
   const fixed = m.summarizeVerified(await m.verifyDeviceApis(project, calls, signal), 0);
   assert.equal(fixed.compiler_false_positives, 12);
   assert.equal(fixed.verification_errors, undefined);
+});
+
+test('malformed structured hover fails before displaying documentation', async () => {
+  const file = source('BadHover.ets', 'BAD_HOVER');
+  await assert.rejects(m.lsp({ project: work, action: 'hover', file, line: 1, column: 2 }, signal), { code: 'LSP_PROTOCOL_ERROR' });
+});
+
+test("empty signatures stay empty and malformed replies cannot turn hover text into a signature", async () => {
+  const count = () => fs.existsSync(trace + ".hover") ? fs.statSync(trace + ".hover").size : 0;
+  const before = count();
+  const signature = text => m.lsp({ project:work, action:"signature", file:source("Sig.ets", text), line:1, column:1 }, signal);
+  for (const text of ["empty()", "NULL()"]) assert.deepEqual((await signature(text)).signatures, []);
+  await assert.rejects(signature("INVALID()"), {code:"LSP_PROTOCOL_ERROR"});
+  assert.equal(count(), before);
 });

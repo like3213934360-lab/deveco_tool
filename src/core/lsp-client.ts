@@ -1,6 +1,6 @@
 import type { ChildProcess } from "node:child_process";
 import { ToolError } from "./errors.js";
-import { killTree } from "./proc.js";
+import { killTree, watchClose } from "./proc.js";
 
 type Pending = { resolve(v: unknown): void; reject(e: Error): void; timer: NodeJS.Timeout; cleanup(): void };
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -62,11 +62,11 @@ export class LspClient {
   private readonly pending = new Map<number, Pending>();
   private readonly handlers = new Map<string, (params: any) => void>();
   private closed = false;
-  private readonly exited: Promise<void>;
+  private readonly waitForClose: ReturnType<typeof watchClose>;
   private closing?: Promise<void>;
 
   constructor(readonly child: ChildProcess) {
-    this.exited = new Promise((resolve) => child.once("close", () => resolve()));
+    this.waitForClose = watchClose(child, "LSP_CLEANUP_FAILED");
     child.stdout!.on("data", (chunk: Buffer) => this.receive(chunk));
     child.stderr?.resume();
     child.once("error", (error) => this.fail(new ToolError("LSP_EXITED", `Cannot start language server: ${error.message}`), true));
@@ -139,27 +139,20 @@ export class LspClient {
     this.pending.clear();
   }
 
-  close(): Promise<void> {
-    return this.closing ??= this.stop();
+  close(mode: "graceful" | "terminate" = "graceful"): Promise<void> {
+    return this.closing ??= this.stop(mode === "graceful");
   }
 
-  private async stop() {
-    if (!this.closed) {
+  private async stop(graceful: boolean) {
+    let shutdownError: unknown;
+    if (graceful && !this.closed) {
       try {
         await this.request("shutdown", null, 3000);
         this.notify("exit", null);
-      } catch { killTree(this.child, "SIGKILL"); }
+      } catch (error) { shutdownError = error; }
     }
     this.fail(new ToolError("LSP_EXITED", "Closed"));
-    const escalation = setTimeout(() => killTree(this.child, "SIGKILL"), 1000);
-    let deadline: NodeJS.Timeout | undefined;
-    try {
-      await Promise.race([this.exited, new Promise<never>((_resolve, reject) => {
-        deadline = setTimeout(() => {
-          this.child.stdin?.destroy(); this.child.stdout?.destroy(); this.child.stderr?.destroy();
-          reject(new ToolError("LSP_CLEANUP_FAILED", "Language server did not close after termination", { pid: this.child.pid }));
-        }, 3000);
-      })]);
-    } finally { clearTimeout(escalation); clearTimeout(deadline); }
+    await this.waitForClose(graceful && !shutdownError ? 1000 : 0);
+    if (shutdownError) throw shutdownError;
   }
 }

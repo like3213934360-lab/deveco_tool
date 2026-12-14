@@ -3,7 +3,7 @@ export { debugOps };
 import crypto from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs";
-import net from "node:net";
+import { installForward, localPort, removeForward } from "./device-resources.js";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import WebSocket from "ws";
@@ -11,7 +11,7 @@ import { errorResult, invariant, ToolError } from "../core/errors.js";
 import { run } from "../core/proc.js";
 import { pool } from "../core/sessions.js";
 import { toolCommand } from "../core/toolchain.js";
-import { deviceSummary, forceStop, hdc, install, pidOf, resolveTarget, shell } from "./device.js";
+import { deviceSummary, forceStop, install, pidOf, resolveTarget, shell } from "./device.js";
 import { buildOutputs, buildProject, inspectProject, mainAbility, runnableDeviceTypes, selectRunModules, type Project } from "./project.js";
 import { locate, mapBreakpoint } from "./sourcemap.js";
 import { evaluateCondition, memberPath, parseCondition, type Primitive } from "./debug-condition.js";
@@ -142,30 +142,6 @@ export function debugTarget(id: string) {
   return session.target;
 }
 
-async function localPort() {
-  const reservation = net.createServer();
-  await new Promise<void>((resolve, reject) => reservation.once("error", reject).listen(0, "127.0.0.1", resolve));
-  const { port } = reservation.address() as net.AddressInfo;
-  await new Promise<void>((resolve, reject) => reservation.close((error) => error ? reject(error) : resolve()));
-  return port;
-}
-
-async function installForward(target: string, port: number, remote: string, signal: AbortSignal) {
-  signal.throwIfAborted();
-  const result = await hdc(["-t", target, "fport", `tcp:${port}`, remote], undefined, 5000, true);
-  invariant(result.code === 0 && /Forwardport result:OK/.test(result.stdout), "DEBUG_ATTACH_FAILED", "HDC could not forward an ArkTS channel", { remote });
-}
-
-async function removeForward(target: string, port: number, remote: string) {
-  const local = `tcp:${port}`, result = await hdc(["-t", target, "fport", "rm", local, remote], undefined, 4000, true);
-  if (result.code === 0 && /Remove forward ruler success/.test(result.stdout)) return;
-  const table = await hdc(["-t", target, "fport", "ls"], undefined, 4000, true);
-  const rows = table.stdout.trim().split(/\r?\n/).map((line) => line.trim().split(/\s+/));
-  const readable = table.code === 0 && !table.truncated && (table.stdout.trim() === "[Empty]" || rows.every((row) => row.length === 4 && /^\[(?:Forward|Reverse)\]$/.test(row[3]!)));
-  invariant(readable && !rows.some((row) => row[0] === target && row[1] === local && row[2] === remote),
-    "DEVICE_CLEANUP_FAILED", "Could not verify removal of the Ark debugger forward", { port, remote });
-}
-
 class Debugger {
   private socket?: WebSocket;
   private forward = false;
@@ -199,7 +175,7 @@ class Debugger {
       await waitForDebugPid(this.target, this.bundle, { pid: this.pid, signal });
     }
     this.attached = this.instance === 0;
-    await installForward(this.target, this.port, this.remote, signal);
+    await installForward(this.target, this.port, this.remote, signal, "DEBUG_ATTACH_FAILED");
     this.forward = true;
     const deadline = Date.now() + 3000;
     for (;;) {
@@ -259,7 +235,7 @@ class Debugger {
       return;
     }
     const port = await localPort(), remote = `ark:${this.pid}@${this.bundle}`;
-    await installForward(this.target, port, remote, signal);
+    await installForward(this.target, port, remote, signal, "DEBUG_ATTACH_FAILED");
     const socket = new WebSocket(`ws://127.0.0.1:${port}`, { perMessageDeflate: false, handshakeTimeout: 5000, maxPayload: 128 * 1024 });
     this.broker = { port, remote, socket };
     socket.on("error", (error) => this.log("Debugger.threadError", { error: errorResult(error) }));

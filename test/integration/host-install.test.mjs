@@ -10,7 +10,11 @@ import { importFixture } from "../support/bundle.mjs";
 const root = path.resolve(import.meta.dirname, "../.."), work = temporaryDirectory("deveco-hosts-");
 process.env.APPDATA = path.join(work, "AppData");
 const bundle = path.join(work, "deveco-host-install.mjs");
-const m = await importFixture(bundle, { stdin: { contents: `export * from ${JSON.stringify(path.join(root, "src/domains/hostconfig.ts"))};export {initHost,listSkills,marketInstall} from ${JSON.stringify(path.join(root, "src/domains/skills.ts"))};`, resolveDir: root }, plugins: [{ name: "home", setup(b) {
+const m = await importFixture(bundle, { stdin: { contents: `
+  export * from "./src/domains/hostconfig.ts";
+  export { initHost, listSkills } from "./src/domains/skills.ts";
+  export { skillsTool } from "./src/tools/core.ts";
+`, resolveDir: root }, plugins: [{ name: "home", setup(b) {
   b.onResolve({ filter: /^node:os$/ }, (a) => /domains\/(?:hostconfig|skills)\.ts$/.test(a.importer.replaceAll("\\", "/")) ? { path: "os", namespace: "fixture" } : undefined);
   b.onLoad({ filter: /.*/, namespace: "fixture" }, () => ({ contents: `export default {homedir:()=>${JSON.stringify(work)}};` }));
 } }] });
@@ -40,14 +44,88 @@ test("all eleven hosts export real skills in both scopes; eight MCP writers pres
 });
 
 
-test('market replacement validates new content independently and preserves existing install on failure',async(t)=>{
-  const dir=path.join(work,'market'),target=path.join(dir,'example');fs.mkdirSync(target,{recursive:true});fs.writeFileSync(path.join(target,'SKILL.md'),'original');fs.writeFileSync(path.join(target,'obsolete'),'old');
-  let bytes=zipFixture({'bad.txt':'no skill'}), calls=0;
-  t.mock.method(globalThis,'fetch',async url=>{calls++;return url.endsWith('/checksum')?new Response(JSON.stringify({code:'20000',data:{sha256:crypto.createHash('sha256').update(bytes).digest('hex'),size:bytes.length}})):new Response(bytes)});
-  await assert.rejects(m.marketInstall('example',undefined,'user',undefined,dir));assert.equal(fs.readFileSync(path.join(target,'SKILL.md'),'utf8'),'original');
-  bytes=zipFixture({'wrapper/SKILL.md':'replacement','wrapper/new.txt':'new'});
-  await m.marketInstall('example',undefined,'user',undefined,dir);assert.equal(fs.readFileSync(path.join(target,'SKILL.md'),'utf8'),'replacement');assert.equal(fs.existsSync(path.join(target,'obsolete')),false);
-  assert.deepEqual(fs.readdirSync(dir),['example']);
-  fs.symlinkSync(target,path.join(dir,'linked'),'junction');const before=calls;
-  await assert.rejects(m.marketInstall('linked',undefined,'user',undefined,dir),{code:'CONFLICT'});assert.equal(calls,before);
+function marketInstallFixture(t, onDownload, entries = { "wrapper/SKILL.md": "replacement", "wrapper/new.txt": "new" }) {
+  const dir = fs.mkdtempSync(path.join(work, "market-")), target = path.join(dir, "example"), skill = path.join(target, "SKILL.md");
+  fs.mkdirSync(target);
+  fs.writeFileSync(skill, "original");
+  fs.writeFileSync(path.join(target, "obsolete"), "old");
+  const bytes = zipFixture(entries);
+  const fetch = t.mock.method(globalThis, "fetch", async (url, { signal }) => {
+    if (url.endsWith("/checksum")) return Response.json({
+      code: "20000", data: { sha256: crypto.createHash("sha256").update(bytes).digest("hex"), size: bytes.length },
+    });
+    onDownload?.(signal, skill);
+    return new Response(bytes);
+  });
+  const install = (signal = t.signal, name = "example") => m.skillsTool.handler({ action: "install", name, path: dir }, { signal });
+  return { dir, target, skill, bytes, fetch, install };
+}
+
+test("market replacement removes obsolete files and rejects a linked destination before fetching", async (t) => {
+  const { dir, target, skill, fetch, install } = marketInstallFixture(t);
+  await install();
+  assert.equal(fs.readFileSync(skill, "utf8"), "replacement");
+  assert.equal(fs.existsSync(path.join(target, "obsolete")), false);
+  assert.deepEqual(fs.readdirSync(dir), ["example"]);
+  fs.symlinkSync(target, path.join(dir, "linked"), "junction");
+  const before = fetch.mock.callCount();
+  await assert.rejects(install(t.signal, "linked"), { code: "CONFLICT" });
+  assert.equal(fetch.mock.callCount(), before);
+});
+
+test("missing skill content cannot replace an existing installation", async (t) => {
+  const { skill, install } = marketInstallFixture(t, undefined, { "bad.txt": "no skill" });
+  await assert.rejects(install(), { code: "INVALID_INPUT" });
+  assert.equal(fs.readFileSync(skill, "utf8"), "original");
+});
+
+test("a matching download digest cannot excuse a bad ZIP entry checksum", async (t) => {
+  const { skill, install, bytes } = marketInstallFixture(t);
+  const offset = bytes.indexOf("replacement");
+  assert.ok(offset > 0);
+  bytes[offset] ^= 1;
+  await assert.rejects(install(), /ZIP entry checksum mismatch/);
+  assert.equal(fs.readFileSync(skill, "utf8"), "original");
+});
+
+test("a concurrent edit wins over the pending installation", async (t) => {
+  const { skill, install } = marketInstallFixture(t, (_signal, file) => fs.writeFileSync(file, "edited during download"));
+  await assert.rejects(install(), { code: "CONFLICT" });
+  assert.equal(fs.readFileSync(skill, "utf8"), "edited during download");
+});
+
+test("cancelling a skill download prevents promotion even if bytes still arrive", async (t) => {
+  const cancel = new AbortController();
+  let downloadSignal;
+  const { skill, install, dir } = marketInstallFixture(t, signal => { downloadSignal = signal; cancel.abort(); });
+  await assert.rejects(install(cancel.signal), { name: "AbortError" });
+  assert.equal(downloadSignal.aborted, true);
+  assert.equal(fs.readFileSync(skill, "utf8"), "original");
+  assert.deepEqual(fs.readdirSync(dir), ["example"]);
+});
+
+test("cancelling extraction stops before the second entry and removes staged files", async (t) => {
+  const { skill, install, dir } = marketInstallFixture(t);
+  const cancel = new AbortController(), writeStream = fs.createWriteStream;
+  const open = t.mock.method(fs, "createWriteStream", (...args) => {
+    const stream = writeStream(...args);
+    cancel.abort();
+    return stream;
+  });
+  await assert.rejects(install(cancel.signal), { name: "AbortError" });
+  assert.equal(open.mock.callCount(), 1);
+  assert.equal(fs.readFileSync(skill, "utf8"), "original");
+  assert.deepEqual(fs.readdirSync(dir), ["example"]);
+});
+
+test("cancelled skill tag lookup never requests search results", async (t) => {
+  const cancel = new AbortController();
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    calls++;
+    cancel.abort();
+    return Response.json({ code: "20000", data: { skill: [{ id: "1", name: "HMOS" }], list: [] } });
+  });
+  await assert.rejects(m.skillsTool.handler({ action: "search", query: "harmony" }, { signal: cancel.signal }), { name: "AbortError" });
+  assert.equal(calls, 1);
 });

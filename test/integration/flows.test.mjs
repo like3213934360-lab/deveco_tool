@@ -3,14 +3,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { after, test } from "node:test";
 import { pathToFileURL } from "node:url";
-import { build } from "esbuild";
+import { importFixture } from "../support/bundle.mjs";
 import { workspace } from "../support/workspace.mjs";
 
 const temporary = workspace("flows"), out = temporary.directory;
 process.env.DEVECO_STATE_DIR = out;
 const bundle = path.join(out, "flows.mjs");
-await build({ stdin: { contents: `export * from ${JSON.stringify(path.resolve("src/domains/flows.ts"))};export {closeDatabase} from ${JSON.stringify(path.resolve("src/core/db.ts"))};export {stopCleanup} from ${JSON.stringify(path.resolve("src/core/artifacts.ts"))};`, resolveDir: process.cwd() }, outfile: bundle, bundle: true, format: "esm", platform: "node", packages: "external", logLevel: "error" });
-const flows = await import(`${pathToFileURL(bundle).href}?t=${Date.now()}`);
+const flows = await importFixture(bundle, { stdin: { contents: `export * from ${JSON.stringify(path.resolve("src/domains/flows.ts"))};export {closeDatabase,kvGet,kvSet} from ${JSON.stringify(path.resolve("src/core/db.ts"))};export {stopCleanup} from ${JSON.stringify(path.resolve("src/core/artifacts.ts"))};`, resolveDir: process.cwd() } });
 after(async () => { await flows.stopCleanup(); flows.closeDatabase(); temporary.remove(); });
 
 const loginFlow = {
@@ -30,21 +29,61 @@ const loginFlow = {
   assert: { visible: { text: "首页", text_match: "contains" }, timeoutMs: 5000 },
 };
 
-test("native flow files load, list and preserve selectors and step metadata", () => {
+test("native flow files load, list and preserve selectors and step metadata", (t) => {
   const project = fs.mkdtempSync(path.join(out, "proj-"));
   fs.mkdirSync(path.join(project, ".arkpilot/flows"), { recursive: true });
   fs.writeFileSync(path.join(project, ".arkpilot/flows/login-flow.json"), JSON.stringify(loginFlow));
   fs.writeFileSync(path.join(project, ".arkpilot/flows/broken.json"), "{not json");
-  const list = flows.listFlows(project);
+  const list = flows.matchFlows(project).flows;
   const login = list.find((f) => f.id === "login-flow");
   assert.equal(login.steps, 5);
   assert.deepEqual(login.variables, ["user", "password"]);
   assert.equal(login.has_assert, true);
   assert.ok(list.find((f) => f.id === "broken").invalid);
+  t.mock.method(fs, "readdirSync", () => assert.fail("Opening a single flow must not recurse through matchFlows"));
   const flow = flows.readFlow(project, "login-flow");
   flows.writeFlow(project, flow);
   const again = JSON.parse(fs.readFileSync(path.join(project, ".arkpilot/flows/login-flow.json"), "utf8"));
   assert.deepEqual(again, loginFlow);
+});
+
+test("invalid flows cannot silently press Back, wipe text, or scroll down", async () => {
+  const project = path.join(out, "invalid-inputs");
+  const file = path.join(project, ".arkpilot/flows/invalid-inputs.json");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  for (const invalid of [{ version: 1 }, { version: undefined },
+    ...[{ action: "key" }, { action: "key", keys: ["Back"] }, { action: "dircFling" },
+      { action: "dircFling", direction: 5 }, { action: "tap" }, { action: "focusInput" },
+      { action: "input", selector: { id: "field" }, value: "${unbound}" },
+      { action: "tap", point: { xPercent: -1, yPercent: 10 } }, { action: "key", key: "not-a-key" },
+      { action: "waitHidden", selector: { key: "gone" }, alternates: [{ key: "unrelated" }] },
+      { action: "waitVisible", selector: { key: "ready" }, timeoutMs: 4294967296 },
+      { action: "key", key: "Back", timeout_ms: 300 },
+      { action: "tap", selector: { key: "ok" }, point: { xPercent: 5, yPercent: 4 } },
+      { action: "drag", selector: { id: "start" }, endSelector: { id: "end" },
+        gesture: { fromXPercent: 10, fromYPercent: 20, toXPercent: 80, toYPercent: 90 } }].map(step => ({ steps: [{ id: "broken", ...step }] }))]) {
+    fs.writeFileSync(file, JSON.stringify({ ...loginFlow, id: "invalid-inputs", ...invalid }));
+    await assert.rejects(flows.replayFlow(project, "invalid-inputs", "missing-device", {}, {}, AbortSignal.timeout(1000), () => {}),
+      { code: "FLOW_INVALID" });
+  }
+});
+
+test("replay and deployment require every referenced variable and reject misspelled names without exposing values", async () => {
+  const project = path.join(out, "variable-uses");
+  const flow = structuredClone(loginFlow);
+  flow.variables.user.required = false;
+  flows.writeFlow(project, flow);
+  const values = { password: "private-password", usr: "private-name" };
+  const rejected = error => {
+    assert.equal(error.code, "INVALID_INPUT");
+    assert.deepEqual(error.details.missing, ["user"]);
+    assert.deepEqual(error.details.unknown, ["usr"]);
+    assert.doesNotMatch(JSON.stringify(error), /private-/);
+    return true;
+  };
+  assert.throws(() => flows.requireFlowVariables(flow, values), rejected);
+  await assert.rejects(flows.replayFlow(project, flow.id, "missing-device", values, {}, AbortSignal.timeout(1000), () => {}), rejected);
+  assert.doesNotThrow(() => flows.requireFlowVariables(flow, { user: "", password: "" }));
 });
 
 test("all persisted selector positions enforce the native UI contract before replay", async () => {
@@ -54,9 +93,9 @@ test("all persisted selector positions enforce the native UI contract before rep
   const advanced = { xpath: "//Button", regex: { text: "S.*" }, regex_flags: "i", text_match: "prefix", within: "form", index: -1, description: "Save", focused: true };
   const slots = [
     s => ({ steps: [{ id: "s1", action: "tap", selector: s }] }),
-    s => ({ steps: [{ id: "s1", action: "drag", endSelector: s }] }),
-    s => ({ steps: [{ id: "s1", action: "tap", alternates: [s] }] }),
-    s => ({ assert: { visible: s } }), s => ({ assert: { hidden: s } }), s => ({ assert: { alternates: [s] } }),
+    s => ({ steps: [{ id: "s1", action: "drag", selector: { id: "start" }, endSelector: s }] }),
+    s => ({ steps: [{ id: "s1", action: "tap", selector: { id: "start" }, alternates: [s] }] }),
+    s => ({ assert: { visible: s } }), s => ({ assert: { hidden: s } }), s => ({ assert: { visible: { id: "end" }, alternates: [s] } }),
   ];
   for (const slot of slots) {
     const flow = { ...loginFlow, id: "selectors", ...slot(advanced) };
@@ -65,7 +104,7 @@ test("all persisted selector positions enforce the native UI contract before rep
     for (const [key, value] of Object.entries({ textMode: "exact", node_id: "go", bundle_name: "b", clickableOnly: true, onScreenOnly: true, limit: 2 })) {
       const raw = JSON.stringify({ ...flow, ...slot({ ...advanced, [key]: value }) });
       fs.writeFileSync(file, raw);
-      assert.ok(flows.listFlows(project)[0].invalid.includes(key), key);
+      assert.ok(flows.matchFlows(project).flows[0].invalid.includes(key), key);
       await assert.rejects(flows.replayFlow(project, flow.id, "missing-device", {}, {}, AbortSignal.timeout(1000), () => {}),
         error => error.code === "FLOW_INVALID" && error.message.includes(key));
       assert.equal(fs.readFileSync(file, "utf8"), raw);
@@ -77,13 +116,16 @@ test("draft discovery survives reconnect, isolates project/target and hides inpu
   const project = path.join(out, "draft-project"), other = path.join(out, "other-project");
   const app = loginFlow.app;
   await flows.startRecording(project, "offline-target", "draft", "Draft", app);
-  await flows.recordStep("offline-target", { action: "input", x: 10, y: 10, text: "secret-input" }, { id: "field" }, async () => assert.fail("selector recording needs no display size"));
+  const prepare = (op) => flows.prepareRecording("offline-target", [{ op }], false);
+  await flows.recordActions(await prepare("input"), [{ action: { action: "input", x: 10, y: 10, text: "secret-input", append: true }, selector: { id: "field" } }], async () => assert.fail("selector recording needs no display size"));
   const click = { action: "click", x: 5, y: 10 };
-  await assert.rejects(flows.recordStep("offline-target", click, undefined, async () => {
+  await assert.rejects(flows.recordActions(await prepare("click"), [{ action: click }], async () => {
     throw new DOMException("Cancelled", "AbortError");
   }), { name: "AbortError" });
-  const scoped = await flows.recordStep("offline-target", { ...click, window: 18, display: 2 }, undefined, async () => assert.fail("window-scoped input cannot be replayed"));
-  assert.equal(scoped.recorded_step, null);
+  await assert.rejects(flows.prepareRecording("offline-target", [{ op: "click" }], false, true), { code: "INVALID_INPUT" });
+  const persisted = await flows.kvGet("recording:offline-target");
+  assert.doesNotMatch(persisted, /secret-input|"values"/);
+  assert.equal(JSON.parse(persisted).flow.steps[0].append, true);
   assert.equal((await flows.listDrafts(other)).length, 0);
   const list = await flows.listDrafts(project); assert.equal(list[0].target, "offline-target");
   const shown = await flows.showFlow(project, "draft"); assert.equal(shown.status, "draft"); assert.doesNotMatch(JSON.stringify(shown), /secret-input/);
@@ -91,6 +133,7 @@ test("draft discovery survives reconnect, isolates project/target and hides inpu
   const reconnected = await import(`${pathToFileURL(bundle).href}?reconnect=1`);
   try {
     assert.equal((await reconnected.showFlow(project, "draft")).status, "draft");
+    await assert.rejects(reconnected.stopRecording("offline-target", { discard: true }), { code: "INVALID_INPUT" });
     await assert.rejects(reconnected.stopRecording("offline-target", { project: other, discard: true }), (e) => e.code === "INVALID_INPUT");
     await assert.rejects(reconnected.stopRecording("offline-target", { project }), (e) => e.code === "INVALID_INPUT");
     assert.equal((await reconnected.stopRecording("offline-target", { project, discard: true })).discarded, "draft");
@@ -98,32 +141,66 @@ test("draft discovery survives reconnect, isolates project/target and hides inpu
   } finally { await reconnected.stopCleanup(); reconnected.closeDatabase(); }
 });
 
+test("obsolete drafts cannot be used or expose values, and only their owner can discard them", async () => {
+  const project = path.join(out, "obsolete-draft"), target = "retired", key = "recording:" + target;
+  const raw = JSON.stringify({ project, target, flow: loginFlow, started: Date.now(), values: { user: "secret-typed-text" } });
+  await flows.kvSet(key, raw);
+  for (const read of [
+    () => flows.prepareRecording(target, [{ op: "click" }], false),
+    () => flows.showFlow(project, loginFlow.id),
+    () => flows.stopRecording(target, { project, assert: loginFlow.assert }),
+  ]) {
+    await assert.rejects(read(), e => e.code === "FLOW_INVALID" && !JSON.stringify(e).includes("secret-typed-text"));
+    assert.equal(await flows.kvGet(key), raw);
+  }
+  await assert.rejects(flows.stopRecording(target, { project: out, discard: true }), { code: "INVALID_INPUT" });
+  assert.equal((await flows.stopRecording(target, { project, discard: true })).discarded, loginFlow.id);
+  assert.equal(await flows.kvGet(key), undefined);
+});
+
 test("recorded focus typing uses required secret variables and never stores literal input in a saved flow", () => {
-  const flow = structuredClone(loginFlow), values = {};
-  const step = flows.makeStep(flow, values, { action: "type", text: "private-password" });
+  const flow = structuredClone(loginFlow);
+  const step = flows.makeStep(flow, { action: "type", text: "private-password" });
   assert.equal(step.action, "focusInput");
   const name = step.value.slice(2, -1);
   assert.deepEqual(flow.variables[name], { required: true, secret: true });
-  assert.equal(values[name], "private-password");
   assert.doesNotMatch(JSON.stringify({ ...flow, steps: [step] }), /private-password/);
 });
 
 test("recording never saves an unlocatable coordinate action when the display is unavailable", () => {
   for (const action of ["click", "double_click", "long_click", "input", "clear_text", "swipe", "drag", "fling"]) {
-    const flow = structuredClone(loginFlow), before = structuredClone(flow), values = {};
+    const flow = structuredClone(loginFlow), before = structuredClone(flow);
     const input = { action, x: 20, y: 30, x2: 70, y2: 80, text: "private" };
-    assert.equal(flows.makeStep(flow, values, input, undefined, undefined), undefined, action);
+    assert.equal(flows.makeStep(flow, input, undefined, undefined), undefined, action);
     assert.deepEqual(flow, before);
-    assert.deepEqual(values, {});
   }
   const drag = { action: "drag", x: 20, y: 30, x2: 70, y2: 80, to: { id: "end" } };
-  const step = flows.makeStep(structuredClone(loginFlow), {}, drag, { id: "start" }, undefined);
+  const step = flows.makeStep(structuredClone(loginFlow), drag, { id: "start" }, undefined);
   assert.deepEqual([step.selector, step.endSelector], [{ id: "start" }, { id: "end" }]);
+  assert.equal(flows.recordsCoordinates(drag, step.selector), false);
+  assert.equal(flows.recordsCoordinates(drag), true);
+});
+
+test("flow recording preflights every step before recording and retains selector waits", async () => {
+  const ready = { key: "Ready" }, steps = [{ op: "click", selector: ready }];
+  for (const invalid of [{ op: "mouse_move" }, { op: "key", keys: ["Back"] }, { op: "wait", ms: 100 }]) {
+    await assert.rejects(flows.prepareRecording("offline", [...steps, invalid], true), e => e.code === "INVALID_INPUT" && e.details.index === 1);
+  }
+  await flows.prepareRecording("offline", [...steps, { op: "wait", selector: ready }], true);
+  const action = { action: "swipe", x: 1, y: 1, x2: 3, y2: 4, speed: 700, to: { key: "End" } };
+  flows.saveExecutedFlow(out, "selector-wait", "ready", loginFlow.app, [
+    { action, selector: ready },
+    { action: { action: "wait" }, selector: ready, timeoutMs: 1800 },
+  ], { visible: ready });
+  const saved = flows.readFlow(out, "selector-wait");
+  assert.equal(saved.steps[0].velocity, 700);
+  assert.equal(saved.steps[0].gesture, undefined);
+  assert.deepEqual(saved.steps[1], { id: "s2", action: "waitVisible", selector: ready, timeoutMs: 1800 });
 });
 
 test("flow search ranks labels, steps and assertions, discloses invalid files and never indexes input values", () => {
   const project = path.join(out, "search");
-  flows.writeFlow(project, { ...loginFlow, steps: [...loginFlow.steps, { id: "s6", action: "input", value: "NeverIndexThis" }] });
+  flows.writeFlow(project, { ...loginFlow, steps: [...loginFlow.steps, { id: "s6", action: "input", selector: { key: "comment" }, value: "NeverIndexThis" }] });
   flows.writeFlow(project, { ...loginFlow, id: "home", name: "打开首页", steps: [], start: { mode: "attach" } });
   fs.writeFileSync(path.join(project, ".arkpilot/flows/invalid.json"), "{");
   const result = flows.matchFlows(project, "首页", 1);

@@ -4,51 +4,48 @@ import path from "node:path";
 import { assetRoot, version as mcpVersion } from "../core/config.js";
 import { invariant } from "../core/errors.js";
 import { fileSha256 } from "../core/files.js";
+import { knowledgeVersion } from "../core/storage.js";
 import { run } from "../core/proc.js";
 import { catalogs, KB_SCHEMA, UPSTREAM_API_VERSION, validatePack, type Manifest } from "./knowledge.js";
 
-/**
- * Build a knowledge pack from:
- *   - the upstream docs package (@deveco-test/deveco-cli-knowledgebase: docs.zip + index.zip/search.db,
- *     already segmented with jieba), and
- *   - this repository's knowledge/ directory (rules, error cases, runtime patterns, skills).
- * Output: <out>/<version>/{manifest.json,index.db,docs.zip} and <out>/deveco-kb-<version>.tgz (npm-packable).
- */
-export async function buildKnowledgePack(options: { upstream: string; out: string; version?: string; npmName?: string; local?: string }) {
-  const upstreamDir = fs.existsSync(path.join(options.upstream, "package")) ? path.join(options.upstream, "package") : options.upstream;
-  const docsZip = path.join(upstreamDir, "docs.zip");
-  const indexZip = path.join(upstreamDir, "index.zip");
+interface BuildOptions { upstream: string; version?: string; npmName?: string; local?: string }
+
+export function upstreamInput(options: BuildOptions, expected?: { package: string; available_version: string }) {
+  const nested = path.join(options.upstream, "package");
+  const upstreamDir = fs.existsSync(nested) ? nested : options.upstream;
+  const docsZip = path.join(upstreamDir, "docs.zip"), indexZip = path.join(upstreamDir, "index.zip");
   invariant(fs.existsSync(docsZip) && fs.existsSync(indexZip), "INVALID_INPUT", `${upstreamDir} must contain docs.zip and index.zip`);
   const upstreamPkg = JSON.parse(fs.readFileSync(path.join(upstreamDir, "package.json"), "utf8")) as { name: string; version: string; apiVersion?: number };
-  invariant(upstreamPkg.apiVersion === UPSTREAM_API_VERSION, "INVALID_INPUT", `Upstream package must support apiVersion ${UPSTREAM_API_VERSION}`);
+  invariant(typeof upstreamPkg?.name === "string" && typeof upstreamPkg.version === "string" && upstreamPkg.apiVersion === UPSTREAM_API_VERSION,
+    "INVALID_INPUT", `Upstream package must support apiVersion ${UPSTREAM_API_VERSION}`);
+  invariant(!expected || upstreamPkg.name === expected.package && upstreamPkg.version === expected.available_version,
+    "INVALID_INPUT", "Upstream archive metadata does not match the selected compatible registry version");
+  const version = options.version ?? `${upstreamPkg.version.replace(/-.*$/, "")}-${new Date().toISOString().slice(0, 10).replaceAll("-", "")}`;
+  invariant(knowledgeVersion(version), "INVALID_INPUT", "Knowledge pack version is not a safe directory name");
+  return { ...options, docsZip, indexZip, upstreamPkg, version };
+}
+
+/** Compile and verify once. Updating installs this directory directly, publishing also archives it. */
+export async function stageKnowledgePack(options: ReturnType<typeof upstreamInput>, work: string, signal?: AbortSignal) {
+  const { docsZip, indexZip, upstreamPkg, version } = options;
   const localDocs = localKnowledgeDocuments(options.local);
-  const contentSha256 = hashLocalDocuments(localDocs);
-  // The npm archive uses hard links; stage on the output filesystem even when TMPDIR
-  // is on another volume (for example a Windows C: temp directory and D: checkout).
-  fs.mkdirSync(path.resolve(options.out), { recursive: true });
-  const work = fs.mkdtempSync(path.join(path.resolve(options.out), ".tmp-"));
+  const { extractZip } = await import("../core/unzip.js");
+  const index = path.join(work, "index");
+  await extractZip(indexZip, index, signal);
+  signal?.throwIfAborted();
+  const upstreamDb = path.join(index, "search.db");
+  invariant(fs.existsSync(upstreamDb), "INVALID_INPUT", "index.zip has no search.db");
+  const buildMeta = fs.existsSync(path.join(index, "build-meta.json")) ? JSON.parse(fs.readFileSync(path.join(index, "build-meta.json"), "utf8")) : {};
+
+  const target = path.join(work, "package");
+  fs.mkdirSync(target, { recursive: true });
+  const indexDb = path.join(target, "index.db");
+  fs.renameSync(upstreamDb, indexDb);
+
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(indexDb);
+  let counts: Record<string, number>;
   try {
-    const { extractZip } = await import("../core/unzip.js");
-    await extractZip(indexZip, work);
-    const upstreamDb = path.join(work, "search.db");
-    invariant(fs.existsSync(upstreamDb), "INVALID_INPUT", "index.zip has no search.db");
-    const buildMeta = fs.existsSync(path.join(work, "build-meta.json")) ? JSON.parse(fs.readFileSync(path.join(work, "build-meta.json"), "utf8")) : {};
-
-    const version = options.version ?? `${upstreamPkg.version.replace(/-.*$/, "")}-${new Date().toISOString().slice(0, 10).replaceAll("-", "")}`;
-    invariant(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(version), "INVALID_INPUT", "Knowledge pack version is not a safe directory name");
-    const destination = path.join(path.resolve(options.out), version);
-    const tarball = path.join(path.resolve(options.out), `deveco-kb-${version}.tgz`);
-    invariant(!fs.lstatSync(destination, { throwIfNoEntry: false }) && !fs.lstatSync(tarball, { throwIfNoEntry: false }),
-      "CONFLICT", "Knowledge version output already exists; use a new version or output directory", { destination, tarball });
-    const target = path.join(work, "built");
-    fs.mkdirSync(target, { recursive: true });
-    const indexDb = path.join(target, "index.db");
-    fs.copyFileSync(upstreamDb, indexDb);
-
-    const { DatabaseSync } = await import("node:sqlite");
-    const db = new DatabaseSync(indexDb);
-    let counts: Record<string, number>;
-    try {
     // Local knowledge: rules / error cases / runtime patterns / skills, one document per markdown file.
     db.exec("BEGIN");
     const insertDoc = db.prepare("INSERT INTO documents(document_id, catalog_id, doc_title) VALUES(?,?,?)");
@@ -68,68 +65,65 @@ export async function buildKnowledgePack(options: { upstream: string; out: strin
     counts = Object.fromEntries((db.prepare("SELECT catalog_id, COUNT(*) AS n FROM documents GROUP BY catalog_id").all() as { catalog_id: number; n: number }[])
       .map((r) => [catalogs[r.catalog_id] ?? String(r.catalog_id), r.n]));
     db.exec("VACUUM");
-    } finally { db.close(); }
+  } finally { db.close(); }
 
-    // Docs archive: upstream docs + local markdown under the same ids.
-    const docsOut = path.join(target, "docs.zip");
-    let upstreamDocs = docsZip;
-    const sourceRoot = await docsRoot(docsZip);
-    if (sourceRoot) {
-      // Upstream keeps index IDs relative to the source directory inside the archive.
-      const extracted = path.join(work, "upstream-docs");
-      await extractZip(docsZip, extracted, true);
-      const root = path.join(extracted, sourceRoot), names = fs.readdirSync(root);
-      invariant(names.length, "INVALID_INPUT", "Upstream docs archive is empty");
-      upstreamDocs = path.join(work, "canonical-docs.zip");
-      const command = process.platform === "win32"
-        ? { file: "tar", args: ["--format=zip", "-cf", upstreamDocs, ...names], cwd: root }
-        : { file: "zip", args: ["-q", "-r", upstreamDocs, ...names], cwd: root };
-      await run(command, { timeoutMs: 300000 });
-    }
-    const staging = path.join(work, "local-docs");
-    for (const doc of localDocs) {
-      const out = path.join(staging, `${doc.id}.md`);
-      fs.mkdirSync(path.dirname(out), { recursive: true });
-      fs.writeFileSync(out, doc.text);
-    }
-    if (process.platform !== "win32" || !localDocs.length) fs.copyFileSync(upstreamDocs, docsOut);
-    if (localDocs.length) {
-      // Windows supplies bsdtar, not Info-ZIP. Convert the original archive and add exact
-      // local ids in one command; never retry a failed archiver or change the output format.
-      const command = process.platform === "win32"
-        ? { file: "tar", args: ["--format=zip", "-cf", docsOut, `@${upstreamDocs}`, ...localDocs.map((doc) => `${doc.id}.md`)], cwd: staging }
-        : { file: "zip", args: ["-q", "-r", docsOut, "."], cwd: staging };
-      await run(command, { timeoutMs: 300000 });
-    }
+  // Upstream IDs are relative to kb/source. Merge local documents before the single archive pass.
+  const docsOut = path.join(target, "docs.zip");
+  const docs = path.join(work, "docs"), root = path.join(docs, "kb/source");
+  const files = await extractZip(docsZip, docs, signal);
+  signal?.throwIfAborted();
+  const metadata = [path.join(docs, "kb/knowledgebase-meta.json"), path.join(docs, "kb/mdfile-state.jsonl")];
+  invariant(files.some(f => f.startsWith(root + path.sep)) && files.every(f => f.startsWith(root + path.sep) || metadata.includes(f)),
+    "INVALID_INPUT", "Expected upstream documents under kb/source/");
+  for (const doc of localDocs) {
+    const out = path.join(root, `${doc.id}.md`);
+    fs.mkdirSync(path.dirname(out), { recursive: true });
+    fs.writeFileSync(out, doc.text, { flag: "wx" });
+  }
+  const command = process.platform === "win32"
+    ? { file: "tar", args: ["--format=zip", "-cf", docsOut, ...fs.readdirSync(root)], cwd: root }
+    : { file: "zip", args: ["-q", "-r", docsOut, "."], cwd: root };
+  await run(command, { signal, timeoutMs: 300000 });
 
-    const apiRange = sdkRange(buildMeta);
-    const manifest: Manifest = {
-      schema: KB_SCHEMA,
-      version,
-      ...(apiRange ? { sdk_api_range: apiRange } : {}),
-      sources: {
-        upstream: { package: upstreamPkg.name, version: upstreamPkg.version, index_version: buildMeta.indexVersion, docs_sha256: buildMeta.docsZipSha256 },
-        local: { files: localDocs.length, generator: `deveco-mcp ${mcpVersion}`, content_sha256: contentSha256 },
-      },
-      created_at: new Date().toISOString(),
-      docs_sha256: await fileSha256(docsOut),
-      counts,
-    };
-    fs.writeFileSync(path.join(target, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
-    const npmName = options.npmName ?? "@deveco-mcp/kb";
-    fs.writeFileSync(path.join(target, "package.json"), JSON.stringify({
-      name: npmName, version, description: "HarmonyOS knowledge pack for deveco-mcp (docs, ArkTS rules, error cases, runtime patterns)",
-      license: "MIT", kbSchema: KB_SCHEMA, files: ["manifest.json", "index.db", "docs.zip"],
-    }, null, 2) + "\n");
-    await validatePack(target, manifest);
+  const apiRange = sdkRange(buildMeta);
+  const manifest: Manifest = {
+    schema: KB_SCHEMA,
+    version,
+    ...(apiRange ? { sdk_api_range: apiRange } : {}),
+    sources: {
+      upstream: { package: upstreamPkg.name, version: upstreamPkg.version, index_version: buildMeta.indexVersion, docs_sha256: buildMeta.docsZipSha256 },
+      local: { files: localDocs.length, generator: `deveco-mcp ${mcpVersion}`, content_sha256: hashLocalDocuments(localDocs) },
+    },
+    created_at: new Date().toISOString(),
+    docs_sha256: await fileSha256(docsOut),
+    counts,
+  };
+  fs.writeFileSync(path.join(target, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
+  const npmName = options.npmName ?? "@deveco-mcp/kb";
+  fs.writeFileSync(path.join(target, "package.json"), JSON.stringify({
+    name: npmName, version, description: "HarmonyOS knowledge pack for deveco-mcp (docs, ArkTS rules, error cases, runtime patterns)",
+    license: "MIT", kbSchema: KB_SCHEMA, files: ["manifest.json", "index.db", "docs.zip"],
+  }, null, 2) + "\n");
+  await validatePack(target, manifest, signal);
+  return { dir: target, manifest };
+}
+
+/** Produce an immutable directory and an npm-style archive on the output filesystem. */
+export async function buildKnowledgePack(options: BuildOptions & { out: string }) {
+  const input = upstreamInput(options);
+  const out = path.resolve(options.out), version = input.version;
+  const destination = path.join(out, version), tarball = path.join(out, `deveco-kb-${version}.tgz`);
+  invariant(!fs.lstatSync(destination, { throwIfNoEntry: false }) && !fs.lstatSync(tarball, { throwIfNoEntry: false }),
+    "CONFLICT", "Knowledge version output already exists; use a new version or output directory", { destination, tarball });
+  fs.mkdirSync(out, { recursive: true });
+  const work = fs.mkdtempSync(path.join(out, ".tmp-"));
+  try {
+    const { dir: target, manifest: { counts } } = await stageKnowledgePack(input, work);
     // npm-style tarball (top-level "package/") so `knowledge update source=<file>` and `npm publish <file>` both work.
     const archive = path.join(work, "archive.tgz");
-    const pack = path.join(work, "package");
-    fs.mkdirSync(pack);
-    for (const name of ["manifest.json", "index.db", "docs.zip", "package.json"]) fs.linkSync(path.join(target, name), path.join(pack, name));
     await run({ file: "tar", args: ["-czf", archive, "-C", work, "package"] }, { timeoutMs: 600000 });
-    const bytes = { index: fs.statSync(indexDb).size, docs: fs.statSync(docsOut).size, tarball: fs.statSync(archive).size };
-    const current = path.join(path.resolve(options.out), "current"), next = path.join(work, "current");
+    const bytes = { index: fs.statSync(path.join(target, "index.db")).size, docs: fs.statSync(path.join(target, "docs.zip")).size, tarball: fs.statSync(archive).size };
+    const current = path.join(out, "current"), next = path.join(work, "current");
     invariant(!fs.lstatSync(current, { throwIfNoEntry: false }) || fs.lstatSync(current).isSymbolicLink(), "CONFLICT", "Knowledge current must be a symlink; existing data was preserved");
     fs.symlinkSync(destination, next, process.platform === "win32" ? "junction" : "dir");
     // Version directories stay immutable: existing readers may still have the old index open.
@@ -147,22 +141,6 @@ export async function buildKnowledgePack(options: { upstream: string; out: strin
   } finally {
     fs.rmSync(work, { recursive: true, force: true });
   }
-}
-
-/** Recognize the legacy docs/ layout and the upstream kb/source/ layout with its archive metadata. */
-async function docsRoot(file: string): Promise<"docs" | "kb/source" | undefined> {
-  const { openPromise } = await import("yauzl");
-  const zip = await openPromise(file, { lazyEntries: true, decodeStrings: false });
-  let files = 0, legacy = 0, source = 0, metadata = 0;
-  for await (const entry of zip.eachEntry()) {
-    const name = entry.fileNameRaw.toString("utf8");
-    if (name.endsWith("/")) continue;
-    files++;
-    if (name.startsWith("docs/")) legacy++;
-    else if (name.startsWith("kb/source/")) source++;
-    else if (name === "kb/knowledgebase-meta.json" || name === "kb/mdfile-state.jsonl") metadata++;
-  }
-  return legacy && legacy === files ? "docs" : source && source + metadata === files ? "kb/source" : undefined;
 }
 
 type LocalDocument = { id: string; title: string; catalog: number; file: string; text: string; relative: string };

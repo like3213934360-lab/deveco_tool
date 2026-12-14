@@ -18,7 +18,7 @@ fs.writeFileSync(cli, `const fs=require('node:fs');const args=process.argv.slice
 const m = await importFixture(bundle, { stdin: { contents: `export * from ${JSON.stringify(path.join(root, "src/domains/emulator.ts"))};`, resolveDir: root }, plugins: [{ name: "emulator-cli", setup(b) {
     b.onResolve({ filter: /(?:device|toolchain)\.js$/ }, (a) => a.importer.replaceAll("\\", "/").endsWith("/domains/emulator.ts") ? { path: path.basename(a.path, ".js"), namespace: "fixture" } : undefined);
     b.onLoad({ filter: /.*/, namespace: "fixture" }, (a) => ({ contents: a.path === "device"
-      ? "export async function listTargets(){return []};export async function shell(){throw new Error('unexpected device call')}"
+      ? "export async function listTargets(){return globalThis.__emulatorResults.targets??[]};export async function shell(){return globalThis.__emulatorResults.reply}"
       : `export function toolCommand(_,args){return {file:process.execPath,args:[${JSON.stringify(cli)},...args],env:{...process.env,CLI_LOG:${JSON.stringify(log)},CLI_RESULTS:JSON.stringify(globalThis.__emulatorResults)}}}` }));
   } }] });
 const calls = () => fs.readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse);
@@ -36,6 +36,25 @@ test("nonzero or signalled emulator exits fail even with empty or unfamiliar out
     });
   }
   assert.equal(calls().length, 3);
+});
+
+test("unreadable emulator inventory never authorizes deletion or looks like an empty image list", async () => {
+  const replies = globalThis.__emulatorResults;
+  for (const stdout of ["[{", "[null]", "permission denied", "{}"]) {
+    replies["-list"] = { stdout };
+    await assert.rejects(m.deleteEmulator("owned"), { code: "CAPABILITY_UNAVAILABLE" });
+  }
+  replies["-list"] = { stdout: JSON.stringify([{ name: "owned", isRunning: "false" }]) };
+  replies.targets = ["device"];
+  replies.reply = { code: 1, stdout: "", stderr: "failed" };
+  await assert.rejects(m.deleteEmulator("owned"), { code: "PROCESS_FAILED" });
+  assert.ok(calls().every(args => args[0] === "-list"));
+  replies.reply = { code: 0, stdout: 'Get parameter "ohos.qemu.hvd.name" fail! errNum is:1002!', stderr: "" };
+  assert.equal((await m.listEmulators())[0].running, false);
+  replies["-imageList"] = { stdout: "processing failed" };
+  await assert.rejects(m.images(), { code: "EMULATOR_FAILED" });
+  replies["-imageList"] = { stdout: "No images matching the criteria were found." };
+  assert.deepEqual(await m.images(), { images: [] });
 });
 
 test("exit-zero SDK failures remain failures and explicit successful output is retained", async () => {

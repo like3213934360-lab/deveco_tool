@@ -9,7 +9,7 @@ import { allTools, validateCalls } from "../model/eval.mjs";
 async function session(t, profile = "focused") {
   const { directory, remove } = workspace("discovery");
   const client = connect({ DEVECO_TOOL_PROFILE: profile, DEVECO_STATE_DIR: directory,
-    DEVECO_CONFIG: path.join(directory, "no-config.json") });
+    DEVECO_CONFIG: undefined });
   t.after(async () => { try { await client.close(); } finally { remove(); } });
   await client.initialize();
   const tools = (await client.request("tools/list")).result.tools;
@@ -28,12 +28,18 @@ for (const profile of ["focused", "full"]) test(profile + " discovery exposes ev
   assert.equal(JSON.stringify(ui).includes('"$ref"'), false);
   for (const key of ["selector", "hidden", "visible", "touch"]) assert.equal(ui.properties[key].type, "object");
   assert.equal(ui.properties.steps.items.properties.selector.properties.text.type, "string");
-  assert.equal(!!ui.properties.options, profile === "focused");
-  assert.equal(!!ui.properties.form_cases, profile === "full");
+  assert.equal(Object.hasOwn(ui.properties, "options"), false);
+  assert.equal(ui.properties.form_cases.type, "array");
+  assert.equal(ui.properties.selector.properties.description.type, "string");
+  assert.equal(ui.properties.selector.properties.exact, undefined);
+  assert.ok(ui.properties.selector.properties.text_match.enum.includes("exact"));
   for (const tool of tools) {
     if (tool.name === "discover") continue;
     const actual = allTools.find(t => t.name === tool.name);
     const properties = tool.inputSchema.properties;
+    const inputKeys = Object.keys(properties).filter(k => k !== "view").sort();
+    assert.deepEqual(inputKeys, Object.keys(actual.schema.shape).sort(), tool.name);
+    assert.equal(tool.inputSchema.additionalProperties, false);
     for (const action of properties.action?.enum ?? [""]) {
       const id = [tool.name,action].filter(Boolean).join(".");
       const result = await call("discover", { query: id });
@@ -42,8 +48,27 @@ for (const profile of ["focused", "full"]) test(profile + " discovery exposes ev
       assert.equal(hit.id, id);
       assert.ok(skills.has(hit.skill), id);
       const schema = hit.inputSchema, fields = schema.properties;
-      const options = fields.options?.properties ?? {};
-      const keys = Object.keys({ ...fields, ...options }).filter(k => !["options","view","action"].includes(k));
+      const detailed = (await call("discover", { query: id, detail: true })).matches[0].inputSchema;
+      assert.doesNotMatch(JSON.stringify(detailed), /"\$(?:ref|defs)"/, id);
+      const { $defs = {}, ...compact } = schema;
+      const used = new Set();
+      const expanded = JSON.parse(JSON.stringify(compact), (_, value) => {
+        if (!value?.$ref) return value;
+        const { $ref, ...constraints } = value;
+        assert.match($ref, /^#\/\$defs\/\w+$/, id);
+        const key = $ref.split("/").at(-1);
+        assert.ok(Object.hasOwn($defs, key), id);
+        used.add(key);
+        return { ...$defs[key], ...constraints };
+      });
+      assert.deepEqual(expanded, detailed, id);
+      assert.deepEqual(used, new Set(Object.keys($defs)), id);
+      if (id === "ui.act") {
+        assert.equal(fields.selector.$ref, "#/$defs/Selector");
+        assert.equal(fields.steps.items.properties.selector.$ref, fields.selector.$ref);
+        assert.equal(detailed.properties.selector.properties.text.type, "string");
+      }
+      const keys = Object.keys(fields).filter(k => !["view","action"].includes(k));
       if (action) {
         assert.equal(fields.action.const, action);
         assert.deepEqual(keys.sort(), [...actual.params[action]].sort(), id);
@@ -51,9 +76,7 @@ for (const profile of ["focused", "full"]) test(profile + " discovery exposes ev
       if (id === "job.release_resource") { assert.match(hit.note, /dead owner/); continue; }
       assert.ok(hit.example, id);
       for (const key of schema.required) assert.ok(Object.hasOwn(hit.example, key), id + " " + key);
-      for (const key of fields.options?.required ?? []) assert.ok(Object.hasOwn(hit.example.options, key), id + " " + key);
       for (const key of Object.keys(hit.example)) assert.ok(Object.hasOwn(properties,key) && Object.hasOwn(fields,key), id + " " + key);
-      for (const key of Object.keys(hit.example.options ?? {})) assert.ok(Object.hasOwn(options,key), id + " " + key);
       const { failures } = validateCalls([{ tool:tool.name, arguments:hit.example }], tools);
       assert.deepEqual(failures, [], id + " " + JSON.stringify(failures));
     }
@@ -64,6 +87,8 @@ test("intent search distinguishes tasks and narrows nested operation enums", asy
   const { call } = await session(t);
   for (const [query, expected] of Object.entries({
     "快速滑动掉帧":"ui.perf", "工程结构":"code.map", "谁调用这个函数":"code.query", "代码影响范围":"code.impact",
+    "应用一次手动补丁":"run.patch", "移除手动热修复补丁":"run.reset_patch", "停止 hvigor 守护进程":"project.stop_daemon",
+    "批量查找多个控件":"ui.find", "点击后检查两个控件":"ui.act",
     "真机部署":"run.build_run", "堆快照":"device.profile", "内存泄漏":"device.memory", "compare scroll performance":"device.compare_perf",
     "白屏闪退":"diagnose.crash", "崩溃日志":"diagnose.crash", "jscrash":"diagnose.crash", "cppcrash":"diagnose.crash",
     "栈回溯":"diagnose.crash", "原生崩溃符号化 ELF 偏移地址":"diagnose.symbolize",
@@ -71,18 +96,40 @@ test("intent search distinguishes tasks and narrows nested operation enums", asy
     "核对 SDK 签名":"code.lsp", "查官网文档":"knowledge.search",
     "页面还原":"project.export_page", "本地单元测试":"project.test", "本地技能对比":"skills.compare", "查看工具耗时":"job.metrics",
     "查找按钮源码":"ui.inspector", "ui action=act":"ui.act", "模拟定位":"device.location", "冷启动太慢":"device.profile",
+    "查看手机界面树":"ui.tree", "点击登录按钮":"ui.act", "登录开发者账号":"auth.login", "检查按钮是否可见":"ui.assert",
+    "运行应用":"run.build_run", "停止运行应用":"run.stop", "启动已安装应用":"run.launch", "启动应用后闪退":"diagnose.crash",
+    "运行增量验收":"project.verify", "查看设备列表":"device.list", "签名设备列表":"sign.devices",
+    "回滚知识库":"knowledge.rollback", "还原页面设计稿":"project.export_page", "撤回热补丁":"run.reset_patch",
+    "先别登录，查看当前开发者账号":"auth.status", "装已有安装包，不用编译":"run.deploy",
+    "只看登录按钮是否可见，不要点击":"ui.assert", "截图保存，暂不点击或输入":"ui.screenshot",
+    "不要运行应用，先查按钮源码":"ui.inspector", "click login button":"ui.act",
+    "ArkUI 本地预览":"project.preview", "预览页面":"project.preview", "导入页面":"project.import_page",
+    "不连接手机，预览页面":"project.preview", "别点击，只列出设备":"device.list", "模拟器":"emulator.list", "模拟器电量":"emulator.scenario",
   })) {
     const { matches } = await call("discover", { query });
     assert.equal(matches[0].id, expected, query);
-    assert.ok(matches[0].inputSchema);
-    assert.ok(matches.slice(1).every(m => !m.inputSchema));
+    const exact = (await call("discover", { query: expected })).matches[0];
+    assert.ok(exact.inputSchema, query);
+    assert.deepEqual(matches[0].example, exact.example, query);
+    if (query === "ui action=act") assert.deepEqual(matches[0], exact);
+    else assert.deepEqual(matches[0].required, exact.inputSchema.required, query);
+    assert.ok(matches.slice(1).every(m => !m.inputSchema && !m.example));
+  }
+  const brief = await call("discover", { query: "点击登录按钮" });
+  assert.ok(brief.matches.every(hit => !hit.inputSchema));
+  const full = await call("discover", { query: "点击登录按钮", detail: true });
+  assert.deepEqual(full.matches.map(m => m.id), brief.matches.map(m => m.id));
+  assert.equal(full.matches[0].inputSchema.properties.selector.properties.text.type, "string");
+  assert.ok(JSON.stringify(brief).length < JSON.stringify(full).length);
+  for (const query of ["不要点击登录按钮", "不运行应用", "do not click"]) {
+    assert.deepEqual((await call("discover", { query })).matches, [], query);
   }
   const design = await call("discover", { query:"我有一份本地 HTML 设计稿，要转换成鸿蒙 ArkUI，想知道该准备什么、如何保证视觉检查有效。" });
   assert.equal(design.matches[0].id, "project.export_page");
   assert.ok(design.matches.some(m => m.id === "ui.visual"));
   const displays = await call("discover", { query:"屏幕密度和刷新率" });
   assert.equal(displays.matches[0].id, "ui.displays");
-  assert.equal(displays.matches[0].example.options.all, true);
+  assert.equal(displays.matches[0].example.all, true);
   const symbolize = await call("discover", { query:"diagnose.symbolize" });
   assert.match(symbolize.matches[0].inputSchema.properties.file.description, /ELF/);
   const { matches } = await call("discover", { query:"device.profiler" });
@@ -93,7 +140,7 @@ test("intent search distinguishes tasks and narrows nested operation enums", asy
   assert.deepEqual((await call("discover", { query:"nothingmatchesthis" })).matches, []);
 });
 
-test("options reject ambiguous, reserved and misplaced keys before dispatch. Metrics omit caller data", async t => {
+test("retired options, reserved and misplaced keys are rejected before dispatch. Metrics omit caller data", async t => {
   const { client, call } = await session(t);
   const secret = "private-test-123";
   for (const options of [null, [], { action:"clear" }, { options:{} }, { view:"full" }, { target:secret },
@@ -103,7 +150,8 @@ test("options reject ambiguous, reserved and misplaced keys before dispatch. Met
     assert.equal(invalid.data.discover.query, "device.list");
   }
   const hiddenWrite = await client.call("device", {action:"sqlite",sql:"DELETE FROM t",db:":memory:",options:{write:true}});
-  assert.match(hiddenWrite.data.error.message,/top level/);
+  assert.equal(hiddenWrite.data.error.code, "INVALID_INPUT");
+  assert.deepEqual(hiddenWrite.data.error.details.unknown, ["options"]);
   for (const action of ["constructor","__proto__",secret]) {
     assert.equal((await client.call("device",{action})).data.error.code, "INVALID_INPUT");
   }
@@ -118,7 +166,7 @@ test("options reject ambiguous, reserved and misplaced keys before dispatch. Met
   assert.equal(stats.operations.find(x=>x.operation==="device.profiler").errors,0);
 });
 
-test("summary paging has no gaps, explicit limits win and flat v4 calls still work", async t => {
+test("summary paging has no gaps and explicit top-level limits win", async t => {
   const { directory:project, call } = await session(t);
   fs.mkdirSync(path.join(project,"AppScope"));
   fs.mkdirSync(path.join(project,"entry/src/main/ets"), { recursive:true });
@@ -127,7 +175,7 @@ test("summary paging has no gaps, explicit limits win and flat v4 calls still wo
   fs.writeFileSync(path.join(project,"entry/src/main/module.json5"), '{module:{type:"entry"}}');
   for (let i=0; i<12;i++) fs.writeFileSync(path.join(project,"entry/src/main/ets",i+".ets"), "function sample() {}");
   const args = { action:"query", project, query:"sample" };
-  const first = await call("code", {...args,view:"summary",options:{include_code:true}});
+  const first = await call("code", {...args,view:"summary",include_code:true});
   assert.equal(first.hits.length,5);
   assert.equal(first.next_offset,5);
   const next = await call("code", {...args,view:"summary",offset:first.next_offset,limit:8,include_code:true});
@@ -150,4 +198,27 @@ test("Skill comparison is read-only and does not reveal local edits", async t =>
   assert.deepEqual(changed.map(s=>s.name),["hmos-performance"]);
   assert.doesNotMatch(JSON.stringify(changed),/private-note/);
   assert.ok(fs.readFileSync(file,"utf8").endsWith("private-note"));
+});
+
+test("API scan refuses empty, mixed, or unsupported scopes before opening a project", async t => {
+  const { client } = await session(t);
+  const project = path.resolve("nonexistent-scan-fixture");
+  for (const args of [{ files: [] }, { modules: [] }, { files: ["a.ets"], modules: ["entry"] }, { files: ["a.ets", "unknown.ts"] }]) {
+    const result = await client.call("code", { action: "api_scan", project, ...args });
+    assert.equal(result.data.error.code, "INVALID_INPUT");
+    assert.match(result.data.error.message, /API scan/);
+  }
+});
+
+test("retired wrappers and selector aliases cannot reach a device under either profile", async t => {
+  for (const profile of ["focused", "full"]) {
+    const { client } = await session(t, profile);
+    for (const args of [{ action: "assert", options: { visible: { key: "ready" } } },
+      { action: "assert", visible: { text: "Ready", exact: true } },
+      { action: "act", steps: [{ op: "click", selector: { text: "Ready", exact: false } }] }]) {
+      const r = await client.call("ui", args);
+      assert.equal(r.data.error.code, "INVALID_INPUT");
+      assert.match(r.data.error.message, /options|exact/);
+    }
+  }
 });

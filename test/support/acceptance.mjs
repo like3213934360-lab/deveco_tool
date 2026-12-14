@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import { isIPv4 } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import JSON5 from "json5";
@@ -105,6 +106,18 @@ export async function session(t, env = {}) {
   return { client, call, raw, job, directory, run, receipt, defer };
 }
 
+export function checkDevice(kind, target, info) {
+  assert.equal(info.target, target, "Select the exact HDC target, not a device alias");
+  const emulator = /emulator/i.test(`${info.model} ${info.name}`);
+  if (kind === "emulator") return assert.ok(info.emulator?.name && emulator, "Select the explicit running emulator");
+  assert.ok(!info.emulator && !emulator && info.model, "Select a physical device");
+  if (kind === "usb") return assert.ok(!target.includes(":"), "Select the USB physical device");
+  assert.equal(kind, "tcp", "Select usb, tcp or emulator explicitly");
+  const match = /^([\d.]+):(\d{1,5})$/.exec(target);
+  assert.ok(match && isIPv4(match[1]) && !/^(?:0|127)\./.test(match[1]) && +match[2] > 0 && +match[2] <= 65535,
+    "Select the network phone by its exact non-loopback IPv4:port");
+}
+
 export async function app(t, device = true, kind = process.env.E2E_DEVICE_KIND ?? "usb") {
   const target = device ? required("E2E_TARGET") : undefined, project = required("E2E_PROJECT");
   assert.ok(path.isAbsolute(project));
@@ -113,12 +126,11 @@ export async function app(t, device = true, kind = process.env.E2E_DEVICE_KIND ?
   const context = await session(t);
   const { call } = context, info = device ? await call("device", { action: "info", target }) : undefined;
   if (device) {
-    assert.ok(["usb", "emulator"].includes(kind), "Select an explicit supported acceptance device kind");
-    if (kind === "emulator") assert.ok(info.emulator?.name && /emulator/i.test(`${info.model} ${info.name}`), "Select the explicit running emulator");
-    else assert.ok(!target.includes(":") && !/emulator/i.test(`${info.model} ${info.name}`), "Select the USB physical device");
+    checkDevice(kind, target, info);
+    t.diagnostic(`Acceptance device: ${kind} ${info.model}`);
   }
   const ui = (args) => call("ui", { target, ...args });
-  const visible = async (text) => assert.equal((await ui({ action: "assert", visible: { text, exact: true }, timeout_ms: 5000 })).passed, true);
+  const visible = async (text) => assert.equal((await ui({ action: "assert", visible: { text, text_match: "exact" }, timeout_ms: 5000 })).passed, true);
   const launch = () => call("run", { action: "launch", project, target });
   const file = "entry/src/main/ets/pages/Index.ets";
   const lsp = (op, args = {}) => call("code", { action: "lsp", project, file, op, ...args });

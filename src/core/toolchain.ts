@@ -8,7 +8,7 @@ import type { Command } from "./proc.js";
 
 export type Component =
   | "node" | "java" | "ohpm" | "hvigor" | "hdc" | "arkts" | "clangd" | "llvmReadelf" | "llvmSymbolizer"
-  | "linter" | "apiscan" | "emulator" | "signer" | "etsLoader" | "appanalyzer";
+  | "linter" | "apiscan" | "emulator" | "previewer" | "signer" | "etsLoader" | "appanalyzer";
 
 export interface Toolchain {
   root: string;
@@ -24,28 +24,28 @@ let cached: { key: string; value: Toolchain } | undefined;
 /** Cheap discovery: stat only. Cached until the configured root changes. */
 export function toolchain(): Toolchain {
   const cfg = config();
-  const fallback =
+  const platformStudio =
     process.platform === "darwin"
       ? "/Applications/DevEco-Studio.app"
       : process.platform === "win32"
         ? "C:\\Program Files\\Huawei\\DevEco Studio"
         : "";
-  const requested = cfg.clt || cfg.studio || process.env.DEVECO_HOME || fallback;
+  const requested = cfg.clt ?? cfg.studio ?? process.env.DEVECO_HOME ?? platformStudio;
   invariant(requested && fs.existsSync(requested), "TOOLCHAIN_MISSING",
     "DevEco Studio or Command Line Tools not found",
     { searched: requested || null },
     'Set "studio" or "clt" in the JSON file referenced by DEVECO_CONFIG');
-  const key = `${requested}|${cfg.java_home ?? ""}|${cfg.appanalyzer_clt ?? ""}|${cfg.profiler_clt ?? ""}`;
+  const kind: Toolchain["kind"] = cfg.clt ? "clt" : "studio";
+  const javaHome = cfg.java_home ?? (kind === "clt" ? process.env.JAVA_HOME : undefined);
+  const key = JSON.stringify([kind, requested, javaHome, cfg.appanalyzer_clt, cfg.profiler_clt]);
   if (cached?.key === key) return cached.value;
 
   const root = fs.realpathSync.native(requested);
-  const kind: Toolchain["kind"] = cfg.clt ? "clt" : "studio";
   const content = kind === "studio" && fs.existsSync(path.join(root, "Contents")) ? path.join(root, "Contents") : root;
   const tools = kind === "studio" ? path.join(content, "tools") : content;
   const sdk = path.join(content, "sdk");
   const win = process.platform === "win32";
   const exe = (name: string) => (win ? `${name}.exe` : name);
-  const javaHome = cfg.java_home || (kind === "clt" ? process.env.JAVA_HOME : undefined);
   const analyzerRoots = cfg.appanalyzer_clt ? [path.resolve(cfg.appanalyzer_clt)] : [
     ...(kind === "clt" ? [root] : []),
     ...(process.platform === "darwin" ? [path.join(os.homedir(), "Library/Huawei/CommandLineTools")] : []),
@@ -57,6 +57,7 @@ export function toolchain(): Toolchain {
       : [path.join(content, "jbr/Contents/Home/bin", exe("java")), path.join(content, "jbr/bin", exe("java"))],
     ohpm: [path.join(tools, "ohpm/bin/pm-cli.js")],
     hvigor: [path.join(tools, "hvigor/bin/hvigorw.js")],
+    previewer: [path.join(sdk, "default/openharmony/previewer/common/bin", exe("Previewer"))],
     hdc: [path.join(sdk, "default/openharmony/toolchains", exe("hdc")), path.join(sdk, "openharmony/toolchains", exe("hdc"))],
     arkts: [path.join(content, kind === "clt" ? "arkts-lsp/lib/out/standardIndex/index.js" : "plugins/openharmony/ace-server/out/standardIndex/index.js")],
     clangd: [path.join(sdk, "default/openharmony/native/llvm/bin", exe("clangd"))],

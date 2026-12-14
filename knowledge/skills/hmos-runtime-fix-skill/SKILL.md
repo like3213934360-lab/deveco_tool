@@ -71,10 +71,10 @@ Check `type` against the fault header and crashing thread in `frames`. Treat `gu
 - `cppcrash` (native) — check the signal (e.g. `SIGSEGV`) and group `#… pc` frames by library. For each library use its matching local ELF with debug information, the Build ID from the report and 1–40 image-relative hexadecimal PC offsets. Stop if the ID is missing or mismatched.
 - `appfreeze` indicates a hang. For `unknown` or conflicting evidence, request the complete report before assigning a cause.
 
-Native example for the focused profile (`discover query=diagnose.symbolize` shows the active schema). Replace the example values with those for the same library.
+Use `discover query=diagnose.symbolize` to check the fields. Replace these example values with those for the same library.
 
 ```text
-diagnose action=symbolize file="/absolute/debug/libentry.so" options={"build_id":"28ecad2b6a815087c25e2126360b8cc5ea47c322","pc":["00001cb4"]}
+diagnose action=symbolize file="/absolute/debug/libentry.so" build_id="28ecad2b6a815087c25e2126360b8cc5ea47c322" pc=["00001cb4"]
 ```
 
 Check each returned frame's `status`. Only `source` gives a file and line in `symbols`. Report `symbol` as a function only and `unresolved` as an unknown location.

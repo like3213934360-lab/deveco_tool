@@ -4,7 +4,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
-import { violations, legal, runtime } from "../fixtures/checker.mjs";
+import { violations, legal, runtime, routeMap } from "../fixtures/checker.mjs";
 import { session, required, hashes, isAppInstalled } from "../support/acceptance.mjs";
 import { waitJob } from "../support/mcp.mjs";
 
@@ -18,6 +18,9 @@ test("checker file scope and complete report", async (t) => {
   fs.writeFileSync(path.join(project, helper), Array.from({ length: 61 }, (_, i) => `export const bad${i}: string = ${i};`).join("\n"));
   fs.writeFileSync(path.join(project, file), "import { bad0 } from './Helper';\n@Entry\n@Component\nstruct Index { build() { Column() { Text(bad0) } } }\n");
   fs.writeFileSync(path.join(project, typescript), "export const typed: string = 1;\n");
+  const sentinel = path.join(project, ".cache", "arkts-check", "caller");
+  fs.mkdirSync(path.dirname(sentinel), { recursive: true });
+  fs.writeFileSync(sentinel, "preserve");
   const before = hashes(project);
   for (const files of [[], ["missing.ets"], [file, "missing.ets"], ["entry/src/main/ets"], ["AppScope/app.json5"]]) {
     const rejected = await raw("code", { action: "check", project, files, fix: true });
@@ -54,6 +57,22 @@ test("checker file scope and complete report", async (t) => {
   assert.equal(all.scope.mode, "project");
   assert.equal(all.scope.requested_files, null);
   assert.ok(all.files > 1, "Omitting files still checks the project");
+  assert.equal(fs.readFileSync(sentinel, "utf8"), "preserve", "A checker must not delete caller-owned caches");
+
+  const empty = path.join(directory, "config-only"), main = path.join(empty, "nested/feature/src/main");
+  const profiles = path.join(main, "resources/base/profile");
+  fs.mkdirSync(profiles, { recursive: true });
+  fs.writeFileSync(path.join(empty, "build-profile.json5"), JSON.stringify({
+    app: { products: [{ name: "default" }] }, modules: [{ name: "feature", srcPath: "./nested/feature" }],
+  }));
+  fs.writeFileSync(path.join(main, "module.json5"), '{module:{name:"feature",type:"feature",pages:"$profile:pages"}}');
+  fs.writeFileSync(path.join(profiles, "pages.json"), '{\n  "src": [\n    "pages/Missing"\n  ]\n}');
+  const snapshot = hashes(empty);
+  const config = await call("code", { action: "check", project: empty, fix: true });
+  assert.equal(config.files, 0);
+  assert.equal(config.passed, false);
+  assert.deepEqual(config.issues.map(i => [i.rule, i.line]), [["page-file-exists", 3]]);
+  assert.deepEqual(hashes(empty), snapshot);
 });
 
 test("checker resolves generated profiles by importing module and product", async (t) => {
@@ -80,6 +99,36 @@ test("checker resolves generated profiles by importing module and product", asyn
   const inspect = (files) => call("code", { action: "check", project, product: "selected", files });
   const checked = await inspect([entry, widget]);
   assert.equal(checked.errors, 0, JSON.stringify(checked.issues));
+  const base = "features/widget/src/main";
+  write(`${base}/module.json5`, String.raw`{
+    module: { name: "widget", type: "feature", pages: "$profile:custom_pages", routerMap: "$profile:routes",
+      definePermissions: [{ name: "demo.OWN" }],
+      requestPermissions: [ // ohos.permission.CAMERA
+        {name: 'demo.OWN'},
+        {name: 'ohos.permission.CAM\u0045RA'},
+        {name: 'ohos.permission.INVALID_X'}
+      ]
+    }
+  }`);
+  const unused = `${base}/ets/Unused.ets`;
+  write(unused, "export const invalid: string = 2;\n");
+  const profiles = `${base}/resources/base/profile`;
+  write(`${profiles}/custom_pages.json`, '{"src":["pages/Missing"]}');
+  write(`${profiles}/routes.json`, '{"routerMap":[{"name":"test","buildFunction":"entry"}]}');
+  write("entry/src/main/resources/base/profile/route_map.json", "unreferenced profile");
+  const rules = async (product) => {
+    const result = await call("code", { action: "check", project, product });
+    assert.equal(result.issues.some(i => i.file === path.normalize(unused)), product === "selected", product);
+    return result.issues.filter(i => /^(permission-|page-|route-map-)/.test(i.rule));
+  };
+  const issues = await rules("selected");
+  assert.deepEqual(issues.map(d => d.rule).sort(), [
+    "page-file-exists", "permission-name-exists", "permission-reason-required", "permission-usedscene-recommended", "route-map-missing-key",
+  ]);
+  assert.ok(issues.every(d => d.file.startsWith(path.normalize(base))));
+  assert.equal(issues.find(d => d.rule === "permission-reason-required").line, 6);
+  assert.equal(issues.find(d => d.rule === "permission-name-exists").line, 7);
+  assert.deepEqual(await rules("default"), [], "Unselected module profiles and unreferenced files are outside the check");
   write(widgetProfile, "export const CHANNEL: string = 'wrong';\n");
   const changed = await inspect([entry]);
   assert.ok(changed.issues.some((issue) => issue.file === path.normalize(widget) && /assignable/i.test(issue.message)), JSON.stringify(changed.issues));
@@ -93,7 +142,7 @@ test("checker fix retains one current project diagnostic", async (t) => {
   const project = path.join(directory, "fix"), source = "entry/src/main/ets/pages/Index.ets";
   await call("project", { action: "create", project, app_name: "Fix", bundle_name: "com.devecomcp.fix" });
   fs.writeFileSync(path.join(project, source), '@Entry\n@Component\nstruct Index {\n  @Local count: number = 0\n  build() { Column() { Text(`${this.count}`) } }\n}\n');
-  fs.writeFileSync(path.join(project, "entry/src/main/resources/base/profile/route_map.json"), JSON.stringify({ routerMap: [{ name: "Page" }] }));
+  routeMap(project, JSON.stringify({ routerMap: [{ name: "Page" }] }));
   const before = await call("code", { action: "check", project });
   assert.ok(before.issues.some(d => d.rule === "component-decorator-version-mismatch"));
   const expected = before.issues.filter(d => d.rule === "route-map-missing-key");
@@ -195,7 +244,7 @@ test("checker runtime claims", async (t) => {
         if (rule.startsWith("nav-destination")) await call("ui", { action: "act", target, op: "click", selector: { key: "go" } });
         const expected = rule === "nav-destination-single-builder" ? "B" : rule === "nav-destination-root-node" ? "ROUTED" : "Hello World";
         if (rule !== "object-link-observed-type") assert.equal((await call("ui", { action: "assert", target,
-          [rule === "nav-destination-single-builder" ? "visible" : "hidden"]: { text: expected, exact: true }, timeout_ms: 5000 })).passed, true);
+          [rule === "nav-destination-single-builder" ? "visible" : "hidden"]: { text: expected, text_match: "exact" }, timeout_ms: 5000 })).passed, true);
       }
     } catch (error) { failure = error; throw error; }
     finally {

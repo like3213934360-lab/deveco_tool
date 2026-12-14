@@ -4,7 +4,9 @@ import { invariant } from "../core/errors.js";
 import { atomicWrite, sha256 } from "../core/files.js";
 import type { Verdict } from "./evidence.js";
 
-export interface Metric { value: number; direction: "lower" | "higher" }
+export const baselineName = /^[\w.-]{1,80}$/;
+
+interface Metric { value: number; direction: "lower" | "higher" }
 export interface Measurement { metrics: Record<string, Metric>; diagnostics?: string[] }
 
 /** Stable diagnostic identities exclude line movement but preserve code, file and message. */
@@ -13,7 +15,7 @@ export function diagnosticKeys(issues: { file?: string; code?: string | number; 
 }
 
 /** Match environment and measurement method exactly before comparing values. */
-export function compareMeasurement(previous: Measurement, current: Measurement, tolerancePercent: number) {
+function compareMeasurement(previous: Measurement, current: Measurement, tolerancePercent: number) {
   const regression: { metric: string; before: number; after: number; allowed_percent: number }[] = [];
   invariant(Object.keys(previous.metrics).sort().join() === Object.keys(current.metrics).sort().join(), "BASELINE_INCOMPATIBLE", "Measured metrics differ from baseline");
   for (const [name, metric] of Object.entries(current.metrics)) {
@@ -29,7 +31,7 @@ export function compareMeasurement(previous: Measurement, current: Measurement, 
 
 /** Recording is explicit and never reported as a passing comparison. */
 export function qualityBaseline(project: string, name: string, context: unknown, measurement: Measurement, mode: "compare" | "record", tolerancePercent = 0) {
-  invariant(/^[\w.-]{1,80}$/.test(name), "INVALID_INPUT", "Invalid quality baseline name");
+  invariant(baselineName.test(name), "INVALID_INPUT", "Invalid quality baseline name");
   invariant(Object.keys(measurement.metrics).length || measurement.diagnostics, "EVIDENCE_MISSING", "No measured data to baseline");
   const file = path.join(project, ".arkpilot", "quality-baselines", `${name}.json`), identity = sha256(JSON.stringify(context));
   if (mode === "record") {

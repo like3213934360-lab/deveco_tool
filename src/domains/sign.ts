@@ -3,12 +3,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { invariant, ToolError } from "../core/errors.js";
-import { atomicWrite, clip, readJson5 } from "../core/files.js";
+import { atomicWrite, clip, isFile, JsonObjectBoundary, readJson5 } from "../core/files.js";
 import { run } from "../core/proc.js";
 import { toolchain, toolCommand } from "../core/toolchain.js";
-import { credentials, serviceBase } from "./auth.js";
+import { credentials, serviceBase, teams } from "./auth.js";
 import { shell } from "./device.js";
-import { inspectProject } from "./project.js";
+import { inspectProject, moduleManifest, type Module } from "./project.js";
 
 /** AppGallery Connect API; DEVECO_AGC_URL points tests at a local mock (never set in normal use). */
 
@@ -76,33 +76,38 @@ export function decryptPassword(hex: string, storeFile: string) {
 
 /* ------------------------------ cloud requests ------------------------------ */
 
-export async function request(team: string, route: string, method: string, body?: unknown, signal?: AbortSignal) {
-  let auth = await credentials("developer", false, signal);
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const cloud = await serviceBase(auth.region, "agcsign", signal);
-    const response = await fetch(cloud + route, {
-      method, redirect: "error",
-      headers: { uid: auth.userId, teamId: team, oauth2Token: auth.access, "Content-Type": "application/json" },
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      signal: AbortSignal.any([AbortSignal.timeout(30000), ...(signal ? [signal] : [])]),
-    });
-    if (response.status === 401 && attempt === 0) { auth = await credentials("developer", true, signal); continue; }
-    const text = await response.text();
-    invariant(response.ok, "HTTP_ERROR", `AppGallery Connect returned HTTP ${response.status} ${response.statusText}`,
-      { body: text.slice(0, 500) }, response.status === 403 ? "The account lacks AGC permission for this team, or a proxy blocks connect-api.cloud.huawei.com" : undefined);
-    const data = text ? (JSON.parse(text) as Record<string, any>) : {};
-    if (data.ret && data.ret.code !== 0) {
-      const hint = /205389938/.test(text) ? "Profile limit reached: delete old debug profiles in AGC"
-        : /205389859/.test(text) ? "Device limit reached: remove unused devices in AGC"
-        : /205389872/.test(text) ? "Certificate limit reached for this team. Keep existing signing material and build with it; request additional quota in AGC. Auto replacement also needs a free slot and never revokes a working certificate to make room."
-        : /205389904/.test(text) ? "This account is not enabled for HarmonyOS app development in this team: apply for the permission in AppGallery Connect, or use another team (auth action=teams)"
-        : /agreement/i.test(text) ? "Sign the HUAWEI Developer Basic Service Agreement in AppGallery Connect or DevEco Studio first"
-        : /205389830/.test(text) ? "A profile with this name already exists: use another name" : undefined;
-      throw new ToolError("SIGN_CLOUD_REJECTED", `AGC rejected ${route} (${data.ret.code}): ${data.ret.msg ?? ""}`, undefined, hint);
-    }
-    return data;
+const CERTIFICATE_LIST = "/api/cps/harmony-cert-manage/v1/cert/list";
+
+export async function request(team: string, route: string, method: "POST" | "GET" | "DELETE", body?: unknown, signal?: AbortSignal) {
+  const auth = await credentials("developer", signal);
+  const cloud = await serviceBase(auth.region, "agcsign", signal);
+  const response = await fetch(cloud + route, {
+    method, redirect: "error",
+    headers: { uid: auth.userId, teamId: team, oauth2Token: auth.access, "Content-Type": "application/json" },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    signal: AbortSignal.any([AbortSignal.timeout(30000), ...(signal ? [signal] : [])]),
+  });
+  if (response.status === 401) {
+    await response.body?.cancel();
+    throw new ToolError("AUTH_REQUIRED", "AppGallery Connect rejected the developer login", { method, status: 401 },
+      "Sign in again. Check the current cloud state before issuing another write.");
   }
-  throw new ToolError("AUTH_REQUIRED", "Developer login expired");
+  const text = await response.text();
+  invariant(response.ok, "HTTP_ERROR", `AppGallery Connect returned HTTP ${response.status} ${response.statusText}`,
+    { body: text.slice(0, 500) }, response.status === 403 ? "The account lacks AGC permission for this team, or a proxy blocks connect-api.cloud.huawei.com" : undefined);
+  const data = text ? (JSON.parse(text) as Record<string, any>) : {};
+  invariant(data && typeof data === "object" && !Array.isArray(data) &&
+    (!Object.hasOwn(data, "ret") || Number.isSafeInteger(data.ret?.code)), "EVIDENCE_MISSING", "Invalid AGC response");
+  if (data.ret && data.ret.code !== 0) {
+    const hint = /205389938/.test(text) ? "Profile limit reached: delete old debug profiles in AGC"
+      : /205389859/.test(text) ? "Device limit reached: remove unused devices in AGC"
+      : /205389872/.test(text) ? "Certificate limit reached for this team. Keep existing signing material and build with it; request additional quota in AGC. Auto replacement also needs a free slot and never revokes a working certificate to make room."
+      : /205389904/.test(text) ? "This account is not enabled for HarmonyOS app development in this team: apply for the permission in AppGallery Connect, or use another team (auth action=teams)"
+      : /agreement/i.test(text) ? "Sign the HUAWEI Developer Basic Service Agreement in AppGallery Connect or DevEco Studio first"
+      : /205389830/.test(text) ? "A profile with this name already exists: use another name" : undefined;
+    throw new ToolError("SIGN_CLOUD_REJECTED", `AGC rejected ${route} (${data.ret.code}): ${data.ret.msg ?? ""}`, undefined, hint);
+  }
+  return data;
 }
 
 export async function download(team: string, source: string, file: string, signal?: AbortSignal) {
@@ -117,40 +122,75 @@ export async function download(team: string, source: string, file: string, signa
   return file;
 }
 
-/**
- * Team for AGC calls. Read-only calls default to the personal team. Calls that create or delete
- * something in AGC (write=true) must not guess when the account belongs to several teams: they fail
- * with TEAM_AMBIGUOUS listing the teams, so the agent asks the user.
- */
-export async function teamId(team?: string, write = false) {
+/** Only read-only AGC operations may default to the personal team. */
+export async function teamId(team: string | undefined, mode: "read" | "write", signal: AbortSignal) {
+  signal.throwIfAborted();
   if (team) return team;
-  const auth = await credentials("developer");
-  if (write) {
-    const { teams } = await import("./auth.js");
-    const list = (await teams()).teams;
-    invariant(list.length > 0, "EVIDENCE_MISSING", "The account returned no selectable developer teams; pass an explicit team after inspection");
-    if (list.length > 1)
-      throw new ToolError("TEAM_AMBIGUOUS", `This account belongs to ${list.length} developer teams and no team was given`, { teams: list },
-        "Do not choose on your own: ask the user which team to use, then call again with team=<id>");
-    if (list.length === 1) return list[0]!.id;
+  if (mode === "read") return (await credentials("developer", signal)).userId;
+  const list = (await teams(signal)).teams;
+  invariant(list.length > 0, "EVIDENCE_MISSING", "The account returned no selectable developer teams; pass an explicit team after inspection");
+  invariant(list.length === 1, "TEAM_AMBIGUOUS", `This account belongs to ${list.length} developer teams and no team was given`, { teams: list },
+    "Do not choose on your own: ask the user which team to use, then call again with team=<id>");
+  return list[0]!.id;
+}
+
+/** A refusal of the write is definitive. A failed read after a write never is. */
+async function signingReceipt<T>(stage: string, phase: "submit" | "confirm", response: Promise<T>) {
+  try { return await response; }
+  catch (error) {
+    if (phase === "submit" && error instanceof ToolError && ["SIGN_CLOUD_REJECTED", "AUTH_REQUIRED"].includes(error.code)) throw error;
+    throw new ToolError("EFFECT_UNCERTAIN", `Cannot confirm AGC ${stage}`,
+      { stage, phase, cause: (error as Error).message }, "Inspect the AGC inventory before any further write. Resume an automatic job to reconcile.");
   }
-  return auth.userId;
 }
 
 export async function listCertificates(team: string, signal?: AbortSignal) {
-  const data = await request(team, "/api/cps/harmony-cert-manage/v1/cert/list", "POST", undefined, signal);
-  return ((data.certList ?? []) as { id: string; certName: string; certType: number; expireTime?: string; certObjectId: string }[])
-    .map((c) => ({ id: c.id, name: c.certName, type: c.certType === 1 ? "debug" : "release", expires: c.expireTime, object: c.certObjectId }));
+  const data = await request(team, CERTIFICATE_LIST, "POST", undefined, signal);
+  invariant(Array.isArray(data.certList), "EVIDENCE_MISSING", "AGC returned no certificate inventory");
+  const ids = new Set<string>();
+  return (data.certList as { id: string; certName: string; certType: number; expireTime?: string; certObjectId: string }[])
+    .map((c) => {
+      invariant(c?.id && !ids.has(c.id) && c.certName && (c.certType === 1 || c.certType === 2), "EVIDENCE_MISSING", "Invalid or duplicate AGC certificate record");
+      ids.add(c.id);
+      return { id: c.id, name: c.certName, type: c.certType === 1 ? "debug" : "release", expires: c.expireTime, object: c.certObjectId };
+    });
 }
+
+interface CertificatePlan { team: string; certName: string; beforeIds: string[]; type: "debug" | "release" }
+
+export async function confirmCertificate(plan: CertificatePlan, signal?: AbortSignal) {
+  const list = await signingReceipt("certificate", "confirm", listCertificates(plan.team, signal));
+  const fresh = list.filter(c => c.name === plan.certName && !plan.beforeIds.includes(c.id));
+  invariant(fresh.length === 1, "EFFECT_UNCERTAIN", "Cannot identify exactly one new certificate for this request", { matches: fresh.length });
+  return fresh[0]!;
+}
+
+export async function issueCertificate(plan: CertificatePlan, csr: string, signal?: AbortSignal) {
+  await signingReceipt("certificate", "submit", request(plan.team, "/api/cps/harmony-cert-manage/v1/cert/add", "POST",
+    { csr, certName: plan.certName, certType: plan.type === "debug" ? "1" : "2" }, signal));
+  return confirmCertificate(plan, signal);
+}
+
 export async function listDevices(team: string, signal?: AbortSignal) {
   const out: { id: string; udid: string; name: string }[] = [];
+  const ids = new Set<string>(), udids = new Set<string>();
+  let total: number | undefined;
   for (let page = 1; page <= 50; page++) {
     const data = await request(team, `/api/cps/device-manage/v1/device/list?encodeFlag=0&start=${page}&pageSize=100`, "GET", undefined, signal);
-    const list = (data.list ?? []) as { id: string; udid: string; deviceName: string }[];
-    out.push(...list.map((d) => ({ id: d.id, udid: d.udid, name: d.deviceName })));
-    if (out.length >= (data.totalCount ?? 0) || list.length === 0) break;
+    const { list, totalCount } = data;
+    invariant(Array.isArray(list) && Number.isSafeInteger(totalCount) && totalCount >= 0 && totalCount <= 5000 &&
+      (total === undefined || total === totalCount) && out.length + list.length <= totalCount && (list.length || totalCount === 0),
+      "EVIDENCE_MISSING", "Incomplete or inconsistent AGC device inventory", { page, received: out.length });
+    total = totalCount;
+    for (const d of list) {
+      invariant(d?.id && typeof d.udid === "string" && d.udid.trim() && !ids.has(d.id) && !udids.has(d.udid.toUpperCase()),
+        "EVIDENCE_MISSING", "Invalid or duplicate AGC device record", { page });
+      ids.add(d.id); udids.add(d.udid.toUpperCase());
+      out.push({ id: d.id, udid: d.udid, name: d.deviceName });
+    }
+    if (out.length === total) return out;
   }
-  return out;
+  throw new ToolError("EVIDENCE_MISSING", "AGC device inventory exceeded the 50-page limit");
 }
 export async function deleteCertificate(team: string, id: string, signal?: AbortSignal) {
   // AGC answers success for unknown ids: check the list first, and confirm afterwards.
@@ -163,25 +203,45 @@ export async function deleteCertificate(team: string, id: string, signal?: Abort
   return { deleted: id, name: cert.name, type: cert.type };
 }
 
-export async function deviceUdid(target: string, signal?: AbortSignal) {
-  const out = (await shell(target, ["bm", "get", "-u"], signal)).stdout;
-  const udid = /[A-Fa-f0-9]{64}/.exec(out)?.[0]?.toUpperCase();
-  invariant(udid, "DEVICE_UNAVAILABLE", `Cannot read UDID from ${target}`, { output: out.slice(0, 200) });
-  return udid;
+export interface SigningDevice { udid: string; deviceType: string }
+export async function signingDevice(target: string, signal?: AbortSignal): Promise<SigningDevice> {
+  const result = await shell(target, ["bm get -u && param get const.product.devicetype"], signal);
+  signal?.throwIfAborted();
+  const match = /^(?:udid of current device is\s*:\s*)?([a-f0-9]{64})\s+(\w+)$/i.exec(result.stdout.trim());
+  const type = match?.[2]?.toLowerCase();
+  const deviceType = type === "wearable" ? "2" : type === "tv" ? "3"
+    : type && ["phone", "tablet", "2in1", "pc", "default"].includes(type) ? "4" : undefined;
+  invariant(result.code === 0 && !result.truncated && !result.stderr.trim() && match && deviceType, "DEVICE_OUTPUT_INVALID",
+    "Cannot verify the device UDID and type for signing", { target, code: result.code });
+  return { udid: match[1]!.toUpperCase(), deviceType };
+}
+
+/** Only send missing registrations. Recovery is read-only, even if the original device disconnected. */
+export async function registerDevices(team: string, devices: SigningDevice[], signal?: AbortSignal, reconcile = false) {
+  const confirm = () => signingReceipt("devices", "confirm", listDevices(team, signal));
+  let list = await (reconcile ? confirm() : listDevices(team, signal));
+  const present = ({ udid }: SigningDevice) => list.some(d => d.udid.toUpperCase() === udid);
+  const added = new Set<string>();
+  for (const device of devices) {
+    if (present(device)) continue;
+    invariant(!reconcile, "EFFECT_UNCERTAIN", "The AGC inventory does not confirm all requested devices");
+    const { udid, deviceType } = device;
+    await signingReceipt("devices", "submit", request(team, "/api/cps/device-manage/v1/device/add", "POST",
+      { udid, deviceName: `deveco_mcp_${udid.slice(0, 8)}`, deviceType }, signal));
+    list = await confirm();
+    invariant(present(device), "EFFECT_UNCERTAIN", "AGC has not confirmed the requested device registration");
+    added.add(udid);
+  }
+  if (devices.length > 1 && added.size)
+    invariant(devices.every(present), "EFFECT_UNCERTAIN", "A requested device disappeared during registration");
+  return { list, added };
 }
 
 export async function registerDevice(team: string, target: string, signal?: AbortSignal) {
-  const udid = await deviceUdid(target, signal);
-  const existing = await listDevices(team, signal);
-  const found = existing.find((d) => d.udid.toUpperCase() === udid);
-  if (found) return { registered: false, already: true, id: found.id, udid };
-  const type = (await shell(target, ["param", "get", "const.product.devicetype"], signal)).stdout.trim();
-  const deviceType = /wearable/i.test(type) ? "2" : /tv/i.test(type) ? "3" : "4";
-  await request(team, "/api/cps/device-manage/v1/device/add", "POST", { udid, deviceName: `deveco_mcp_${udid.slice(0, 8)}`, deviceType }, signal);
-  const after = await listDevices(team, signal);
-  const added = after.find((d) => d.udid.toUpperCase() === udid);
-  invariant(added, "SIGN_CLOUD_REJECTED", "Device registration was not confirmed");
-  return { registered: true, id: added.id, udid };
+  const device = await signingDevice(target, signal);
+  const { list, added } = await registerDevices(team, [device], signal);
+  const { udid } = device, id = list.find(d => d.udid.toUpperCase() === udid)!.id;
+  return added.has(udid) ? { registered: true, id, udid } : { registered: false, already: true, id, udid };
 }
 
 /* ------------------------------ itemized material ------------------------------ */
@@ -210,9 +270,11 @@ export async function createCertificate(team: string, input: { csr: string; name
   const out = path.resolve(input.out);
   invariant(!fs.existsSync(out), "CONFLICT", `${out} already exists`);
   invariant(fs.existsSync(path.resolve(input.csr)), "NOT_FOUND", `CSR file ${path.resolve(input.csr)} does not exist`, undefined, "Create one with sign action=csr");
-  await request(team, "/api/cps/harmony-cert-manage/v1/cert/add", "POST", { csr: fs.readFileSync(path.resolve(input.csr), "utf8"), certName: input.name, certType: input.type === "debug" ? "1" : "2" }, signal);
-  const cert = (await listCertificates(team, signal)).find((c) => c.name === input.name);
-  invariant(cert, "SIGN_CLOUD_REJECTED", "Created certificate not found in AGC");
+  const before = await listCertificates(team, signal);
+  invariant(!before.some(c => c.name === input.name), "CONFLICT", "AGC already has a certificate with this name");
+  const cert = await issueCertificate({ team, certName: input.name, type: input.type, beforeIds: before.map(c => c.id) },
+    fs.readFileSync(path.resolve(input.csr), "utf8"), signal);
+  invariant(cert.type === input.type && cert.object, "SIGN_MATERIAL_INVALID", "New AGC certificate has the wrong type or lacks its download identifier");
   await download(team, cert.object, out, signal);
   return { certificate: cert.id, name: cert.name, type: cert.type, file: out };
 }
@@ -249,20 +311,15 @@ export async function deleteProfile(team: string, id: string, signal?: AbortSign
  * requestPermissions in src/main and src/ohosTest) that the SDK marks system_basic + NORMAL +
  * provisionEnable (same rule as deveco-cli AclPermissionConfig, read from PermissionDefinitions.json).
  */
-export function projectAclPermissions(modules: { root: string }[], definitionsFile?: string) {
-  const requested = new Set<string>();
-  for (const m of modules) {
-    for (const sub of ["src/main", "src/ohosTest"]) {
-      const file = path.join(m.root, sub, "module.json5");
-      if (!fs.existsSync(file)) continue;
-      const perms = ((readJson5(file).module as { requestPermissions?: { name?: string }[] } | undefined)?.requestPermissions ?? []);
-      for (const p of perms) if (p.name) requested.add(p.name);
-    }
-  }
-  let definitions = definitionsFile ?? "";
-  if (!definitions) try { definitions = path.join(toolchain().sdk, "default/openharmony/toolchains/lib/PermissionDefinitions.json"); } catch { /* no SDK */ }
-  if (!requested.size || !definitions || !fs.existsSync(definitions)) return { requested: [...requested], acl: [] as string[] };
-  const defs = (JSON.parse(fs.readFileSync(definitions, "utf8")) as { definePermissions?: Record<string, unknown>[] }).definePermissions ?? [];
+export function projectAclPermissions(modules: Pick<Module, "root" | "permissions">[], definitionsFile?: string) {
+  const requested = new Set(modules.flatMap(m => [...m.permissions, ...(moduleManifest(m.root, "ohosTest")?.permissions ?? [])]));
+  if (!requested.size) return { requested: [], acl: [] as string[] };
+  const definitions = definitionsFile ?? path.join(toolchain().sdk, "default/openharmony/toolchains/lib/PermissionDefinitions.json");
+  invariant(isFile(definitions), "TOOLCHAIN_MISSING", "SDK permission definitions are required for ACL selection", { file: definitions });
+  let defs: Record<string, unknown>[];
+  try { defs = JSON.parse(fs.readFileSync(definitions, "utf8")).definePermissions; }
+  catch { throw new ToolError("SDK_DATA_INVALID", "Cannot read SDK permission definitions", { file: definitions }); }
+  invariant(Array.isArray(defs) && defs.length && defs.every(d => typeof d?.name === "string"), "SDK_DATA_INVALID", "Invalid SDK permission definitions", { file: definitions });
   const aclNames = new Set(defs.filter((d) => d.availableLevel === "system_basic" && d.availableType === "NORMAL" && d.provisionEnable === true).map((d) => String(d.name)));
   return { requested: [...requested], acl: [...requested].filter((p) => aclNames.has(p)).sort() };
 }
@@ -333,37 +390,29 @@ export async function signPackage(input: { file: string; out: string; project?: 
 }
 
 /** The JSON payload embedded in a signed profile (.p7b is DER; the content is plain JSON inside it). */
-export function profilePayload(p7b: Buffer): Record<string, any> | undefined {
+export function signedProfile(p7b: Buffer) {
   const text = p7b.toString("latin1");
   const start = text.indexOf('{"version-name"') >= 0 ? text.indexOf('{"version-name"') : text.search(/\{"[\w-]+":[^{}]*"bundle-info"|\{\s*"version-code"/);
   if (start < 0) return undefined;
-  // Brace-match from the start (strings may contain braces; track quotes and escapes).
-  let depth = 0, inString = false, end = -1;
-  for (let i = start; i < text.length; i++) {
-    const ch = text[i];
-    if (inString) { if (ch === "\\") i++; else if (ch === '"') inString = false; continue; }
-    if (ch === '"') inString = true;
-    else if (ch === "{") depth++;
-    else if (ch === "}" && --depth === 0) { end = i + 1; break; }
-  }
-  if (end < 0) return undefined;
-  try {
-    return JSON.parse(Buffer.from(text.slice(start, end), "latin1").toString("utf8"));
-  } catch { return undefined; }
-}
-export function profileSummary(p7b: Buffer) {
-  const p = profilePayload(p7b);
-  if (!p) return undefined;
-  try {
-    const date = (s?: number) => (s ? new Date(s * 1000).toISOString() : undefined);
-    return {
-      type: p.type, bundle: p["bundle-info"]?.["bundle-name"], developer: p["bundle-info"]?.["developer-id"],
-      app_distribution: p["app-distribution-type"], devices: p["debug-info"]?.["device-ids"]?.length,
-      valid_from: date(p.validity?.["not-before"]), expires: date(p.validity?.["not-after"]),
-      expired: p.validity?.["not-after"] ? p.validity["not-after"] * 1000 < Date.now() : undefined,
-      acl_permissions: p.acls?.["allowed-acls"],
-    };
-  } catch { return undefined; }
+  const end = new JsonObjectBoundary().scan(text, start);
+  invariant(end > start, "SIGN_MATERIAL_INVALID", "Truncated signing profile");
+  let payload: Record<string, any>;
+  try { payload = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(p7b.subarray(start, end))); }
+  catch { throw new ToolError("SIGN_MATERIAL_INVALID", "Invalid signing profile JSON"); }
+  const date = (seconds?: number) => {
+    if (seconds === undefined) return undefined;
+    const time = new Date(seconds * 1000);
+    invariant(Number.isFinite(seconds) && Number.isFinite(time.valueOf()), "SIGN_MATERIAL_INVALID", "Invalid profile validity period");
+    return time.toISOString();
+  };
+  const until = payload.validity?.["not-after"];
+  const summary = {
+    type: payload.type, bundle: payload["bundle-info"]?.["bundle-name"], developer: payload["bundle-info"]?.["developer-id"],
+    app_distribution: payload["app-distribution-type"], devices: payload["debug-info"]?.["device-ids"]?.length,
+    valid_from: date(payload.validity?.["not-before"]), expires: date(until),
+    expired: until === undefined ? undefined : until * 1000 < Date.now(), acl_permissions: payload.acls?.["allowed-acls"],
+  };
+  return { payload, summary };
 }
 
 export async function verifyPackage(file: string, signal?: AbortSignal) {
@@ -378,7 +427,7 @@ export async function verifyPackage(file: string, signal?: AbortSignal) {
     if (!verified) return { verified: false, reason: text.split("\n").filter((l) => /ERROR/.test(l)).map((l) => l.replace(/^.*ERROR\s*-\s*/, "").trim()).filter(Boolean).slice(0, 3).join("; ") || clip(text, 300) };
     const profileFile = path.join(dir, "profile.p7b");
     const certs = fs.existsSync(path.join(dir, "chain.cer")) ? fs.readFileSync(path.join(dir, "chain.cer"), "utf8").match(/-----BEGIN CERTIFICATE-----/g)?.length : undefined;
-    return { verified: true, certificate_chain: certs, profile: fs.existsSync(profileFile) ? profileSummary(fs.readFileSync(profileFile)) : undefined };
+    return { verified: true, certificate_chain: certs, profile: fs.existsSync(profileFile) ? signedProfile(fs.readFileSync(profileFile))?.summary : undefined };
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

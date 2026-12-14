@@ -27,7 +27,7 @@ const options = z.object({
   reference: local.optional(),
   reference_scale: pixelRatio.optional(),
   component_reference: local.optional(),
-  section: z.enum(["all", "input", "assets", "layout", "risks", "fallbacks"]).optional(),
+  section: z.enum(["all", "input", "assets", "layout", "risks"]).optional(),
 }).strict();
 
 function relative(root: string, file: string) {
@@ -84,7 +84,7 @@ export async function exportDesign(project: Project, plan: string, output: strin
   invariant(!spec.section || output === undefined, "INVALID_INPUT", "section is for read-only design inspection");
   const localAssets = new Map(Object.entries(spec.assets ?? {}));
   invariant(localAssets.size <= 32, "INVALID_INPUT", "Use at most 32 local assets");
-  const { pngGray } = await import("./ui.js");
+  const { pngGray } = await import("./ui-media.js");
   let bytes = 0;
   const media = new Map<string, { bytes: Buffer; sha256: string; ext: string }>();
   const imageIds = new Map<string, string>();
@@ -183,7 +183,7 @@ export async function exportDesign(project: Project, plan: string, output: strin
     const sections = {
       input: { format: input.format, source_sha256: inspection.source_sha256 },
       assets: { media: files, image_ids: inspection.image_ids, reference_sha256: inspection.reference_sha256, component_reference_sha256: inspection.component_reference_sha256 },
-      layout: inspection.layout, risks: inspection.risks, fallbacks: { semantic_reviewed: false },
+      layout: inspection.layout, risks: inspection.risks,
     };
     return { inspected: true, section: spec.section, report: sections[spec.section] };
   }

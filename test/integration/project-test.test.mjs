@@ -7,15 +7,15 @@ import { after, test } from 'node:test';
 import { importFixture } from "../support/bundle.mjs";
 const work = temporaryDirectory("deveco-sdk-reports-");
 fs.symlinkSync(path.resolve('node_modules'),path.join(work,'node_modules'),'junction');
-after(() => { delete globalThis.__sdkReports; fs.rmSync(work,{recursive:true,force:true}); });
+process.env.DEVECO_STATE_DIR = work;
+after(async () => { await m.stopCleanup(); m.closeDatabase(); delete globalThis.__sdkReports; fs.rmSync(work,{recursive:true,force:true}); });
 const f = globalThis.__sdkReports = { root: work, mode: 'valid' };
 fs.mkdirSync(path.join(work, 'src/ohosTest'), {recursive: true});
 fs.writeFileSync(path.join(work, 'src/ohosTest/Probe.test.ets'), '// discovery fixture');
 const bundle = path.join(work, 'test.mjs');
-const m = await importFixture(bundle, {entryPoints: [path.resolve('src/domains/project-test.ts')], plugins: [{name: 'sdk-boundary', setup(b) {
-  b.onResolve({filter: /(?:artifacts|proc|toolchain|hdc-target|project|device)\.js$/}, a => a.importer.replaceAll('\\','/').endsWith('/domains/project-test.ts') ? {path: path.basename(a.path, '.js'), namespace: 'boundary'} : undefined);
+const m = await importFixture(bundle, {stdin: { contents: 'export * from "./src/domains/project-test.ts"; export { closeDatabase } from "./src/core/db.ts"; export { stopCleanup } from "./src/core/artifacts.ts";', resolveDir: path.resolve(".") }, plugins: [{name: 'sdk-boundary', setup(b) {
+  b.onResolve({filter: /(?:proc|toolchain|hdc-target|project|device)\.js$/}, a => a.importer.replaceAll('\\','/').endsWith('/domains/project-test.ts') ? {path: path.basename(a.path, '.js'), namespace: 'boundary'} : undefined);
   b.onLoad({filter: /.*/, namespace: 'boundary'}, a => ({resolveDir: path.resolve('.'), contents: {
-    artifacts: `export function artifactPath(){return {id:'log',file:globalThis.__sdkReports.root+'/build.log'}} export async function commitArtifact(){return {artifact_id:'log'}} export async function saveArtifact(){return {artifact_id:'report'}}`,
     toolchain: `export function toolCommand(_tool,args){return {args}} export function sdkInfo(){return {version:'fixture'}}`,
     project: `export {BuildOutputParser} from ${JSON.stringify(path.resolve('src/domains/project.ts'))}; export function inspectProject(){return {root:globalThis.__sdkReports.root,product:'default',modules:[{name:'entry',root:globalThis.__sdkReports.root}]}}`,
     device: `export async function resolveTarget(target){return target}`,
@@ -38,6 +38,9 @@ const m = await importFixture(bundle, {entryPoints: [path.resolve('src/domains/p
       }`,
   }[a.path]}));
 }}]});
+function hasLog(id) {
+  return /^a_[a-f0-9]{16}$/.test(id) && fs.statSync(path.join(work, 'artifacts', id + '.txt')).isFile();
+}
 async function run(mode, coverage=true) {
   fs.rmSync(path.join(work,'.test'),{recursive:true,force:true});
   f.mode=mode; f.closed=false;
@@ -52,7 +55,7 @@ test('coverage serializes shared SDK writer tasks and retains test verdicts inde
 test('SDK coverage error survives exit zero and includes case evidence', async () => {
   await assert.rejects(run('sdk_failure'),e => {
     assert.equal(e.code,'SDK_COVERAGE_FAILED'); assert.equal(e.details.counts.passed,1);
-    assert.match(e.details.sdk_error,/getInitCoverageData failed/); assert.equal(e.details.log_artifact,'log'); return true;
+    assert.match(e.details.sdk_error,/getInitCoverageData failed/); assert.ok(hasLog(e.details.log_artifact)); return true;
   });
   assert.equal(f.closed,true);
 });
@@ -86,7 +89,7 @@ test('compiler failures precede missing or stale reports and retain source diagn
     try {
       await assert.rejects(run('compile_failure'),e=>{
         assert.equal(e.code,'BUILD_FAILED'); assert.equal(e.details.stage,'compile');
-        assert.equal(e.details.exit_code,code); assert.equal(e.details.log_artifact,'log');
+        assert.equal(e.details.exit_code,code); assert.ok(hasLog(e.details.log_artifact));
         assert.equal(e.details.diagnostics[0].line,7); assert.equal(e.details.diagnostics[0].file,'src/Probe.ets');
         assert.match(e.details.diagnostics[0].message,/Unknown resource/);
         assert.deepEqual(e.details.failed_tasks,['entry:default@UnitTestArkTS']); return true;
@@ -103,7 +106,7 @@ test('non-compile process failures and successful commands without reports remai
     [0,'BUILD SUCCESSFUL','TEST_REPORT_MISSING'],
   ]) {
     f.failure={code,log};
-    try {await assert.rejects(run('no_report',false),e=>e.code===expected&&e.details.exit_code===code&&e.details.log_artifact==='log');}
+    try {await assert.rejects(run('no_report',false),e=>e.code===expected&&e.details.exit_code===code&&hasLog(e.details.log_artifact));}
     finally {delete f.failure;}
   }
 });
@@ -114,7 +117,7 @@ test('SDK emitted descriptions survive exit zero without becoming a root-cause v
     await assert.rejects(run('no_report',false),error=>{
       assert.equal(error.code,'TEST_REPORT_MISSING');
       assert.equal(error.details.exit_code,0);
-      assert.equal(error.details.log_artifact,'log');
+      assert.ok(hasLog(error.details.log_artifact));
       assert.deepEqual(error.details.diagnostics,[{severity:'error',code:'00507016',message:'Testing on C/C++ methods not supported.'}]);
       assert.match(error.hint,/not verified root causes/);
       assert.match(error.hint,/scope filters cases, not entry imports/);

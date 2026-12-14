@@ -66,7 +66,7 @@ function softWrappedLines(expected: string, boxes: TextFragment[]) {
 
 type SystemBars = { status?: string; gesture?: string };
 
-async function measure(page: Page, systemBars?: SystemBars) {
+async function readLayout(page: Page, systemBars?: SystemBars) {
   const layout = await page.evaluateHandle(async (bars) => {
     const elements = [document.documentElement, ...document.querySelectorAll("body, body *")];
     if (elements.length > 3000) throw new Error("Rendered design exceeds 3000 elements");
@@ -204,11 +204,18 @@ async function measure(page: Page, systemBars?: SystemBars) {
   let measured: Awaited<ReturnType<typeof layout.jsonValue>>;
   try { measured = JSON.parse(await layout.evaluate(value => JSON.stringify(value))); }
   finally { await layout.dispose(); }
+  return measured;
+}
+
+async function measure(page: Page, systemBars?: SystemBars) {
   // Computed font-family names the requested stack. Chromium reports the faces used for real glyphs.
   const cdp = await page.context().newCDPSession(page);
   try {
     await cdp.send("DOM.enable");
+    // Enable style tracking on the blank document to avoid reloading an already routed stylesheet.
     await cdp.send("CSS.enable");
+    await page.goto(entry, { waitUntil: "load" });
+    const measured = await readLayout(page, systemBars);
     const { root } = await cdp.send("DOM.getDocument", { depth: 0 });
     const { nodeIds } = await cdp.send("DOM.querySelectorAll", { nodeId: root.nodeId, selector: "html, body, body *" });
     invariant(nodeIds.length === measured.nodes.length, "EVIDENCE_MISSING", "DOM changed before measuring fonts");
@@ -358,14 +365,19 @@ export async function captureHtml(source: string, sourceHash: string, viewport: 
         const file = decodeURIComponent(url.pathname.slice("/source/".length));
         const item = localResource(file, kind);
         await route.fulfill({ body: item.bytes, contentType: item.contentType });
-      } catch (error) { failure ??= error; await route.abort().catch(() => {}); }
+      } catch (error) {
+        failure ??= error;
+        try { await route.abort(); }
+        catch (abortError) {
+          failure = new ToolError("EVIDENCE_MISSING", "Could not abort a failed design request",
+            { cause: String(failure), cleanup: String(abortError) });
+        }
+      }
     });
     for (const scheme of ["light", "dark"] as const) {
       const page = await context.newPage();
       page.on("console", msg => { if (msg.type() === "error") failure ??= new ToolError("CAPABILITY_UNAVAILABLE", "Browser rejected a design resource", { message: msg.text().slice(0, 400) }); });
       await page.emulateMedia({ colorScheme: scheme });
-      await page.goto(entry, { waitUntil: "load" });
-      if (failure) throw failure;
       const measured = await measure(page, systemBars).catch(error => {
         if (failure) throw failure;
         throw new ToolError("EVIDENCE_MISSING", "Could not measure the rendered design or decode its images", { cause: String(error) });

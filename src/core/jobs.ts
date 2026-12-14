@@ -13,7 +13,7 @@ import { MAX_WAIT_MS } from "../registry.js";
  *   between the two is detected on restart and never blindly replayed;
  * - a restarted process resumes from the first incomplete step.
  */
-export type JobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled" | "interrupted" | "needs_input";
+type JobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled" | "interrupted" | "needs_input";
 export interface StepContext<I = any> {
   job_id: string;
   input: I;
@@ -33,7 +33,7 @@ export interface Step<I = any> {
   /** Skip this step (output recorded as null). */
   when?(ctx: StepContext<I>): boolean;
 }
-export interface JobDefinition<I = any> {
+interface JobDefinition<I = any> {
   kind: string;
   steps: Step<I>[];
   summarize?(outputs: Record<string, any>, input: I): unknown;

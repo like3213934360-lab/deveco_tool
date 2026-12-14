@@ -33,7 +33,7 @@ write("app/src/main/resources/base/element/string.json", "{string:[\n{name:'sum'
 write("app/src/main/resources/base/media/icon.png", "not code");
 write("lib/build/ignored.ets", "sum(0)");
 write("lib/oh_modules/ignored.ets", "sum(0)");
-write(".arkpilot/flows/total-view.json", { id: "total-view", name: "Review", app: { bundleName: "demo", module: "entry", ability: "Main" },
+write(".arkpilot/flows/total-view.json", { version: 2, start: { mode: "attach" }, id: "total-view", name: "Review", app: { bundleName: "demo", module: "entry", ability: "Main" },
   steps: [{ id: "tap", action: "tap", selector: { key: "totalView" } }] });
 
 test("manifest overview, per-product paths, outlines and pagination", async () => {

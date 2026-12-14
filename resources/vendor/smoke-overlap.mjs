@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Huawei Device Co., Ltd. SPDX-License-Identifier: Apache-2.0
-// DevEco CLI 1c0955d. Modified for deveco-mcp: bundle only analyzeOverlap and its dependencies as an ES2022 module.
+// Adapted from DevEco CLI 1c0955d for deveco-mcp. Only per-hit conclusions are exposed.
 // packages/cli/src/ui/layout/parsers.ts
 function normalizeHitTestBehavior(raw) {
   if (!raw || raw === "HitTestMode.Default") {
@@ -79,163 +79,37 @@ var PAINTED_TYPES = /* @__PURE__ */ new Set([
   "Shape",
   "XComponent"
 ]);
-var OverlapAnalyzer = class {
-  analyze(raw) {
-    const tree = LayoutTree.from(raw);
-    if (!tree.hasBounds()) {
-      return { hits: [], noBounds: true };
-    }
-    return { hits: new OverlapFinder(tree).find(), noBounds: false };
-  }
-};
 function analyzeOverlap(raw) {
-  return new OverlapAnalyzer().analyze(raw);
+  const tree = LayoutTree.from(raw);
+  if (!tree.hasBounds()) return { hits: [], noBounds: true };
+  return { hits: new OverlapFinder(tree).find(), noBounds: false };
 }
-var OverlapReport = class _OverlapReport {
-  constructor(hits = []) {
-    this.hits = hits;
+
+function affectedLabel(covered, ids) {
+  if (ids.length === 0) return covered.text ? `${covered.path} "${covered.text}"` : covered.path;
+  return ids.map(id => {
+    if (covered.id !== id) return id;
+    const name = covered.type ? `${covered.type}#${id}` : id;
+    return covered.text ? `${name} "${covered.text}"` : name;
+  }).join(", ");
+}
+
+function conclusion({ covered, cover, affectedIds, coverRatio, confidence, emptyBox, direction }) {
+  const who = affectedLabel(covered, affectedIds);
+  const pct = Math.round(coverRatio * 100);
+  if (confidence < EMPTY_BOX_CONFIDENCE) {
+    return `${who} may be covered by "${cover.path}" (hitTest=${cover.hitTest}, ${pct}%, confidence=${confidence}). ` +
+      "The layout tree does not show whether Canvas registers onTouch. Read the source to check onTouch and the cover hitTestBehavior before treating this as a real occlusion.";
   }
-  static REASON_LIMIT = 3;
-  static CANVAS_TOUCH_NOTE = "The layout tree does not show whether Canvas registers onTouch. Read the source to check onTouch and the cover hitTestBehavior before treating this as a real occlusion.";
-  format() {
-    return this.groups().slice(0, _OverlapReport.REASON_LIMIT).map((group) => this.reasonLine(group)).join("\n");
-  }
-  conclusion(hit) {
-    const cover = hit.cover;
-    const name = this.coverTitle(cover);
-    const who = this.affectedLabel(hit);
-    const pct = this.percent(hit.coverRatio);
-    if (this.isCanvasHint(hit)) {
-      return this.uncertainCanvas(
-        who,
-        this.coverPhrase(cover, pct, hit.confidence),
-        ""
-      );
-    }
-    const facts = [
-      cover.id ? `id=${cover.id}` : "no id",
-      `hitTest=${this.hitTestLabel(cover)}`
-    ];
-    if (hit.emptyBox) {
-      facts.push("no visible content in the overlap");
-    }
-    const side = hit.direction ? ` (${hit.direction})` : "";
-    const advice = hit.emptyBox ? "Yield the covered controls with margin/offset, or set hitTestBehavior(HitTestMode.None) on this empty box" : "Move the cover bounds off the covered controls with margin/offset";
-    return `cover "${name}" (${facts.join(", ")}) covers ${who} ${pct}%${side}. ${advice} confidence=${hit.confidence}.`;
-  }
-  /** Bare Canvas hints stay below an empty-box warning. */
-  isCanvasHint(hit) {
-    return hit.confidence < EMPTY_BOX_CONFIDENCE;
-  }
-  groups() {
-    const groups = [];
-    const indexByKey = /* @__PURE__ */ new Map();
-    for (const hit of this.hits) {
-      const key = this.coveredKey(hit);
-      const index = indexByKey.get(key);
-      if (index === void 0) {
-        indexByKey.set(key, groups.length);
-        groups.push([hit]);
-      } else {
-        groups[index].push(hit);
-      }
-    }
-    return groups;
-  }
-  coveredKey(hit) {
-    const covered = hit.covered;
-    const key = covered.id ? `id:${covered.id}` : covered.path ? `path:${covered.path}` : `type:${covered.type ?? ""}:${covered.text ?? ""}`;
-    return `${key}:confidence:${hit.confidence}`;
-  }
-  reasonLine(group) {
-    const first = group[0];
-    if (this.isCanvasHint(first)) {
-      return this.possibleCoverLine(group);
-    }
-    if (group.length === 1) {
-      return first.conclusion ?? this.legacyLine(first);
-    }
-    return this.coverGroupLine(group);
-  }
-  possibleCoverLine(group) {
-    const pcts = group.map((hit) => this.percent(hit.coverRatio));
-    const samePct = pcts.every((pct) => pct === pcts[0]);
-    const covers = group.map(
-      (hit, index) => this.coverPhrase(
-        hit.cover,
-        samePct ? void 0 : pcts[index],
-        hit.confidence
-      )
-    ).join(", ");
-    const leadingPct = samePct ? ` ${pcts[0]}%` : "";
-    return this.uncertainCanvas(
-      this.affectedLabel(group[0]),
-      covers,
-      leadingPct
-    );
-  }
-  /** Same control and tier: several covers share one confidence. */
-  coverGroupLine(group) {
-    const covers = group.map(
-      (hit) => `"${this.coverTitle(hit.cover)}" ${this.percent(hit.coverRatio)}% (confidence=${hit.confidence})`
-    ).join(", ");
-    return `${this.affectedLabel(group[0])} is covered by ${covers}.`;
-  }
-  uncertainCanvas(who, covers, leadingPct) {
-    return `${who} may be covered${leadingPct} by ${covers}. ` + _OverlapReport.CANVAS_TOUCH_NOTE;
-  }
-  coverPhrase(cover, pct, confidence) {
-    const name = this.coverTitle(cover);
-    const facts = [`hitTest=${this.hitTestLabel(cover)}`];
-    if (pct !== void 0) {
-      facts.push(`${pct}%`);
-    }
-    if (confidence !== void 0) {
-      facts.push(`confidence=${confidence}`);
-    }
-    return `"${name}" (${facts.join(", ")})`;
-  }
-  coverTitle(cover) {
-    return cover.path || this.nodeLabel(cover);
-  }
-  hitTestLabel(cover) {
-    return cover.hitTest ?? "Default";
-  }
-  legacyLine(hit) {
-    return `${this.nodeLabel(hit.covered)} is ${this.percent(hit.coverRatio)}% covered by ${this.nodeLabel(hit.cover)}`;
-  }
-  affectedLabel(hit) {
-    const ids = hit.affectedIds ?? [];
-    if (ids.length > 0) {
-      return ids.map((id) => this.labelForAffectedId(hit, id)).join(", ");
-    }
-    const covered = hit.covered;
-    const name = covered.id || covered.path || covered.type || "node";
-    return this.quoteText(name, covered.text);
-  }
-  labelForAffectedId(hit, id) {
-    const covered = hit.covered;
-    const named = covered.id === id && covered.type ? `${covered.type}#${id}` : id;
-    return covered.id === id && covered.text ? `${named} "${covered.text}"` : named;
-  }
-  nodeLabel(node) {
-    let name = "node";
-    if (node.type && node.id) {
-      name = `${node.type}#${node.id}`;
-    } else if (node.type) {
-      name = node.type;
-    } else if (node.id) {
-      name = `#${node.id}`;
-    }
-    return this.quoteText(name, node.text);
-  }
-  quoteText(name, text) {
-    return text ? `${name} "${text}"` : name;
-  }
-  percent(ratio) {
-    return Math.round(ratio * 100);
-  }
-};
+  const facts = [cover.id ? `id=${cover.id}` : "no id", `hitTest=${cover.hitTest}`];
+  if (emptyBox) facts.push("no visible content in the overlap");
+  const side = direction ? ` (${direction})` : "";
+  const advice = emptyBox
+    ? "Yield the covered controls with margin/offset, or set hitTestBehavior(HitTestMode.None) on this empty box"
+    : "Move the cover bounds off the covered controls with margin/offset";
+  return `cover "${cover.path}" (${facts.join(", ")}) covers ${who} ${pct}%${side}. ${advice} confidence=${confidence}.`;
+}
+
 var OverlapFinder = class _OverlapFinder {
   constructor(tree) {
     this.tree = tree;
@@ -244,7 +118,6 @@ var OverlapFinder = class _OverlapFinder {
   static MAX_HITS = 5;
   static OVERLAY_WINDOW_RATIO = 0.85;
   static OVERLAY_MIN_TARGETS = 3;
-  report = new OverlapReport();
   paintedRects = /* @__PURE__ */ new Map();
   find() {
     const kept = this.collapseSameRegion(this.dropOverlays(this.collect()));
@@ -523,15 +396,12 @@ var OverlapFinder = class _OverlapFinder {
       cover: cover.toRef(),
       coverRatio: draft.ratio,
       overlap: draft.overlap.toTuple(),
-      direction: draft.overlap.directionToward(
-        target.visible ?? draft.overlap,
-        cover.bounds ?? draft.overlap
-      ),
+      direction: draft.overlap.directionToward(target.visible, cover.bounds),
       emptyBox: draft.emptyBox,
       affectedIds: ids,
       confidence: draft.confidence
     };
-    hit.conclusion = this.report.conclusion(hit);
+    hit.conclusion = conclusion(hit);
     return hit;
   }
 };
@@ -825,14 +695,13 @@ var LayoutNode = class _LayoutNode {
     return `${type}[${this.childIndex}]`;
   }
   toRef() {
-    const bounds = this.bounds ?? Bounds.empty();
     return {
       id: this.id,
       type: this.type,
       text: this.text,
       path: this.path,
       ancestors: this.ancestors,
-      bounds: bounds.toTuple(),
+      bounds: this.bounds.toTuple(),
       contentBounds: this.contentBounds?.toTuple(),
       hitTest: this.hitTest,
       opacity: this.opacity,

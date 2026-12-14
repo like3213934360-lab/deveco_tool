@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { kvGet, kvSet } from "../core/db.js";
-import { readJson5 } from "../core/files.js";
+import { readJson5, sha256 } from "../core/files.js";
 import type { Toolchain } from "../core/toolchain.js";
 import { scanInputs } from "./input-scan.js";
 
@@ -17,53 +17,30 @@ export function trackedSource(rel: string) {
 export type SourceSnapshot = Record<string, string>;
 export interface AnalysisSelection { product?: string; modules?: string[]; targets?: Record<string, string> }
 
-// Keep the size and digest in the same fields as older "mtime,ctime:size:digest" snapshots.
+/** Hash the actual bytes, including same-size changes with unchanged timestamps. */
 export function snapshotFile(file: string, buffer: Buffer, check?: () => void) {
-  const hash = crypto.createHash("sha1");
+  const hash = crypto.createHash("sha256");
   const fd = fs.openSync(file, "r");
-  let size = 0;
   try {
     for (let n; (n = fs.readSync(fd, buffer)) > 0;) {
       check?.();
       hash.update(buffer.subarray(0, n));
-      size += n;
     }
   } finally { fs.closeSync(fd); }
-  return `content:${size}:${hash.digest("hex").slice(0, 16)}`;
+  return hash.digest("hex");
 }
-const content = (entry: string | undefined) => entry?.split(":")[2];
 
 /** Content identity, independent of traversal order and build-generated timestamp changes. */
 export function sourceIdentity(snapshot: SourceSnapshot) {
-  return crypto.createHash("sha256").update(JSON.stringify(Object.keys(snapshot).sort().map((file) => [file, content(snapshot[file])]))).digest("hex");
-}
-
-// Filesystems can give distinct same-size writes identical timestamps. Read current bytes.
-export function snapshotSources(root: string, check?: () => void): SourceSnapshot {
-  const buffer = Buffer.allocUnsafe(64 * 1024);
-  const out: SourceSnapshot = {};
-  const base = path.resolve(root);
-  const stack = [base];
-  while (stack.length) {
-    check?.();
-    const dir = stack.pop()!;
-    let entries: fs.Dirent[];
-    entries = fs.readdirSync(dir, { withFileTypes: true });
-    for (const e of entries) {
-      if (skip.has(e.name) || e.name.startsWith(".")) continue;
-      const full = path.join(dir, e.name);
-      if (e.isDirectory()) { stack.push(full); continue; }
-      const rel = path.relative(base, full).replaceAll("\\", "/");
-      if (!trackedSource(rel)) continue;
-      out[rel] = snapshotFile(full, buffer, check);
-    }
-  }
-  return out;
+  return sha256(JSON.stringify(Object.keys(snapshot).sort().map((file) => [file, snapshot[file]])));
 }
 
 const analysisSkip = new Set(["build", ".git", ".hvigor", ".idea", ".preview", ".arkpilot", ".cache", ".local", ".scratch", ".agents", ".codex"]);
 const analysisFile = /\.(?:ets|[cm]?[tj]sx?|json5?|har|hsp)$/;
 const resourcePath = /(?:^|\/)(?:src\/main|AppScope)\/resources(?:\/|$)/;
+
+/** Deliberate cache limits. I/O and parsing failures still abort the scan. */
+export class UncacheableInputs extends Error {}
 
 /** Source, module and package inputs to the checker. Generated profiles participate only in result reuse. */
 export function analysisInputs(root: string, selection: AnalysisSelection = {}, sdk?: Toolchain, reuse = false, check?: () => void): SourceSnapshot {
@@ -88,19 +65,19 @@ export function analysisInputs(root: string, selection: AnalysisSelection = {}, 
   }
   const stack = [...relevantFiles];
   const scope = JSON.stringify([product, selection.modules?.slice().sort() ?? null, targets, sdk?.sdk, sdk?.version, sdk?.components.etsLoader]);
-  result[""] = `scope:${scope.length}:${crypto.createHash("sha256").update(scope).digest("hex")}`;
+  result[""] = sha256(scope);
   const relative = (file: string) => path.relative(base, file).replaceAll("\\", "/");
   const seen = new Set<string>(), visited = new Set<string>();
   const localReferences = new Set<string>();
   let bytes = 0;
   const record = (file: string, size: number, projectInput = true) => {
-    if (reuse && bytes + size > 24 * 1024 * 1024) throw new Error("ArkTS input set exceeds the result-reuse budget");
+    if (reuse && bytes + size > 24 * 1024 * 1024) throw new UncacheableInputs("ArkTS input set exceeds the result-reuse budget");
     bytes += size;
     if (reuse && projectInput && /\.(?:ets|[cm]?[tj]sx?)$/.test(file)) {
       const data = fs.readFileSync(file);
       bytes += data.length - size;
-      if (bytes > 24 * 1024 * 1024) throw new Error("ArkTS input set exceeds the result-reuse budget");
-      result[relative(file)] = `content:${data.length}:${crypto.createHash("sha1").update(data).digest("hex").slice(0, 16)}`;
+      if (bytes > 24 * 1024 * 1024) throw new UncacheableInputs("ArkTS input set exceeds the result-reuse budget");
+      result[relative(file)] = sha256(data);
       const input = data.toString("utf8");
       for (const ref of input.matchAll(/\b(?:from\s+|import\s*(?:\(\s*)?|require\s*\(\s*)["'](\.\.?[/\\][^"'\r\n]+)["']/g)) {
         localReferences.add(path.resolve(path.dirname(file), ref[1]!));
@@ -123,15 +100,15 @@ export function analysisInputs(root: string, selection: AnalysisSelection = {}, 
     const file = stack.pop()!;
     if (visited.has(file)) continue;
     visited.add(file);
-    if (reuse && visited.size > 10000) throw new Error("ArkTS input set exceeds the result-reuse budget");
+    if (reuse && visited.size > 10000) throw new UncacheableInputs("ArkTS input set exceeds the result-reuse budget");
     const stat = fs.statSync(file, { throwIfNoEntry: false });
     if (!stat) continue;
     const rel = relative(file), resource = resourcePath.test(rel);
     if (stat.isDirectory()) {
       const physical = fs.realpathSync.native(file);
-      if (resource) result[rel] = "kind:0:directory";
+      if (resource) result[rel] = "directory";
       if (physical !== file && file !== base) {
-        result[rel] = `link:0:${crypto.createHash("sha256").update(physical).digest("hex")}`;
+        result[rel] = `link:${sha256(physical)}`;
       }
       // Raw payloads are opaque to the checker. It reads app resource names and element JSON.
       if (seen.has(physical) || resource && /\/resources\/(?:rawfile|resfile)$/.test(rel)) continue;
@@ -142,14 +119,24 @@ export function analysisInputs(root: string, selection: AnalysisSelection = {}, 
       }
     } else if (stat.isFile()) {
       if (analysisFile.test(file)) record(file, stat.size);
-      else if (resource) result[rel] = "kind:0:file";
+      else if (resource) result[rel] = "file";
     }
   }
-  const sdkFiles = sdk ? [sdk.components.etsLoader, ...["default/openharmony", "openharmony"].flatMap((layout) => [
-    "ets/oh-uni-package.json", "previewer/common/resources/entry/resources.txt", "toolchains/lib/PermissionDefinitions.json",
-  ].map((file) => path.join(sdk.sdk, layout, file)))] : [];
-  for (const file of [...generatedFiles, ...sdkFiles]) {
-    if (!file) continue;
+  const loader = sdk?.components.etsLoader;
+  const metadata = [...generatedFiles];
+  if (loader) {
+    // ets-loader/lib/ets_checker.js determines which SDK layout the checker actually reads.
+    const sdkRoot = path.resolve(path.dirname(loader), "../../../../..");
+    metadata.push(loader, ...["ets/oh-uni-package.json", "previewer/common/resources/entry/resources.txt",
+      "toolchains/lib/PermissionDefinitions.json"].map((file) => path.join(sdkRoot, "openharmony", file)));
+    for (const part of ["openharmony", "hms"]) {
+      const dir = path.join(sdkRoot, part, "ets/build-tools/ets-loader/components");
+      if (!fs.statSync(dir, { throwIfNoEntry: false })) continue;
+      for (const name of fs.readdirSync(dir)) if (name.endsWith(".json")) metadata.push(path.join(dir, name));
+    }
+  }
+  for (const file of metadata) {
+    check?.();
     const stat = fs.statSync(file, { throwIfNoEntry: false });
     if (stat?.isFile()) record(file, stat.size, false);
   }
@@ -158,14 +145,16 @@ export function analysisInputs(root: string, selection: AnalysisSelection = {}, 
       const rel = path.relative(location, ref), parts = rel.split(path.sep);
       return !path.isAbsolute(rel) && !parts.some((part) => part === ".." || analysisSkip.has(part) || part.startsWith(".") && part !== ".ohpm");
     })) continue;
-    throw new Error("ArkTS result reuse requires tracked local dependencies");
+    throw new UncacheableInputs("ArkTS result reuse requires tracked local dependencies");
   }
   return result;
 }
 
-/** Files added or whose content changed between two snapshots (deleted files need no check). Pure. */
+/** Added, changed and removed files, independent of traversal order. */
 export function diffSources(previous: SourceSnapshot, current: SourceSnapshot) {
-  return Object.keys(current).filter((f) => content(previous[f]) !== content(current[f])).sort();
+  const changed = Object.keys(current).filter(file => previous[file] !== current[file]);
+  for (const file of Object.keys(previous)) if (!Object.hasOwn(current, file)) changed.push(file);
+  return changed.sort();
 }
 
 const key = (root: string) => `preflight:${path.resolve(root)}`;
@@ -179,10 +168,15 @@ export async function changedSources(root: string, maxFiles = 200, selection?: A
 }
 
 export function comparePreflight(root: string, snapshot: SourceSnapshot, raw: string | undefined, maxFiles: number, check?: () => void) {
-  const previous = raw ? JSON.parse(raw) as { snapshot?: SourceSnapshot; failing?: string[] } : undefined;
-  if (!previous?.snapshot || Object.keys(previous.snapshot).some((file) => !Object.hasOwn(snapshot, file))) return { files: undefined, snapshot };
-  const changed = [...new Set([...diffSources(previous.snapshot, snapshot), ...(previous.failing ?? [])])];
-  if (changed.length > maxFiles || changed.some((file) => !trackedSource(file))) return { files: undefined, snapshot };
+  if (raw === undefined) return { files: undefined, snapshot };
+  const previous = JSON.parse(raw) as { snapshot: SourceSnapshot; failing: string[] };
+  if (!previous?.snapshot || typeof previous.snapshot !== "object" || Array.isArray(previous.snapshot)
+    || Object.values(previous.snapshot).some((value) => typeof value !== "string")
+    || !Array.isArray(previous.failing) || previous.failing.some((file) => typeof file !== "string")) {
+    throw new Error("Invalid ArkTS preflight baseline");
+  }
+  const changed = [...new Set([...diffSources(previous.snapshot, snapshot), ...previous.failing])];
+  if (changed.length > maxFiles || changed.some((file) => !Object.hasOwn(snapshot, file) || !trackedSource(file))) return { files: undefined, snapshot };
   // A changed export breaks its importers although they did not change: check those too.
   const importers = importersOf(root, changed, Object.keys(snapshot).filter(trackedSource), 50, check);
   return { files: [...new Set([...changed, ...importers])].sort(), snapshot, ...(importers.length ? { importers: importers.length } : {}) };
@@ -200,9 +194,9 @@ export function importersOf(root: string, changed: string[], all: string[], limi
   const re = /\bfrom\s+['"](\.{1,2}\/[^'"]+)['"]|\bimport\s*\(\s*['"](\.{1,2}\/[^'"]+)['"]\s*\)/g;
   for (const file of all) {
     check?.();
-    if (targets.has(file.replace(/\.(ets|ts)$/, "")) || out.length >= limit) continue;
-    let text: string;
-    try { text = fs.readFileSync(path.join(root, file), "utf8"); } catch { continue; }
+    if (out.length >= limit) break;
+    if (targets.has(file.replace(/\.(ets|ts)$/, ""))) continue;
+    const text = fs.readFileSync(path.join(root, file), "utf8");
     for (const m of text.matchAll(re)) {
       const spec = (m[1] ?? m[2])!;
       const resolved = path.posix.normalize(path.posix.join(path.posix.dirname(file), spec)).replace(/\.(ets|ts)$/, "");

@@ -26,6 +26,36 @@ async function waitForRetentionLog(client) {
   return started;
 }
 
+test("a corrupt store fails doctor and jobs without replacing the database or hiding local tools", async () => {
+  const state = temporaryDirectory("deveco-corrupt-state-");
+  const file = path.join(state, "state.db"), original = Buffer.alloc(4096, 0x41);
+  fs.writeFileSync(file, original);
+  // Isolate the required SDK metadata from the machine's connected devices.
+  const sdk = path.join(state, "sdk/default");
+  fs.mkdirSync(sdk, { recursive: true });
+  fs.writeFileSync(path.join(sdk, "sdk-pkg.json"), JSON.stringify({ data: { apiVersion: 26 } }));
+  const client = connect({ DEVECO_HOME: state, DEVECO_STATE_DIR: state, DEVECO_CONFIG: undefined, DEVECO_COORDINATION_DIR: path.join(state, "coordination") });
+  try {
+    await client.initialize();
+    const { data, isError } = await client.call("doctor", { remote: false });
+    assert.equal(isError, false);
+    const check = name => data.checks.find(item => item.name === name);
+    assert.ok(check("toolchain").ok && check("sdk").ok);
+    assert.equal(check("state").detail.code, "STATE_CORRUPT");
+    assert.match(check("state").fix, /Preserve state\.db/);
+    assert.equal(data.ok, false);
+    const jobs = await client.call("job", { action: "list" });
+    assert.equal(jobs.isError, true);
+    assert.equal(jobs.data.error.code, "STATE_CORRUPT");
+    assert.equal((await client.call("discover", { query: "ui.find" })).isError, false);
+    assert.deepEqual(fs.readFileSync(file), original);
+    assert.deepEqual(fs.readdirSync(state).filter(name => name.startsWith("state.db")), ["state.db"]);
+  } finally {
+    await client.close();
+    fs.rmSync(state, { recursive: true, force: true });
+  }
+});
+
 test("startup removes expired invalid hot states, preserving valid, fresh and pinned state", async (t) => {
   const state = temporaryDirectory("deveco-retention-hot-"), dir = path.join(state, "hotpath");
   fs.mkdirSync(dir); const validModule = path.join(state, "project/entry"); fs.mkdirSync(validModule, { recursive: true });
@@ -40,7 +70,7 @@ test("startup removes expired invalid hot states, preserving valid, fresh and pi
   db.exec("CREATE TABLE retention_pins(path TEXT,owner TEXT,pid INTEGER,kind TEXT,PRIMARY KEY(path,owner))");
   const pinned = fs.realpathSync.native(files[3]);
   db.prepare("INSERT INTO retention_pins VALUES(?,'live',?,'use')").run(process.platform === "win32" ? pinned.toLowerCase() : pinned, held.pid); db.close();
-  const client = connect({ DEVECO_STATE_DIR: state, DEVECO_CONFIG: path.join(state, "none.json"), DEVECO_COORDINATION_DIR: path.join(state, "coordination") });
+  const client = connect({ DEVECO_STATE_DIR: state, DEVECO_CONFIG: undefined, DEVECO_COORDINATION_DIR: path.join(state, "coordination") });
   try {
     await client.initialize(); const deadline = Date.now() + 3000;
     while ([files[0], files[4]].some((file) => fs.existsSync(file)) && Date.now() < deadline) await delay(20);
@@ -60,7 +90,7 @@ test("startup expires audit rows at their deadlines without new operations", asy
     for (const [id, created] of [["expired", 0], ["soon", deadline - 86400000], ["fresh", Date.now()]])
       seed.prepare("INSERT INTO audit_events VALUES(?,?,?,?)").run(id, id, created, JSON.stringify({ id }));
   } finally { seed.close(); }
-  const client = connect({ DEVECO_STATE_DIR: state, DEVECO_CONFIG: path.join(state, "none.json"), DEVECO_COORDINATION_DIR: path.join(state, "coordination") });
+  const client = connect({ DEVECO_STATE_DIR: state, DEVECO_CONFIG: undefined, DEVECO_COORDINATION_DIR: path.join(state, "coordination") });
   try {
     await client.initialize();
     const db = new DatabaseSync(path.join(state, "state.db"), { readOnly: true });
@@ -87,18 +117,18 @@ test("owned test workspaces expire only after 24 hours and all parent/child user
   const marker = (area, age) => { const file = path.join(area.directory, ".deveco-temporary.json"), value = JSON.parse(fs.readFileSync(file)); fs.writeFileSync(file, JSON.stringify({ ...value, created: Date.now() - age, pids: [deadPid] })); };
   marker(old, 86400001); marker(held, 86400001); marker(fresh, 0); marker(external, 86400001);
   fs.symlinkSync(outside, path.join(old.directory, "external.txt"));
-  const child = connect({ DEVECO_STATE_DIR: path.join(held.directory, "state"), DEVECO_CONFIG: path.join(state, "none.json"), DEVECO_COORDINATION_DIR: path.join(state, "coordination") });
+  const child = connect({ DEVECO_STATE_DIR: path.join(held.directory, "state"), DEVECO_CONFIG: undefined, DEVECO_COORDINATION_DIR: path.join(state, "coordination") });
   let collector;
   try {
     await child.initialize();
     assert.ok(JSON.parse(fs.readFileSync(path.join(held.directory, ".deveco-temporary.json"))).pids.includes(child.child.pid));
-    collector = connect({ DEVECO_STATE_DIR: path.join(state, "collector"), DEVECO_CONFIG: path.join(state, "none.json"), DEVECO_COORDINATION_DIR: path.join(state, "coordination") });
+    collector = connect({ DEVECO_STATE_DIR: path.join(state, "collector"), DEVECO_CONFIG: undefined, DEVECO_COORDINATION_DIR: path.join(state, "coordination") });
     await collector.initialize(); const deadline = Date.now() + 3000;
     while ([old, external].some((area) => fs.existsSync(area.directory)) && Date.now() < deadline) await delay(20);
     assert.equal(fs.existsSync(old.directory), false); assert.equal(fs.existsSync(external.directory), false); assert.ok(fs.existsSync(held.directory)); assert.ok(fs.existsSync(fresh.directory));
     assert.equal(fs.readFileSync(outside, "utf8"), "user file"); assert.ok(fs.existsSync(unowned));
     await collector.close(); await child.close();
-    collector = connect({ DEVECO_STATE_DIR: path.join(state, "collector"), DEVECO_CONFIG: path.join(state, "none.json"), DEVECO_COORDINATION_DIR: path.join(state, "coordination") });
+    collector = connect({ DEVECO_STATE_DIR: path.join(state, "collector"), DEVECO_CONFIG: undefined, DEVECO_COORDINATION_DIR: path.join(state, "coordination") });
     await collector.initialize(); const stopped = Date.now() + 3000;
     while (fs.existsSync(held.directory) && Date.now() < stopped) await delay(20);
     assert.equal(fs.existsSync(held.directory), false, `a dead parent and closed child no longer pin a workspace\n${collector.stderr}`);
@@ -106,21 +136,21 @@ test("owned test workspaces expire only after 24 hours and all parent/child user
   } finally { await child.close(); await collector?.close(); for (const area of [old, held, fresh, external]) area.remove(); fs.rmSync(unowned, { recursive: true, force: true }); fs.rmSync(state, { recursive: true, force: true }); }
 });
 
-test("startup drops path-only legacy receipts while preserving the files at those paths", async () => {
-  const area = workspace("retention-legacy-export");
+test("startup ignores unowned path-only receipts and preserves the files at those paths", async () => {
+  const area = workspace("retention-path-only");
   const state = area.directory, replaced = path.join(state, "reused.png");
   const db = new DatabaseSync(path.join(state, "state.db"));
   db.exec("CREATE TABLE exports(path TEXT PRIMARY KEY,created INTEGER NOT NULL)");
   db.prepare("INSERT INTO exports VALUES(?,0)").run(replaced);
   db.close();
   fs.writeFileSync(replaced, "contents from a different writer");
-  const client = connect({ DEVECO_STATE_DIR: state, DEVECO_CONFIG: path.join(state, "none.json") });
+  const client = connect({ DEVECO_STATE_DIR: state, DEVECO_CONFIG: undefined });
   try {
     await client.initialize();
     assert.equal((await client.call("job", { action: "list" })).isError, false);
     const check = new DatabaseSync(path.join(state, "state.db"), { readOnly: true });
     try {
-      assert.equal(check.prepare("SELECT COUNT(*) AS n FROM exports").get().n, 0);
+      assert.equal(check.prepare("SELECT COUNT(*) AS n FROM exports").get().n, 1);
       assert.equal(check.prepare("SELECT COUNT(*) AS n FROM exported_files").get().n, 0);
       assert.equal(fs.readFileSync(replaced, "utf8"), "contents from a different writer");
     } finally { check.close(); }
@@ -144,7 +174,7 @@ test("MCP expires media and exports at their deadline without jobs, and remains 
     expired.push(file);
   }
   db.exec("COMMIT");
-  const discardedPack = path.join(state, "kb", "unused-pack");
+  const discardedPack = path.join(state, "kb", "unused-pack-1234567890abcdef");
   fs.mkdirSync(discardedPack, { recursive: true });
   for (let i = 0; i < 512; i++) fs.writeFileSync(path.join(discardedPack, `doc-${i}`), "x");
   const deadline = Date.now() + 2500;
@@ -157,7 +187,7 @@ test("MCP expires media and exports at their deadline without jobs, and remains 
   seedExport(db, copy, deadline - 86400000);
   fs.utimesSync(orphan, (deadline - 86400000) / 1000, (deadline - 86400000) / 1000);
   db.close();
-  const client = connect({ DEVECO_STATE_DIR: state, DEVECO_CONFIG: path.join(state, "none.json") });
+  const client = connect({ DEVECO_STATE_DIR: state, DEVECO_CONFIG: undefined });
   try {
     await client.initialize();
     assert.ok(Date.now() < deadline, "Fixture must still be unexpired when the server starts");
@@ -208,7 +238,7 @@ test("MCP logs a bounded failure summary, never retries the file and preserves t
   seedExport(db, healthy, Date.now() - 86400000 + 1500);
   db.exec("COMMIT");
   db.close();
-  const env = { DEVECO_STATE_DIR: state, DEVECO_CONFIG: path.join(state, "none.json") };
+  const env = { DEVECO_STATE_DIR: state, DEVECO_CONFIG: undefined };
   let client = connect(env);
   try {
     const started = await waitForRetentionLog(client);
@@ -251,7 +281,7 @@ test("an inaccessible cleanup directory stops the cleaner once until a repaired 
   const deadline = Date.now() + 1500;
   seedExport(db, copy, deadline - 86400000);
   db.close();
-  const env = { DEVECO_STATE_DIR: state, DEVECO_CONFIG: path.join(state, "none.json") };
+  const env = { DEVECO_STATE_DIR: state, DEVECO_CONFIG: undefined };
   let client = connect(env);
   try {
     await waitForRetentionLog(client);

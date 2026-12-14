@@ -1,19 +1,16 @@
 import { buildInfo, config, stateDir, version } from "../core/config.js";
-import { errorResult } from "../core/errors.js";
+import { errorResult, invariant } from "../core/errors.js";
 import { sdkInfo, toolchain, type Component } from "../core/toolchain.js";
 
 /** One call that tells the host what works, what is missing and how to fix it. */
 export async function doctor(options: { project?: string; target?: string; remote?: boolean }, signal: AbortSignal) {
   const checks: { name: string; ok: boolean; detail?: unknown; fix?: string }[] = [];
   try {
-    const { database, recovered } = await import("../core/db.js");
-    await database();
-    const now = (await import("../core/db.js")).recovered ?? recovered;
-    checks.push(now
-      ? { name: "state", ok: false, detail: now, fix: `The state database was corrupted and recreated (temporary recovery copy ${now.backup}, expires after 24 hours); log in again with auth if needed` }
-      : { name: "state", ok: true, detail: { dir: stateDir() } });
+    await (await import("../core/db.js")).database();
+    checks.push({ name: "state", ok: true, detail: { dir: stateDir() } });
   } catch (error) {
-    checks.push({ name: "state", ok: false, detail: errorResult(error), fix: `Check permissions of ${stateDir()} (or set DEVECO_STATE_DIR)` });
+    const detail = errorResult(error);
+    checks.push({ name: "state", ok: false, detail, fix: detail.hint ?? `Check permissions of ${stateDir()} (or set DEVECO_STATE_DIR)` });
   }
   let tc: ReturnType<typeof toolchain> | undefined;
   try {
@@ -33,23 +30,27 @@ export async function doctor(options: { project?: string; target?: string; remot
     const missing = important.filter(([c]) => !tc!.components[c]).map(([c, use]) => `${c} (${use})`);
     checks.push({ name: "components", ok: missing.length === 0, detail: missing.length ? { missing } : { all: important.length } });
   }
+  let targets: string[] = [];
+  let deviceApi: number | undefined;
   if (tc?.components.hdc) {
     try {
       const { listTargets, deviceInfo } = await import("./device.js");
-      const targets = await listTargets(signal);
-      const info = options.target ?? (targets.length === 1 ? targets[0] : undefined);
+      targets = await listTargets(signal);
+      const target = options.target ?? (targets.length === 1 ? targets[0] : undefined);
+      invariant(!target || targets.includes(target), "DEVICE_UNAVAILABLE", "Requested device is not connected", { target });
+      const info = target ? await deviceInfo(target, signal) : undefined;
+      deviceApi = info?.api_level;
       checks.push({
-        name: "devices", ok: targets.length > 0, detail: { connected: targets, ...(info ? { info: await deviceInfo(info, signal).catch((e) => errorResult(e)) } : {}) },
+        name: "devices", ok: targets.length > 0, detail: { connected: targets, info },
         fix: targets.length ? undefined : "Connect a device with USB debugging, or start an emulator (emulator action=start)",
       });
     } catch (error) {
-      checks.push({ name: "devices", ok: false, detail: errorResult(error) });
+      signal.throwIfAborted();
+      checks.push({ name: "devices", ok: false, detail: { connected: targets, ...errorResult(error) } });
     }
+  } else if (options.target) {
+    checks.push({ name: "devices", ok: false, detail: { target: options.target }, fix: "Install SDK toolchains including HDC" });
   }
-  let deviceApi: number | undefined;
-  const deviceCheck = checks.find((c) => c.name === "devices");
-  const info = (deviceCheck?.detail as { info?: { api_level?: number } } | undefined)?.info;
-  if (info?.api_level) deviceApi = info.api_level;
   if (options.project) {
     try {
       const { inspectProject, projectInfo } = await import("./project.js");
@@ -61,16 +62,29 @@ export async function doctor(options: { project?: string; target?: string; remot
     }
   }
   const { status: kbStatus } = await import("./knowledge.js");
-  const kb = await kbStatus(options.remote ?? false);
-  checks.push({ name: "knowledge", ok: !!kb.installed, detail: kb, fix: kb.installed ? ("update_available" in kb && kb.update_available ? "knowledge action=update" : undefined) : "knowledge action=update" });
+  try {
+    const kb = await kbStatus(options.remote ?? false, signal);
+    checks.push({ name: "knowledge", ok: !!kb.installed, detail: kb,
+      fix: !kb.installed || ("update_available" in kb && kb.update_available) ? "knowledge action=update" : undefined });
+  } catch (error) {
+    signal.throwIfAborted();
+    checks.push({ name: "knowledge", ok: false, detail: errorResult(error) });
+  }
   const { status: authStatus } = await import("./auth.js");
-  const auth = await Promise.all((["developer", "codegenie"] as const).map((p) => authStatus(p).catch(() => ({ provider: p, logged_in: false }))));
-  checks.push({ name: "auth", ok: true, detail: auth, fix: auth.some((a) => !a.logged_in) ? "Optional: auth action=login provider=codegenie (cloud knowledge) / developer (signing)" : undefined });
+  const auth = await Promise.all((["developer", "codegenie"] as const).map(provider =>
+    authStatus(provider).catch(error => ({ provider, error: errorResult(error) }))));
+  const ok = auth.every(a => "logged_in" in a);
+  checks.push({ name: "auth", ok, detail: auth, fix: !ok ? "Inspect auth errors before logging in" :
+    auth.some(a => !a.logged_in) ? "Optional: auth action=login provider=codegenie (cloud knowledge) / developer (signing)" : undefined });
+  const required = ["state", "toolchain", "sdk"];
+  if (options.target) required.push("devices");
+  if (options.project) required.push("project", "compatibility");
+  if (options.remote) required.push("knowledge");
   return {
     server: { version, build_id: buildInfo.input_hash, node: process.version, state_dir: stateDir(), config: process.env.DEVECO_CONFIG ?? null, retention_days: config().retention_days },
-    ok: checks.filter((c) => ["toolchain", "sdk"].includes(c.name)).every((c) => c.ok),
+    ok: required.every(name => checks.some(check => check.name === name && check.ok)),
     checks,
-    capabilities: await (await import("./capabilities.js")).capabilities(options.project, (deviceCheck?.detail as { connected?: string[] } | undefined)?.connected ?? [], options.target, deviceApi),
+    capabilities: await (await import("./capabilities.js")).capabilities(options.project, targets, options.target, deviceApi),
   };
 }
 

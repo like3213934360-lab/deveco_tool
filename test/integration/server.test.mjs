@@ -8,10 +8,10 @@ import { promptMetrics } from "../support/prompts.mjs";
 
 const state = temporaryDirectory("deveco-test-");
 process.on("exit", () => { try { fs.rmSync(state, { recursive: true, force: true }); } catch { /* Windows: file still locked */ } }); // tests leave nothing behind
-const env = { DEVECO_STATE_DIR: state, DEVECO_CONFIG: path.join(state, "none.json") };
+const env = { DEVECO_STATE_DIR: state, DEVECO_CONFIG: undefined };
 
-async function clientFor(t) {
-  const client = connect(env);
+async function clientFor(t, options = env) {
+  const client = connect(options);
   t.after(() => client.close());
   await client.initialize();
   return client;
@@ -25,7 +25,7 @@ test("handshake, tools/list and schema validation", async (t) => {
   assert.match(init.result.instructions, /HarmonyOS/);
   const list = await client.request("tools/list");
   const names = list.result.tools.map((t) => t.name);
-  assert.deepEqual(names, ["doctor", "project", "run", "job", "code", "device", "ui", "ui_flow", "diagnose", "knowledge", "skills", "auth", "sign", "emulator", "hot_reload", "discover"]);
+  assert.deepEqual(names, ["doctor", "project", "run", "job", "code", "device", "ui", "ui_flow", "diagnose", "knowledge", "skills", "auth", "sign", "emulator", "discover"]);
   for (const tool of list.result.tools) assert.equal(tool.inputSchema.type, "object");
   const logFields = list.result.tools.find(t => t.name === 'device').inputSchema.properties;
   assert.match(logFields.from.description, /5m\/30s\/1h/);
@@ -87,6 +87,28 @@ test("arguments: unknown/misplaced parameters are refused, long waits are capped
   assert.equal(waited.data.error.code, "NOT_FOUND");
 });
 
+test("knowledge updates use the shared wait field and reject ignored or retired parameters", async (t) => {
+  const directory = path.join(state, "knowledge-update");
+  const client = await clientFor(t, { ...env, DEVECO_STATE_DIR: directory });
+  const file = path.join(directory, "not-installed.tgz");
+  const update = args => client.call("knowledge", { action: "update", file, ...args });
+  const discovery = await client.call("discover", { query: "knowledge.update", limit: 1 });
+  const [match] = discovery.data.matches;
+  assert.equal(match.id, "knowledge.update");
+  assert.equal(match.inputSchema.properties.wait.minimum, 0);
+  assert.ok(!Object.hasOwn(match.inputSchema.properties, "limit"));
+  for (const args of [{ limit: 100 }, { check: true, wait: 0 }, { check: true, force: true }]) {
+    const rejected = await update(args);
+    assert.equal(rejected.data.error.code, "INVALID_INPUT");
+    assert.equal(rejected.data.job_id, undefined);
+  }
+  const { data: started } = await update({ wait: 0 });
+  assert.ok(started.job_id);
+  const result = await client.call("job", { action: "wait", job_id: started.job_id, wait: 5000 });
+  assert.equal(result.data.status, "failed");
+  assert.equal(result.data.error.code, "INVALID_INPUT");
+});
+
 test("retired form size selection is absent and rejected before any form job", async (t) => {
   const client = await clientFor(t);
   const list = await client.request("tools/list");
@@ -107,6 +129,11 @@ test("skills are exposed as tools, resources and prompts", async (t) => {
   const client = await clientFor(t);
   const skills = await client.call("skills", { action: "list" });
   assert.deepEqual(skills.data.skills.map((s) => s.name).sort(), ["deveco-mcp-workflow", "hmos-arkui-develop-skill", "hmos-design-to-arkui", "hmos-performance", "hmos-runtime-fix-skill", "hmos-test-design", "hmos-ui-verification"]);
+  for (const { name } of skills.data.skills) {
+    const guide = await client.call("skills", { action: "read", name });
+    assert.equal(guide.isError, false, name);
+    assert.doesNotMatch(guide.data.content, /\boptions[.=]|`options`|填 options\b/, name);
+  }
   const card = await client.call("skills", { action: "read", name: "hmos-arkui-develop-skill", reference: "quick-apis/_index.md" });
   assert.match(card.data.content, /ArkUI API/);
   const escape = await client.call("skills", { action: "read", name: "hmos-arkui-develop-skill", reference: "../../../package.json" });
@@ -210,12 +237,13 @@ test("assertion combinations fail before device resolution or job creation", asy
     ["ui", { action: "assert", visible, hidden }],
     ["ui", { action: "test_step", test_id: "none", visible, hidden }],
     ["ui", { action: "act", op: "click", x: 1, y: 1, assert: { visible } }],
+    ["ui", { action: "act", op: "click", x: 1, y: 1, selectors: [visible] }],
     ["ui", { action: "act", steps: [{ op: "click", x: 1, y: 1 }], assert: {} }],
   ]) {
     const result = await client.call(name, args);
     assert.equal(result.isError, true, `${name}.${args.action}`);
     assert.equal(result.data.error.code, "INVALID_INPUT");
-    assert.match(result.data.error.message, /exactly one visible or hidden|assert\/save_flow require steps/);
+    assert.match(result.data.error.message, /exactly one visible or hidden|assert\/save_flow\/selectors require steps/);
   }
   assert.deepEqual((await client.call("job", { action: "list" })).data.jobs, []);
 });
@@ -258,6 +286,15 @@ test("diagnose a local fault log without a device, rejecting invalid inputs", as
     assert.equal(result.isError, false, JSON.stringify(result.data));
     assert.equal(result.data.reports[0].type, type); assert.equal(result.data.reports[0].kind, kind);
     assert.ok(result.data.reports[0].report_artifact);
+  }
+  const project = fs.mkdtempSync(path.join(state, "invalid-project-"));
+  for (const [tool, args] of [
+    ["diagnose", { action: "crash", file: path.join(state, "jscrash-com.example.app-123.log") }],
+    ["device", { action: "log", target: "missing-device" }],
+  ]) {
+    const invalid = await client.call(tool, { ...args, project });
+    assert.equal(invalid.isError, true, tool);
+    assert.equal(invalid.data.error.code, "PROJECT_INVALID", tool);
   }
   const file = path.join(state, "bad.log");
   for (const content of ["", Buffer.from([0xff]), Buffer.alloc(4_000_001)]) {
@@ -571,16 +608,17 @@ test("device action=profile routes offline profiler_cli, validates inputs, and v
   const work = fs.mkdtempSync(path.join(state, "prof-int-"));
   const cltRoot = path.join(work, "clt");
   const cfgPath = path.join(work, "config.json");
-  const tracePath = path.join(work, "sample.htrace");
+  const tracePath = path.join(work, "sample.insight");
   const jarPath = path.join(cltRoot, "profiler/lib/profiler-cli-1.4.0-all.jar");
   const propPath = path.join(cltRoot, "profiler/lib/conf/cli.properties");
   const javaBin = path.join(cltRoot, "tool/jre/bin", process.platform === "win32" ? "java.exe" : "java");
   fs.mkdirSync(path.dirname(propPath), { recursive: true });
   fs.mkdirSync(path.dirname(javaBin), { recursive: true });
   fs.writeFileSync(jarPath, "jar");
+  fs.writeFileSync(path.join(cltRoot, "version.txt"), "# Version: 26.1.0.428");
   fs.writeFileSync(propPath, "cli.mode=local\n");
   fs.writeFileSync(path.join(cltRoot, "tool/jre/release"), 'JAVA_VERSION="24.0.2"\n');
-  fs.writeFileSync(tracePath, "dummy-htrace-bytes");
+  fs.writeFileSync(tracePath, "dummy-insight-bytes");
   fs.writeFileSync(cfgPath, JSON.stringify({ profiler_clt: cltRoot }));
 
   const client = connect({ DEVECO_STATE_DIR: state, DEVECO_CONFIG: cfgPath });
@@ -612,8 +650,8 @@ if (cmd[0] === "performance" && cmd[1] === "scene-reconstruction") {
 } else if (cmd[0] === "analyze" && cmd[1] === "high-cost-function") {
   if (!cmd.includes("--pid") || !cmd.includes("--top")) process.exit(6);
   console.log(JSON.stringify({ hotspots: [{ symbol: "initApp", self_ms: 42.5 }] }));
-} else if (cmd[0] === "performance" && cmd[1] === "lost-frames") {
-  console.log(JSON.stringify({ lost_frames: 1 }));
+} else if (cmd[0] === "performance" && cmd[1] === "hitch-time") {
+  console.log(JSON.stringify({ hitch_time_ms: 5 }));
 } else {
   process.exit(4);
 }
@@ -626,12 +664,20 @@ if (cmd[0] === "performance" && cmd[1] === "scene-reconstruction") {
     assert.equal(prof.data.pid, 4321);
     assert.equal(prof.data.cold_start_ms, 185);
     assert.deepEqual(prof.data.high_cost_functions, { hotspots: [{ symbol: "initApp", self_ms: 42.5 }] });
-    assert.deepEqual(prof.data.lost_frames, { lost_frames: 1 });
+    assert.deepEqual(prof.data.hitch_time, { hitch_time_ms: 5 });
     assert.ok(prof.data.launch_phases);
     assert.ok(prof.data.report_artifact);
     const report = await client.call("job", { action: "read", artifact_id: prof.data.report_artifact });
     assert.equal(report.isError, false);
     assert.equal(JSON.parse(report.data.content).engine, "profiler_cli");
+    const plain = path.join(work, "sample.htrace");
+    fs.writeFileSync(plain, "trace");
+    const recorded = await client.call("device", { action: "profile", local: plain, bundle: "com.example.app" });
+    assert.equal(recorded.data.cold_start_ms, 185);
+    assert.equal(recorded.data.high_cost_functions, undefined, "a plain trace does not contain CPU samples");
+    const standalone = path.join(work, "standalone.data");
+    fs.writeFileSync(standalone, "data");
+    assert.equal((await client.call("device", { action: "profile", local: standalone })).data.error.code, "INVALID_INPUT");
   }
 });
 

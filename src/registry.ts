@@ -3,7 +3,7 @@ import { MAX_WAIT_MS, SYNC_WAIT_MS } from "./core/limits.js";
 
 export { MAX_WAIT_MS, SYNC_WAIT_MS };
 
-export interface ToolContext {
+interface ToolContext {
   signal: AbortSignal;
   fromJob?: true;
 }

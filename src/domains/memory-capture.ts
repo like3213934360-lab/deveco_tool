@@ -5,7 +5,9 @@ import { setTimeout as delay } from "node:timers/promises";
 import { artifactPath, commitArtifact } from "../core/artifacts.js";
 import { config } from "../core/config.js";
 import { invariant } from "../core/errors.js";
-import { pidOf, recvFile, sendFile, shell } from "./device.js";
+import { cleanupDevice } from "./device-resources.js";
+import { pidOf, recvFile, sendFile } from "./device.js";
+import { captureTools, checkedCapture, recordingArgs } from "./profiler-device.js";
 import { memoryAnalyzerRuntime } from "./memory-profiler.js";
 
 export type CaptureKind = "snapshot" | "allocation";
@@ -22,7 +24,7 @@ export function validateCapture(kind: CaptureKind, bundle?: string, seconds?: nu
   return bundle;
 }
 
-export function heapFiles(listing: string) {
+function heapFiles(listing: string) {
   const files = new Map<string, number>();
   for (const line of listing.split(/\r?\n/)) {
     const fields = line.trim().split(/\s+/), name = fields.at(-1)!;
@@ -31,20 +33,10 @@ export function heapFiles(listing: string) {
   return files;
 }
 
-async function checked(target: string, args: string[], signal: AbortSignal, timeout = 10000) {
-  const result = await shell(target, args, signal, timeout);
-  signal.throwIfAborted();
-  const output = result.stdout + "\n" + result.stderr;
-  invariant(result.code === 0 && !/permission (?:check failed|denied)|not found|no such file|not permitted|failed to|error:/i.test(output),
-    "PROFILER_FAILED", `Device memory capture command failed: ${args[0]}`, { exit_code: result.code, output: output.trim().slice(-500) },
-    "Check the device developer permissions and debug signature. No security settings were changed.");
-  return result.stdout.trim();
-}
-
 async function snapshot(target: string, pid: number, signal: AbortSignal) {
-  const list = async () => heapFiles(await checked(target, ["ls", "-l", HEAP_DIR], signal));
+  const list = async () => heapFiles(await checkedCapture(target, ["ls", "-l", HEAP_DIR], signal));
   const previous = await list();
-  await checked(target, ["hidumper", "--mem-jsheap", String(pid), "-T", String(pid), "--raw"], signal, 60000);
+  await checkedCapture(target, ["hidumper", "--mem-jsheap", String(pid), "-T", String(pid), "--raw"], signal, 60000);
   let candidate: [string, number] | undefined;
   for (let n = 0; n < 30; n++) {
     await delay(1000, undefined, { signal });
@@ -84,12 +76,11 @@ plugin_configs {
 export async function captureMemory(target: string, kind: CaptureKind, bundle: string | undefined, seconds: number | undefined, signal: AbortSignal, jobId?: string) {
   bundle = validateCapture(kind, bundle, seconds);
   const { api, tool, extension } = requirements[kind];
-  const version = Number(await checked(target, ["param", "get", "const.ohos.apiversion"], signal));
+  const version = Number(await checkedCapture(target, ["param", "get", "const.ohos.apiversion"], signal));
   invariant(Number.isInteger(version) && version >= api, "CAPABILITY_UNAVAILABLE", `${kind} requires HarmonyOS API ${api}+`,
     { device_api: version || null, required_api: api });
-  const probe = await shell(target, ["which", tool], signal, 5000);
-  signal.throwIfAborted();
-  invariant(probe.code === 0 && probe.stdout.trim().endsWith("/" + tool), "CAPABILITY_UNAVAILABLE", `${tool} is unavailable on this device`);
+  const available = await captureTools(target, [tool], signal);
+  invariant(available.has(tool), "CAPABILITY_UNAVAILABLE", `${tool} is unavailable on this device`);
   const pid = await pidOf(target, bundle, signal);
   invariant(pid, "NOT_FOUND", "Start the debuggable app before capturing memory", { bundle });
   const artifact = artifactPath("application/octet-stream");
@@ -97,7 +88,8 @@ export async function captureMemory(target: string, kind: CaptureKind, bundle: s
   const prefix = `/data/local/tmp/deveco-${artifact.id}`;
   const remoteCfg = prefix + ".config", remoteTrace = prefix + ".htrace";
   const duration = seconds ?? 10;
-  const cleanup: string[] = [], cleanupWarnings: string[] = [];
+  const cleanup: string[] = [];
+  let failure: unknown;
   let committed = false;
   let temporary: string | undefined;
   try {
@@ -110,8 +102,8 @@ export async function captureMemory(target: string, kind: CaptureKind, bundle: s
       fs.writeFileSync(cfg, nativeConfig(bundle), { mode: 0o600 });
       cleanup.push(remoteCfg, remoteTrace);
       await sendFile(target, cfg, remoteCfg, signal);
-      await checked(target, [tool, "-s", "-k", "-c", remoteCfg, "-o", remoteTrace, "-t", String(duration)], signal, duration * 1000 + 30000);
-      bytes = Number(await checked(target, ["stat", "-c", "%s", remote], signal));
+      await checkedCapture(target, recordingArgs(remoteCfg, remoteTrace, duration), signal, duration * 1000 + 30000);
+      bytes = Number(await checkedCapture(target, ["stat", "-c", "%s", remote], signal));
     }
     invariant(Number.isSafeInteger(bytes) && bytes > 0 && bytes <= config().max_artifact_mb * 1024 * 1024,
       "EVIDENCE_MISSING", "Capture is missing, empty or over the artifact budget", { bytes });
@@ -132,14 +124,14 @@ export async function captureMemory(target: string, kind: CaptureKind, bundle: s
       ...(kind === "allocation" ? { seconds: duration, category: "nativeheap" } : { device_snapshot: remote }),
       ...(!analyzer ? { hint: "Capture retained. Configure profiler_clt or DEVECO_MEM_ANALYZER_HOME for offline analysis." } : {}),
       next: { tool: "device", action: "memory", memory: { kind: kind === "snapshot" ? "jsleak" : "trace", inputs: [local] } },
-      cleanup_warnings: cleanupWarnings,
     };
+  } catch (error) {
+    failure = error;
+    throw error;
   } finally {
-    if (!committed) fs.rmSync(local, { force: true });
-    if (temporary) fs.rmSync(temporary, { recursive: true, force: true });
-    if (cleanup.length) {
-      const result = await shell(target, ["rm", "-f", ...cleanup], AbortSignal.timeout(10000)).catch(() => undefined);
-      if (!result || result.code !== 0 || /error|denied|failed/i.test(result.stdout + result.stderr)) cleanupWarnings.push(...cleanup);
-    }
+    try {
+      if (!committed) fs.rmSync(local, { force: true });
+      if (temporary) fs.rmSync(temporary, { recursive: true, force: true });
+    } finally { await cleanupDevice(target, { files: cleanup }, failure); }
   }
 }

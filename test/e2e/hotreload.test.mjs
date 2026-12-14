@@ -40,9 +40,12 @@ test("automatic deploy rebuilds edits made after installation before recording a
     await delay(60);
   }
   const installed = await terminal(call, pending);
-  assert.equal(installed.status, "succeeded", JSON.stringify(installed.error));
-  assert.equal(installed.result.baseline.recorded, false);
-  assert.match(installed.result.baseline.error, /compiler receipt/);
+  assert.equal(installed.status, "failed", JSON.stringify(installed));
+  assert.equal(installed.error.code, "BASELINE_INCOMPATIBLE");
+  assert.equal(installed.error.details.baseline, false);
+  assert.equal(installed.error.details.installed, true);
+  assert.equal(installed.error.details.launched, true);
+  assert.match(installed.error.message, /compiler receipt/);
   await visible(before);
   const rebuilt = await job("run", action);
   assert.equal(rebuilt.result.path, "full");
@@ -52,12 +55,54 @@ test("automatic deploy rebuilds edits made after installation before recording a
   await visible(after);
 });
 
+test("automatic patch restart preserves a click handler's process and relaunches after initialization edits", async (t) => {
+  const { call, job, project, target, file, visible, installed, defer } = await app(t);
+  const source = path.join(project, file), original = fs.readFileSync(source, "utf8");
+  const click = original.replace("this.message = 'Welcome'", "this.message = 'Click updated'");
+  const initial = click.replace("'Hello World'", "'Initial updated'");
+  assert.notEqual(click, original);
+  assert.notEqual(initial, click);
+  if (!await installed()) defer(async () => {
+    if (await installed()) await call("run", { action: "uninstall", project, target });
+    assert.equal(await installed(), false);
+  });
+  const deployed = await job("run", { action: "build_run", project, target, hot_reload: true, wait: 60000 });
+  defer(() => call("run", { action: "reset_patch", project, target }));
+  defer(() => fs.writeFileSync(source, original));
+  const apply = async (text) => {
+    fs.writeFileSync(source, text);
+    const patch = await call("run", { action: "patch", project, target, restart: "auto" });
+    assert.equal(patch.applied, true);
+    assert.ok(patch.patch_version > 0);
+    t.diagnostic(`${patch.restart_reason} completed in ${patch.timings_ms.total} ms`);
+    return patch;
+  };
+  const live = await apply(click);
+  assert.equal(live.restart_reason, "inline_click_literal");
+  assert.equal(live.pid, deployed.result.launch.pid);
+  assert.equal(live.restarted, false);
+  assert.equal(live.launch, undefined);
+  await call("ui", { action: "act", target, op: "click", selector: { text: "Hello World", text_match: "exact" } });
+  await visible("Click updated");
+  const relaunched = await apply(initial);
+  assert.equal(relaunched.restart_reason, "requires_relaunch");
+  assert.ok(relaunched.launch.started && relaunched.restarted);
+  assert.notEqual(relaunched.pid, live.pid);
+  await visible("Initial updated");
+});
+
 test("hot reload and deploy", async (t) => {
-  const { call, job, directory: work, project, target, bundle, defer } = await app(t);
+  const { call, job, directory: work, project, target, bundle, defer, visible } = await app(t);
   const source = path.join(project, "entry/src/main/ets/pages/Index.ets"), originalSource = fs.readFileSync(source);
   defer(() => fs.writeFileSync(source, originalSource));
+  const verifyVersion = async (applied) => {
+    assert.ok(Number.isSafeInteger(applied.patch_version) && applied.patch_version > 0);
+    assert.match(applied.patch_sha256, /^[a-f0-9]{64}$/);
+    const patch = await call("device", { action: "shell", target, command: `bm quickfix -q -b ${bundle}` });
+    assert.equal(Number(/^\s*patch version code:\s*(\d+)\s*$/m.exec(patch.output)?.[1]), applied.patch_version);
+  };
   const verifyReset = async (patchedText) => {
-    const reset = await call("hot_reload", { action: "reset", project, target });
+    const reset = await call("run", { action: "reset_patch", project, target });
     assert.equal(reset.reset, true);
     assert.equal(reset.method, "restore_baseline_packages");
     assert.equal(reset.patch_version, 0);
@@ -66,10 +111,10 @@ test("hot reload and deploy", async (t) => {
     const query = await call("device", { action: "shell", target, command: `bm quickfix -q -b ${bundle}` });
     assert.match(query.output, /^\s*patch version code:\s*0\s*$/m);
     await call("run", { action: "launch", project, target });
-    assert.equal((await call("ui", { action: "assert", target, visible: { text: "Hello World", exact: true }, timeout_ms: 5000 })).passed, true);
-    await call("ui", { action: "act", target, op: "click", selector: { text: "Hello World", exact: true } });
-    assert.equal((await call("ui", { action: "assert", target, visible: { text: "Welcome", exact: true }, timeout_ms: 5000 })).passed, true);
-    assert.equal((await call("ui", { action: "assert", target, hidden: { text: patchedText, exact: true }, timeout_ms: 5000 })).passed, true);
+    assert.equal((await call("ui", { action: "assert", target, visible: { text: "Hello World", text_match: "exact" }, timeout_ms: 5000 })).passed, true);
+    await call("ui", { action: "act", target, op: "click", selector: { text: "Hello World", text_match: "exact" } });
+    assert.equal((await call("ui", { action: "assert", target, visible: { text: "Welcome", text_match: "exact" }, timeout_ms: 5000 })).passed, true);
+    assert.equal((await call("ui", { action: "assert", target, hidden: { text: patchedText, text_match: "exact" }, timeout_ms: 5000 })).passed, true);
   };
 
   await t.test("hot reload patches the running app without restart", async () => {
@@ -78,9 +123,10 @@ test("hot reload and deploy", async (t) => {
     const pid = status.result.launch.pid;
     const page = path.join(project, "entry/src/main/ets/pages/Index.ets");
     fs.writeFileSync(page, fs.readFileSync(page, "utf8").replace("this.message = 'Welcome'", "this.message = 'Patched Live'"));
-    const applied = await call("hot_reload", { action: "apply", project });
+    const applied = await call("run", { action: "patch", project });
     assert.equal(applied.applied, true);
     assert.equal(applied.pid, pid, "app must not restart");
+    await verifyVersion(applied);
     await call("ui", { action: "act", target, op: "click", selector: { text: "Hello World" } });
     const verdict = await call("ui", { action: "assert", target, visible: { text: "Patched Live" }, timeout_ms: 5000 });
     assert.equal(verdict.passed, true);
@@ -98,7 +144,7 @@ test("hot reload and deploy", async (t) => {
     const original = fs.readFileSync(page, "utf8");
     fs.writeFileSync(page, original.replace("'Hello World'", "'Hello Files'"));
     try {
-      const applied = await call("hot_reload", { action: "apply", project, files: ["entry/src/main/ets/pages/Index.ets"], restart: true });
+      const applied = await call("run", { action: "patch", project, files: ["entry/src/main/ets/pages/Index.ets"], restart: true });
       assert.equal(applied.restarted, true);
       assert.equal((await call("ui", { action: "assert", target, visible: { text: "Hello Files" }, timeout_ms: 5000 })).passed, true);
       await verifyReset("Hello Files");
@@ -124,6 +170,19 @@ test("hot reload and deploy", async (t) => {
     assert.equal(unchanged.build, undefined);
     assert.notEqual(unchanged.launch.pid, baseline.launch.pid, "the app really restarted");
     assert.equal(await stamp(), before, "the installed bundle really stayed unchanged");
+    fs.writeFileSync(source, originalSource.toString().replaceAll("Hello World", "Auto patched"));
+    try {
+      const patched = await deploy();
+      assert.equal(patched.path, "hot_reload");
+      assert.ok(!patched.installed && !patched.build);
+      assert.equal(patched.launch.started, true);
+      assert.deepEqual(patched.hot_reload.files, [path.relative(project, source)]);
+      await verifyVersion(patched.hot_reload);
+      await visible("Auto patched");
+      assert.equal(await stamp(), before, "an automatic patch keeps the installation");
+    } finally {
+      fs.writeFileSync(source, originalSource);
+    }
     const manifest = path.join(project, "entry/oh-package.json5"), original = fs.readFileSync(manifest, "utf8");
     const dependency = path.join(work, "LocalDependency");
     fs.mkdirSync(dependency);
@@ -135,7 +194,7 @@ test("hot reload and deploy", async (t) => {
     try {
       const changed = await deploy();
       assert.equal(changed.path, "full");
-      assert.match(changed.fallback_reason, /dependencies changed.*oh-package/);
+      assert.match(changed.selection_reason, /dependencies changed.*oh-package/);
       assert.ok(changed.installed && changed.build);
       assert.notEqual(await stamp(), before, "dependency change really reinstalled the bundle");
       assert.ok(fs.existsSync(path.join(project, "entry/oh_modules/audit-local")), "OHPM really installed the local dependency");
@@ -148,20 +207,20 @@ test("hot reload and deploy", async (t) => {
     await job("run", { action: "build_run", project, target, hot_reload: true, run_mode: "full", wait: 0 });
     t.after(async () => {
       fs.writeFileSync(source, originalSource);
-      assert.equal((await call("hot_reload", { action: "reset", project, target })).reset, true);
+      assert.equal((await call("run", { action: "reset_patch", project, target })).reset, true);
     });
     let previous = "Hello World";
     for (const next of ["Hello One", "Hello Two", "Hello Three"]) await t.test(next, async () => {
       fs.writeFileSync(source, fs.readFileSync(source, "utf8").replace(`'${previous}'`, `'${next}'`));
       previous = next;
       const started = performance.now();
-      const applied = await call("hot_reload", { action: "apply", project, target, restart: true });
+      const applied = await call("run", { action: "patch", project, target, restart: true });
       assert.equal(applied.applied, true);
       const elapsed = performance.now() - started;
       assert.ok(applied.timings_ms.compile > 0 && applied.timings_ms.total >= applied.timings_ms.compile);
       assert.ok(Object.values(applied.timings_ms).every((ms) => Number.isFinite(ms) && ms >= 0));
       t.diagnostic(JSON.stringify({ patch: next, elapsed_ms: Math.round(elapsed), timings_ms: applied.timings_ms }));
-      assert.equal((await call("ui", { action: "assert", target, visible: { text: next, exact: true }, timeout_ms: 5000 })).passed, true);
+      assert.equal((await call("ui", { action: "assert", target, visible: { text: next, text_match: "exact" }, timeout_ms: 5000 })).passed, true);
       assert.ok(elapsed <= 6000, `Patch and restart took ${Math.round(elapsed)} ms; budget is 6000 ms`);
     });
   });

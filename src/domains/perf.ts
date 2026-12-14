@@ -1,21 +1,17 @@
-import { act, dumpTree, treeSignature, type Action, type ActionObservation } from "./ui.js";
+import { acceptAgreements, act, automaticActions, dumpTree, treeSignature, type Action, type ActionObservation } from "./ui.js";
 import { shell } from "./device.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { saveArtifact } from "../core/artifacts.js";
-import { errorResult } from "../core/errors.js";
+import { errorResult, invariant, ToolError } from "../core/errors.js";
 
-/*
- * Scroll performance check. Data sources verified on a Pura 80 Pro (API 26):
- *   - `hidumper -s RenderService -a "composer fps"`: the screen's recent vsync-composed frame times in
- *     ns, one per line, newest first (384 frames after a 3 s scroll, 119.3 fps). Exact per-frame gaps.
- *   - `SP_daemon -profilerfps N`: fps per second ("fps:118|<ms>"); fallback when the composer dump is empty.
- *   - `SP_daemon -N 1 -PKG <bundle> -r`: memory; "pss=<KB>".
- *   - NOT usable: `SP_daemon -f` reported fps=0 while the screen was scrolling at 120 Hz.
- */
-
-/** Frame timestamps (ns) from a composer fps dump. Pure. */
-export function parseComposerFps(text: string): number[] {
-  return [...text.matchAll(/^\s*(\d{10,})\s*$/gm)].map((m) => Number(m[1])).filter((n) => n > 0);
+/** One display per measurement. Never merge timestamps from different screens. */
+export function parseComposerFps(text: string) {
+  const parts = text.split(/^The fps of screen \[Id:\d+\] is:[ \t]*\r?$/m);
+  if (parts.length !== 2 || !text.includes("The fps of screen [Id:0] is:")) return;
+  const block = parts[1]!.trimStart().split(/\r?\n[ \t]*\r?\n/, 1)[0]!.trim();
+  const lines = block.split(/\r?\n/);
+  if (!lines.every(line => /^(?:0|\d{10,})$/.test(line) && Number.isSafeInteger(Number(line)))) return;
+  return lines.map(Number).filter(n => n > 0);
 }
 
 /** Merge polled dumps (overlapping windows) into one ascending, de-duplicated series. Pure. */
@@ -71,7 +67,6 @@ export function perfVerdict(stats: NonNullable<ReturnType<typeof frameStats>>) {
   return smooth ? "smooth" : poor ? "janky" : "minor_jank";
 }
 
-export const parseSpFps = (text: string) => [...text.matchAll(/fps:(\d+)\|(\d+)/g)].map((m) => ({ fps: Number(m[1]), at: Number(m[2]) }));
 export const parsePss = (text: string) => { const v = /^order:\d+\s+pss=(\d+)/m.exec(text)?.[1]; return v ? Number(v) : undefined; };
 
 interface Capture {
@@ -105,7 +100,7 @@ export function composerCoverage(series: number[][]) {
 }
 
 /** Classify command evidence, without guessing why the screen did or did not animate. */
-export function perfCommandFailure(result: Capture) {
+function perfCommandFailure(result: Capture) {
   if (result.error) return result.error.code === "TIMEOUT" ? "timeout" : "command_error";
   if (result.truncated) return "output_truncated";
   const text = (result.stdout ?? "") + (result.stderr ?? "");
@@ -116,18 +111,19 @@ export function perfCommandFailure(result: Capture) {
   return undefined;
 }
 
-export interface PerfOptions {
+interface PerfOptions {
   /** gestures to perform (default: 3 x up+down flings in the screen centre) */
   gestures?: Action[];
   repeat?: number;
   bundle?: string;
-  screen?: { w: number; h: number };
+  screen: { w: number; h: number };
 }
 
-/** Sample composer and profiler concurrently over one gesture run; retain raw command evidence. */
+/** A single per-frame source covers the gesture run. Per-second averages cannot establish jank. */
 export async function measureScroll(target: string, options: PerfOptions, signal: AbortSignal) {
   const started = Date.now();
-  const w = options.screen?.w ?? 1080, h = options.screen?.h ?? 2400;
+  const { w, h } = options.screen;
+  invariant(!options.bundle || /^[\w.]+$/.test(options.bundle), "INVALID_INPUT", "Invalid bundle name");
   const x = Math.round(w / 2), top = Math.round(h * 0.3), bottom = Math.round(h * 0.75);
   const sequence = options.gestures ?? [
     { action: "swipe", x, y: bottom, x2: x, y2: top, speed: 3000 } as Action,
@@ -135,136 +131,133 @@ export async function measureScroll(target: string, options: PerfOptions, signal
   ];
   const gestures = Array.from({ length: options.repeat ?? (options.gestures ? 1 : 3) }, () => sequence).flat();
   const captures: Capture[] = [];
-  const capture = async (command: string[], timeoutMs: number, commandSignal = signal) => {
-    const at = Date.now();
+  const activity: { index: number; started_ms: number; finished_ms: number; status: string; scope: string }[] = [];
+  const controller = new AbortController();
+  const running = AbortSignal.any([signal, controller.signal]);
+  const evidence = (detail: Record<string, unknown>) => saveArtifact(JSON.stringify({
+    kind: "scroll", engine: "composer", target, bundle: options.bundle, screen: options.screen,
+    started_at: new Date(started).toISOString(), gestures, activity, captures, ...detail,
+  }, null, 2), "application/json");
+
+  async function capture<T>(stage: string, command: string[], read: (text: string) => T | undefined, timeout = 15000) {
+    running.throwIfAborted();
+    const started_ms = Date.now() - started;
     let result: Capture;
     try {
-      const output = await shell(target, command, commandSignal, timeoutMs);
-      result = { command, code: output.code, stdout: output.stdout, stderr: output.stderr, truncated: output.truncated, elapsed_ms: output.elapsedMs };
+      const r = await shell(target, command, running, timeout);
+      result = { command, code: r.code, stdout: r.stdout, stderr: r.stderr, truncated: r.truncated, elapsed_ms: r.elapsedMs };
     } catch (error) {
-      signal.throwIfAborted();
+      running.throwIfAborted();
       result = { command, error: errorResult(error) };
     }
-    result.started_ms = at - started;
-    result.finished_ms = Date.now() - started;
-    captures.push(result);
-    return result;
-  };
-  const readPss = async () => {
-    if (!options.bundle || !/^[\w.]+$/.test(options.bundle)) return undefined;
-    const result = await capture(["SP_daemon", "-N", "1", "-PKG", options.bundle, "-r"], 20000);
-    return perfCommandFailure(result) ? undefined : parsePss(result.stdout ?? "");
-  };
-  const memBefore = await readPss();
-  const refresh = await capture(["SP_daemon", "-N", "1", "-f"], 15000);
-  const reportedHz = Number(/refreshrate=(\d+)/.exec(refresh.stdout ?? "")?.[1]);
-  const hz = !perfCommandFailure(refresh) && reportedHz > 0 ? reportedHz : undefined;
-  // fpsClear can report success, then expose old fence timestamps again on the next
-  // composition. Exclude previously observed timestamps; this is not a device-clock boundary.
-  const previous = await capture(["hidumper -s RenderService -a 'composer fps'"], 15000);
-  let boundaryFailure = perfCommandFailure(previous);
-  const previousFrames = boundaryFailure ? [] : parseComposerFps(previous.stdout ?? "");
-  const watermark = previousFrames.length ? Math.max(...previousFrames) : 0;
-  boundaryFailure ??= previousFrames.length ? undefined : "no_pre_run_timestamps";
-  const cleared = await capture(["hidumper -s RenderService -a 'composer fpsClear'"], 10000);
-  const clearFailure = perfCommandFailure(cleared);
-  const clearFailed = clearFailure !== undefined && clearFailure !== "empty_output"; // fpsClear can succeed silently.
-  const series: number[][] = [], dumps: Capture[] = [];
-  let composerFailure: string | undefined;
-  const sampleComposer = async (commandSignal = signal) => {
-    const result = await capture(["hidumper -s RenderService -a 'composer fps'"], 15000, commandSignal);
-    dumps.push(result);
-    composerFailure ??= perfCommandFailure(result);
-    if (!clearFailed && !composerFailure) series.push(parseComposerFps(result.stdout ?? "").filter((timestamp) => timestamp > watermark));
-  };
-  // Read before any gesture, then independently at 1 Hz. Sampling after act() loses
-  // frames whenever a gesture/tree wait outlives RenderService's recent-frame buffer.
-  if (!clearFailed) await sampleComposer();
-  const controller = new AbortController();
-  const samplerSignal = AbortSignal.any([signal, controller.signal]);
-  // Attach rejection handling immediately: gesture failures must not leave a sampler running.
-  let collecting = true;
-  const composerSampler = (async () => {
-    while (collecting && !clearFailed && !composerFailure) {
-      await delay(1000, undefined, { signal: samplerSignal });
-      if (collecting) await sampleComposer(samplerSignal);
+    running.throwIfAborted();
+    captures.push({ ...result, started_ms, finished_ms: Date.now() - started });
+    const failure = perfCommandFailure(result);
+    const data = failure ? undefined : read(result.stdout!);
+    if (data === undefined) {
+      throw new ToolError("PERF_CAPTURE_FAILED", `Cannot verify ${stage}: ${failure ?? "unrecognized_output"}`,
+        { stage, reason: failure ?? "unrecognized_output" });
     }
-  })();
-  void composerSampler.catch(() => undefined);
-  const sampler = (async () => {
-    const results: Capture[] = [];
-    do {
-      const since = Date.now();
-      const result = await capture(["SP_daemon", "-profilerfps", "1"], 15000, samplerSignal);
-      results.push(result);
-      if (perfCommandFailure(result) || !collecting) break; // never retry a failed/unsupported command
-      // Bound polling even if a device returns immediately; avoid a busy loop.
-      if (Date.now() - since < 900) await delay(900 - (Date.now() - since), undefined, { signal: samplerSignal });
-    } while (collecting);
-    return results;
-  })();
-  void sampler.catch(() => undefined); // handled even if caller cancellation arrives during an action
-  let profiler: Capture[];
-  const activity: { index: number; started_ms: number; finished_ms: number; status: string; scope: string }[] = [];
-  try {
-    for (const g of gestures) {
-      signal.throwIfAborted();
-      const scoped = g.action === "scroll" && g.selector;
-      const before = scoped ? undefined : treeSignature(await dumpTree(target, signal));
-      const observed: ActionObservation = {};
-      const at = Date.now(), result = await act(target, g, signal, false, observed);
-      const finished = Date.now();
-      activity.push({ index: activity.length, started_ms: at - started, finished_ms: finished - started,
-        status: scoped ? result.motion?.status ?? "unobserved" : treeSignature(observed.nodes ?? await dumpTree(target, signal)) !== before ? "changed" : "unchanged",
-        scope: scoped ? "selected-subtree" : "screen" });
-    }
-    await delay(600, undefined, { signal });
-    collecting = false;
-    [profiler] = await Promise.all([sampler, composerSampler]);
-    // Join first: never overlap two composer commands, including the final read.
-    if (!clearFailed && !composerFailure) await sampleComposer();
-  } finally {
-    collecting = false;
-    controller.abort();
-    await Promise.allSettled([sampler, composerSampler]);
+    return data;
   }
+
+  const memoryArgs = options.bundle ? ["-PKG", options.bundle, "-r"] : [];
+  const composer = ["hidumper -s RenderService -a 'composer fps'"];
+  const series: number[][] = [];
+  const stale = new Set<number>();
+  let watermark = 0, zeroRecords = 0;
+  const sample = async () => {
+    const fresh: number[] = [];
+    for (const frame of await capture("composer", composer, text => {
+      zeroRecords += [...text.matchAll(/^\s*0\s*$/gm)].length;
+      return parseComposerFps(text);
+    })) {
+      if (frame > watermark) fresh.push(frame);
+      else stale.add(frame);
+    }
+    series.push(fresh);
+  };
+  let collecting = true;
+  const poll = async () => {
+    while (collecting) {
+      await delay(1000, undefined, { signal: running });
+      if (collecting) await sample();
+    }
+  };
+  const perform = async () => {
+    for (const g of gestures) {
+      running.throwIfAborted();
+      const scoped = g.action === "scroll" && g.selector;
+      const setup = scoped ? undefined : await acceptAgreements(target, running);
+      const observed: ActionObservation = {};
+      // Resolve setup once per gesture. A previous gesture's final frame is never a new baseline.
+      if (!scoped) observed.nodes = setup?.nodes ?? await dumpTree(target, running);
+      const before = observed.nodes && treeSignature(observed.nodes);
+      const at = Date.now(), result = await act(target, g, running, false, observed);
+      const changed = !scoped && treeSignature(observed.nodes ?? await dumpTree(target, running)) !== before;
+      const status = automaticActions(setup?.accepted, result).length ? "setup_changed"
+        : scoped ? result.motion?.status ?? "unobserved" : changed ? "changed" : "unchanged";
+      activity.push({ index: activity.length, started_ms: at - started, finished_ms: Date.now() - started,
+        status, scope: scoped ? "selected-subtree" : "screen" });
+    }
+    await delay(600, undefined, { signal: running });
+    collecting = false;
+  };
+
+  let hz: number, memory;
+  try {
+    const initial = await capture("display metrics", ["SP_daemon", "-N", "1", ...memoryArgs, "-f"], text => {
+      const refresh = Number(/\brefreshrate=(\d+)\b/.exec(text)?.[1]);
+      const pss = parsePss(text);
+      if (refresh > 0 && (!options.bundle || pss !== undefined)) return { refresh, pss };
+    }, 20000);
+    hz = initial.refresh;
+    // fpsClear may re-expose old fence timestamps. Establish a boundary before clearing.
+    const history = await capture("frame boundary", composer, parseComposerFps);
+    if (history.length) watermark = Math.max(...history);
+    await capture("frame history clear", ["hidumper -s RenderService -a 'composer fpsClear'"],
+      text => /The fps info of screen \[Id:0\] is cleared\./.test(text) ? true : undefined, 10000);
+    await sample();
+    const tasks = [poll(), perform()];
+    try {
+      await Promise.all(tasks);
+    } catch (error) {
+      controller.abort();
+      await Promise.allSettled(tasks);
+      throw error;
+    }
+    await sample();
+    if (options.bundle && initial.pss !== undefined) {
+      const after = await capture("memory after gestures", ["SP_daemon", "-N", "1", ...memoryArgs], parsePss, 20000);
+      memory = { pss_kb_before: initial.pss, pss_kb_after: after, delta_kb: after - initial.pss };
+    }
+  } catch (error) {
+    signal.throwIfAborted();
+    if (!(error instanceof ToolError) || error.code !== "PERF_CAPTURE_FAILED") throw error;
+    const artifact = await evidence({ failure: error.details });
+    throw new ToolError(error.code, error.message, { ...error.details, completed_gestures: activity.length,
+      diagnostic_artifact: artifact.artifact_id }, "Inspect the recorded commands and screen state before repeating gestures");
+  }
+
   signal.throwIfAborted();
   const frames = mergeFrames(...series);
-  const staleFrames = mergeFrames(...dumps.map((dump) => parseComposerFps(dump.stdout ?? ""))).filter((timestamp) => timestamp <= watermark);
   const stats = frameStats(frames, hz);
   const sampling = { interval_ms: 1000, ...composerCoverage(series) };
-  const memAfter = await readPss();
-  const memory = memBefore !== undefined && memAfter !== undefined ? { pss_kb_before: memBefore, pss_kb_after: memAfter, delta_kb: memAfter - memBefore } : undefined;
-  const allSamples = profiler.flatMap((result) => parseSpFps(result.stdout ?? ""));
-  const samples = profiler.filter((result) => !perfCommandFailure(result)).flatMap((result) => parseSpFps(result.stdout ?? "")).filter((s) => s.fps > 0);
-  const profilerFailure = profiler.map(perfCommandFailure).find(Boolean);
-  const zeroRecords = dumps.reduce((sum, dump) => sum + [...(dump.stdout ?? "").matchAll(/^\s*0\s*$/gm)].length, 0);
   const diagnostics = {
-    composer: { boundary: { watermark_ns: watermark, stale_timestamps: staleFrames.length, error: boundaryFailure }, polls: dumps.length, timestamps: frames.length, zero_records: zeroRecords, reason: clearFailed ? "clear_failed" : composerFailure ?? (stats ? undefined : frames.length ? "insufficient_frame_intervals" : zeroRecords ? "all_zero_timestamps" : "no_frame_timestamps") },
-    profilerfps: { polls: profiler.length, valid_samples: samples.length, zero_samples: allSamples.filter((s) => s.fps === 0).length, total_samples: allSamples.length,
-      reason: samples.length ? undefined : profilerFailure ?? (allSamples.length ? "all_zero_samples" : "unrecognized_output") },
+    composer: { boundary: { watermark_ns: watermark, stale_timestamps: stale.size, error: watermark ? undefined : "no_pre_run_timestamps" },
+      polls: series.length, timestamps: frames.length, zero_records: zeroRecords,
+      reason: stats ? undefined : frames.length ? "insufficient_frame_intervals" : zeroRecords ? "all_zero_timestamps" : "no_frame_timestamps" },
   };
-  const activityVerified = activity.length > 0 && activity.every((a) => a.status === "changed");
+  const activityVerified = activity.length > 0 && activity.every(a => a.status === "changed");
   const reasons: { code: string; message: string; gesture_indexes?: number[] }[] = [];
-  if (!activityVerified) reasons.push({ code: "activity_unverified", message: "UI tree motion was not confirmed for every gesture; use a scrollable selector and inspect activity. This does not prove the screen was idle.", gesture_indexes: activity.filter((a) => a.status !== "changed").map((a) => a.index) });
-  if (boundaryFailure) reasons.push({ code: "boundary_unverified", message: `Pre-run frame boundary unavailable: ${boundaryFailure}` });
-  if (clearFailed) reasons.push({ code: "clear_failed", message: "Composer history could not be cleared; old frames cannot establish current performance" });
-  if (composerFailure) reasons.push({ code: "composer_failed", message: `Composer command evidence failed: ${composerFailure}` });
+  if (!activityVerified) reasons.push({ code: "activity_unverified", message: "Motion was not confirmed for every gesture. Inspect activity or choose a scrollable selector.", gesture_indexes: activity.filter(a => a.status !== "changed").map(a => a.index) });
+  if (!watermark) reasons.push({ code: "boundary_unverified", message: "No pre-run timestamps to exclude stale frames" });
   if (sampling.status !== "overlapping") reasons.push({ code: "sampling_incomplete", message: `Frame sampling is ${sampling.status}; see sampling.windows and sampling.gaps` });
   if (stats?.excluded_intervals.length) reasons.push({ code: "unattributed_gaps", message: `${stats.excluded_intervals.length} long frame intervals may be idle, stalls or missing data; see excluded_intervals` });
   if (!stats) reasons.push({ code: "frame_data_insufficient", message: "Insufficient valid per-frame intervals for a smoothness verdict; see diagnostics" });
-  const artifact = await saveArtifact(JSON.stringify({
-    kind: "scroll", engine: "composer", target, bundle: options.bundle, screen: options.screen,
-    started_at: new Date(started).toISOString(), gestures, activity, reasons, captures, diagnostics, sampling,
-    stats: stats && { frames: stats.frames, active_ms: stats.active_ms, avg_fps: stats.avg_fps, frame_ms: stats.frame_ms, jank_rate: stats.jank_rate, refresh_hz: stats.refresh_hz },
-  }, null, 2), "application/json");
-  const common = { gestures: gestures.length, elapsed_ms: Date.now() - started, activity, activity_verified: activityVerified, reasons, diagnostics, sampling, diagnostic_artifact: artifact.artifact_id, ...(memory ? { memory } : {}) };
-  if (stats) return { source: "composer", verdict: reasons.length ? "inconclusive" : perfVerdict(stats), ...stats, ...common };
-  if (samples.length) return {
-    source: "profilerfps", verdict: "fps_only", avg_fps: +(samples.reduce((s, x) => s + x.fps, 0) / samples.length).toFixed(1),
-    min_fps: Math.min(...samples.map((s) => s.fps)), samples: samples.length, ...common,
-    note: "Per-second positive FPS samples only (zero samples reported separately); no per-frame jank verdict is available",
-  };
-  return { source: "none", verdict: "inconclusive", ...common,
-    note: "No valid frame data. This does not prove the screen was idle or the emulator is unsupported. Read diagnostic_artifact for stdout/stderr/exit codes and inspect the gesture target and device profiling capabilities" };
+  const artifact = await evidence({ reasons, diagnostics, sampling, stats });
+  return { source: stats ? "composer" : "none", verdict: stats && !reasons.length ? perfVerdict(stats) : "inconclusive", ...stats,
+    gestures: gestures.length, elapsed_ms: Date.now() - started, activity, activity_verified: activityVerified,
+    reasons, diagnostics, sampling, diagnostic_artifact: artifact.artifact_id, memory,
+    ...(!stats ? { note: "Insufficient frame intervals. Check the gesture target and diagnostic_artifact." } : {}) };
 }

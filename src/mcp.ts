@@ -4,7 +4,7 @@
  * Implements: initialize, ping, tools/*, resources/*, prompts/*, notifications/cancelled.
  */
 type Json = Record<string, unknown>;
-export type Handler = (params: Json, signal: AbortSignal) => Promise<unknown>;
+type Handler = (params: Json, signal: AbortSignal) => Promise<unknown>;
 export const isRecord = (value: unknown): value is Json => !!value && typeof value === "object" && !Array.isArray(value);
 const requestId = (value: unknown): value is string | number => typeof value === "string" || (typeof value === "number" && Number.isSafeInteger(value));
 

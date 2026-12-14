@@ -5,14 +5,12 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { after, test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { pathToFileURL } from "node:url";
-import { build } from "esbuild";
+import { importFixture } from "../support/bundle.mjs";
 import { zipFixture } from "../support/zip.mjs";
 
 const work = temporaryDirectory("deveco-independent-"), bundle = path.join(work, "proc.mjs");
-await build({ stdin: { contents: `export * from ${JSON.stringify(path.resolve("src/core/proc.ts"))};export {extractZip as unzip} from ${JSON.stringify(path.resolve("src/core/unzip.ts"))};`, resolveDir: process.cwd() }, outfile: bundle, bundle: true, platform: "node", format: "esm", packages: "external", nodePaths: [path.resolve("node_modules")] });
 fs.symlinkSync(path.resolve("node_modules"), path.join(work, "node_modules"), "junction");
-const { spawnIndependent, killAll, run, unzip } = await import(pathToFileURL(bundle).href);
+const { spawnIndependent, killAll, killTree, run, unzip } = await importFixture(bundle, { stdin: { contents: `export * from ${JSON.stringify(path.resolve("src/core/proc.ts"))};export {extractZip as unzip} from ${JSON.stringify(path.resolve("src/core/unzip.ts"))};`, resolveDir: process.cwd() }, nodePaths: [path.resolve("node_modules")] });
 after(() => fs.rmSync(work, { recursive: true, force: true }));
 
 test("independent programs leave the host descendant tree and retain their exact arguments/output", async () => {
@@ -41,6 +39,19 @@ test("startup reports executable failure and nonzero exit without losing diagnos
     assert.equal(child.exitCode, 7);
     assert.match(fs.readFileSync(log, "utf8"), /startup refused/);
   } finally { await child.detach(); }
+});
+
+test("process group shutdown distinguishes absence from denial and never switches to a single PID", { skip: process.platform === "win32" }, t => {
+  const child = { pid: 1234567, kill: t.mock.fn() };
+  let code = "ESRCH";
+  const group = t.mock.method(process, "kill", () => { throw Object.assign(new Error(code), { code }); });
+  const errors = [];
+  for (code of ["ESRCH", "EPERM"]) killTree(child, "SIGTERM", e => errors.push(e));
+  assert.equal(group.mock.callCount(), 2);
+  assert.equal(child.kill.mock.callCount(), 0);
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0].code, "PROCESS_CLEANUP_FAILED");
+  assert.equal(errors[0].details.cause, "EPERM");
 });
 
 test("timeout and cancellation kill descendants after the group leader exits", { skip: process.platform === "win32" ? "POSIX process-group behavior" : false, timeout: 15000 }, async () => {
@@ -77,11 +88,28 @@ test("ZIP entry mapping and output stream failures reject without crashing or le
   assert.equal(fs.readFileSync(path.join(destination, "valid.txt"), "utf8"), "payload");
 });
 
+test("a timeout or cancellation after dispatch never recommends replaying an uncertain command", async () => {
+  const cmd = { file: process.execPath, args: ["-e", "console.log('sent');setInterval(()=>{},1000)"] };
+  const controller = new AbortController();
+  const unknown = { retryable: false, details: { outcome: "unknown" } };
+  await assert.rejects(run(cmd, { signal: controller.signal, onLine: () => controller.abort(), timeoutMs: 3000 }),
+    { ...unknown, code: "CANCELLED" });
+  await assert.rejects(run(cmd, { timeoutMs: 250 }), error => {
+    assert.equal(error.code, "TIMEOUT");
+    assert.equal(error.retryable, false);
+    assert.equal(error.details.outcome, "unknown");
+    return true;
+  });
+});
+
 test("process logging and output callbacks fail explicitly without crashing the host", async () => {
   const command = { file: process.execPath, args: ["-e", "console.log('ready');setInterval(()=>{},1000)"] };
   await assert.rejects(run(command, { logFile: work, timeoutMs: 3000 }), { code: "PROCESS_LOG_FAILED" });
   await assert.rejects(run(command, { onLine() { throw new Error("parser refused"); }, timeoutMs: 3000 }),
     (error) => error.code === "PROCESS_OUTPUT_FAILED" && /parser refused/.test(error.message));
+  const progress = { file: process.execPath, args: ["-e", "process.stdout.write('trac');setTimeout(()=>process.stdout.write('ing...'),50);setInterval(()=>{},1000)"] };
+  await assert.rejects(run(progress, { onOutput(tail) { if (tail.includes("tracing...")) throw new Error("progress refused"); }, timeoutMs: 3000 }),
+    (error) => error.code === "PROCESS_OUTPUT_FAILED" && /progress refused/.test(error.message));
   const healthy = await run({ file: process.execPath, args: ["-e", "console.log('healthy')"] });
   assert.equal(healthy.stdout.trim(), "healthy");
 });

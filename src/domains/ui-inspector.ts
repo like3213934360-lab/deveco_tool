@@ -1,9 +1,9 @@
 // ArkUI hidumper format and field mappings adapted from DevEco CLI 1c0955d.
 // Copyright (c) 2026 Huawei Device Co., Ltd. SPDX-License-Identifier: Apache-2.0
 // Modified to validate a flat, paginatable tree and leave device debug settings untouched.
-import { invariant } from "../core/errors.js";
+import { invariant, ToolError } from "../core/errors.js";
 import { shell } from "./device.js";
-import { listWindows, type WindowInfo } from "./ui.js";
+import { listWindows, parseWindows, type Selector, type UiNode, type WindowInfo } from "./ui.js";
 
 type Source = { file: string; line: number; column: number; packageName: string };
 interface InspectorNode {
@@ -13,27 +13,25 @@ interface InspectorNode {
   type: string;
   childCount: number;
   id?: string;
-  debugLine?: Source | string;
+  debugLine?: Source;
   accessibilityOptions?: Record<string, string | boolean>;
   [field: string]: string | number | boolean | Source | Record<string, string | boolean> | null | undefined;
 }
 
-function source(value: string): Source | string {
-  try {
-    const raw = JSON.parse(value);
-    if (typeof raw?.$line === "string" && typeof raw.$packageName === "string") {
-      const m = /^(.+)\((\d+)[.:](\d+)\)$/.exec(raw.$line);
-      if (m && Number.isSafeInteger(+m[2]!) && Number.isSafeInteger(+m[3]!))
-        return { file: m[1]!, line: +m[2]!, column: +m[3]!, packageName: raw.$packageName };
-    }
-  } catch { /* Older systems can return plain text. Keep it as evidence. */ }
-  return value;
+function source(value: string): Source {
+  let raw;
+  try { raw = JSON.parse(value); }
+  catch { throw new ToolError("DEVICE_OUTPUT_INVALID", "Invalid inspector debugLine JSON"); }
+  const match = typeof raw?.$line === "string" && /^(.+)\((\d+)[.:](\d+)\)$/.exec(raw.$line);
+  invariant(match && Number.isSafeInteger(+match[2]!) && Number.isSafeInteger(+match[3]!) &&
+    typeof raw.$packageName === "string", "DEVICE_OUTPUT_INVALID", "Invalid inspector source location");
+  return { file: match[1]!, line: +match[2]!, column: +match[3]!, packageName: raw.$packageName };
 }
 
 const fields = new Map(Object.entries({
   compid: "id", text: "text", hint: "hint", accessibilityText: "accessibilityText",
   accessibilityLevel: "accessibilityLevel", accessibilityRole: "accessibilityRole",
-  accessibilityCustomRole: "accessibilityCustomRole", accessbilityCustomRole: "accessibilityCustomRole",
+  accessibilityCustomRole: "accessibilityCustomRole",
   debugLine: "debugLine", ID: "accessibilityId", top: "top", left: "left", width: "width", height: "height",
   childTree: "childTree", visible: "visible", clickable: "clickable", longclickable: "longClickable",
   checkable: "checkable", scrollable: "scrollable", checked: "checked",
@@ -128,7 +126,7 @@ export function parseInspector(raw: string) {
 }
 
 interface InspectorOptions { window?: number; display?: number; bundle?: string; node?: string; depth?: number; offset?: number; limit?: number }
-export function inspectorWindow(windows: WindowInfo[], options: InspectorOptions) {
+function inspectorWindow(windows: WindowInfo[], options: InspectorOptions) {
   const matches = windows.filter(w => w.visible && (options.display === undefined || options.display === w.display)
     && (options.window === undefined ? w.focused : w.id === options.window));
   invariant(matches.length === 1, matches.length ? "WINDOW_AMBIGUOUS" : "EVIDENCE_MISSING",
@@ -142,7 +140,7 @@ export function inspectorPage(raw: string, options: InspectorOptions) {
   invariant(!options.bundle || options.bundle === bundle, "EVIDENCE_MISSING", "Inspector bundle does not match the selected app", { expected: options.bundle, observed: bundle });
   const filtered = nodes.filter(n => (!options.depth || n.depth <= options.depth) && (options.node === undefined || options.node === n.id));
   const offset = options.offset ?? 0, page = filtered.slice(offset, offset + (options.limit ?? 80));
-  const has_debug_line = nodes.some(n => typeof n.debugLine === "object");
+  const has_debug_line = nodes.some(n => n.debugLine !== undefined);
   return {
     bundle, geometry_unit: "px", has_debug_line, total_nodes: nodes.length, matched_nodes: filtered.length, nodes: page,
     ...(offset + page.length < filtered.length ? { next_offset: offset + page.length } : {}),
@@ -151,16 +149,77 @@ export function inspectorPage(raw: string, options: InspectorOptions) {
   };
 }
 
-export async function inspectWindow(target: string, options: InspectorOptions, signal: AbortSignal) {
-  const readWindow = async () => inspectorWindow(await listWindows(target, true, signal), options);
-  const win = await readWindow();
-  const result = await shell(target, ["hidumper", "-s", "WindowManagerService", "-a", `-w ${win.id} -inspector`], signal, 30000);
+const windowsCommand = "hidumper -s WindowManagerService -a -a && echo WINDOWS_DONE";
+function windowTable(text: string) {
+  const receipt = text.split(/\r?\nWINDOWS_DONE(?:\r?\n|$)/);
+  invariant(receipt.length === 2 && !receipt[1]!.trim(), "DEVICE_OUTPUT_INVALID", "Missing or ambiguous window receipt");
+  return parseWindows(receipt[0]!);
+}
+
+/** One command reads the component tree followed by a new foreground ownership receipt. */
+async function inspectedTree(target: string, win: WindowInfo, identify: (windows: WindowInfo[]) => WindowInfo | undefined, signal?: AbortSignal) {
+  const result = await shell(target, [`hidumper -s WindowManagerService -a "-w ${win.id} -inspector" && echo INSPECTION_DONE && ${windowsCommand}`], signal);
+  signal?.throwIfAborted();
   invariant(!/unknown option\s*:?[^\r\n]*-inspector\b/i.test(result.stdout + "\n" + result.stderr),
     "CAPABILITY_UNAVAILABLE", "Device does not support ArkUI inspector", undefined, "Use ui tree for accessibility nodes.");
-  invariant(result.code === 0 && !result.truncated, "DEVICE_OUTPUT_INVALID", "Inspector failed or its output was truncated", { exit_code: result.code, truncated: result.truncated });
-  const page = inspectorPage(result.stdout, options);
-  const current = await readWindow();
-  invariant(current.id === win.id && current.pid === win.pid && current.display === win.display,
-    "EVIDENCE_MISSING", "Window changed during inspection. Retry on a stable screen.");
+  const parts = result.stdout.split(/\r?\nINSPECTION_DONE\r?\n/);
+  invariant(result.code === 0 && !result.truncated && !result.stderr.trim() && parts.length === 2, "DEVICE_OUTPUT_INVALID",
+    "Inspector failed or its output was truncated", { exit_code: result.code, truncated: result.truncated });
+  const current = identify(windowTable(parts[1]!));
+  invariant(current && current.id === win.id && current.type === win.type && current.pid === win.pid && current.display === win.display &&
+    current.bounds?.join() === win.bounds?.join(), "EVIDENCE_MISSING", "Window changed during inspection");
+  return parts[0]!;
+}
+
+export async function inspectWindow(target: string, options: InspectorOptions, signal: AbortSignal) {
+  const identify = (windows: WindowInfo[]) => inspectorWindow(windows, options);
+  const win = identify(await listWindows(target, true, signal));
+  const page = inspectorPage(await inspectedTree(target, win, identify, signal), options);
   return { window: win.id, display: win.display, pid: win.pid, ...page };
+}
+
+// Visible component queries only. Accessibility IDs, actions and absence assertions require UITest.
+function supportsInspector(selector: Selector) {
+  return !!(selector.key || selector.text || selector.regex?.text || selector.regex?.key) &&
+    Object.keys(selector).every(key => ["bundle","key","text","text_match","type","clickable","regex","regex_flags","xpath"].includes(key)) &&
+    Object.keys(selector.regex ?? {}).every(key => ["text","key","type","bundle"].includes(key)) &&
+    (!selector.xpath || /^\/\/(?:\*|[\w.-]+)(?:\[@(?:key|text|type|clickable|bundle)(?:=(?:'[^']*'|"[^"]*"))?\])*$/.test(selector.xpath));
+}
+
+export async function visibleReader(target: string, selectors: Selector[], bundle: string, signal?: AbortSignal) {
+  if (!selectors.every(s => supportsInspector(s) && (!s.bundle || s.bundle === bundle))) return;
+  invariant(/^[\w][\w.]*$/.test(bundle), "INVALID_INPUT", "Invalid UI bundle");
+  const result = await shell(target, [`param get const.ohos.apiversion && { pidof ${bundle} || [ "$?" = 1 ] && echo; } && ${windowsCommand}`], signal);
+  signal?.throwIfAborted();
+  const [api, pids] = result.stdout.split(/\r?\n/).map(line => line.trim());
+  invariant(result.code === 0 && !result.truncated && !result.stderr.trim() && api && /^\d+$/.test(api) &&
+    pids !== undefined && (!pids || /^[1-9]\d*(?:\s+[1-9]\d*)*$/.test(pids)), "DEVICE_OUTPUT_INVALID", "Invalid inspector preflight");
+  const identify = (windows: WindowInfo[]) => {
+    const own = windows.filter(w => w.visible && w.display === 0 && String(w.pid) === pids);
+    const win = own[0];
+    if (own.length !== 1 || !win?.focused || win.type !== 1 || !win.bounds ||
+      win.bounds[0] !== 0 || win.bounds[1] !== 0 || windows.some(w => w.visible && w.type === 2110)) return;
+    return win;
+  };
+  const win = identify(windowTable(result.stdout));
+  if (+api < 26 || !win?.bounds) return;
+  const [, , width, height] = win.bounds;
+  invariant(width && height && width > 0 && height > 0, "DEVICE_OUTPUT_INVALID", "Invalid window dimensions");
+  return async () => {
+    const raw = await inspectedTree(target, win, identify, signal);
+    const tree = parseInspector(raw);
+    invariant(tree.bundle === bundle, "EVIDENCE_MISSING", "Inspector returned a different application");
+    invariant(!tree.warning, "DEVICE_OUTPUT_INVALID", "Incomplete ArkUI component attributes");
+    const nodes: UiNode[] = [];
+    for (const n of tree.nodes) {
+      const { left, top, width: w, height: h } = n;
+      const rect = typeof left === "number" && typeof top === "number" && typeof w === "number" && typeof h === "number"
+        ? { x1: Math.max(0, left), y1: Math.max(0, top), x2: Math.min(width, left + w), y2: Math.min(height, top + h) } : null;
+      nodes.push({ i: n.index, parent: n.parent, depth: n.depth, id: null, type: n.type, key: n.id ?? null,
+        text: typeof n.text === "string" ? n.text : "", rect, clickable: typeof n.clickable === "boolean" ? n.clickable : null,
+        visible: n.visible === true && (n.parent === null || nodes[n.parent]?.visible !== false),
+        enabled: null, checked: null, selected: null, focused: null, page: null, bundle, window: String(win.id) });
+    }
+    return nodes;
+  };
 }

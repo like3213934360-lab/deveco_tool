@@ -1,13 +1,15 @@
 import type { ToolDef } from "../registry.js";
-import { authTool, codeTool, deviceTool, diagnoseTool, doctorTool, jobTool, knowledgeTool, projectTool, runTool, skillsTool, uiFlowTool, uiTool } from "./core.js";
-import { emulatorTool, hotReloadTool, signTool } from "./extra.js";
+import { authTool, codeTool, deviceTool, diagnoseTool, doctorTool, knowledgeTool, projectTool, runTool, skillsTool } from "./core.js";
+import { jobTool } from "./jobs.js";
+import { uiFlowTool, uiTool } from "./ui.js";
+import { emulatorTool, signTool } from "./extra.js";
 import { publicSchema } from "./contracts.js";
 import { discoverTool } from "./discover.js";
 
 /** Stable tool names in both profiles. Domain modules load on demand. */
 export const allTools: ToolDef[] = [
   doctorTool, projectTool, runTool, jobTool, codeTool, deviceTool, uiTool, uiFlowTool, diagnoseTool, knowledgeTool, skillsTool, authTool,
-  signTool, emulatorTool, hotReloadTool, discoverTool,
+  signTool, emulatorTool, discoverTool,
 ] as ToolDef[];
 
 // Materialized for both profiles by the builder from this generation's exact validator registry.

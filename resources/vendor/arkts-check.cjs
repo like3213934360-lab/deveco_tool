@@ -5,168 +5,59 @@ const path = require('path');
 const fs = require('fs');
 const { createRequire } = require('node:module');
 
-// --- Argument parsing ---
-
-function parseArgs(argv) {
-  // 默认只读检查；--fix 才改写源文件，避免直跑脚本时静默修改代码。
-  const args = { project: '', files: undefined, fix: false, serve: false };
-  let i = 2;
-  while (i < argv.length) {
-    if (argv[i] === '--project' && argv[i + 1]) {
-      args.project = path.resolve(argv[++i]);
-    } else if (argv[i] === '--product' && argv[i + 1]) {
-      args.product = argv[++i];
-    } else if (argv[i] === '--serve') {
-      args.serve = true;
-    } else if (argv[i] === '--no-fix') {
-      args.fix = false;
-    } else if (argv[i] === '--fix') {
-      args.fix = true;
-    } else if (argv[i] === '--files') {
-      args.files ??= [];
-      i++;
-      while (i < argv.length && !argv[i].startsWith('--')) {
-        args.files.push(argv[i++]);
-      }
-      continue;
-    } else if (!argv[i].startsWith('--')) {
-      args.files ??= [];
-      args.files.push(argv[i]);
-    }
-    i++;
-  }
-  return args;
-}
-
-// --- DevEco SDK detection ---
-
-function findDevecoHome() {
-  const envHome = (process.env.DEVECO_HOME || '').trim();
-  if (envHome && fs.existsSync(envHome)) return envHome;
-
-  const candidates = [];
-  if (process.platform === 'win32') {
-    const userHome = (process.env.USERPROFILE || '').trim();
-    candidates.push(
-      'C:\\Program Files\\Huawei\\DevEco Studio',
-      'C:\\Program Files\\DevEco Studio',
-      'C:\\Program Files (x86)\\DevEco Studio',
-      userHome ? path.join(userHome, 'DevEco Studio') : '',
-    );
-  } else if (process.platform === 'darwin') {
-    candidates.push('/Applications/DevEco-Studio.app/Contents');
-  } else {
-    const home = (process.env.HOME || '').trim();
-    if (home) {
-      candidates.push(path.join(home, 'devecostudio/Contents'));
-      candidates.push(path.join(home, 'DevEco-Studio/Contents'));
-    }
-  }
-  for (const c of candidates.filter(Boolean)) {
-    if (fs.existsSync(c)) return c;
-  }
-  return null;
-}
-function findEtsLoader(devecoHome) {
-  const candidates = [
-    path.join(devecoHome, 'sdk', 'default', 'openharmony', 'ets', 'build-tools', 'ets-loader'),
-    path.join(devecoHome, 'sdk', 'openharmony', 'ets', 'build-tools', 'ets-loader'),
-  ];
-  for (const c of candidates) {
-    if (fs.existsSync(path.join(c, 'lib', 'ets_checker.js'))) return c;
-  }
-  return null;
-}
-
 // --- Collect .ets files from project ---
 
-function collectEtsFiles(projectPath) {
-  const results = [];
-  const srcDir = path.join(projectPath, 'entry', 'src', 'main', 'ets');
-  if (!fs.existsSync(srcDir)) return results;
+function optionalEntries(dir, options) {
+  if (fs.statSync(dir, { throwIfNoEntry: false }) === undefined) return [];
+  return fs.readdirSync(dir, options);
+}
 
-  function walk(dir) {
+function readJson(file) {
+  const content = fs.readFileSync(file, 'utf-8');
+  try { return JSON.parse(content); }
+  catch (error) { throw new Error(`Invalid JSON in ${file}: ${error.message}`, { cause: error }); }
+}
+
+// One synchronous rule pass can inspect each file many times. Never carry
+// text across a write, a fix verification, or another checker request.
+let sources;
+function sourceText(file) {
+  if (sources?.files.has(file)) return sources.files.get(file);
+  const text = fs.readFileSync(file, 'utf-8');
+  if (sources && text.length <= sources.remaining) {
+    sources.files.set(file, text);
+    sources.remaining -= text.length;
+  }
+  return text;
+}
+
+function collectProjectEtsFiles(roots, excluded, requested) {
+  // HAR exports may live at the module root. Include declared siblings as well
+  // as nested src/main/ets directories, visiting overlapping module roots once.
+  const modules = new Set(roots);
+  const results = new Set(requested), visited = new Set(excluded);
+  function walk(dir, source = false) {
+    if (visited.has(dir)) return;
+    visited.add(dir);
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      const full = path.join(dir, entry.name);
+      const name = entry.name, full = path.join(dir, name);
+      if (name.startsWith('.') || name === 'build' || name === 'node_modules' || name === 'oh_modules') continue;
       if (entry.isDirectory()) {
-        if (entry.name === 'node_modules' || entry.name === 'oh_modules' || entry.name === 'build') continue;
-        walk(full);
-      } else if (entry.name.endsWith('.ets') && !entry.name.endsWith('.d.ets')) {
-        results.push(full);
-      }
-    }
-  }
-  walk(srcDir);
-  return results;
-}
-
-// Every .ets under any module's src/main/ets, not just `entry` (collectEtsFiles
-// above is entry-only because it feeds the checker's default file list). Used by
-// cross-file checks that need to see declarations the caller did not pass in.
-// Cached per project path: a single run re-checks the same project up to twice
-// (once more after auto-fix), and auto-fix never adds or removes source files.
-const projectEtsFileCache = new Map();
-
-function collectProjectEtsFiles(projectPath) {
-  const cached = projectEtsFileCache.get(projectPath);
-  if (cached) return cached;
-
-  const results = [];
-  function walk(dir) {
-    let entries;
-    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
-    for (const entry of entries) {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        if (entry.name === 'node_modules' || entry.name === 'oh_modules' || entry.name === 'build') continue;
-        if (entry.name.startsWith('.')) continue;
-        walk(full);
-      } else if (entry.name.endsWith('.ets') && !entry.name.endsWith('.d.ets')) {
-        results.push(full);
-      }
-    }
-  }
-
-  // 模块可嵌套于分组目录（如 commons/lib_foundation、components/address_management），
-  // 故递归查找任意深度的 src/main/ets，而不是只枚举一层 {mod}/src/main/ets。
-  function findModuleEtsDirs(dir, depth) {
-    if (depth > 6) return;
-    let entries;
-    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      if (entry.name === 'node_modules' || entry.name === 'oh_modules' || entry.name === 'build') continue;
-      if (entry.name.startsWith('.')) continue;
-      const full = path.join(dir, entry.name);
-      if (entry.name === 'src') {
-        const etsDir = path.join(full, 'main', 'ets');
-        if (fs.existsSync(etsDir)) {
-          walk(etsDir);
-          continue;
+        if (!source && name === 'src') {
+          const ets = path.join(full, 'main', 'ets');
+          if (fs.statSync(ets, { throwIfNoEntry: false })) walk(ets, true);
+        } else {
+          walk(full, source);
         }
+      } else if ((source || modules.has(dir)) && /\.(ets|ts)$/.test(name) && !isDeclarationFile(name)
+                 && !/^(hvigorfile|hvigorconfig)\.ts$/.test(name)) {
+        results.add(full);
       }
-      findModuleEtsDirs(full, depth + 1);
     }
   }
-  findModuleEtsDirs(projectPath, 0);
+  for (const root of modules) walk(root);
 
-  projectEtsFileCache.set(projectPath, results);
-  return results;
-}
-
-// `files` plus every other project .ets, de-duplicated by absolute path. Keeps
-// the caller's exact paths (which may be absolute or already-resolved) first so
-// per-file caches keyed on them still hit.
-function unionProjectFiles(files, projectPath) {
-  const seen = new Set(files.map((f) => path.resolve(f)));
-  const merged = [...files];
-  for (const f of collectProjectEtsFiles(projectPath)) {
-    const abs = path.resolve(f);
-    if (seen.has(abs)) continue;
-    seen.add(abs);
-    merged.push(f);
-  }
-  return merged;
+  return [...results];
 }
 
 // --- Diagnostic output capture ---
@@ -190,17 +81,8 @@ function parseMessageLine(line) {
 
 // --- Project-level validation (A-class checks) ---
 
-function loadSystemResourceNames(devecoHome) {
-  const candidates = [
-    path.join(devecoHome, 'sdk', 'default', 'openharmony', 'previewer', 'common', 'resources', 'entry', 'resources.txt'),
-    path.join(devecoHome, 'sdk', 'openharmony', 'previewer', 'common', 'resources', 'entry', 'resources.txt'),
-  ];
-  let resFile = '';
-  for (const c of candidates) {
-    if (fs.existsSync(c)) { resFile = c; break; }
-  }
-  if (!resFile) return null;
-
+function loadSystemResourceNames(sdkRoot) {
+  const resFile = path.join(sdkRoot, 'openharmony/previewer/common/resources/entry/resources.txt');
   // Every line ends with the resource name in quotes: "id:<n>, '<value>' '<name>'" (values may
   // themselves contain quotes, so take the last quoted token).
   const names = new Set();
@@ -216,16 +98,15 @@ function loadSystemResourceNames(devecoHome) {
 // All sys.* kinds resolve by name against the SDK table (hvigor: 10903329 "Unknown resource name").
 const SYS_RESOURCE_REF_RE = /\$r\(\s*['"]sys\.(media|symbol|color|float|string|integer|boolean|plural|pattern|strarray|intarray)\.([^'"]+)['"]\s*\)/g;
 
-function validateSystemResources(files, devecoHome, projectPath) {
-  const validNames = loadSystemResourceNames(devecoHome);
-  if (!validNames || validNames.size === 0) return [];
+function validateSystemResources(files, sdkRoot, projectPath) {
+  const validNames = loadSystemResourceNames(sdkRoot);
+  if (!validNames.size) throw new Error("Empty or malformed SDK system resource table");
 
   const diagnostics = [];
   const refPattern = SYS_RESOURCE_REF_RE;
 
   for (const filePath of files) {
-    if (!fs.existsSync(filePath)) continue;
-    const content = fs.readFileSync(filePath, 'utf-8');
+    const content = sourceText(filePath);
     const fileLines = content.split('\n');
     const lex = { quote: null, inBlockComment: false };
     for (let i = 0; i < fileLines.length; i++) {
@@ -273,27 +154,6 @@ const APP_RESOURCE_REF_RE = /\$r\(\s*['"]app\.([a-z]+)\.([A-Za-z0-9_]+)['"]\s*\)
 // so an unknown-name check does not apply to them here.
 const APP_RESOURCE_INDEXED_KINDS = new Set(['media', 'color', 'string', 'float', 'integer', 'boolean', 'intarray', 'strarray', 'pattern', 'plural', 'profile', 'symbol']);
 
-// Every module root of the project: the srcPath entries of build-profile.json5 (modules may live in
-// nested directories such as ./features/x or ./casesfeature/y), plus top-level directories that hold
-// a src/main (single-level layouts and profiles that cannot be parsed).
-function projectModuleRoots(projectPath) {
-  const roots = new Set();
-  try {
-    const parsed = parseJson5Loose(fs.readFileSync(path.join(projectPath, 'build-profile.json5'), 'utf-8'));
-    for (const m of (parsed && Array.isArray(parsed.modules) ? parsed.modules : [])) {
-      if (m && typeof m.srcPath === 'string') roots.add(path.resolve(projectPath, m.srcPath));
-    }
-  } catch (error) { if (error.code !== "ENOENT") throw error; }
-  try {
-    for (const d of fs.readdirSync(projectPath, { withFileTypes: true })) {
-      if (!d.isDirectory() || d.name === 'node_modules' || d.name === 'oh_modules' || d.name.startsWith('.')) continue;
-      if (fs.existsSync(path.join(projectPath, d.name, 'src', 'main'))) roots.add(path.join(projectPath, d.name));
-    }
-  } catch { /* unreadable project */ }
-  if (fs.existsSync(path.join(projectPath, 'src', 'main'))) roots.add(projectPath);
-  return [...roots];
-}
-
 // Module root of a source file: the directory above its `src/main` (covers local HARs that are not
 // declared in build-profile.json5, e.g. libs/<vendor>/<lib> consumed through oh-package.json5).
 function owningModuleRoot(filePath) {
@@ -302,48 +162,30 @@ function owningModuleRoot(filePath) {
   return undefined;
 }
 
-function loadAppResourceNames(projectPath, files) {
+function loadAppResourceNames(projectPath, files, modules) {
   const names = new Set();
-  const roots = new Set(projectModuleRoots(projectPath));
+  const roots = new Set(modules);
   for (const f of files || []) { const r = owningModuleRoot(f); if (r) roots.add(r); }
   // AppScope/resources is merged into every module's app.* namespace by the resource compiler.
   const resourceDirs = [...[...roots].map((r) => path.join(r, 'src', 'main', 'resources')), path.join(projectPath, 'AppScope', 'resources')];
   for (const resourcesDir of resourceDirs) {
-    let qualifiers;
-    try {
-      qualifiers = fs.readdirSync(resourcesDir, { withFileTypes: true }).filter((d) => d.isDirectory());
-    } catch {
-      continue;
-    }
-
-    for (const qualifier of qualifiers) {
+    for (const qualifier of optionalEntries(resourcesDir, { withFileTypes: true })) {
+      if (!qualifier.isDirectory()) continue;
       const qualifierDir = path.join(resourcesDir, qualifier.name);
 
       // media/profile: the file's basename (minus extension) is the resource name.
       for (const kind of ['media', 'profile']) {
         const kindDir = path.join(qualifierDir, kind);
-        let files;
-        try { files = fs.readdirSync(kindDir); } catch { continue; }
-        for (const file of files) {
+        for (const file of optionalEntries(kindDir)) {
           names.add(`${kind}.${file.replace(/\.[^.]+$/, '')}`);
         }
       }
 
       // element/*.json: {"color": [{"name": "primary", ...}], ...}
       const elementDir = path.join(qualifierDir, 'element');
-      let elementFiles;
-      try { elementFiles = fs.readdirSync(elementDir); } catch { continue; }
-      for (const file of elementFiles) {
+      for (const file of optionalEntries(elementDir)) {
         if (!file.endsWith('.json')) continue;
-        let parsed;
-        try {
-          parsed = JSON.parse(fs.readFileSync(path.join(elementDir, file), 'utf-8'));
-        } catch {
-          // A malformed element file is its own build error; skipping it here
-          // only means we cannot vouch for names it would have defined, and the
-          // unknown-name diagnostics below are suppressed for that kind.
-          continue;
-        }
+        const parsed = readJson(path.join(elementDir, file));
         for (const [kind, entries] of Object.entries(parsed)) {
           if (!Array.isArray(entries)) continue;
           for (const entry of entries) {
@@ -356,10 +198,7 @@ function loadAppResourceNames(projectPath, files) {
   return names;
 }
 
-function validateAppResources(files, projectPath) {
-  const validNames = loadAppResourceNames(projectPath, files);
-  // No resources directory at all (or unreadable): stay silent rather than
-  // reporting every reference as unknown.
+function validateAppResources(files, projectPath, validNames) {
   if (validNames.size === 0) return [];
 
   // Only vouch for kinds we actually managed to index; if a project defines no
@@ -370,8 +209,7 @@ function validateAppResources(files, projectPath) {
 
   const diagnostics = [];
   for (const filePath of files) {
-    let content;
-    try { content = fs.readFileSync(filePath, 'utf-8'); } catch { continue; }
+    const content = sourceText(filePath);
     const relFile = path.relative(projectPath, filePath);
     const fileLines = content.split('\n');
     const lex = { quote: null, inBlockComment: false };
@@ -401,40 +239,46 @@ function validateAppResources(files, projectPath) {
   return diagnostics;
 }
 
-function validateRouterPages(projectPath) {
-  const candidates = [
-    path.join(projectPath, 'entry', 'src', 'main', 'resources', 'base', 'profile', 'main_pages.json'),
-    path.join(projectPath, 'src', 'main', 'resources', 'base', 'profile', 'main_pages.json'),
-  ];
-  let mainPagesPath = '';
-  for (const c of candidates) {
-    if (fs.existsSync(c)) { mainPagesPath = c; break; }
-  }
-  if (!mainPagesPath) return [];
+// Use the selected SDK's JSON syntax tree for exact source positions, including
+// JSON5 comments, escaped names, inline arrays and multiline objects.
+function itemPositions(etsLoaderPath, file, text, ...keys) {
+  const ts = createRequire(path.join(etsLoaderPath, 'lib', 'ets_checker.js'))('typescript');
+  const tree = ts.parseJsonText(file, text);
+  if (tree.parseDiagnostics.length) throw new Error(`Cannot locate ${keys.join('.')} in ${file}`);
+  let node = tree.statements[0].expression;
+  for (const key of keys) node = node.properties.findLast(p => p.name?.text === key).initializer;
+  return (index, field) => {
+    const item = node.elements[index];
+    const loc = field ? item.properties.findLast(p => p.name?.text === field) : item;
+    const { line, character } = tree.getLineAndCharacterOfPosition(loc.getStart(tree));
+    return { line: line + 1, column: character + 1 };
+  };
+}
 
-  let config;
-  try {
-    config = JSON.parse(fs.readFileSync(mainPagesPath, 'utf-8'));
-  } catch { return []; }
-
-  const pages = config.src || [];
+function validateRouterPages(projectPath, mainPagesPath, etsLoaderPath) {
+  const text = fs.readFileSync(mainPagesPath, 'utf-8');
+  const pages = JSON.parse(text).src;
+  if (!Array.isArray(pages)) throw new Error(`Expected a src array in ${mainPagesPath}`);
+  const at = itemPositions(etsLoaderPath, mainPagesPath, text, 'src');
   const diagnostics = [];
-  const etsBase = path.join(projectPath, 'entry', 'src', 'main', 'ets');
+  const etsBase = path.resolve(path.dirname(mainPagesPath), '../../..', 'ets');
 
   for (let i = 0; i < pages.length; i++) {
     const pagePath = pages[i];
-    const etsFile = path.join(etsBase, pagePath + '.ets');
-    if (!fs.existsSync(etsFile)) {
+    if (typeof pagePath !== 'string' || !pagePath) throw new Error(`Invalid src[${i}] in ${mainPagesPath}`);
+    const etsFile = path.resolve(etsBase, pagePath + '.ets');
+    if (!inProject(etsFile, [etsBase])) throw new Error(`Page outside module in ${mainPagesPath}: ${pagePath}`);
+    if (!fs.statSync(etsFile, { throwIfNoEntry: false })) {
       diagnostics.push({
         file: path.relative(projectPath, mainPagesPath),
-        line: i + 2,
-        column: 1,
+        ...at(i),
         severity: 'error',
-        message: `Page '${pagePath}.ets' does not exist. Registered in main_pages.json but file not found at entry/src/main/ets/${pagePath}.ets`,
+        message: `Page '${pagePath}.ets' does not exist. Registered in ${path.basename(mainPagesPath)} but file not found at ${path.relative(projectPath, etsFile)}`,
         rule: 'page-file-exists',
       });
       continue;
     }
+    if (!inProject(etsFile, [etsBase], true)) throw new Error(`Page resolves outside module: ${pagePath}`);
     const entryDiag = validatePageEntryCount(etsFile, projectPath, pagePath);
     if (entryDiag) diagnostics.push(entryDiag);
   }
@@ -458,22 +302,9 @@ function validateRouterPages(projectPath) {
 const ROUTE_MAP_ALLOWED_KEYS = new Set(['name', 'pageSourceFile', 'buildFunction', 'data', 'customData']);
 const ROUTE_MAP_REQUIRED_KEYS = ['name', 'pageSourceFile', 'buildFunction'];
 
-function validateRouteMapProfile(projectPath) {
-  const candidates = [
-    path.join(projectPath, 'entry', 'src', 'main', 'resources', 'base', 'profile', 'route_map.json'),
-    path.join(projectPath, 'entry', 'src', 'main', 'resources', 'base', 'profile', 'router_map.json'),
-    path.join(projectPath, 'src', 'main', 'resources', 'base', 'profile', 'route_map.json'),
-    path.join(projectPath, 'src', 'main', 'resources', 'base', 'profile', 'router_map.json'),
-  ];
-  let routeMapPath = '';
-  for (const c of candidates) {
-    if (fs.existsSync(c)) { routeMapPath = c; break; }
-  }
-  if (!routeMapPath) return [];
-
+function validateRouteMapProfile(projectPath, routeMapPath, etsLoaderPath) {
   const relFile = path.relative(projectPath, routeMapPath);
-  let text;
-  try { text = fs.readFileSync(routeMapPath, 'utf-8'); } catch { return []; }
+  const text = fs.readFileSync(routeMapPath, 'utf-8');
 
   let config;
   try { config = JSON.parse(text); } catch (e) {
@@ -487,30 +318,19 @@ function validateRouteMapProfile(projectPath) {
     }];
   }
 
-  const entries = Array.isArray(config.routerMap) ? config.routerMap : null;
-  if (!entries) return [];
-
-  // Locate each `routerMap[i]` object's opening line by counting `{` occurrences
-  // in document order — cheap and accurate enough for diagnostics on a
-  // hand-authored profile file (no nested objects appear inside an entry).
-  const lines = text.split('\n');
-  const entryLineIdx = [];
-  for (let i = 0; i < lines.length; i++) {
-    if (/^\s*\{/.test(lines[i])) entryLineIdx.push(i);
-  }
-
+  const entries = config.routerMap;
+  if (!Array.isArray(entries)) throw new Error(`Expected a routerMap array in ${routeMapPath}`);
+  const at = itemPositions(etsLoaderPath, routeMapPath, text, 'routerMap');
   const diagnostics = [];
-  for (let i = 0; i < entries.length; i++) {
-    const entry = entries[i];
-    const line = (entryLineIdx[i] !== undefined ? entryLineIdx[i] : 0) + 1;
-    if (!entry || typeof entry !== 'object') continue;
+  for (const [i, entry] of entries.entries()) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw new Error(`Invalid routerMap[${i}] in ${routeMapPath}`);
+    const position = at(i);
 
     for (const key of Object.keys(entry)) {
       if (!ROUTE_MAP_ALLOWED_KEYS.has(key)) {
         diagnostics.push({
           file: relFile,
-          line,
-          column: 1,
+          ...position,
           severity: 'error',
           rule: 'route-map-unknown-key',
           message: `routerMap[${i}] has unknown property '${key}'. Allowed properties are: ${[...ROUTE_MAP_ALLOWED_KEYS].join(', ')}.`,
@@ -521,8 +341,7 @@ function validateRouteMapProfile(projectPath) {
       if (!(req in entry)) {
         diagnostics.push({
           file: relFile,
-          line,
-          column: 1,
+          ...position,
           severity: 'error',
           rule: 'route-map-missing-key',
           message: `routerMap[${i}] is missing required property '${req}'.`,
@@ -530,7 +349,7 @@ function validateRouteMapProfile(projectPath) {
       }
     }
 
-    diagnostics.push(...validateRouteMapBuildFunction(entry, i, line, relFile, routeMapPath, projectPath));
+    diagnostics.push(...validateRouteMapBuildFunction(entry, position, relFile, routeMapPath));
   }
   return diagnostics;
 }
@@ -543,11 +362,7 @@ function validateRouteMapProfile(projectPath) {
 // hvigor collapses three distinct causes into one "does not exist": absent,
 // present but not exported, present but missing the decorator. Each wants a
 // different edit, so they are separated here.
-//
-// Silent when the page file itself is missing: `validateRouterPages` already
-// reports that as `page-file-exists`, and a second diagnostic for the same root
-// cause would just be noise.
-function validateRouteMapBuildFunction(entry, index, line, relFile, routeMapPath, projectPath) {
+function validateRouteMapBuildFunction(entry, position, relFile, routeMapPath) {
   const fn = entry.buildFunction;
   const pageSource = entry.pageSourceFile;
   if (typeof fn !== 'string' || !fn || typeof pageSource !== 'string' || !pageSource) {
@@ -562,8 +377,8 @@ function validateRouteMapBuildFunction(entry, index, line, relFile, routeMapPath
   // for a project whose single module IS the root.
   const moduleRoot = path.resolve(path.dirname(routeMapPath), '..', '..', '..', '..', '..');
   const pageAbs = path.resolve(moduleRoot, pageSource);
-  let pageText;
-  try { pageText = fs.readFileSync(pageAbs, 'utf-8'); } catch { return []; }
+  if (!inProject(pageAbs, [moduleRoot], true)) throw new Error(`Page resolves outside module: ${pageSource}`);
+  const pageText = sourceText(pageAbs);
 
   const escaped = escapeRegExp(fn);
   // `@Builder` inline before the name, or on any preceding line -- the decorator
@@ -584,8 +399,7 @@ function validateRouteMapBuildFunction(entry, index, line, relFile, routeMapPath
 
   return [{
     file: relFile,
-    line,
-    column: 1,
+    ...position,
     severity: 'error',
     rule: 'route-map-build-function-missing',
     message: `The buildFunction '${fn}' configured in the routerMap json file does not exist. ${remedy}`,
@@ -618,15 +432,12 @@ function isQualifierDirName(name) {
   return segments.length > 0 && segments.every((s) => QUALIFIER_SEGMENT_RES.some((re) => re.test(s)));
 }
 
-function validateResourceDirNames(projectPath) {
+function validateResourceDirNames(projectPath, modules) {
   const diagnostics = [];
-  const roots = projectModuleRoots(projectPath).map((m) => path.join(m, 'src', 'main', 'resources'));
+  const roots = modules.map((m) => path.join(m, 'src', 'main', 'resources'));
 
   for (const root of roots) {
-    let qualifiers;
-    try { qualifiers = fs.readdirSync(root, { withFileTypes: true }); } catch { continue; }
-
-    for (const qualifier of qualifiers) {
+    for (const qualifier of optionalEntries(root, { withFileTypes: true })) {
       if (!qualifier.isDirectory()) continue;
       // A top-level entry is either a qualifier directory or rawfile/resfile;
       // both are legal here, and only the former has constrained children.
@@ -641,10 +452,7 @@ function validateResourceDirNames(projectPath) {
       }
 
       const qualifierPath = path.join(root, qualifier.name);
-      let children;
-      try { children = fs.readdirSync(qualifierPath, { withFileTypes: true }); } catch { continue; }
-
-      for (const child of children) {
+      for (const child of fs.readdirSync(qualifierPath, { withFileTypes: true })) {
         if (!child.isDirectory()) continue;
         if (QUALIFIER_RESOURCE_DIRS.has(child.name)) continue;
 
@@ -679,8 +487,7 @@ function validateResourceDirNames(projectPath) {
 // nested/commented occurrences inside strings or block comments are out of
 // scope for this lightweight heuristic.
 function validatePageEntryCount(etsFile, projectPath, pagePath) {
-  let content;
-  try { content = fs.readFileSync(etsFile, 'utf-8'); } catch { return null; }
+  const content = sourceText(etsFile);
   const entryLines = [];
   const lines = codeLines(content.split('\n')); 
   for (let i = 0; i < lines.length; i++) {
@@ -693,7 +500,7 @@ function validatePageEntryCount(etsFile, projectPath, pagePath) {
       line: 1,
       column: 1,
       severity: 'error',
-      message: `Page '${pagePath}.ets' is registered in main_pages.json but has no '@Entry' decorator. A page file must have exactly one '@Entry' decorator.`,
+      message: `Page '${pagePath}.ets' is registered as a page but has no '@Entry' decorator. A page file must have exactly one '@Entry' decorator.`,
       rule: 'page-entry-count',
     };
   }
@@ -789,8 +596,7 @@ function collectStructDecorators(lines, structLineIdx, inlineDecoratorText) {
 // ArkTS page/component files and this stays a lightweight heuristic, not a
 // full parser.
 function validateComponentDecoratorConsistency(filePath, projectPath) {
-  let content;
-  try { content = fs.readFileSync(filePath, 'utf-8'); } catch { return []; }
+  const content = sourceText(filePath);
   const lines = codeLines(content.split('\n')); 
   // `export struct Foo {` is the overwhelmingly common form in generated ArkTS
   // (roughly 2/3 of struct declarations across observed bootstrap output) — an
@@ -834,7 +640,6 @@ function validateComponentDecoratorConsistency(filePath, projectPath) {
 function validateComponentDecorators(files, projectPath) {
   const diagnostics = [];
   for (const filePath of files) {
-    if (!fs.existsSync(filePath)) continue;
     diagnostics.push(...validateComponentDecoratorConsistency(filePath, projectPath));
   }
   return diagnostics;
@@ -875,7 +680,7 @@ const STATE_PROPERTY_TYPE_RE = /^\s*@(State|Prop|Provide|Consume)\b(?:\([^)]*\))
 function collectObservedV2ClassNames(files) {
   const names = new Set(), declared = new Set();
   for (const filePath of files) {
-    const lines = codeLines(fs.readFileSync(filePath, 'utf-8').split('\n'));
+    const lines = codeLines(sourceText(filePath).split('\n'));
     for (let i = 0; i < lines.length; i++) {
       const m = CLASS_DECL_RE.exec(lines[i]);
       if (!m) continue;
@@ -892,8 +697,7 @@ function validateObservedV2PropertyTypes(files, projectPath) {
   for (const filePath of files) {
     const observedV2Classes = collectObservedV2ClassNames([filePath]);
     if (!observedV2Classes.size) continue;
-    let content;
-    try { content = fs.readFileSync(filePath, 'utf-8'); } catch { continue; }
+    const content = sourceText(filePath);
     const lines = codeLines(content.split('\n')); 
     const relFile = path.relative(projectPath, filePath);
     for (let i = 0; i < lines.length; i++) {
@@ -1073,7 +877,6 @@ function collectComponentRegularProperties(files) {
 function indexComponentDeclarations(files) {
   const index = new Map();
   const declaringFiles = new Map();
-  let allReadable = true;
   const add = (name, members) => {
     if (members.size === 0) return;
     const list = index.get(name);
@@ -1081,8 +884,7 @@ function indexComponentDeclarations(files) {
     else index.set(name, [members]);
   };
   for (const filePath of files) {
-    let content;
-    try { content = fs.readFileSync(filePath, 'utf-8'); } catch { allReadable = false; continue; }
+    const content = sourceText(filePath);
     const lines = content.split('\n');
     const structs = collectStructs(lines);
     for (let s = 0; s < structs.length; s++) {
@@ -1163,7 +965,7 @@ function indexComponentDeclarations(files) {
       add(name, members);
     }
   }
-  return { properties: index, declaringFiles, allReadable };
+  return { properties: index, declaringFiles };
 }
 
 // Independent confirmation that `member` really is undecorated in every
@@ -1177,8 +979,7 @@ const STATE_MEMBER_DECORATORS = /@(Param|Local|Once|Require|Event|Provider|Consu
 function declaresDecoratedMember(declarationFiles, componentName, member) {
   const memberRe = new RegExp(`^\\s*(?:@\\w+(?:\\([^)]*\\))?\\s+)*(?:private\\s+|protected\\s+|public\\s+|readonly\\s+)*${member}\\s*(?:\\?|!)?\\s*[:=]`);
   for (const filePath of declarationFiles) {
-    let content;
-    try { content = fs.readFileSync(filePath, 'utf-8'); } catch { continue; }
+    const content = sourceText(filePath);
     if (!content.includes(componentName) || !content.includes(member)) continue;
     const lines = content.split('\n');
     const structs = collectStructs(lines);
@@ -1203,15 +1004,13 @@ function declaresDecoratedMember(declarationFiles, componentName, member) {
   return false;
 }
 
-function validateRegularPropertyInit(files, projectPath) {
-  const declarationFiles = projectPath ? unionProjectFiles(files, projectPath) : files;
-  const { properties: index, declaringFiles, allReadable } = indexComponentDeclarations(declarationFiles);
+function validateRegularPropertyInit(files, projectPath, declarationFiles) {
+  const { properties: index, declaringFiles } = indexComponentDeclarations(declarationFiles);
   if (index.size === 0) return [];
 
   const diagnostics = [];
   for (const filePath of files) {
-    let content;
-    try { content = fs.readFileSync(filePath, 'utf-8'); } catch { continue; }
+    const content = sourceText(filePath);
     const lines = content.split('\n');
     const relFile = path.relative(projectPath, filePath);
 
@@ -1223,11 +1022,7 @@ function validateRegularPropertyInit(files, projectPath) {
       const componentName = call[1];
       const candidates = index.get(componentName);
       if (!candidates) continue;
-      // Retry unreadable files in the confirmation pass if the initial index was incomplete.
-      const sources = allReadable ? declaringFiles.get(componentName) : declarationFiles;
-      // A name may resolve to several declarations across the project. Report only
-      // what EVERY candidate agrees on, and prefer the stricter 'local' wording
-      // only when it is unanimous too.
+      const sources = declaringFiles.get(componentName);
       const members = new Map();
       for (const [key, kind] of candidates[0]) {
         if (candidates.every((c) => c.get(key) === kind)) members.set(key, kind);
@@ -1314,53 +1109,6 @@ function validateRegularPropertyInit(files, projectPath) {
 // single non-container like Image, both fail the build. Counting top-level
 // statements inside build() is a brace-depth question, not a typing one.
 //
-// hvigor does NOT curate a container list: component_map.js sorts every entry of
-// ets-loader/components/*.json by its own `atomic` flag into AUTOMIC_COMPONENT vs
-// BUILDIN_CONTAINER_COMPONENT, and checkContainer() tests the latter. So this set
-// is that derivation -- every non-atomic component in the SDK's component
-// descriptors (API 20) -- not a hand-picked subset. Hand-picking is what made
-// `Text() { ... }` as an @Entry root a false error: Text is non-atomic (it takes
-// Span/ImageSpan children) and hvigor accepts it as the root, as do Button,
-// Checkbox, Menu, Select, Toggle and ~40 others the curated list omitted. Four
-// names it wrongly INCLUDED (AlphabetIndexer, ContentSlot, NodeContainer,
-// RemoteWindow) are atomic and are now correctly absent. Regenerate from the SDK
-// rather than editing by hand; XComponent is container-capable only with an
-// object-literal argument, a distinction this line-based check cannot make and
-// deliberately resolves in the permissive direction.
-const CONTAINER_COMPONENTS = new Set([
-  'ArcList', 'ArcListItem', 'ArcScrollBar', 'ArcSwiper', 'Badge', 'Button', 'Calendar', 'Canvas',
-  'Checkbox', 'CheckboxGroup', 'ColorPicker', 'ColorPickerDialog', 'Column', 'ColumnSplit',
-  'ContainerSpan', 'Counter', 'DataPanel', 'DatePicker', 'EffectComponent', 'Flex', 'FlowItem',
-  'FolderStack', 'FormLink', 'Gauge', 'Grid', 'GridCol', 'GridContainer', 'GridItem', 'GridRow',
-  'Hyperlink', 'IsolatedComponent', 'LazyVGridLayout', 'List', 'ListItem', 'ListItemGroup', 'Menu',
-  'MenuItem', 'MenuItemGroup', 'NavDestination', 'NavRouter', 'Navigation', 'Navigator', 'Option',
-  'Panel', 'Piece', 'PluginComponent', 'QRCode', 'Rating', 'Refresh', 'RelativeContainer',
-  'Repeat', 'RootScene', 'Row', 'RowSplit', 'Screen', 'Scroll', 'ScrollBar', 'Section', 'Select',
-  'Shape', 'Sheet', 'SideBarContainer', 'Stack', 'Stepper', 'StepperItem', 'Swiper', 'TabContent',
-  'Tabs', 'Text', 'TextClock', 'TextPicker', 'TextTimer', 'TimePicker', 'Toggle', 'ToolBarItem',
-  'WaterFlow', 'WindowScene', 'WithTheme', 'XComponent', 'XComponentNode',
-]);
-
-// The API surface the checker type-checks against, read from the project's own
-// build-profile.json5 instead of assumed.
-//
-// runChecker used to hardcode `sdkInfo: '5.0.0'`, `compatibleSdkVersion: 12` and
-// `runtimeOS: 'OpenHarmony'`. Every project in an observed 26-task run declared
-// `6.1.1(24)` and `HarmonyOS`, so the checker was resolving a different API
-// surface than the build -- which is exactly the shape of a check that passes on
-// code the build then rejects for a missing member. Whether it explains any
-// specific miss is unverified (that needs a DevEco SDK to test), but passing the
-// project's real values removes the discrepancy either way.
-//
-// `compatibleSdkVersion` comes in two forms: a bare API number (`12`) and the
-// versioned form (`"6.1.1(24)"`), where the parenthesised number is the API
-// level. When the field is absent or unrecognised, falls back to the SDK's own
-// `oh-uni-package.json` `apiVersion` — the API level the installed SDK actually
-// targets — instead of a hardcoded 12 that produces false-positive version
-// warnings.
-const DEFAULT_SDK_INFO = '5.0.0';
-const DEFAULT_RUNTIME_OS = 'OpenHarmony';
-
 function parseCompatibleSdkVersion(raw) {
   if (typeof raw === 'number' && Number.isFinite(raw)) {
     return { apiLevel: raw, sdkInfo: undefined };
@@ -1381,157 +1129,86 @@ function parseCompatibleSdkVersion(raw) {
   return { apiLevel: undefined, sdkInfo: undefined };
 }
 
-// Reads the `apiVersion` field from the bundled OpenHarmony SDK's
-// `oh-uni-package.json`. This is the API level the installed SDK targets, and
-// is the correct fallback when a project's build-profile.json5 doesn't declare
-// `compatibleSdkVersion`.
-function readSdkApiLevel(devecoHome) {
-  if (!devecoHome) return undefined;
-  const candidates = [
-    path.join(devecoHome, 'sdk', 'default', 'openharmony', 'ets', 'oh-uni-package.json'),
-    path.join(devecoHome, 'sdk', 'openharmony', 'ets', 'oh-uni-package.json'),
-  ];
-  for (const p of candidates) {
-    try {
-      const content = JSON.parse(fs.readFileSync(p, 'utf-8'));
-      if (content && content.apiVersion !== undefined) {
-        return Number(content.apiVersion);
-      }
-    } catch { /* try next candidate */ }
-  }
-  return undefined;
-}
-
-function readProjectSdkConfig(projectPath, devecoHome, productName, targets = {}) {
-  const profilePath = path.join(projectPath, 'build-profile.json5');
-  let parsed = null;
-  try {
-    parsed = parseJson5Loose(fs.readFileSync(profilePath, 'utf-8'));
-  } catch (error) {
-    if (error.code !== 'ENOENT') throw error;
-  }
-
-  const products = parsed && parsed.app && Array.isArray(parsed.app.products) ? parsed.app.products : [];
-  // `default` is the product hvigor builds unless told otherwise, and it is the
-  // one whose SDK the check should match; fall back to the first declared.
-  const product = productName ? products.find((p) => p?.name === productName)
-    : products.find((p) => p?.name === 'default') || products[0];
-  if (productName && !product) throw new Error(`Unknown ArkTS check product ${productName}`);
-  const modules = (parsed?.modules ?? []).flatMap((module) => {
-    if (typeof module?.srcPath !== 'string' || !module.srcPath) return [];
-    const applicable = (module.targets ?? [{ name: 'default' }]).filter((t) => !t.applyToProducts || t.applyToProducts.includes(product?.name ?? 'default'));
+function selectModules(projectPath, declared, productName, targets = {}) {
+  const excluded = new Set();
+  const modules = declared.flatMap((module) => {
+    if (typeof module?.srcPath !== 'string' || !module.srcPath.trim()) throw new Error(`Missing srcPath for module ${module?.name}`);
+    const applicable = (module.targets ?? [{ name: 'default' }]).filter((t) => !t.applyToProducts || t.applyToProducts.includes(productName));
     const selected = Object.hasOwn(targets, module.name) ? targets[module.name] : undefined;
     const target = selected ? applicable.find((t) => t.name === selected)
       : applicable.find((t) => t.name === 'default') ?? applicable[0];
     if (selected && !target) throw new Error(`Unknown ArkTS check target ${module.name}@${selected}`);
-    if (!target) return [];
     const root = path.resolve(projectPath, module.srcPath);
-    return [{ root, profile: path.join(root, 'build', product?.name ?? 'default', 'generated', 'profile', target.name, 'BuildProfile') }];
+    if (!target) { excluded.add(root); return []; }
+    return [{ root, profile: path.join(root, 'build', productName, 'generated', 'profile', target.name, 'BuildProfile') }];
   }).sort((a, b) => b.root.length - a.root.length);
+  for (const { root } of modules) excluded.delete(root);
+  return { modules, excluded };
+}
 
-  const { apiLevel, sdkInfo } = parseCompatibleSdkVersion(product ? product.compatibleSdkVersion : undefined);
-  const runtimeOS = product && typeof product.runtimeOS === 'string' && product.runtimeOS
-    ? product.runtimeOS
-    : DEFAULT_RUNTIME_OS;
-
-  // When the project profile doesn't declare compatibleSdkVersion (or the value
-  // can't be parsed), fall back to the installed SDK's apiVersion. This avoids
-  // false-positive "supported since SDK version X" warnings that arise when the
-  // checker defaults to a low hardcoded API level.
-  let resolvedApiLevel = apiLevel;
-  if (resolvedApiLevel === undefined) {
-    resolvedApiLevel = readSdkApiLevel(devecoHome);
+function readProjectSdkConfig(projectPath, sdkRoot, productName, targets) {
+  const profilePath = path.join(projectPath, 'build-profile.json5');
+  let parsed = null;
+  try {
+    parsed = parseJson5(fs.readFileSync(profilePath, 'utf-8'));
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
   }
 
+  const products = parsed?.app?.products ?? [];
+  const product = productName ? products.find((p) => p.name === productName)
+    : products.find((p) => p.name === 'default') ?? (products.length === 1 ? products[0] : undefined);
+  if (!product && (productName || parsed)) throw new Error(productName
+    ? `Unknown ArkTS check product ${productName}` : 'Specify one product in build-profile.json5');
+  const scope = selectModules(projectPath, parsed?.modules ?? [], product?.name ?? 'default', targets);
+  const declared = product?.compatibleSdkVersion ?? parsed?.app?.compatibleSdkVersion;
+  const installed = readJson(path.join(sdkRoot, 'openharmony/ets/oh-uni-package.json'));
+  const api = Number(installed.apiVersion);
+  if (!Number.isSafeInteger(api) || api <= 0 || typeof installed.platformVersion !== 'string' || !installed.platformVersion) {
+    throw new Error('Invalid SDK apiVersion or platformVersion in oh-uni-package.json');
+  }
+  // Current SDKs also write a plain platformVersion, e.g. 26.0.0.
+  const { apiLevel, sdkInfo } = declared === undefined || declared === installed.platformVersion
+    ? { apiLevel: api, sdkInfo: installed.platformVersion }
+    : parseCompatibleSdkVersion(declared);
+  if (!Number.isSafeInteger(apiLevel) || apiLevel <= 0) throw new Error(`Invalid compatibleSdkVersion in ${profilePath}`);
   return {
-    sdkInfo: sdkInfo || DEFAULT_SDK_INFO,
-    compatibleSdkVersion: resolvedApiLevel,
-    runtimeOS,
-    modules,
+    sdkInfo: sdkInfo ?? installed.platformVersion,
+    compatibleSdkVersion: apiLevel,
+    runtimeOS: product?.runtimeOS ?? 'OpenHarmony',
+    ...scope, standalone: !parsed,
   };
 }
 
-// 10905227: a custom struct may not take the name of a built-in component. The
-// name resolves to the SDK component, so the struct is unreachable and every use
-// type-checks against the wrong thing -- which is why the build usually reports a
-// second, more confusing error alongside it (a `ColorPicker` struct also drew
-// `Cannot find name 'ColorPickerAttribute'`, and that one disappeared on rename).
-//
-// hvigor tests INNER_COMPONENT_NAMES, which component_map.js fills with EVERY key
-// of ets-loader/components/*.json regardless of `atomic`. Together with
-// CONTAINER_COMPONENTS (the non-atomic half) this set -- the atomic half -- is that
-// full list, derived rather than curated. The previous hand-picked version both
-// missed real collisions and invented five that do not exist: Chip, ChipGroup,
-// CalendarPickerDialog, MovingPhotoView and SecurityUIExtensionComponent are not
-// built-in components at all but ordinary exports from `@ohos.arkui.advanced.*` /
-// `@ohos.multimedia.movingphotoview`, so a struct may legally take those names and
-// flagging them blocked a name the compiler accepts. Regenerate from the SDK
-// component descriptors rather than editing by hand.
-const BUILTIN_LEAF_COMPONENTS = new Set([
-  'AbilityComponent', 'AlphabetIndexer', 'Animator', 'ArcAlphabetIndexer', 'Blank',
-  'CalendarPicker', 'Camera', 'Circle', 'Component3D', 'ContentSlot', 'Divider', 'DotMatrix',
-  'Ellipse', 'EmbeddedComponent', 'FormComponent', 'FrictionMotion', 'GeometryView', 'Image',
-  'ImageAnimator', 'ImageSpan', 'IndicatorComponent', 'Line', 'LoadingProgress', 'LocationButton',
-  'Marquee', 'MediaCachedImage', 'NodeContainer', 'PageTransitionEnter', 'PageTransitionExit',
-  'Particle', 'PasteButton', 'Path', 'PatternLock', 'Polygon', 'Polyline', 'Progress', 'Radio',
-  'Rect', 'RemoteWindow', 'RichEditor', 'RichText', 'SaveButton', 'ScrollMotion', 'Search',
-  'Slider', 'Span', 'SpringMotion', 'SpringProp', 'SymbolGlyph', 'SymbolSpan', 'TextArea',
-  'TextInput', 'UIExtensionComponent', 'Video', 'Web',
-]);
-
-function isBuiltinComponentName(name) {
-  return CONTAINER_COMPONENTS.has(name) || BUILTIN_LEAF_COMPONENTS.has(name);
-}
-
-// hvigor's own container test reads ets-loader/components/*.json of BOTH SDK
-// parts: openharmony/ (built-ins) and hms/ (HarmonyOS kits such as HdsNavigation,
-// HdsTabs, loaded as external components via externalApiPaths). A component is a
-// container exactly when its descriptor is not `atomic`. The static sets above
-// only cover openharmony at one API level, which reported HMS containers like
-// `HdsNavigation` as non-containers. Read the installed SDK instead; fall back to
-// the static sets when no SDK descriptors can be found.
-let sdkComponentKinds = null;
-function loadSdkComponentKinds() {
-  if (sdkComponentKinds) return sdkComponentKinds;
-  const kinds = new Map(); // name -> 'container' | 'atomic'
-  const home = findDevecoHome();
-  const roots = home ? ['openharmony', 'hms'].flatMap((part) => [
-    path.join(home, 'sdk', 'default', part, 'ets', 'build-tools', 'ets-loader', 'components'),
-    path.join(home, 'sdk', part, 'ets', 'build-tools', 'ets-loader', 'components'),
-  ]) : [];
-  for (const dir of roots) {
-    let entries = [];
-    try { entries = fs.readdirSync(dir); } catch { continue; }
-    for (const f of entries) {
-      if (!f.endsWith('.json')) continue;
-      try {
-        const d = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf-8'));
-        if (d && typeof d.name === 'string') kinds.set(d.name, d.atomic ? 'atomic' : 'container');
-      } catch { /* malformed descriptor: ignore */ }
+// Use only the selected SDK. Names it does not declare may be custom components.
+function loadSdkComponentKinds(sdkRoot) {
+  const kinds = new Map();
+  for (const part of ['openharmony', 'hms']) {
+    const dir = path.join(sdkRoot, part, 'ets/build-tools/ets-loader/components');
+    const entries = part === 'openharmony' ? fs.readdirSync(dir) : optionalEntries(dir);
+    for (const file of entries) {
+      if (!file.endsWith('.json') || file === 'common_attrs.json' || file === 'externalconfig.json') continue;
+      const descriptor = readJson(path.join(dir, file));
+      if (typeof descriptor?.name !== 'string' || !descriptor.name
+          || (descriptor.atomic !== undefined && typeof descriptor.atomic !== 'boolean')) {
+        throw new Error(`Invalid component descriptor: ${path.join(dir, file)}`);
+      }
+      kinds.set(descriptor.name, descriptor.atomic ? 'atomic' : 'container');
     }
+    if (part === 'openharmony' && !kinds.size) throw new Error(`No component descriptors in ${dir}`);
   }
-  sdkComponentKinds = kinds;
   return kinds;
 }
-/** true / false when the SDK (or the static fallback) knows the component; undefined when unknown. */
-function isContainerComponent(name) {
-  const kinds = loadSdkComponentKinds();
-  if (kinds.has(name)) return kinds.get(name) === 'container';
-  if (CONTAINER_COMPONENTS.has(name)) return true;
-  if (BUILTIN_LEAF_COMPONENTS.has(name)) return false;
-  return undefined;
-}
 
-function validateStructNameCollisions(files, projectPath) {
+function validateStructNameCollisions(files, projectPath, componentKinds) {
   const diagnostics = [];
   for (const filePath of files) {
-    let content;
-    try { content = fs.readFileSync(filePath, 'utf-8'); } catch { continue; }
+    const content = sourceText(filePath);
     const lines = content.split('\n');
     const relFile = path.relative(projectPath, filePath);
 
     for (const struct of collectStructs(lines)) {
-      if (!isBuiltinComponentName(struct.name)) continue;
+      if (!componentKinds.has(struct.name)) continue;
       // hvigor reports a 0-based column here, unlike its 1-based lines. Matching
       // it matters: the intended workflow is to diff a check against a build and
       // see the same coordinates, and an off-by-one reads as a different finding.
@@ -1549,11 +1226,10 @@ function validateStructNameCollisions(files, projectPath) {
   return diagnostics;
 }
 
-function validateEntryBuildRootNode(files, projectPath) {
+function validateEntryBuildRootNode(files, projectPath, componentKinds) {
   const diagnostics = [];
   for (const filePath of files) {
-    let content;
-    try { content = fs.readFileSync(filePath, 'utf-8'); } catch { continue; }
+    const content = sourceText(filePath);
     const lines = content.split('\n');
     const relFile = path.relative(projectPath, filePath);
     const structs = collectStructs(lines);
@@ -1596,7 +1272,7 @@ function validateEntryBuildRootNode(files, projectPath) {
           rule: 'entry-build-root-node',
           message: `In an '@Entry' decorated component, the 'build' method can have only one root node, which must be a container component. Struct '${name}' has ${roots.length} root nodes (${roots.map((r) => r.name).join(', ')}); wrap them in a single container such as Column or Stack.`,
         });
-      } else if (isContainerComponent(roots[0].name) === false) {
+      } else if (componentKinds.get(roots[0].name) === 'atomic') {
         // Only a component the SDK knows to be atomic is an error. An unknown name
         // (a custom @Component, an external kit component) is not ours to judge.
         diagnostics.push({
@@ -1669,8 +1345,7 @@ function collectBuilderBodies(lines) {
 function validateBuilderBodyStatements(files, projectPath) {
   const diagnostics = [];
   for (const filePath of files) {
-    let content;
-    try { content = fs.readFileSync(filePath, 'utf-8'); } catch { continue; }
+    const content = sourceText(filePath);
     const lines = content.split('\n');
     const relFile = path.relative(projectPath, filePath);
 
@@ -1737,8 +1412,7 @@ function validateBuilderBodyStatements(files, projectPath) {
 function validateNavDestinationRegistration(files, projectPath) {
   const diagnostics = [];
   for (const filePath of files) {
-    let content;
-    try { content = fs.readFileSync(filePath, 'utf-8'); } catch { continue; }
+    const content = sourceText(filePath);
     const lines = content.split('\n');
     const relFile = path.relative(projectPath, filePath);
 
@@ -1787,8 +1461,7 @@ function validateNavDestinationRegistration(files, projectPath) {
 function validateHideNavBarUsage(files, projectPath) {
   const diagnostics = [];
   for (const filePath of files) {
-    let content;
-    try { content = fs.readFileSync(filePath, 'utf-8'); } catch { continue; }
+    const content = sourceText(filePath);
     const lines = content.split('\n');
     const relFile = path.relative(projectPath, filePath);
 
@@ -1840,12 +1513,10 @@ function validateHideNavBarUsage(files, projectPath) {
 // branches itself, OR the target page uses NavDestination as its own build()
 // root. Only a branch that satisfies neither is reported, so the component is
 // resolved across the project before judging it.
-function collectNavDestinationComponents(files, projectPath) {
+function collectNavDestinationComponents(declarationFiles) {
   const wrappedPages = new Set(), localComponents = new Set();
-  const declarationFiles = projectPath ? unionProjectFiles(files, projectPath) : files;
   for (const filePath of declarationFiles) {
-    let content;
-    try { content = fs.readFileSync(filePath, 'utf-8'); } catch { continue; }
+    const content = sourceText(filePath);
     const lines = content.split('\n');
     const structs = collectStructs(lines);
     for (const { lineIdx, name } of structs) {
@@ -1872,13 +1543,12 @@ function collectNavDestinationComponents(files, projectPath) {
   return { wrappedPages, localComponents };
 }
 
-function validateNavDestinationRoot(files, projectPath) {
+function validateNavDestinationRoot(files, projectPath, componentKinds, declarations) {
   const diagnostics = [];
-  const { wrappedPages, localComponents } = collectNavDestinationComponents(files, projectPath);
+  const { wrappedPages, localComponents } = collectNavDestinationComponents(declarations);
 
   for (const filePath of files) {
-    let content;
-    try { content = fs.readFileSync(filePath, 'utf-8'); } catch { continue; }
+    const content = sourceText(filePath);
     const lines = content.split('\n');
     const relFile = path.relative(projectPath, filePath);
 
@@ -1913,7 +1583,7 @@ function validateNavDestinationRoot(files, projectPath) {
         // A container root means this branch builds its own subtree — that is a
         // missing NavDestination, but the container IS the root, so stop here
         // rather than descending into its children.
-        if (CONTAINER_COMPONENTS.has(name)) { branches.push({ line: j + 1, name }); break; }
+        if (componentKinds.get(name) === 'container') { branches.push({ line: j + 1, name }); break; }
         if (wrappedPages.has(name)) continue;
         if (!localComponents.has(name)) continue;
         branches.push({ line: j + 1, name });
@@ -1921,7 +1591,7 @@ function validateNavDestinationRoot(files, projectPath) {
       if (mentionsND || branches.length === 0) continue;
 
       const target = branches[0];
-      const isContainer = CONTAINER_COMPONENTS.has(target.name);
+      const isContainer = componentKinds.get(target.name) === 'container';
       diagnostics.push({
         file: relFile,
         line: target.line,
@@ -1949,8 +1619,7 @@ function validateAppStorageV2Mixing(files, projectPath) {
   for (const filePath of files) {
     const observedV2Classes = collectObservedV2ClassNames([filePath]);
     if (!observedV2Classes.size) continue;
-    let content;
-    try { content = fs.readFileSync(filePath, 'utf-8'); } catch { continue; }
+    const content = sourceText(filePath);
     const lines = codeLines(content.split('\n')); 
     const relFile = path.relative(projectPath, filePath);
 
@@ -1996,8 +1665,7 @@ function validateAppStorageV2Mixing(files, projectPath) {
 function validateV2MemberDecoratorRules(files, projectPath) {
   const diagnostics = [];
   for (const filePath of files) {
-    let content;
-    try { content = fs.readFileSync(filePath, 'utf-8'); } catch { continue; }
+    const content = sourceText(filePath);
     const lines = content.split('\n');
     const relFile = path.relative(projectPath, filePath);
 
@@ -2077,60 +1745,36 @@ function validateModelVersion(projectPath) {
 // `usedScene` is optional since API 9, so we only warn when it is absent.
 // The linter never reads module.json5's permission block, so we add it here.
 
-// Parse a JSON5-ish document (comments + trailing commas) into an object, or
-// Uses the package JSON5 parser; malformed input fails instead of skipping checks.
-function parseJson5Loose(text) {
+function parseJson5(text) {
   try { return require('json5').parse(text); }
   catch (error) { throw new Error(`Invalid JSON5 configuration: ${error.message}`); }
 }
 
-// Set of `$string:` keys defined in a string.json document, or null if the
-// document is missing/unparseable (in which case key-existence isn't checked).
-function loadStringResourceKeys(stringJsonText) {
-  if (stringJsonText == null) return null;
-  const parsed = parseJson5Loose(stringJsonText);
-  if (!parsed || !Array.isArray(parsed.string)) return null;
-  const keys = new Set();
-  for (const entry of parsed.string) {
-    if (entry && typeof entry.name === 'string') keys.add(entry.name);
-  }
-  return keys;
-}
-
-// Pure core: given the raw module.json5 text, the user_grant name set, and
-// (optionally) the string.json keys, return diagnostics. `relFile` is used only
-// for the diagnostic's file field. Line numbers anchor to the permission's
-// `"name"` line in the raw text (fallback: line 1).
-function validatePermissionsConfig(moduleJson5Text, userGrantSet, stringKeys, relFile) {
-  const parsed = parseJson5Loose(moduleJson5Text);
-  const perms = parsed && parsed.module && Array.isArray(parsed.module.requestPermissions)
-    ? parsed.module.requestPermissions
-    : null;
-  if (!perms) return [];
-
-  const lineOf = (permName) => {
-    const idx = moduleJson5Text.indexOf(permName);
-    if (idx < 0) return 1;
-    return moduleJson5Text.slice(0, idx).split('\n').length;
-  };
-
+function validatePermissions(env, manifest, sdk, resources) {
+  const { file, text, module } = manifest;
+  const relFile = path.relative(env.projectPath, file);
+  const custom = new Set((module.definePermissions ?? []).map(d => d.name));
+  const at = itemPositions(env.etsLoaderPath, file, text, 'module', 'requestPermissions');
   const diags = [];
-  for (const p of perms) {
-    if (!p || typeof p.name !== 'string' || !userGrantSet.has(p.name)) continue;
-    const line = lineOf(p.name);
-    const base = { file: relFile, line, column: 1 };
-
+  for (const [index, p] of module.requestPermissions.entries()) {
+    if (typeof p?.name !== 'string' || !p.name) throw new Error(`Invalid requestPermissions[${index}] in ${file}`);
+    const base = { file: relFile, ...at(index, 'name') };
+    if (!sdk.all.has(p.name) && !custom.has(p.name)) {
+      diags.push({ ...base, severity: 'error', rule: 'permission-name-exists',
+        message: `Unknown permission '${p.name}'. It is not defined in the SDK's PermissionDefinitions.json or in this module's definePermissions.` });
+    }
+    if (!sdk.userGrant.has(p.name)) continue;
     if (p.reason === undefined || p.reason === null || p.reason === '') {
       diags.push({ ...base, severity: 'error', rule: 'permission-reason-required',
         message: `user_grant permission '${p.name}' is missing 'reason'. It must be a $string: resource reference or the build will fail.` });
     } else if (typeof p.reason !== 'string' || !p.reason.startsWith('$string:')) {
       diags.push({ ...base, severity: 'error', rule: 'permission-reason-required',
         message: `user_grant permission '${p.name}' has an invalid 'reason' (${JSON.stringify(p.reason)}). It must be a $string: resource reference.` });
-    } else if (stringKeys) {
+    } else {
       const key = p.reason.slice('$string:'.length);
-      if (!stringKeys.has(key)) {
+      if (!resources.has(`string.${key}`)) {
         diags.push({ ...base, severity: 'error', rule: 'permission-reason-resource',
-          message: `user_grant permission '${p.name}' references '${p.reason}' but string resource '${key}' is not defined in string.json.` });
+          message: `user_grant permission '${p.name}' references '${p.reason}' but string resource '${key}' is not defined in the selected resources.` });
       }
     }
 
@@ -2145,118 +1789,53 @@ function validatePermissionsConfig(moduleJson5Text, userGrantSet, stringKeys, re
   return diags;
 }
 
-// Load the SDK's permission definitions from PermissionDefinitions.json, split
-// into the user_grant subset (existing reason/usedScene checks) and the full
-// name set across every grantMode (system_grant + user_grant), used by the
-// "unknown permission name" check below. Returns { userGrant, all } or null if
-// the SDK file cannot be found/parsed.
-function loadSdkPermissionSets(devecoHome) {
-  const candidates = [
-    path.join(devecoHome, 'sdk', 'default', 'openharmony', 'toolchains', 'lib', 'PermissionDefinitions.json'),
-    path.join(devecoHome, 'sdk', 'openharmony', 'toolchains', 'lib', 'PermissionDefinitions.json'),
-  ];
-  let file = '';
-  for (const c of candidates) {
-    if (fs.existsSync(c)) { file = c; break; }
-  }
-  if (!file) return null;
-  try {
-    const parsed = JSON.parse(fs.readFileSync(file, 'utf-8'));
-    const list = Array.isArray(parsed.definePermissions) ? parsed.definePermissions : [];
-    const userGrant = new Set();
-    const all = new Set();
-    for (const d of list) {
-      if (!d || typeof d.name !== 'string') continue;
-      all.add(d.name);
-      if (d.grantMode === 'user_grant') userGrant.add(d.name);
-    }
-    return all.size > 0 ? { userGrant, all } : null;
-  } catch {
-    return null;
-  }
-}
-
-// Names declared in module.json5's own `definePermissions` block (custom
-// permissions this module defines for OTHER apps to request) — these are
-// valid `requestPermissions` targets too, on top of the SDK-predefined set.
-function loadCustomPermissionNames(parsedModuleJson5) {
-  const list = parsedModuleJson5 && parsedModuleJson5.module && Array.isArray(parsedModuleJson5.module.definePermissions)
-    ? parsedModuleJson5.module.definePermissions
-    : [];
-  const set = new Set();
+function loadSdkPermissionSets(sdkRoot) {
+  const file = path.join(sdkRoot, 'openharmony/toolchains/lib/PermissionDefinitions.json');
+  const list = readJson(file).definePermissions;
+  if (!Array.isArray(list) || !list.length) throw new Error(`Invalid permission definitions in ${file}`);
+  const userGrant = new Set(), all = new Set();
   for (const d of list) {
-    if (d && typeof d.name === 'string') set.add(d.name);
+    if (typeof d?.name !== 'string' || !d.name) throw new Error(`Invalid permission in ${file}`);
+    all.add(d.name);
+    if (d.grantMode === 'user_grant') userGrant.add(d.name);
   }
-  return set;
+  return { userGrant, all };
 }
 
-// hvigor rejects `requestPermissions` entries whose `name` is not one of the
-// SDK-predefined permissions (any grantMode) or a custom name this module
-// itself declares under `definePermissions` (00303221 Configuration Error).
-// `validatePermissionsConfig` above only checks reason/usedScene for names
-// that ARE in the user_grant set — a name that doesn't exist at all (e.g. a
-// hallucinated `ohos.permission.NOTIFICATION` instead of the real
-// `ohos.permission.ACCESS_NOTIFICATION_POLICY`) silently skips that check and
-// only surfaces once hvigor's PreBuild step runs. This closes that gap.
-function validatePermissionNamesExist(moduleJson5Text, allPermissionNames, relFile) {
-  const parsed = parseJson5Loose(moduleJson5Text);
-  const perms = parsed && parsed.module && Array.isArray(parsed.module.requestPermissions)
-    ? parsed.module.requestPermissions
-    : null;
-  if (!perms) return [];
-
-  const customNames = loadCustomPermissionNames(parsed);
-  const lineOf = (permName) => {
-    const idx = moduleJson5Text.indexOf(permName);
-    if (idx < 0) return 1;
-    return moduleJson5Text.slice(0, idx).split('\n').length;
-  };
-
-  const diags = [];
-  for (const p of perms) {
-    if (!p || typeof p.name !== 'string') continue;
-    if (allPermissionNames.has(p.name) || customNames.has(p.name)) continue;
-    diags.push({
-      file: relFile,
-      line: lineOf(p.name),
-      column: 1,
-      severity: 'error',
-      rule: 'permission-name-exists',
-      message: `Unknown permission '${p.name}'. It is not defined in the SDK's PermissionDefinitions.json and not declared under this module's own 'definePermissions'. The build will fail with a Configuration Error.`,
-    });
+function moduleManifests(roots) {
+  const manifests = [];
+  for (const root of roots) {
+    const file = path.join(root, 'src', 'main', 'module.json5');
+    // A library may only supply source. A present manifest must be readable.
+    if (!fs.statSync(file, { throwIfNoEntry: false })) continue;
+    const text = fs.readFileSync(file, 'utf-8');
+    const { module } = parseJson5(text);
+    if (!module || typeof module !== 'object' || Array.isArray(module)) throw new Error(`Invalid module in ${file}`);
+    manifests.push({ file, text, module });
   }
-  return diags;
+  return manifests;
 }
 
-// Project-level entry: locate module.json5 + string.json, run the pure checkers.
-function validatePermissions(projectPath, devecoHome) {
-  const sdkSets = loadSdkPermissionSets(devecoHome);
-  if (!sdkSets) return [];
-
-  const moduleCandidates = [
-    path.join(projectPath, 'entry', 'src', 'main', 'module.json5'),
-    path.join(projectPath, 'src', 'main', 'module.json5'),
-    path.join(projectPath, 'entry', 'module.json5'),
-  ];
-  let modulePath = '';
-  for (const c of moduleCandidates) {
-    if (fs.existsSync(c)) { modulePath = c; break; }
+function validateModuleProfiles(env, resources) {
+  const diagnostics = [];
+  let permissions;
+  for (const manifest of env.manifests) {
+    const { module, file } = manifest;
+    for (const [key, validate] of [['pages', validateRouterPages], ['routerMap', validateRouteMapProfile]]) {
+      if (module[key] === undefined) continue;
+      const name = /^\$profile:([\w.-]+)$/.exec(module[key])?.[1];
+      if (!name) throw new Error(`Invalid module.${key} profile in ${file}`);
+      const profile = path.join(path.dirname(file), 'resources/base/profile', name + '.json');
+      diagnostics.push(...validate(env.projectPath, profile, env.etsLoaderPath));
+    }
+    if (module.requestPermissions === undefined) continue;
+    if (!Array.isArray(module.requestPermissions)) throw new Error(`Invalid requestPermissions in ${file}`);
+    if (module.requestPermissions.length) {
+      permissions ??= loadSdkPermissionSets(env.sdkRoot);
+      diagnostics.push(...validatePermissions(env, manifest, permissions, resources));
+    }
   }
-  if (!modulePath) return [];
-
-  let moduleText;
-  try { moduleText = fs.readFileSync(modulePath, 'utf-8'); } catch { return []; }
-
-  const stringPath = path.join(path.dirname(modulePath), 'resources', 'base', 'element', 'string.json');
-  let stringText = null;
-  try { if (fs.existsSync(stringPath)) stringText = fs.readFileSync(stringPath, 'utf-8'); } catch { /* keep null */ }
-
-  const stringKeys = loadStringResourceKeys(stringText);
-  const relFile = path.relative(projectPath, modulePath);
-  return [
-    ...validatePermissionNamesExist(moduleText, sdkSets.all, relFile),
-    ...validatePermissionsConfig(moduleText, sdkSets.userGrant, stringKeys, relFile),
-  ];
+  return diagnostics;
 }
 
 // --- ArkUI binding-syntax false-positive whitelist ---
@@ -2290,43 +1869,33 @@ const stateFieldCache = new Map();
 function getStateFields(absPath) {
   if (stateFieldCache.has(absPath)) return stateFieldCache.get(absPath);
   const fields = new Set();
-  try {
-    const content = fs.readFileSync(absPath, 'utf-8');
-    STATE_FIELD_RE.lastIndex = 0;
-    let m;
-    while ((m = STATE_FIELD_RE.exec(content)) !== null) {
-      fields.add(m[1]);
-    }
-  } catch {
-    // unreadable file -> empty set (conservative: rule B won't match)
-  }
+  const content = sourceText(absPath);
+  STATE_FIELD_RE.lastIndex = 0;
+  let m;
+  while ((m = STATE_FIELD_RE.exec(content)) !== null) fields.add(m[1]);
   stateFieldCache.set(absPath, fields);
   return fields;
 }
 
 // Returns true if the diagnostic is a binding-syntax false positive that should
-// be dropped. Any parse/IO issue returns false (keep the diagnostic).
+// be dropped. Reading a referenced source must succeed.
 function isBindingSyntaxFalsePositive(diag, projectPath) {
-  try {
-    const m = /^Cannot find name '(\$[^']+)'/.exec(diag.message || '');
-    if (!m) return false;
-    const name = m[1];
+  const m = /^Cannot find name '(\$[^']+)'/.exec(diag.message || '');
+  if (!m) return false;
+  const name = m[1];
 
-    // Rule A: `$$...` is always ArkUI two-way binding sugar, never a plain identifier.
-    if (name.startsWith('$$')) return true;
+  // Rule A: `$$...` is always ArkUI two-way binding sugar, never a plain identifier.
+  if (name.startsWith('$$')) return true;
 
-    // Rule B: `$word` -> confirm `word` is a state-decorated field in the same file.
-    const bare = /^\$([A-Za-z_][\w$]*)$/.exec(name);
-    if (!bare) return false;
-    const fieldName = bare[1];
+  // Rule B: `$word` -> confirm `word` is a state-decorated field in the same file.
+  const bare = /^\$([A-Za-z_][\w$]*)$/.exec(name);
+  if (!bare) return false;
+  const fieldName = bare[1];
 
-    const absPath = path.isAbsolute(diag.file)
-      ? diag.file
-      : path.resolve(projectPath, diag.file);
-    return getStateFields(absPath).has(fieldName);
-  } catch {
-    return false;
-  }
+  const absPath = path.isAbsolute(diag.file)
+    ? diag.file
+    : path.resolve(projectPath, diag.file);
+  return getStateFields(absPath).has(fieldName);
 }
 
 // --- Auto-fix (heuristic, deterministic) ---
@@ -2726,7 +2295,7 @@ function resolveModuleFile(importerAbs, spec) {
     ? [base]
     : [base + '.ets', path.join(base, 'index.ets')];
   for (const c of candidates) {
-    try { if (fs.statSync(c).isFile()) return c; } catch { /* not present */ }
+    if (fs.statSync(c, { throwIfNoEntry: false })?.isFile()) return c;
   }
   return null;
 }
@@ -2734,9 +2303,9 @@ function resolveModuleFile(importerAbs, spec) {
 // Build a basename -> [absPath] index over the project's .ets files so the
 // relative-import fixer (Tier 1.6) can resolve a broken specifier to a real
 // file. Built once per autofix pass and passed in via fixCtx.
-function buildModuleIndex(project) {
+function buildModuleIndex(files) {
   const index = new Map();
-  for (const abs of collectEtsFiles(project)) {
+  for (const abs of files) {
     const base = path.basename(abs, '.ets');
     if (!index.has(base)) index.set(base, []);
     index.get(base).push(abs);
@@ -2781,7 +2350,7 @@ function diagKey(d) {
 // Project-level diagnostics read only immutable config/SDK files (module.json5,
 // main_pages.json, hvigor-config.json5, PermissionDefinitions.json, string.json,
 // resources/*/{media,profile,element}) plus a scan of `files` and — for the
-// cross-file @ObservedV2 index — every other project .ets. main() computes them
+// cross-file @ObservedV2 index — every other project .ets. runCheck computes them
 // ONCE and carries them on env; runChecker just re-injects the array instead of
 // re-reading and re-parsing the SDK's (large) PermissionDefinitions.json on
 // every pass.
@@ -2793,20 +2362,28 @@ function diagKey(d) {
 // decorator these checks read — so applyAutoFixes recomputes this after applying
 // edits rather than trusting the cache.
 function computeProjectDiagnostics(files, env, hasExplicitFiles) {
-  const { devecoHome, projectPath } = env;
+  sources = { files: new Map(), remaining: 12 * 1024 * 1024 };
+  try { return projectDiagnostics(files, env, hasExplicitFiles); }
+  finally { sources = undefined; }
+}
+
+function projectDiagnostics(files, env, hasExplicitFiles) {
+  const { sdkRoot, projectPath } = env;
+  const componentKinds = loadSdkComponentKinds(sdkRoot);
+  const resources = loadAppResourceNames(projectPath, files, env.moduleRoots);
   const fileScoped = [
-    ...validateSystemResources(files, devecoHome, projectPath),
-    ...validateAppResources(files, projectPath),
+    ...validateSystemResources(files, sdkRoot, projectPath),
+    ...validateAppResources(files, projectPath, resources),
     ...validateComponentDecorators(files, projectPath),
     ...validateObservedV2PropertyTypes(files, projectPath),
-    ...validateRegularPropertyInit(files, projectPath),
-    ...validateStructNameCollisions(files, projectPath),
-    ...validateEntryBuildRootNode(files, projectPath),
+    ...validateRegularPropertyInit(files, projectPath, env.projectFiles),
+    ...validateStructNameCollisions(files, projectPath, componentKinds),
+    ...validateEntryBuildRootNode(files, projectPath, componentKinds),
     ...validateBuilderBodyStatements(files, projectPath),
     ...validateV2MemberDecoratorRules(files, projectPath),
     ...validateNavDestinationRegistration(files, projectPath),
     ...validateHideNavBarUsage(files, projectPath),
-    ...validateNavDestinationRoot(files, projectPath),
+    ...validateNavDestinationRoot(files, projectPath, componentKinds, env.projectFiles),
     ...validateAppStorageV2Mixing(files, projectPath),
   ];
   // 项目级校验器（不依赖 files 参数）仅在检查整个项目时运行，
@@ -2814,27 +2391,15 @@ function computeProjectDiagnostics(files, env, hasExplicitFiles) {
   if (hasExplicitFiles) return fileScoped;
   return [
     ...fileScoped,
-    ...validateRouterPages(projectPath),
-    ...validateRouteMapProfile(projectPath),
-    ...validateResourceDirNames(projectPath),
+    ...validateModuleProfiles(env, resources),
+    ...validateResourceDirNames(projectPath, env.moduleRoots),
     ...validateModelVersion(projectPath),
-    ...validatePermissions(projectPath, devecoHome),
   ];
 }
 
 // Runs etsStandaloneChecker over `files` and returns the filtered diagnostics
 // (relative paths, binding/FA false positives removed). `env` carries the
 // resolved paths so we don't re-detect the SDK on every call.
-function cleanupCheckerCache(projectPath) {
-  const cachePath = path.join(projectPath, '.cache', 'arkts-check');
-  try { fs.rmSync(cachePath, { recursive: true, force: true }); } catch { /* best-effort */ }
-  // `.cache` 可能被其它工具使用，仅在为空时移除。
-  try {
-    const parent = path.dirname(cachePath);
-    if (fs.readdirSync(parent).length === 0) fs.rmdirSync(parent);
-  } catch { /* best-effort */ }
-}
-
 // Keep the SDK's compiler hooks intact and resolve generated imports in the owning module.
 // The checker holds onto the resolver across requests, so its selection is supplied per run.
 let compilerModules = [];
@@ -2860,16 +2425,13 @@ function loadSdkChecker(etsLoaderPath) {
 }
 
 function runChecker(files, env) {
-  const { devecoHome, etsLoaderPath, projectPath, aceModuleJsonPath } = env;
-  // Carried on env when runCheck computed it (one profile read per request);
-  // read here so runChecker stays usable standalone, as in tests.
-  const sdkConfig = env.sdkConfig || readProjectSdkConfig(projectPath, env.devecoHome);
+  const { sdkRoot, etsLoaderPath, projectPath, aceModuleJsonPath, sdkConfig } = env;
 
   const fileMap = {};
   files.forEach((f, i) => { fileMap[`file_${i}`] = f; });
 
   const captured = [];
-  let checkerFailure;
+  const cachePath = fs.mkdtempSync(path.join(env.scratch, 'pass-'));
   const origLog = console.log;
   const origError = console.error;
   const origWarn = console.warn;
@@ -2878,7 +2440,7 @@ function runChecker(files, env) {
   console.error = capture;
   console.warn = capture;
 
-  const hmsSdkEts = path.join(devecoHome, 'sdk', 'default', 'hms', 'ets');
+  const hmsSdkEts = path.join(sdkRoot, 'hms', 'ets');
   if (fs.existsSync(hmsSdkEts) && !(process.env.externalApiPaths || '').includes(hmsSdkEts)) {
     const existing = process.env.externalApiPaths || '';
     process.env.externalApiPaths = existing ? existing + path.delimiter + hmsSdkEts : hmsSdkEts;
@@ -2913,14 +2475,14 @@ function runChecker(files, env) {
     // Set it directly on the module's projectConfig — NOT in the projectConfig
     // object below — so `Object.assign` in `initEtsStandaloneCheckerConfig`
     // does not overwrite it.
-    mainModule.projectConfig.projectRootPath = path.join(devecoHome, 'sdk', 'default', 'openharmony', 'ets');
+    mainModule.projectConfig.projectRootPath = path.join(sdkRoot, 'openharmony', 'ets');
 
     process.env.compileMode = 'moduleJson';
 
     const projectConfig = {
       projectPath,
       modulePath: projectPath,
-      cachePath: path.join(projectPath, '.cache', 'arkts-check'),
+      cachePath,
       aceModuleJsonPath,
       compileMode: 'esmodule',
       etsLoaderPath,
@@ -2944,47 +2506,16 @@ function runChecker(files, env) {
       resolveModulePaths: [],
     };
 
-    // The checker persists .tsbuildinfo/.tsbuildinfo.linter under cachePath.
-    // Stale cache from a prior run with different parameters causes the
-    // checker to reuse old diagnostics — the @since version checks silently
-    // never re-run. Delete the cache directory before each run.
-    try { fs.rmSync(projectConfig.cachePath, { recursive: true, force: true }); } catch { /* best-effort */ }
-    fs.mkdirSync(projectConfig.cachePath, { recursive: true });
-
     const logger = { debug: capture, info: capture, warn: capture, error: capture };
     etsChecker.etsStandaloneChecker(fileMap, logger, projectConfig);
-  } catch (e) {
-    // The checker threw, so it type-checked nothing (or stopped partway) and the
-    // diagnostics below describe an incomplete run. Recording this in `captured`
-    // is not enough: the parse loop only keeps lines matching `ArkTS:ERROR File:
-    // path:line:col`, so this line is dropped and the run reports as clean --
-    // a crash and a genuinely error-free project become indistinguishable.
-    // Rethrow instead. In the daemon, handleRequest turns it into an `error`
-    // result the tool surfaces; as a one-shot CLI it exits non-zero with the
-    // message on stderr, which runOneShot raises. Both are loud.
-    checkerFailure = e;
+  } catch (error) {
+    throw new Error(`ArkTS checker failed over ${files.length} file(s): ${error.stack || error.message}`, { cause: error });
   } finally {
     compilerModules = [];
     console.log = origLog;
     console.error = origError;
     console.warn = origWarn;
-    // 缓存只在单次检查期间有效（下次运行前会重建），结束后清掉，
-    // 避免在用户工程根残留 .cache/arkts-check 目录。
-    cleanupCheckerCache(projectPath);
-  }
-
-  // Thrown after console is restored so the message is not swallowed by capture.
-  if (checkerFailure) {
-    // The stack, not just the message: the failures worth diagnosing here come
-    // from inside the SDK's own loader reading a projectConfig field this script
-    // does not supply, and a bare "Cannot read properties of undefined" names
-    // neither the field nor the loader module. The top frames do.
-    const detail = checkerFailure.stack || checkerFailure.message;
-    throw new Error(
-      `arkts_check could not complete: the ArkTS checker failed over ${files.length} file(s). ` +
-      `No type-check result is available, so this is NOT a clean result. ` +
-      `Underlying error: ${detail}`,
-    );
+    fs.rmSync(cachePath, { recursive: true, force: true });
   }
 
   const diagnostics = [];
@@ -3009,14 +2540,8 @@ function runChecker(files, env) {
     }
   }
 
-  // Reuse the project-level diagnostics computed once in main(); fall back to
-  // computing them here so runChecker stays usable standalone (e.g. in tests).
-  const projectDiagnostics = env.skipProjectDiagnostics
-    ? []
-    : (env.projectDiagnostics || computeProjectDiagnostics(files, env, env.hasExplicitFiles));
-  diagnostics.push(...projectDiagnostics);
-
-  return dropFalsePositives(diagnostics, projectPath, aceModuleJsonPath);
+  diagnostics.push(...env.projectDiagnostics);
+  return dropFalsePositives(diagnostics, projectPath, aceModuleJsonPath, env.roots);
 }
 
 // The checker type-checks the whole program, so SDK `.d.ets` files are pulled in
@@ -3027,7 +2552,7 @@ function runChecker(files, env) {
 function isOutsideProject(relPath) {
   // Across drive letters (project on E:, SDK on C:) path.relative returns an
   // absolute path instead of a `..` prefix, so both checks are needed.
-  return relPath.startsWith('..') || path.isAbsolute(relPath);
+  return relPath === '..' || relPath.startsWith('..' + path.sep) || path.isAbsolute(relPath);
 }
 
 // Declaration files are never AI-authored source, so their diagnostics are not
@@ -3039,10 +2564,15 @@ function isDeclarationFile(relPath) {
 // Out-of-project and declaration-file noise, FA-mode noise on a Stage project,
 // and ArkUI `$`/`$$` binding sugar the checker reads as unknown identifiers.
 // Shared so the cached path filters identically.
-function dropFalsePositives(diagnostics, projectPath, aceModuleJsonPath) {
+function inProject(file, roots, checkLinks = false) {
+  return roots.some(root => !isOutsideProject(path.relative(root, file)) &&
+    (!checkLinks || !isOutsideProject(path.relative(fs.realpathSync(root), fs.realpathSync(file)))));
+}
+
+function dropFalsePositives(diagnostics, projectPath, aceModuleJsonPath, roots) {
   const isStageProject = aceModuleJsonPath !== '';
   return diagnostics.filter(d => {
-    if (isOutsideProject(d.file)) return false;
+    if (!inProject(path.resolve(projectPath, d.file), roots)) return false;
     if (isDeclarationFile(d.file)) return false;
     if (isStageProject && d.message.includes('the current Mode is FA')) return false;
     if (isBindingSyntaxFalsePositive(d, projectPath)) return false;
@@ -3134,8 +2664,9 @@ function applyAutoFixes(diagnostics, env) {
 
   // Group fixable diagnostics by absolute file path.
   const byFile = new Map();
+  const editable = file => /\.(ets|ts)$/.test(file) && !isDeclarationFile(file) && inProject(file, env.roots, true);
   for (const d of diagnostics) {
-    if (d.severity !== 'error') continue;
+    if (d.severity !== 'error' || !editable(absOf(d.file))) continue;
     const abs = absOf(d.file);
     if (!byFile.has(abs)) byFile.set(abs, []);
     byFile.get(abs).push(d);
@@ -3143,13 +2674,12 @@ function applyAutoFixes(diagnostics, env) {
 
   // Basename index for the Tier 1.6 relative-import fixer. Built once and reused
   // for every file; only used when a "Cannot find module" diagnostic appears.
-  const moduleIndex = buildModuleIndex(projectPath);
+  const moduleIndex = buildModuleIndex(env.projectFiles);
 
   const touched = [];       // { abs, original, appliedKeys:Set }
   try {
   for (const [abs, diags] of byFile) {
-    let content;
-    try { content = fs.readFileSync(abs, 'utf-8'); } catch { continue; }
+    const content = sourceText(abs);
     const edits = buildFileEdits(content, diags, { abs, index: moduleIndex, project: projectPath });
     if (edits.length === 0) continue;
     const { output, applied } = applyEdits(content, edits);
@@ -3164,17 +2694,14 @@ function applyAutoFixes(diagnostics, env) {
   const exportByDecl = new Map(); // declAbs -> { edits:[{name}], keys:Set<diagKey> }
   const exportImporters = new Set(); // importer abs paths that reported a missing export
   for (const d of diagnostics) {
-    if (d.severity !== 'error') continue;
+    if (d.severity !== 'error' || !byFile.has(absOf(d.file))) continue;
     const info = extractMissingExport(d.message);
     if (!info) continue;
     const importerAbs = absOf(d.file);
     const declAbs = resolveModuleFile(importerAbs, info.module);
     // Skip if unresolved, already edited, or the decl file resolves OUTSIDE the
     // project root — never write beyond the project we were asked to check.
-    if (!declAbs || (touched && touched.some(t => t.abs === declAbs))) continue;
-    const projRoot = path.resolve(projectPath);
-    const declResolved = path.resolve(declAbs);
-    if (declResolved !== projRoot && !declResolved.startsWith(projRoot + path.sep)) continue;
+    if (!declAbs || !editable(declAbs) || touched.some(t => t.abs === declAbs)) continue;
     exportImporters.add(importerAbs);
     if (!exportByDecl.has(declAbs)) exportByDecl.set(declAbs, { names: new Map(), keys: new Set() });
     const bucket = exportByDecl.get(declAbs);
@@ -3183,8 +2710,7 @@ function applyAutoFixes(diagnostics, env) {
   }
   const exportDeclAbs = new Set(); // decl files edited by the export fix (cross-file propagation sources)
   for (const [declAbs, bucket] of exportByDecl) {
-    let content;
-    try { content = fs.readFileSync(declAbs, 'utf-8'); } catch { continue; }
+    const content = sourceText(declAbs);
     const edits = [];
     for (const name of bucket.names.keys()) {
       const e = buildExportEdit(content, name);
@@ -3229,17 +2755,6 @@ function applyAutoFixes(diagnostics, env) {
   if (touched && touched.length > 0) {
     env.projectDiagnostics = computeProjectDiagnostics(env.files || [], env, env.hasExplicitFiles);
   }
-
-  // The ets checker persists incremental build info (.tsbuildinfo) under
-  // `.cache/arkts-check`. After auto-fix rewrites a file on disk, the cached
-  // build info still describes the pre-edit module graph — so the recheck
-  // would read stale module resolution and re-report the original error
-  // (e.g. "declares 'X' locally, but it is not exported" persists even after
-  // `export` was added). Delete the cache directory so the checker rebuilds
-  // from the current file contents.
-  const cacheDir = path.join(projectPath, '.cache', 'arkts-check');
-  try { fs.rmSync(cacheDir, { recursive: true, force: true }); } catch { /* best-effort */ }
-  try { fs.mkdirSync(cacheDir, { recursive: true }); } catch { /* best-effort */ }
 
   // The ets checker and its TypeScript compiler dependency hold in-memory
   // module resolution state from the first pass. Clearing the require cache
@@ -3328,36 +2843,17 @@ function applyAutoFixes(diagnostics, env) {
   }
 }
 
-// One check pass over `args` ({ project, files, fix }). Returns the result object
-// the CLI serializes to stdout; never calls process.exit, so `--serve` can reuse
-// it request after request in one warm process.
 function runCheck(args) {
-  if (!args.project) {
-    return { success: false, error: 'Missing --project argument', errors: [], summary: { errorCount: 0, warnCount: 0 } };
-  }
-
-  if (!fs.existsSync(args.project)) {
-    return { success: false, error: `Project path not found: ${args.project}`, errors: [], summary: { errorCount: 0, warnCount: 0 } };
-  }
-
-  // --project 必须是目录，不是文件
-  const projStat = fs.statSync(args.project);
-  if (projStat.isFile()) {
-    return {
-      success: false,
-      error: `--project must be a project root directory, not a file: ${args.project}`,
-      errors: [],
-      summary: { errorCount: 0, warnCount: 0 },
-    };
-  }
-
-  // An explicit scope is a contract: reject every invalid member before SDK
-  // discovery or analysis, and never turn an empty/invalid list into a scan.
-  const hasExplicitFiles = args.files !== undefined;
+  stateFieldCache.clear();
   const inputError = (message, details) => ({
     success: false, errorCode: 'INVALID_INPUT', error: message, details,
     errors: [], summary: { errorCount: 0, warnCount: 0, fileCount: 0 },
   });
+  if (!args.project || !fs.statSync(args.project, { throwIfNoEntry: false })?.isDirectory()) {
+    return inputError('Expected an existing project directory', { project: args.project });
+  }
+  // An empty or mixed explicit scope must never become a project-wide fix.
+  const hasExplicitFiles = args.files !== undefined;
   if (hasExplicitFiles && (!Array.isArray(args.files) || args.files.length === 0)) {
     return inputError('files must be a non-empty array; omit files to check the project');
   }
@@ -3383,43 +2879,22 @@ function runCheck(args) {
     files = [...new Set(files)];
   }
 
-  const devecoHome = findDevecoHome();
-  if (!devecoHome) {
-    return { success: false, error: 'Cannot find DevEco Studio. Set DEVECO_HOME environment variable.', errors: [], summary: { errorCount: 0, warnCount: 0 } };
-  }
+  const { etsLoaderPath } = args;
+  const sdkRoot = path.resolve(etsLoaderPath, '../../../..');
+  const sdkConfig = readProjectSdkConfig(args.project, sdkRoot, args.product, args.targets);
+  const roots = [args.project, ...sdkConfig.modules.map(module => module.root)];
+  // One selection for all project rules, declaration lookups and import fixes.
+  const projectFiles = collectProjectEtsFiles(roots, sdkConfig.excluded, files);
+  if (!hasExplicitFiles) files = projectFiles;
+  const outside = projectFiles.filter(file => !inProject(file, roots, true));
+  if (outside.length) return inputError('Files must belong to the project or a declared module', { invalid_files: outside });
 
-  const etsLoaderPath = findEtsLoader(devecoHome);
-  if (!etsLoaderPath) {
-    return { success: false, error: `Cannot find ets-loader in DevEco SDK at: ${devecoHome}`, errors: [], summary: { errorCount: 0, warnCount: 0 } };
-  }
-  if (!hasExplicitFiles) {
-    // 全模块收集：entry-only 版本在多模块工程（products/features/commons 等，
-    // 无 entry 模块）下返回空集，导致静默 0 文件空跑。
-    files = collectProjectEtsFiles(args.project);
-  }
-
-  if (files.length === 0) {
-    return { success: true, errors: [], checkedFiles: [], summary: { errorCount: 0, warnCount: 0, fileCount: 0 } };
-  }
-
-  const moduleJsonCandidates = [
-    path.join(args.project, 'entry', 'src', 'main', 'module.json5'),
-    path.join(args.project, 'src', 'main', 'module.json5'),
-    path.join(args.project, 'entry', 'module.json5'),
-  ];
-  let aceModuleJsonPath = '';
-  for (const candidate of moduleJsonCandidates) {
-    if (fs.existsSync(candidate)) {
-      aceModuleJsonPath = candidate;
-      break;
-    }
-  }
-
-  // Read once per request rather than per runChecker call: auto-fix never edits
-  // build-profile.json5, so its SDK values cannot change mid-request.
-  const sdkConfig = readProjectSdkConfig(args.project, devecoHome, args.product, args.targets);
-
-  const env = { devecoHome, etsLoaderPath, projectPath: args.project, aceModuleJsonPath, files, sdkConfig, hasExplicitFiles };
+  const moduleRoots = sdkConfig.standalone ? [args.project] : [...new Set(sdkConfig.modules.map(m => m.root))];
+  const manifests = moduleManifests(moduleRoots);
+  // The SDK tests this path for Stage mode. Check profiles for every selected module independently.
+  const aceModuleJsonPath = manifests.length ? manifests[0].file : '';
+  const env = { scratch: args.scratch, roots, sdkRoot, etsLoaderPath, projectPath: args.project,
+    projectFiles, moduleRoots, manifests, aceModuleJsonPath, files, sdkConfig, hasExplicitFiles };
 
   // Compute project-level diagnostics once and carry them on env: auto-fix never
   // edits the config files they read, so the (potentially large) SDK JSON reads
@@ -3428,7 +2903,7 @@ function runCheck(args) {
 
   // Keep the process warm, but always ask the SDK to check the requested files.
   // Local regexes cannot prove the complete import/configuration dependency graph.
-  let filtered = runChecker(files, env);
+  let filtered = files.length ? runChecker(files, env) : env.projectDiagnostics;
   // How many of these came from the ArkTS checker rather than the source-derived
   // project rules. The two layers fail independently: across an observed 26-task
   // run, several sessions produced project-rule diagnostics normally while the
@@ -3477,8 +2952,11 @@ function runCheck(args) {
 // file. Re-entering `runCheck` in an already-warm process costs ~2s instead of
 // ~6s. Protocol: one `{"ready":true}` line on startup, then one response line
 // per request line, tagged with the request's `id`.
-function serve() {
-  process.stdout.write(JSON.stringify({ ready: true, pid: process.pid }) + '\n');
+function serve(loader) {
+  if (process.argv.length !== 3 || !path.isAbsolute(loader) || path.basename(loader) !== 'ets_checker.js' ||
+      !fs.statSync(loader).isFile()) throw new Error('Expected the selected SDK checker path');
+  const etsLoaderPath = path.dirname(path.dirname(loader));
+  process.stdout.write(JSON.stringify({ ready: true, pid: process.pid, loader }) + '\n');
 
   let buffer = '';
   process.stdin.setEncoding('utf-8');
@@ -3490,13 +2968,13 @@ function serve() {
       const line = buffer.slice(0, nl).trim();
       buffer = buffer.slice(nl + 1);
       if (!line) continue;
-      handleRequest(line);
+      handleRequest(line, etsLoaderPath);
     }
   });
   process.stdin.on('end', () => { process.exitCode = 0; });
 }
 
-function handleRequest(line) {
+function handleRequest(line, etsLoaderPath) {
   let req;
   try {
     req = JSON.parse(line);
@@ -3510,18 +2988,12 @@ function handleRequest(line) {
     process.exit(0);
   }
 
-  // Every module-level cache keyed on paths or file contents must be dropped:
-  // between two requests the model has edited files, added new ones, or switched
-  // projects, and a stale entry would report diagnostics for content no longer
-  // on disk. Both caches exist only to avoid re-reading within a single pass.
-  projectEtsFileCache.clear();
-  stateFieldCache.clear();
-
   const result = (() => {
     try {
       return runCheck({
         project: req.project ? path.resolve(req.project) : '',
         files: req.files,
+        scratch: req.scratch, etsLoaderPath,
         fix: req.fix === true,
         product: req.product,
         targets: req.targets,
@@ -3541,19 +3013,6 @@ function handleRequest(line) {
   if (global.gc) global.gc();
 }
 
-function main() {
-  const args = parseArgs(process.argv);
-  if (args.serve) {
-    serve();
-    return;
-  }
-  const result = runCheck(args);
-  process.stdout.write(JSON.stringify(result, null, 2));
-  // 用 exitCode + 自然退出而非 process.exit：POSIX 上 stdout 指向 pipe 时写入
-  // 是异步的，process.exit 可能截断未 flush 的大体积 JSON 结果。
-  process.exitCode = result.error || (result.summary && result.summary.errorCount > 0) ? 1 : 0;
-}
-
 // Exported for unit testing without a DevEco SDK.
 module.exports = {
   isBindingSyntaxFalsePositive, getStateFields, stateFieldCache,
@@ -3562,18 +3021,16 @@ module.exports = {
   computeLineStarts, offsetOf, GENERIC_SUGGESTION_BLACKLIST,
   extractMissingExport, buildExportEdit, resolveModuleFile,
   buildModuleIndex, toRelativeSpecifier,
-  parseJson5Loose, loadStringResourceKeys, validatePermissionsConfig,
+  parseJson5,
   mergeIncrementalDiagnostics, spliceRevertedDiagnostics, restoreDroppedDiagnostics, revertAllTouched,
-  validatePageEntryCount, validatePermissionNamesExist, loadCustomPermissionNames,
+  validatePageEntryCount,
   validateComponentDecoratorConsistency, collectStructDecorators,
   V1_ONLY_MEMBER_DECORATORS, V2_ONLY_MEMBER_DECORATORS,
   validateObservedV2PropertyTypes, collectObservedV2ClassNames, V1_TYPE_SENSITIVE_DECORATORS,
   validateAppResources, loadAppResourceNames, APP_RESOURCE_INDEXED_KINDS,
-  collectProjectEtsFiles, unionProjectFiles, projectEtsFileCache,
   STRUCT_DECL_RE, collectStructs,
   validateRegularPropertyInit, collectComponentRegularProperties,
-  validateEntryBuildRootNode, CONTAINER_COMPONENTS,
-  validateStructNameCollisions, isBuiltinComponentName, BUILTIN_LEAF_COMPONENTS,
+  validateEntryBuildRootNode, validateStructNameCollisions, loadSdkComponentKinds,
   validateBuilderBodyStatements, collectBuilderBodies, BUILDER_LOCAL_DECL_RE,
   validateV2MemberDecoratorRules,
   validateNavDestinationRegistration, validateHideNavBarUsage,
@@ -3581,14 +3038,10 @@ module.exports = {
   validateRouteMapProfile, ROUTE_MAP_ALLOWED_KEYS, ROUTE_MAP_REQUIRED_KEYS,
   validateRouteMapBuildFunction,
   validateResourceDirNames, QUALIFIER_RESOURCE_DIRS, TOP_LEVEL_RESOURCE_DIRS,
-  parseArgs, runCheck,
-  readProjectSdkConfig, parseCompatibleSdkVersion, readSdkApiLevel,
-  DEFAULT_SDK_INFO, DEFAULT_RUNTIME_OS,
+  runCheck,
+  readProjectSdkConfig, selectModules, collectProjectEtsFiles, parseCompatibleSdkVersion,
   dropFalsePositives,
   isOutsideProject, isDeclarationFile,
 };
 
-// Run as a CLI only when invoked directly (node arkts-check.cjs ...), not when required by tests.
-if (require.main === module) {
-  main();
-}
+if (require.main === module) serve(process.argv[2]);

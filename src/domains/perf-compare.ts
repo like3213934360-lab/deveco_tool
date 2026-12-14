@@ -42,7 +42,7 @@ function canonical(value: unknown) {
 
 export function compareReports(a: Evidence, b: Evidence) {
   invariant(a && b && a.kind === b.kind && ["scroll", "launch"].includes(a.kind), "INVALID_INPUT",
-    "Use two live device profile report_artifact IDs or two ui perf diagnostic_artifact IDs from v5");
+    "Use two live device profile report_artifact IDs or two ui perf diagnostic_artifact IDs");
   invariant(a.target && a.target === b.target && a.engine && a.engine === b.engine && a.bundle === b.bundle, "INVALID_INPUT",
     "Performance runs must use the same device, engine and bundle");
   const common = { kind: a.kind, target: a.target, bundle: a.bundle ?? null, engine: a.engine,

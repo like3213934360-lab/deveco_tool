@@ -19,7 +19,7 @@ description: 将本地 HTML 设计稿还原为 HarmonyOS ArkUI 页面，审查�
 }
 ```
 
-`source.file` 用计划目录内的相对路径。`source.viewport` 填逻辑宽高，各为 1 到 4096 的整数。真机对比时用 `ui action=displays options.all=true` 读取目标屏幕的 `vpr`，确认有值后填入 `source.scale`（默认 1，范围 1 到 4），单帧最多 400 万物理像素。
+`source.file` 用计划目录内的相对路径。`source.viewport` 填逻辑宽高，各为 1 到 4096 的整数。真机对比时用 `ui action=displays all=true` 读取目标屏幕的 `vpr`，确认有值后填入 `source.scale`（默认 1，范围 1 到 4），单帧最多 400 万物理像素。
 
 全屏稿设 `source.fullscreen=true`。画了系统栏时用 `source.system_bars` 指定元素 ID，如 `{"status":"osStatus","gesture":"osGesture"}`。启用全屏或指定系统栏时，生成页面要求编译和兼容 API 均至少为 23。
 
@@ -31,6 +31,6 @@ description: 将本地 HTML 设计稿还原为 HarmonyOS ArkUI 页面，审查�
 
 ## 视觉验收
 
-- 全屏页按 `window_setup.before_load_content` 在 UIAbility 加载内容前设置全屏，前景只避让一次。以下 `options` 路径适用默认模式，其他模式按 `discover` 返回的结构填写。
-- 用 `run action=build_run` 部署并进入目标页。`ui action=visual` 离线对比传 `options.reference_image` 和 `options.candidate_image` 两个 PNG 绝对路径。浅色和深色分别比较，保持主题、页面状态、密度和裁切范围一致。默认检查灰度差异，颜色另看原图。指出差异区域和原因，未经授权不要覆盖基线。
-- 多形态用 `ui action=layout` 传 `project` 和 `options.forms`，如 `["phone","tablet","foldable"]`，也支持 `widefold`、`triplefold`。此模式使用模拟器，不传 `target`、`bundle`、`window` 或 `display`。内页用 `options.then_flow` 选择无需必填变量的路径，核对起点和最终断言。按形态对照 `viewport_vp`、控件树和截图，检查换行、双栏、折痕遮挡、横竖屏和大字体。按实际可用宽度适配，分开报告模拟器、真机和未覆盖状态。
+- 全屏页按 `window_setup.before_load_content` 在 UIAbility 加载内容前设置全屏，前景只避让一次。
+- 用 `run action=build_run` 部署并进入目标页。`ui action=visual` 离线对比传 `reference_image` 和 `candidate_image` 两个 PNG 绝对路径。浅色和深色分别比较，保持主题、页面状态、密度和裁切范围一致。默认检查灰度差异，颜色另看原图。指出差异区域和原因，未经授权不要覆盖基线。
+- 多形态用 `ui action=layout` 传 `project` 和 `forms`，如 `["phone","tablet","foldable"]`，也支持 `widefold`、`triplefold`。此模式使用模拟器，不传 `target`、`bundle`、`window` 或 `display`。内页用 `then_flow` 选择无需必填变量的路径，核对起点和最终断言。按形态对照 `viewport_vp`、控件树和截图，检查换行、双栏、折痕遮挡、横竖屏和大字体。按实际可用宽度适配，分开报告模拟器、真机和未覆盖状态。

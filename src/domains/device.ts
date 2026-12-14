@@ -1,25 +1,29 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { artifactDir, saveArtifact } from "../core/artifacts.js";
+import { setTimeout as delay } from "node:timers/promises";
+import { saveArtifact } from "../core/artifacts.js";
 import { invariant, ToolError } from "../core/errors.js";
 import { clip, fileTransferCompleted } from "../core/files.js";
 import { grepMatcher } from "../core/grep.js";
 import { isOperationTarget } from "../core/operations.js";
 import { run, type RunResult } from "../core/proc.js";
+import { parseDisplays } from "./displays.js";
 import { toolCommand } from "../core/toolchain.js";
 
 /**
  * hdc's wording when the -t target is not connected (verified, exit code 0 nonetheless):
  * "[Fail]Not match target founded, check connect-key please".
  */
-export const TARGET_GONE = /Not match target founded|check connect-key|device offline/i;
+const TARGET_GONE = /Not match target founded|check connect-key|device offline|\[E001005\]\s*Device not found or connected/i;
 
 export async function hdc(args: string[], signal?: AbortSignal, timeoutMs = 30000, allowFailure = false): Promise<RunResult> {
   const result = await run(toolCommand("hdc", args), { signal, timeoutMs, allowFailure, keepBytes: 4 * 1024 * 1024 });
   // A device that disconnects mid-call makes later steps fail with misleading messages
   // (e.g. "layout file transfer failed"): report the real cause.
-  if (args[0] === "-t" && TARGET_GONE.test(result.stdout + result.stderr)) throw gone(args[1]!);
+  // UI JSON can itself contain error messages. Only inspect transport diagnostics.
+  if (args[0] === "-t" && (TARGET_GONE.test(result.stderr) ||
+    (!/^\s*[\[{]/.test(result.stdout) || /^\s*\[Fail\]/i.test(result.stdout)) && TARGET_GONE.test(result.stdout))) throw gone(args[1]!);
   return result;
 }
 
@@ -28,30 +32,42 @@ function gone(target: string) {
     "Reconnect the device (USB/Wi-Fi debugging) or start the emulator, then call again; ask the user if it should be a different device");
 }
 
-/**
- * A device can vanish mid-command without hdc saying so (a file transfer just produces nothing).
- * Callers whose device step failed call this to report the real cause instead of their own symptom.
- */
-export async function assertConnected(target: string, signal?: AbortSignal) {
-  const connected = await listTargets(signal).catch(() => undefined);
-  if (connected && !connected.includes(target)) throw gone(target);
-}
-
 export async function listTargets(signal?: AbortSignal): Promise<string[]> {
   const result = await hdc(["list", "targets"], signal, 10000);
-  return result.stdout.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !/^\[Empty\]$/i.test(l));
+  const text = result.stdout.trim();
+  invariant(result.code === 0 && !result.truncated && !result.stderr.trim() && !/^\[(?:fail|error)\]/im.test(text),
+    "DEVICE_OUTPUT_INVALID", "Cannot read the connected device list", { code: result.code, output: clip(result.stderr || text, 300) });
+  return !text || /^\[Empty\]$/i.test(text) ? [] : text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
 }
 
-/** Short identity of a connected device (for choosing one): name, model, emulator or real, device type. */
+// Filter on the device. Only the named public properties cross the connection.
+const identityKeys = ["const.product.model", "const.product.name", "const.ohos.apiversion", "const.product.devicetype", "ohos.qemu.hvd.name"];
+const detailKeys = ["const.product.software.version", "const.ohos.fullname", "const.product.cpu.abilist"];
+
+async function identity(target: string, detailed: boolean, signal?: AbortSignal) {
+  const keys = detailed ? [...identityKeys, ...detailKeys] : identityKeys;
+  const pattern = keys.join("|").replaceAll(".", "[.]");
+  const command = "param get | grep -E '^[[:space:]]*(" + pattern + ")[[:space:]]*='";
+  const result = await shell(target, [command], signal, 10000);
+  signal?.throwIfAborted();
+  invariant(result.code === 0 && !result.truncated && !result.stderr.trim(),
+    "DEVICE_OUTPUT_INVALID", "Device identity query failed", { target, code: result.code, error: clip(result.stderr, 300) });
+  const values = new Map<string, string>();
+  for (const line of result.stdout.trim().split(/\r?\n/)) {
+    const [, key, value] = /^([\w.]+)\s*=\s*(.+)$/.exec(line.trim()) ?? [];
+    invariant(key && keys.includes(key) && !values.has(key) && value,
+      "DEVICE_OUTPUT_INVALID", "Malformed or duplicate device parameter", { target });
+    values.set(key, value);
+  }
+  const [model, name, api, device_type, emulator, software, os, abi] = keys.map(key => values.get(key));
+  invariant(model && device_type && api && /^\d+$/.test(api), "DEVICE_OUTPUT_INVALID", "Missing device model, type or API level", { target });
+  return { target, model, name, api_level: Number(api), device_type, emulator: emulator ? { name: emulator } : undefined, software, os, abi };
+}
+
 export async function deviceSummary(target: string, signal?: AbortSignal) {
-  const keys = ["const.product.name", "const.product.model", "ohos.qemu.hvd.name", "const.product.devicetype", "const.ohos.apiversion"];
-  const v = await Promise.all(keys.map((k) => shell(target, ["param", "get", k], signal, 8000).then((r) => r.stdout.trim()).catch(() => "")));
-  const ok = (s: string) => (s && !/fail|error|not found|invalid/i.test(s) ? s : undefined);
-  const emulatorName = ok(v[2]!);
-  return {
-    target, name: emulatorName ?? ok(v[0]!), model: ok(v[1]!), emulator: !!emulatorName || /^127\.0\.0\.1:|^localhost:/.test(target),
-    device_type: ok(v[3]!), api_level: ok(v[4]!) ? Number(v[4]) : undefined,
-  };
+  const { model, name, api_level, device_type, emulator } = await identity(target, false, signal);
+  return { target, model, name: emulator?.name ?? name, api_level, device_type,
+    emulator: !!emulator || /^127\.0\.0\.1:|^localhost:/.test(target) };
 }
 
 /**
@@ -90,40 +106,27 @@ export async function shell(target: string, command: string[], signal?: AbortSig
   return hdc(["-t", target, "shell", ...command], signal, timeoutMs, true);
 }
 
-export async function deviceScreen(target: string, signal?: AbortSignal) {
+export async function readDisplays(target: string, signal?: AbortSignal) {
   const result = await shell(target, ["hidumper", "-s", "DisplayManagerService", "-a", "-a"], signal, 10000);
-  signal?.throwIfAborted();
-  invariant(result.code === 0 && !result.truncated && !/permission denied|\[fail\]/i.test(result.stdout + result.stderr),
+  invariant(result.code === 0 && !result.truncated && !result.stderr && !/permission denied|\\[fail\\]/i.test(result.stdout),
     "DEVICE_OUTPUT_INVALID", "DisplayManager query failed", { code: result.code, output: clip(result.stderr || result.stdout, 300) });
-  const display = result.stdout;
-  const w = /^\s*Width:\s*(\d{3,5})/m.exec(display)?.[1];
-  const h = /^\s*Height:\s*(\d{3,5})/m.exec(display)?.[1];
-  const size = w && h ? [display, w, h] : /render resolution=(\d{3,5})x(\d{3,5})/.exec(display);
-  const density = /VirtualPixelRatio:\s*([\d.]+)/.exec(display)?.[1];
-  return { screen: size ? { width: Number(size[1]), height: Number(size[2]) } : undefined, density: Number(density) || undefined };
+  return parseDisplays(result.stdout);
 }
 
-export async function deviceInfo(target: string, signal?: AbortSignal) {
-  const params = ["const.product.model", "const.product.name", "const.ohos.apiversion", "const.product.software.version", "const.ohos.fullname", "ohos.qemu.hvd.name", "const.product.cpu.abilist"];
-  const [values, { screen }] = await Promise.all([
-    Promise.all(params.map((p) => shell(target, ["param", "get", p], signal, 10000).then((r) => r.code === 0 && !r.truncated ? r.stdout.trim() : ""))),
-    deviceScreen(target, signal),
-  ]);
-  signal?.throwIfAborted();
-  const get = (i: number) => (values[i] && !/fail|error|not found/i.test(values[i]!) ? values[i] : undefined);
-  invariant(screen || values.some((_, i) => get(i)), "DEVICE_OUTPUT_INVALID", "Device did not return readable identity or display information", { target });
-  return {
-    target,
-    model: get(0), name: get(1), api_level: get(2) ? Number(get(2)) : undefined, software: get(3), os: get(4),
-    emulator: get(5) ? { name: get(5) } : undefined,
-    abi: get(6),
-    screen,
-  };
+export async function deviceScreen(target: string, signal?: AbortSignal, id = 0) {
+  const display = (await readDisplays(target, signal)).find(d => d.id === id);
+  invariant(display, "EVIDENCE_MISSING", `Display ${id} is not available`);
+  return { screen: { width: display.width, height: display.height }, density: display.vpr ?? undefined };
+}
+
+export async function deviceInfo(target: string, signal?: AbortSignal, display?: number) {
+  const [info, { screen }] = await Promise.all([identity(target, true, signal), deviceScreen(target, signal, display)]);
+  return { ...info, screen };
 }
 
 /* ------------------------------ install / launch ------------------------------ */
 
-export interface InstallOptions { user?: number; install_timeout?: number }
+interface InstallOptions { user?: number; install_timeout?: number }
 export function validatePackages(packages: string[], options: InstallOptions = {}) {
   invariant(packages.length > 0, "INVALID_INPUT", "No packages to install");
   invariant(options.install_timeout === undefined || Number.isInteger(options.install_timeout) && options.install_timeout >= 180 && options.install_timeout <= 600, "INVALID_INPUT", "bm install wait must be 180..600 seconds");
@@ -137,8 +140,7 @@ export async function install(target: string, packages: string[], signal: AbortS
   validatePackages(packages, options);
   if (packages.length === 1 && options.user === undefined && options.install_timeout === undefined) {
     const result = await hdc(["-t", target, "install", ...(replace ? ["-r"] : []), packages[0]!], signal, 300000, true);
-    const text = result.stdout + result.stderr;
-    if (result.code !== 0 || !/install bundle successfully/i.test(text)) throw installError(text);
+    confirmInstall(result);
     return { installed: packages.map((p) => path.basename(p)), method: "hdc install" };
   }
   // Multi-HAP/HSP apps must be installed atomically in one bm call.
@@ -149,11 +151,11 @@ export async function install(target: string, packages: string[], signal: AbortS
     await checkedCommand(target, ["mkdir", "-p", dir], signal);
     for (const [index, pkg] of packages.entries()) {
       const sent = await hdc(["-t", target, "file", "send", pkg, `${dir}/${index}${path.extname(pkg)}`], signal, 300000, true);
-      invariant(sent.code === 0 && /finish|success/i.test(sent.stdout), "PROCESS_FAILED", `Transfer failed for ${path.basename(pkg)}`, { output: clip(sent.stdout, 500) });
+      invariant(fileTransferCompleted(sent), "PROCESS_FAILED", `Transfer failed for ${path.basename(pkg)}`, { output: clip(sent.stdout + sent.stderr, 500) });
     }
     const result = await shell(target, ["bm", "install", "-p", dir, ...(replace ? ["-r"] : []),
       ...(options.user !== undefined ? ["-u", String(options.user)] : []), ...(options.install_timeout !== undefined ? ["-w", String(options.install_timeout)] : [])], signal, Math.max(300000, (options.install_timeout ?? 0) * 1000 + 10000));
-    if (result.code !== 0 || !/install bundle successfully/i.test(result.stdout + result.stderr)) throw installError(result.stdout + result.stderr);
+    confirmInstall(result);
     return { installed: packages.map((p) => path.basename(p)), user: options.user, method: "bm install" };
   } catch (error) { failure = error; throw error;
   } finally {
@@ -171,25 +173,38 @@ const installHints: [RegExp, string][] = [
   [/9568305|dependent module does not exist|HSP/i, "A shared module (HSP) the app depends on is missing. Build and install it together (run action=deploy installs all packages)."],
   [/9568278|bundleName.*(different|inconsistent)/i, "Packages have different bundle names; install packages from one app together."],
 ];
-function installError(text: string) {
+const packageFailure = /\[fail\]|\bfailed\b|\berror:|permission denied/i;
+function confirmInstall(result: RunResult) {
+  const text = (result.stdout + "\n" + result.stderr).trim();
+  invariant(text && !result.truncated, "INSTALL_FAILED", "No complete installation receipt",
+    { outcome: "unknown", exit_code: result.code }, "Check the installed package on the selected device before another install");
+  if (result.code === 0 && /\binstall bundle successfully\b/i.test(text) && !packageFailure.test(text)) return;
   const code = /code:?\s*(\d{7,8})/i.exec(text)?.[1] ?? /error:?\s*(\d{7,8})/i.exec(text)?.[1];
   const hint = installHints.find(([pattern]) => pattern.test(text))?.[1];
-  return new ToolError("INSTALL_FAILED", `Install failed${code ? ` (${code})` : ""}`, { output: clip(text.trim(), 1500) }, hint);
+  throw new ToolError("INSTALL_FAILED", `Install failed${code ? ` (${code})` : ""}`, { output: clip(text.trim(), 1500) }, hint);
 }
 
 /** Like devecocli: success, "not installed" (not an error), or a real failure (error). */
 export async function uninstall(target: string, bundle: string, signal?: AbortSignal) {
   const result = await hdc(["-t", target, "uninstall", bundle], signal, 60000, true);
   const text = `${result.stdout}\n${result.stderr}`;
-  if (/uninstall bundle successfully|successfully/i.test(text)) return { bundle, uninstalled: true };
+  invariant(text.trim() && !result.truncated, "UNINSTALL_FAILED", "No complete uninstall receipt",
+    { outcome: "unknown", exit_code: result.code }, "Check whether the package is still installed");
+  if (result.code === 0 && /\buninstall bundle successfully\b/i.test(text) && !packageFailure.test(text)) return { bundle, uninstalled: true };
   if (/uninstall missing installed bundle|9568386|not installed|does not exist/i.test(text)) return { bundle, uninstalled: false, reason: "not_installed" };
   throw new ToolError("UNINSTALL_FAILED", `Uninstall of ${bundle} failed`, { output: clip(text.trim(), 500) },
     "The app may be protected or in use; check the output, stop it with run action=stop and retry");
 }
 
+function requireBundle(bundle: string) {
+  invariant(/^[\w][\w.]*$/.test(bundle), "INVALID_INPUT", "Invalid bundle name");
+}
+
 export async function forceStop(target: string, bundle: string, signal?: AbortSignal) {
+  requireBundle(bundle);
   const result = await shell(target, ["aa", "force-stop", bundle], signal);
-  invariant(result.code === 0 && !/error|fail|permission denied/i.test(result.stdout + result.stderr), "DEVICE_COMMAND_FAILED", "Ability manager could not stop the app", { output: clip(result.stdout + result.stderr, 1500) });
+  invariant(result.code === 0 && !result.truncated && !result.stderr && result.stdout.trim() === "force stop process successfully.",
+    "DEVICE_COMMAND_FAILED", "Ability manager did not confirm stop", { output: clip(result.stdout + result.stderr, 400) });
 }
 
 export function wantArgs(want?: { uri?: string; action?: string; parameters?: Record<string, string | number | boolean> }) {
@@ -204,11 +219,18 @@ export function wantArgs(want?: { uri?: string; action?: string; parameters?: Re
   }
   return args;
 }
-export async function launch(target: string, bundle: string, ability: string, module: string | undefined, signal?: AbortSignal, want?: { uri?: string; action?: string; parameters?: Record<string, string | number | boolean> }) {
-  const extra = wantArgs(want);
-  const result = await shell(target, ["aa", "start", "-b", bundle, "-a", ability, ...(module ? ["-m", module] : []), ...extra], signal);
-  const text = result.stdout + result.stderr;
-  invariant(/start ability successfully/i.test(text), "LAUNCH_FAILED", `Launch failed: ${clip(text.trim(), 400)}`, undefined,
+export async function launch(target: string, bundle: string, ability: string, module: string | undefined, signal?: AbortSignal,
+  options: { restart?: boolean; want?: Parameters<typeof wantArgs>[0] } = {}) {
+  requireBundle(bundle);
+  invariant([ability, ...(module === undefined ? [] : [module])].every(v => /^[\w][\w.-]*$/.test(v)),
+    "INVALID_INPUT", "Invalid ability or module name");
+  const start = ["aa", "start", "-b", bundle, "-a", ability, ...(module ? ["-m", module] : []), ...wantArgs(options.want)].join(" ");
+  // aa can exit zero on error and omit its output when piped. Check each direct receipt.
+  if (options.restart) await forceStop(target, bundle, signal);
+  const result = await shell(target, [start], signal);
+  const text = (result.stdout + result.stderr).trim();
+  invariant(result.code === 0 && !result.truncated && !result.stderr && text === "start ability successfully.",
+    "LAUNCH_FAILED", `Launch failed: ${clip(text, 400)}`, undefined,
     /10106102|screen is locked/i.test(text) ? "The device screen is locked (a passcode cannot be entered remotely): ask the user to unlock the device, then launch again"
       : /10104001|not exist|does not exist/i.test(text) ? "Ability or bundle not installed — deploy first" : undefined);
   return { launched: true, bundle, ability };
@@ -223,40 +245,127 @@ export async function launchDeepLink(target: string, bundle: string, uri: string
     { bundle, platform_code: /\b\d{8}\b/.exec(output)?.[0] });
 }
 
+interface BundleInfo {
+  name?: string; versionCode?: number; versionName?: string; entryModuleName?: string;
+  installTime?: number; updateTime?: number;
+  applicationInfo?: { accessTokenId?: number; appProvisionType?: string; debug?: boolean };
+  hapModuleInfos?: { name?: string; moduleName?: string; mainElementName?: string; mainAbility?: string;
+    deviceTypes?: string[]; abilityInfos?: { name?: string }[] }[];
+}
+
+export function parseBundleInfo(output: string): BundleInfo {
+  const start = output.indexOf("{");
+  invariant(start >= 0, "DEVICE_OUTPUT_INVALID", "Bundle manager returned no JSON object");
+  let data: BundleInfo;
+  try { data = JSON.parse(output.slice(start)); }
+  catch { throw new ToolError("DEVICE_OUTPUT_INVALID", "Bundle manager returned invalid JSON"); }
+  invariant(data && typeof data === "object" && !Array.isArray(data), "DEVICE_OUTPUT_INVALID", "Expected bundle object");
+  const modules = data.hapModuleInfos;
+  invariant(modules === undefined || Array.isArray(modules) && modules.every(m => m && typeof m === "object" && !Array.isArray(m)),
+    "DEVICE_OUTPUT_INVALID", "Bundle manager returned invalid module information");
+  return data;
+}
+
+export async function bundleDump(target: string, bundle: string, signal?: AbortSignal) {
+  requireBundle(bundle);
+  return bundleResult(bundle, await shell(target, ["bm", "dump", "-n", bundle], signal, 15000));
+}
+
+function bundleResult(bundle: string, result: RunResult) {
+  const output = result.stdout.trim();
+  invariant(!result.truncated && !result.stderr.trim(), "DEVICE_OUTPUT_INVALID", "Cannot read the complete bundle dump", { bundle, code: result.code });
+  if (output === "error: failed to get information and the parameters may be wrong.") return { output, data: undefined };
+  invariant(result.code === 0, "DEVICE_OUTPUT_INVALID", "Bundle manager failed", { bundle, code: result.code });
+  const data = parseBundleInfo(output);
+  invariant(data.name === bundle, "DEVICE_OUTPUT_INVALID", "Bundle manager returned another package", { bundle });
+  return { output, data };
+}
+
+export async function installedBundle(target: string, bundle: string, signal?: AbortSignal) {
+  const { data } = await bundleDump(target, bundle, signal);
+  invariant(data, "NOT_FOUND", `Application ${bundle} is not installed on ${target}`, { bundle, target });
+  return data;
+}
+
 /** Identity of the installed copy (changes on every install/update); undefined when not installed. */
 export async function installStamp(target: string, bundle: string, signal?: AbortSignal) {
-  const dump = (await shell(target, ["bm", "dump", "-n", bundle], signal, 15000).catch(() => undefined))?.stdout ?? "";
-  const install = /"installTime":\s*(\d+)/.exec(dump)?.[1], update = /"updateTime":\s*(\d+)/.exec(dump)?.[1];
-  return install ? `${install}:${update ?? ""}` : undefined;
+  return stampOfBundle(bundle, (await bundleDump(target, bundle, signal)).data);
+}
+
+function stampOfBundle(bundle: string, data?: BundleInfo) {
+  if (!data) return;
+  invariant(Number.isSafeInteger(data.installTime) && Number.isSafeInteger(data.updateTime),
+    "DEVICE_OUTPUT_INVALID", "Cannot verify package installation", { bundle });
+  return `${data.installTime}:${data.updateTime}`;
+}
+
+/** Check the installation and its current patch together immediately before staging a new HQF. */
+export async function patchBase(target: string, bundle: string, signal: AbortSignal) {
+  requireBundle(bundle);
+  const result = await shell(target, [
+    `bm dump -n ${bundle} && echo PATCH_STATUS && bm quickfix -q -b ${bundle} && echo PATCH_STATUS_DONE`,
+  ], signal, 15000);
+  const frame = /^([\s\S]+?)\r?\nPATCH_STATUS\r?\n([\s\S]+?)\r?\nPATCH_STATUS_DONE\s*$/.exec(result.stdout);
+  invariant(frame && result.code === 0, "DEVICE_OUTPUT_INVALID", "Incomplete application and patch status", { bundle, code: result.code });
+  const { data } = bundleResult(bundle, { ...result, stdout: frame[1]! });
+  return { install: stampOfBundle(bundle, data), status: frame[2]! };
+}
+
+/** One device observation for patch selection. Each command must supply its own receipt. */
+export async function installedProcess(target: string, bundle: string, signal: AbortSignal) {
+  requireBundle(bundle);
+  const result = await shell(target, [
+    `p=$(pidof ${bundle}); echo "PID $? $p"; bm dump -n ${bundle}; echo "BUNDLE_DONE $?"`,
+  ], signal, 15000);
+  const frame = /^PID (\d+) ([^\r\n]*)\r?\n([\s\S]*?)\r?\nBUNDLE_DONE (\d+)\s*$/.exec(result.stdout);
+  invariant(frame && result.code === 0 && !result.truncated && !result.stderr.trim(),
+    "DEVICE_OUTPUT_INVALID", "Incomplete process and installation observation", { bundle, code: result.code });
+  const pid = processId(bundle, { ...result, code: Number(frame[1]), stdout: frame[2]! });
+  const { data } = bundleResult(bundle, { ...result, code: Number(frame[4]), stdout: frame[3]! });
+  invariant(data || !pid, "DEVICE_OUTPUT_INVALID", "Running process has no matching installation", { bundle });
+  return { pid, install: stampOfBundle(bundle, data) };
 }
 
 export async function pidOf(target: string, bundle: string, signal?: AbortSignal): Promise<number | undefined> {
-  const out = (await shell(target, ["pidof", bundle], signal, 10000)).stdout.trim();
-  const pid = Number(out.split(/\s+/)[0]);
-  return Number.isInteger(pid) && pid > 0 ? pid : undefined;
+  requireBundle(bundle);
+  return processId(bundle, await shell(target, ["pidof", bundle], signal, 10000));
+}
+
+export function processId(bundle: string, { code, stdout, stderr, truncated }: Pick<RunResult, "code" | "stdout" | "stderr" | "truncated">) {
+  const out = stdout.trim();
+  // An unreadable process list must not turn a patch into a full installation.
+  const valid = out ? code === 0 && /^[1-9]\d*(?:\s+[1-9]\d*)*$/.test(out) : code === 0 || code === 1;
+  invariant(valid && !truncated && !stderr.trim(),
+    "DEVICE_OUTPUT_INVALID", "Cannot determine whether the app is running", { bundle, code, output: clip(stderr || stdout, 300) });
+  return out ? Number.parseInt(out, 10) : undefined;
 }
 
 /** Launch and watch for a few seconds: process alive and no new crash log means "started". */
-export async function launchAndCheck(target: string, bundle: string, ability: string, module: string | undefined, signal: AbortSignal, observeMs = 3000, want?: Parameters<typeof launch>[5]) {
-  const before = new Set(await faultlogNames(target, signal));
-  await forceStop(target, bundle, signal);
-  await launch(target, bundle, ability, module, signal, want);
+export async function launchAndCheck(target: string, bundle: string, ability: string, module: string | undefined, signal: AbortSignal, observeMs = 3000, want?: Parameters<typeof wantArgs>[0]) {
+  const before = await scanFaultlogs(target, signal);
+  await launch(target, bundle, ability, module, signal, { restart: true, want });
   (await import("./repeat.js")).noteLaunch(target);
-  const deadline = Date.now() + observeMs;
-  let pid: number | undefined;
-  while (Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 500));
-    pid = await pidOf(target, bundle, signal);
-    if (pid) break;
-  }
-  await new Promise((r) => setTimeout(r, Math.max(0, deadline - Date.now())));
-  const after = await pidOf(target, bundle, signal);
-  const crashes = (await faultlogNames(target, signal)).filter((name) => !before.has(name) && name.includes(bundle));
+  await delay(observeMs, undefined, { signal });
+  // One post-launch sample, after the full observation interval. Keep the PID exit code separate.
+  const sample = await shell(target, [
+    `p=$(pidof ${bundle}); echo "PID $? $p"; ${faultQuery} && echo WINDOWS && { [ -z "$p" ] || hidumper -s WindowManagerService -a -a; } && echo SAMPLE_DONE`,
+  ], signal, 15000);
+  const frame = /^PID (\d+) ([^\r\n]*)\r?\n([\s\S]*?)^WINDOWS\r?\n([\s\S]*?)^SAMPLE_DONE\s*$/m.exec(sample.stdout);
+  invariant(frame && !frame.index && frame[0].length === sample.stdout.length && sample.code === 0 && !sample.truncated && !sample.stderr,
+    "EVIDENCE_MISSING", "Incomplete launch observation", { bundle, code: sample.code });
+  const after = processId(bundle, { ...sample, code: Number(frame[1]), stdout: frame[2]! });
+  const faults = parseFaultlogs(target, { ...sample, stdout: frame[3]! });
+  invariant(before.source === faults.source, "EVIDENCE_MISSING", "Crash inventory source changed during launch");
+  const previous = new Set(before.names);
+  const crashes = faults.names.filter(name => !previous.has(name) && name.includes(`-${bundle}-`));
   const ok = !!after && crashes.length === 0;
   // A missing process without a new crash log is not evidence of a crash.
-  const blank = ok ? await (await import("./ui.js")).blankScreen(target, signal) : undefined;
+  const ui = ok ? await import("./ui.js") : undefined;
+  const [blank, layout] = ui && after ? await Promise.all([
+    import("./ui-media.js").then(m => m.blankScreen(target, signal)), ui.launchOverlap(target, after, bundle, frame[4]!, signal),
+  ]) : [];
   signal.throwIfAborted();
-  const overlap = after && !crashes.length && !blank?.blank ? await (await import("./ui.js")).launchOverlap(target, after, bundle, signal) : undefined;
+  const overlap = blank?.blank ? undefined : layout;
   const smoke = crashes.length ? "FAIL_CRASH" : !after ? "FAIL_NO_PROCESS" : blank?.blank ? "FAIL_BLANK" :
     overlap?.status === "failed" ? "FAIL_UI_OVERLAP" : !blank || overlap?.status !== "passed" ? "INCONCLUSIVE" : "PASS";
   return {
@@ -272,15 +381,29 @@ export async function launchAndCheck(target: string, bundle: string, ability: st
   };
 }
 
+/** All deployment paths preserve the same launch failure and evidence. */
+export async function requireLaunch(result: Awaited<ReturnType<typeof launchAndCheck>>, target: string, bundle: string,
+  project: string, signal: AbortSignal, details: Record<string, unknown> = {}) {
+  if (result.started) return result;
+  const crash = result.crashed ? await (await import("./diagnose.js")).crashSummary(target, bundle, result.new_crash_logs, project, signal) : undefined;
+  const source = crash && "source" in crash ? crash.source?.[0] : undefined;
+  throw new ToolError("LAUNCH_FAILED", result.crashed ? "App crashed on startup" : "App process is not running after launch",
+    { ...details, ...result, ...(crash ? { crash } : {}) },
+    source ? "Fix " + source.file + ":" + source.line + " (see crash.source), then build_run again"
+      : result.crashed ? "Run diagnose action=crash to see the crash report" : result.hint);
+}
+
 /* ----------------------------------- logs ----------------------------------- */
 
 /** "30s" / "5m" / "2.5m" / "1h" / "120" (seconds) -> milliseconds. */
+// Timestamps have no year. Keep historical queries in the unambiguous half of the calendar.
+const logHistory = 180 * 86400000;
 export function parseDuration(value: string): number {
   const m = /^(\d+(?:\.\d+)?)\s*(ms|s|m|h)?$/.exec(value.trim());
   invariant(m, "INVALID_INPUT", `Invalid duration ${value}`, undefined, "Use e.g. 30s, 5m, 1.5h or plain seconds");
   const n = Number(m[1]);
-  const ms = Math.round(n * ({ ms: 1, s: 1000, m: 60000, h: 3600000 }[m[2] ?? "s"] ?? 1000));
-  invariant(Number.isSafeInteger(ms) && ms <= 8.64e15 - Date.now(), "INVALID_INPUT", "Duration is outside the supported date range");
+  const ms = Math.round(n * { ms: 1, s: 1000, m: 60000, h: 3600000 }[m[2] ?? "s"]!);
+  invariant(Number.isSafeInteger(ms) && ms <= logHistory, "INVALID_INPUT", "HiLog dates have no year. Use a duration of at most 180 days");
   return ms;
 }
 
@@ -301,15 +424,31 @@ function formatStamp(ms: number) {
   const p = (n: number, w = 2) => String(n).padStart(w, "0");
   return `${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())}.${p(d.getUTCMilliseconds(), 3)}`;
 }
-/** Device wall clock as pseudo-UTC ms (same convention as faultlog names). */
-async function deviceNow(target: string, signal?: AbortSignal) {
-  const s = (await shell(target, ["date +%Y%m%d%H%M%S"], signal, 5000)).stdout.trim();
-  const n = (i: number, l: number) => Number(s.slice(i, i + l));
-  invariant(/^\d{14}$/.test(s), "DEVICE_UNAVAILABLE", `Unexpected device clock: ${s.slice(0, 40)}`);
-  return Date.UTC(n(0, 4), n(4, 2) - 1, n(6, 2), n(8, 2), n(10, 2), n(12, 2));
+// Cover only the requested minutes. Compact complete hours and days so the shell
+// filter stays bounded even for a long window ending far behind a busy log tail.
+function logPrefixes(lower: number, upper: number) {
+  const prefixes: string[] = [];
+  const end = Math.floor(upper / 60000) + 1;
+  for (let t = Math.floor(lower / 60000); t < end;) {
+    const span = t % 1440 === 0 && t + 1440 <= end ? 1440 : t % 60 === 0 && t + 60 <= end ? 60 : 1;
+    prefixes.push(formatStamp(t * 60000).slice(0, span === 1440 ? 5 : span === 60 ? 8 : 11));
+    t += span;
+  }
+  return prefixes;
 }
 
-export interface LogOptions {
+/** Device wall clock as pseudo-UTC ms (same convention as faultlog names). */
+async function deviceNow(target: string, signal?: AbortSignal) {
+  const result = await shell(target, ["date +%Y%m%d%H%M%S"], signal, 5000);
+  const s = result.stdout.trim();
+  const n = (i: number, l: number) => Number(s.slice(i, i + l));
+  invariant(result.code === 0 && !result.truncated && !result.stderr.trim() && /^\d{14}$/.test(s), "DEVICE_UNAVAILABLE", `Unexpected device clock: ${s.slice(0, 40)}`);
+  const now = Date.UTC(n(0, 4), n(4, 2) - 1, n(6, 2), n(8, 2), n(10, 2), n(12, 2));
+  invariant(new Date(now).toISOString().replace(/\D/g, "").startsWith(s), "DEVICE_OUTPUT_INVALID", "Invalid device date");
+  return now;
+}
+
+interface LogOptions {
   lines?: number; bundle?: string; grep?: string; level?: string;
   /** relative window, e.g. from=5m to=1m => logs between 5 and 1 minutes ago (device clock) */
   from?: string; to?: string;
@@ -367,6 +506,11 @@ async function followLogLines(target: string, filters: string[], cursor: string,
 
 export async function hilog(target: string, options: LogOptions, signal?: AbortSignal) {
   // `-x` (dump buffer) cannot be combined with -z; take the tail via the device shell instead.
+  const from = options.from === undefined ? undefined : parseDuration(options.from);
+  const to = options.to === undefined ? undefined : parseDuration(options.to);
+  invariant(from === undefined || to === undefined || from >= to, "INVALID_INPUT", "from must be further in the past than to (e.g. from=5m to=1m)");
+  invariant(options.follow ? from === undefined && to === undefined : options.cursor === undefined && options.wait_ms === undefined,
+    "INVALID_INPUT", "Use from/to for a snapshot or follow=true with an optional cursor and wait_ms");
   const lines = Math.min(options.lines ?? 300, 20000);
   const match = options.grep ? grepMatcher(options.grep) : undefined;
   const filters: string[] = [];
@@ -380,12 +524,13 @@ export async function hilog(target: string, options: LogOptions, signal?: AbortS
   // Drop hilog's own permission noise (the query process logs its own PARAM reads).
   const scanLimit = options.grep || options.from || options.to || options.follow ? 50000 : lines;
   let transportTruncated = false;
-  const read = async (tail: number, minutes: string[] = []) => {
+  const read = async (prefixes?: string[]) => {
     const marker = "__DEVECO_HILOG_EXIT__";
-    const wanted = minutes.length ? ` | grep -F ${[...minutes, marker].map((p) => `-e '${p}'`).join(" ")}` : "";
+    // Keep diagnostics and the exit marker even when they have no timestamp.
+    const wanted = prefixes ? ` | grep -E '^([^0-9]|${prefixes.join("|")})'` : "";
     // Carry HiLog's own exit status through grep and tail. The shell otherwise reports only tail's exit.
-    const command = `{ hilog -x ${filters.join(" ")} 2>&1; result=$?; printf '\\n${marker}%s\\n' "$result"; }${wanted} | grep -v -e 'C02C02/PARAM' -e '^$' | tail -n ${tail + 1}`;
-    const result = await shell(target, [command], signal, minutes.length ? 60000 : 30000);
+    const command = `{ hilog -x ${filters.join(" ")} 2>&1; result=$?; printf '\\n${marker}%s\\n' "$result"; }${wanted} | grep -v -e 'C02C02/PARAM' -e '^$' | tail -n ${scanLimit + 2}`;
+    const result = await shell(target, [command], signal, prefixes ? 60000 : 30000);
     transportTruncated ||= result.truncated === true;
     const exit = /(?:^|\r?\n)__DEVECO_HILOG_EXIT__(\d+)\s*$/.exec(result.stdout);
     const raw = exit ? result.stdout.slice(0, exit.index) : result.stdout;
@@ -395,11 +540,9 @@ export async function hilog(target: string, options: LogOptions, signal?: AbortS
     return raw;
   };
 
-  // Time window: filter by line timestamps; scan a deeper tail so the window is covered.
-  const now = options.from || options.to || options.follow && !options.cursor ? await deviceNow(target, signal) : undefined;
-  const lower = options.from ? now! - parseDuration(options.from) : undefined;
-  const upper = options.to ? now! - parseDuration(options.to) : undefined;
-  invariant(lower === undefined || upper === undefined || lower <= upper, "INVALID_INPUT", "from must be further in the past than to (e.g. from=5m to=1m)");
+  const now = from !== undefined || to !== undefined || options.follow && !options.cursor ? await deviceNow(target, signal) : undefined;
+  const lower = from === undefined ? undefined : now! - from;
+  const upper = to === undefined ? undefined : now! - to;
   const boundClock = now === undefined ? undefined : logClock(new Date(now));
   if (options.follow) {
     // A live reader processes each line once within this call. Zero wait explicitly takes one snapshot.
@@ -414,24 +557,13 @@ export async function hilog(target: string, options: LogOptions, signal?: AbortS
       const stream = await followLogLines(target, filters, since, anchor, waitMs, scanLimit, signal);
       raw = stream.raw;
       transportTruncated ||= stream.truncated;
-    } else raw = await read(scanLimit + 1);
-    const selection = selectLogLines(raw, { limit: lines, match, lower, upper, cursor: since, clock: anchor });
+    } else raw = await read();
+    const selection = selectLogLines(raw, { limit: lines, match, cursor: since, clock: anchor });
     return { ...(await summarizeLog(selection.text)), cursor: selection.cursor ?? since,
       scan: { limit: scanLimit, possibly_truncated: transportTruncated || raw.split(/\r?\n/).filter(Boolean).length > scanLimit, has_more: selection.has_more },
       next: "Call again with follow=true and this cursor; the cursor tracks consumed lines, including non-matches" };
   }
-  let raw: string;
-  if (lower !== undefined) {
-    // Busy devices log >100k lines/hour, so a fixed tail misses older windows. Pre-filter on the
-    // device by minute prefixes ("MM-DD HH:MM", fixed-string grep; no awk on devices), then trim
-    // the exact bounds locally. Windows longer than 3h fall back to the newest 50k lines.
-    const start = Math.floor(lower / 60000) * 60000;
-    const minutes = Math.floor(((upper ?? now!) - start) / 60000) + 1;
-    if (minutes <= 180) {
-      const prefixes = Array.from({ length: minutes }, (_, i) => formatStamp(start + i * 60000).slice(0, 11));
-      raw = await read(scanLimit + 1, prefixes);
-    } else raw = await read(scanLimit + 1);
-  } else raw = await read(scanLimit + 1);
+  const raw = await read(now === undefined ? undefined : logPrefixes(lower ?? now - logHistory, upper ?? now));
   const selection = selectLogLines(raw, { limit: lines, match, lower, upper, clock: boundClock });
   return { ...(await summarizeLog(selection.text)),
     scan: { limit: scanLimit, possibly_truncated: transportTruncated || raw.split(/\r?\n/).filter(Boolean).length > scanLimit, has_more: selection.has_more },
@@ -483,44 +615,43 @@ export async function clearLog(target: string, signal?: AbortSignal) {
 }
 
 const faultDir = "/data/log/faultlog/faultlogger";
-/** Strict scan distinguishes an empty service inventory from an unreadable inventory. */
+/** Choose one readable source before scanning. A failed scan cannot prove an empty inventory. */
+const faultQuery = 'if [ -r ' + faultDir + ' ]; then echo DIRECTORY; ls ' + faultDir +
+  '; else hidumper -s 1201 -a "-p Faultlogger"; fi';
+
+async function scanFaultlogs(target: string, signal?: AbortSignal) {
+  return parseFaultlogs(target, await shell(target, [faultQuery], signal, 15000));
+}
+
+function parseFaultlogs(target: string, result: RunResult) {
+  const directory = result.stdout.startsWith("DIRECTORY");
+  const readable = directory ? !/denied|no such file|not found|^ls:/im.test(result.stdout) : /Fault log list:/.test(result.stdout);
+  invariant(result.code === 0 && !result.truncated && !result.stderr.trim() && readable,
+    "EVIDENCE_MISSING", "Cannot read crash inventory", { target, code: result.code });
+  const names = [...new Set([...result.stdout.matchAll(/(?:jscrash|cppcrash|appfreeze|sysfreeze)-[A-Za-z0-9_.-]+/g)].map(m => m[0]))];
+  return { names, source: directory ? "directory" : "Faultlogger", result };
+}
+
 export async function faultlogInventory(target: string, signal?: AbortSignal) {
-  const listing = await shell(target, ["ls", faultDir], signal, 10000);
-  const direct = listing.code === 0 && !/denied|not found|No such file|error|failed/i.test(listing.stdout + listing.stderr);
-  const dump = direct ? undefined : await shell(target, ["hidumper", "-s", "1201", "-a", "-p Faultlogger"], signal, 15000);
-  const raw = direct ? listing.stdout : dump?.stdout ?? "";
-  const artifact = await saveArtifact(JSON.stringify({ listing, service: dump }), "application/json");
-  invariant(direct || dump?.code === 0 && /Fault log list:/.test(raw), "EVIDENCE_MISSING", "Neither directory nor Faultlogger returned a readable crash inventory", { scan_artifact: artifact.artifact_id });
-  const names = [...new Set([...raw.matchAll(/(?:jscrash|cppcrash|appfreeze|sysfreeze)-[A-Za-z0-9_.-]+/g)].map((m) => m[0]))];
-  return { names, source: direct ? "directory" : "Faultlogger", scan_artifact: artifact.artifact_id };
+  const { names, source, result } = await scanFaultlogs(target, signal);
+  const artifact = await saveArtifact(JSON.stringify({ source, result }), "application/json");
+  return { names, source, scan_artifact: artifact.artifact_id };
 }
 
-export async function faultlogNames(target: string, signal?: AbortSignal): Promise<string[]> {
-  const listing = await shell(target, ["ls", faultDir], signal, 10000).catch(() => undefined);
-  const names = new Set<string>();
-  for (const match of (listing?.stdout ?? "").matchAll(/(?:jscrash|cppcrash|appfreeze|sysfreeze)-[A-Za-z0-9_.-]+/g)) names.add(match[0]);
-  if (!names.size) {
-    const dump = await shell(target, ["hidumper", "-s", "1201", "-a", "-p Faultlogger"], signal, 15000).catch(() => undefined);
-    for (const match of (dump?.stdout ?? "").matchAll(/(?:jscrash|cppcrash|appfreeze|sysfreeze)-[A-Za-z0-9_.-]+/g)) names.add(match[0]);
-  }
-  return [...names];
+export async function faultlogNames(target: string, signal?: AbortSignal) {
+  return (await scanFaultlogs(target, signal)).names;
 }
 
-/** Read a fault log via shell, falling back to file recv on production devices. */
 export async function readFaultlog(target: string, name: string, signal?: AbortSignal): Promise<string> {
-  invariant(/^[A-Za-z0-9_.-]+$/.test(name), "INVALID_INPUT", "Invalid fault log name");
-  const cat = await shell(target, ["cat", `${faultDir}/${name}`], signal, 15000);
-  if (cat.stdout.trim() && !/Permission denied|No such file/i.test(cat.stdout)) return cat.stdout;
-  // Production devices: the Faultlogger service returns the report even when the directory is closed.
-  const dumped = await shell(target, ["hidumper", "-s", "1201", "-a", `-p Faultlogger -f ${name.replace(/\.log$/, "")}`], signal, 20000).catch(() => undefined);
-  const body = dumped?.stdout.split(/-{10,}HiviewService-{10,}/)[1]?.trim();
-  if (body && /Generated by|Timestamp:|Module name:/.test(body)) return body;
-  const local = path.join(artifactDir(), `fault-${crypto.randomBytes(4).toString("hex")}.log`);
-  const recv = await hdc(["-t", target, "file", "recv", `${faultDir}/${name}`, local], signal, 30000, true);
-  invariant(fs.existsSync(local), "NOT_FOUND", `Cannot read ${name}`, { output: clip(recv.stdout, 300) });
-  const text = fs.readFileSync(local, "utf8");
-  fs.rmSync(local, { force: true });
-  return text;
+  invariant(/^[A-Za-z0-9_.-]+$/.test(name) && name !== "." && name !== "..", "INVALID_INPUT", "Invalid fault log name");
+  const file = faultDir + "/" + name;
+  const command = 'if [ -r ' + file + ' ]; then cat ' + file +
+    '; else hidumper -s 1201 -a "-p Faultlogger -f ' + name.replace(/\.log$/, "") + '"; fi';
+  const result = await shell(target, [command], signal, 20000);
+  const report = result.stdout.replace(/^[\s\S]*?-{10,}HiviewService-{10,}/, "").trim();
+  invariant(result.code === 0 && !result.truncated && !result.stderr.trim() && /Generated by|Timestamp:|Module name:/.test(report),
+    "EVIDENCE_MISSING", "Cannot read a complete fault report", { name, code: result.code });
+  return report;
 }
 
 /* ----------------------------------- files ----------------------------------- */
@@ -570,11 +701,14 @@ export async function sqlite(target: string, db: string, sql: string, options: {
   const dot = /^\s*\./.test(sql);
   const result = await shell(target, [`sqlite3 ${dot ? "" : "-json "}${options.write ? "" : "-readonly "}'${db}' ${quoted}`], signal, 30000);
   const text = (result.stdout + result.stderr).trim();
-  invariant(!/^(Error|Parse error|Runtime error)/m.test(text), "SQLITE_FAILED", text.slice(0, 500),
-    { db }, /unable to open/i.test(text) ? "Verify the exact bundle, owning module and db name, and that the debuggable app has created the database. App databases live under /data/app/el2/100/database/<bundle>/<module>/rdb/<name>" : undefined);
+  invariant(result.code === 0 && !result.truncated && !result.stderr.trim() && !/^(Error|Parse error|Runtime error)/m.test(text),
+    "SQLITE_FAILED", text.slice(0, 500) || "SQLite command did not complete", { db, exit_code: result.code, truncated: result.truncated }, /unable to open/i.test(text) ? "Verify the exact bundle, owning module and db name, and that the debuggable app has created the database. App databases live under /data/app/el2/100/database/<bundle>/<module>/rdb/<name>" : undefined);
   if (dot || !text) return { output: text.slice(0, 20000) };
-  let rows: unknown[];
-  try { rows = JSON.parse(text) as unknown[]; } catch { return { output: text.slice(0, 20000) }; }
+  let rows: unknown;
+  try { rows = JSON.parse(text); }
+  catch { throw new ToolError("SQLITE_FAILED", "SQLite did not return valid JSON", { db }); }
+  invariant(Array.isArray(rows) && rows.every(row => row && typeof row === "object" && !Array.isArray(row)),
+    "SQLITE_FAILED", "SQLite did not return a list of rows", { db });
   const limit = options.limit ?? 200;
   const artifact = rows.length > limit ? await saveArtifact(JSON.stringify(rows), "application/json") : undefined;
   return { rows: rows.slice(0, limit), total: rows.length, ...(artifact ? { artifact_id: artifact.artifact_id } : {}) };

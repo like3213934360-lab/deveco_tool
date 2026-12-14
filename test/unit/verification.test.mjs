@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test, after } from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { importFixture } from "../support/bundle.mjs";
 const root = path.resolve(import.meta.dirname, '../..'), work = temporaryDirectory("deveco-verify-");
@@ -13,7 +13,7 @@ process.env.DEVECO_STATE_DIR = path.join(work, 'state');
 process.env.DEVECO_COORDINATION_DIR = path.join(work, 'coordination');
 fs.symlinkSync(path.join(root, 'node_modules'), path.join(work, 'node_modules'), 'junction');
 const entry = path.join(work, 'entry.ts'), bundle = path.join(work, 'entry.mjs');
-fs.writeFileSync(entry, ['domains/project-test', 'domains/evidence', 'domains/quality', 'domains/verify', 'core/operations', 'core/artifacts', 'core/audit', 'core/db', 'core/toolchain', 'domains/device', 'domains/entries', 'domains/uitest', 'domains/hotreload', 'domains/appanalyzer', 'domains/testing-runtime', 'domains/testing-console'].map((p) => `export * from ${JSON.stringify(path.join(root, 'src', p + '.ts'))}`).join('\n'));
+fs.writeFileSync(entry, ['domains/project-test', 'domains/evidence', 'domains/quality', 'domains/verify', 'core/operations', 'core/coordination', 'core/artifacts', 'core/audit', 'core/db', 'core/toolchain', 'domains/device', 'domains/entries', 'domains/uitest', 'domains/hotreload', 'domains/appanalyzer', 'domains/testing-runtime', 'domains/testing-console'].map((p) => `export * from ${JSON.stringify(path.join(root, 'src', p + '.ts'))}`).join('\n'));
 const m = await importFixture(bundle, { entryPoints: [entry] });
 after(async () => { await m.stopCleanup(); await m.closeCoordination(); m.closeDatabase(); fs.rmSync(work, { recursive: true, force: true }); });
 
@@ -154,6 +154,24 @@ test('changed-only maps prefixes explicitly and reports unknown shared files', (
   assert.throws(() => m.planSchema.parse({ schema: 1, checks: [checks[0], checks[0]] }));
   for (const id of ['prepare', 'cleanup', 'change-coverage', 'source-integrity']) assert.throws(() => m.planSchema.parse({ schema: 1, checks: [{ id, type: 'entries' }] }));
 });
+test('verification rejects changes to the submitted plan or selected paths before running any check', async () => {
+  const { dir: project } = hotProject(), signal = new AbortController().signal;
+  const git = (...args) => execFileSync('git', args, { cwd: project, encoding: 'utf8' }).trim();
+  git('init', '-q'); git('add', '.');
+  const plan = path.join(work, 'scope.json'), output = path.join(work, 'scope-evidence');
+  const checks = [{ id: 'local', type: 'entries', affects: ['local.ets'] }, { id: 'phone', type: 'form', affects: ['ui.ets'] }];
+  fs.writeFileSync(plan, JSON.stringify({ schema: 1, checks }));
+  fs.writeFileSync(path.join(project, 'local.ets'), '');
+  const input = await m.prepareVerification({ project, plan, output, changed_only: true, base: git('write-tree'), target: 'unused' }, signal);
+  assert.equal(input.target, undefined);
+  const mismatched = () => assert.rejects(m.runVerification(input, signal), { code: 'CONFLICT' });
+  fs.writeFileSync(path.join(project, 'ui.ets'), '');
+  await mismatched();
+  fs.unlinkSync(path.join(project, 'ui.ets'));
+  fs.writeFileSync(plan, JSON.stringify({ schema: 1, checks: [{ ...checks[0], id: 'replacement' }] }));
+  await mismatched();
+  assert.equal(fs.existsSync(output), false);
+});
 test('baselines require explicit recording and matching measurement identity', () => {
   const measurement = { metrics: { size: { value: 100, direction: 'lower' } }, diagnostics: ['old'] };
   assert.throws(() => m.qualityBaseline(work, 'quality', { api: 26 }, measurement, 'compare'), { code: 'BASELINE_MISSING' });
@@ -225,9 +243,9 @@ function hotProject() {
 }
 test('direct hot apply and reset reserve their project and recorded device', async () => {
   const p = hotProject(), signal = new AbortController().signal;
-  for (const action of ['apply', 'reset']) {
+  for (const action of ['patch', 'reset_patch']) {
     const input = { action, project: p.dir, module: 'entry' };
-    assert.deepEqual((await m.operationResources('hot_reload', input, signal)).keys.sort(), [m.projectResource(p.dir), 'device:baseline-device'].sort());
+    assert.deepEqual((await m.operationResources('run', input, signal)).keys.sort(), [m.projectResource(p.dir), 'device:baseline-device'].sort());
     assert.equal(input.target, 'baseline-device');
   }
 });
@@ -268,5 +286,5 @@ test('card verification separates attachment, project assertions and owned clean
   for (const cleanup of [{ removed: false, preexisting_preserved: true }, { removed: true }, { removed: true, preexisting_preserved: false }]) {
     assert.equal(m.judge('form', { ...technical, cleanup, project_assertions: { passed: true } }), 'failed');
   }
-  assert.equal(m.planNeedsDevice(m.planSchema.parse({ schema: 1, checks: [{ id: 'card', type: 'form' }] })), true);
+  assert.equal(m.checkNeedsDevice(m.planSchema.parse({ schema: 1, checks: [{ id: 'card', type: 'form' }] }).checks[0]), true);
 });

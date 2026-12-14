@@ -5,7 +5,7 @@ import { database } from "../core/db.js";
 import { invariant } from "../core/errors.js";
 import { fileSha256, sha256, walk } from "../core/files.js";
 import { stateDir } from "../core/config.js";
-import { withResources } from "../core/operations.js";
+import { withResources } from "../core/coordination.js";
 
 export type Verdict = "passed" | "failed" | "blocked" | "inconclusive" | "not_run" | "recorded";
 export interface CheckResult { id: string; type: string; required: boolean; verdict: Verdict; elapsed_ms: number; detail: unknown }

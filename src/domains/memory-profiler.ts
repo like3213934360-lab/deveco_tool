@@ -26,11 +26,12 @@ export interface MemoryProfileOptions {
 
 export function memoryAnalyzerRuntime(): string | null {
   const cfg = config();
-  const roots = [cfg.profiler_clt, cfg.clt, process.env.DEVECO_HOME, process.platform === "darwin" ? path.join(os.homedir(), "Library/Huawei/CommandLineTools") : undefined];
-  const homes = [process.env.DEVECO_MEM_ANALYZER_HOME, ...roots.filter((v): v is string => !!v).map(v => path.join(v, "tool", "memanalyzer"))];
-  const name = process.platform === "win32" ? "mem-analyzer.exe" : "mem-analyzer";
-  const searched = homes.filter((v): v is string => !!v).map(v => path.resolve(v, name));
-  return searched.find(isFile) ?? null;
+  const clt = cfg.profiler_clt ?? cfg.clt ?? process.env.DEVECO_HOME ??
+    (process.platform === "darwin" ? path.join(os.homedir(), "Library/Huawei/CommandLineTools") : undefined);
+  const home = process.env.DEVECO_MEM_ANALYZER_HOME ?? (clt && path.join(clt, "tool", "memanalyzer"));
+  if (!home) return null;
+  const binary = path.resolve(home, process.platform === "win32" ? "mem-analyzer.exe" : "mem-analyzer");
+  return isFile(binary) ? binary : null;
 }
 
 function fileInput(file: string, name: string) {
@@ -46,7 +47,7 @@ function validate(o: MemoryProfileOptions) {
   invariant(o.category === undefined || ["nativeheap", "mmap", "dma", "ashmem", "fd", "thread"].includes(o.category), "INVALID_INPUT", "Unknown trace category");
   invariant(o.scope === undefined || ["app-only", "system-only", "app-and-system", "mixed"].includes(o.scope), "INVALID_INPUT", "Unknown trace scope");
   invariant(o.kind === "jsleak" || (o.mode === undefined && o.baseline === undefined), "INVALID_INPUT", "mode and baseline require jsleak");
-  invariant(o.mode === undefined || ["all", "property-tag", "pt", "top-chain", "tc"].includes(o.mode), "INVALID_INPUT", "Unknown jsleak mode");
+  invariant(o.mode === undefined || ["all", "property-tag", "top-chain"].includes(o.mode), "INVALID_INPUT", "Unknown jsleak mode");
   invariant(o.kind !== "jsleak" || (o.parse_only === undefined && o.so_dir === undefined), "INVALID_INPUT", "jsleak does not accept parse_only or so_dir");
   invariant(o.kind !== "tshandle" || o.leaklist === undefined, "INVALID_INPUT", "tshandle does not accept leaklist");
   invariant(o.kind !== "trace" || (o.sourcemap === undefined && o.namecache === undefined), "INVALID_INPUT", "ArkTS deobfuscation requires jsleak or tshandle");
@@ -68,7 +69,7 @@ function nativeArgs(o: MemoryProfileOptions, input: string, format: string, out:
     args.push("-c", o.category ?? "nativeheap");
     if (!o.parse_only) args.push("-s", o.scope ?? "app-and-system");
   }
-  if (o.kind === "jsleak") args.push("-m", o.mode === "pt" ? "property-tag" : o.mode === "tc" ? "top-chain" : o.mode ?? "all");
+  if (o.kind === "jsleak") args.push("-m", o.mode ?? "all");
   for (const [flag, value] of [["-l", o.leaklist], ["-S", o.so_dir], ["--sourcemap", o.sourcemap], ["--namecache", o.namecache], ["-b", o.baseline]] as const) {
     if (value !== undefined) args.push(flag, value);
   }

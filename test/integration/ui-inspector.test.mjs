@@ -1,3 +1,4 @@
+import { gzipSync } from "node:zlib";
 // HDC is the only replaced boundary. Use the real schema, parser, reference checks and artifact database.
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -11,7 +12,7 @@ process.env.DEVECO_STATE_DIR = work.directory;
 const f = globalThis.__inspectorFixture = {};
 const m = await importFixture(path.join(work.directory, "agent.mjs"), {
   stdin: { resolveDir: root, contents: `
-    export { uiTool } from "./src/tools/core.ts";
+    export { uiTool } from "./src/tools/ui.ts";
     export { inspectorPage, parseInspector } from "./src/domains/ui-inspector.ts";
     export { flatten, compactTree, invalidate, issueRefs, launchOverlap } from "./src/domains/ui.ts";
     export { database, closeDatabase } from "./src/core/db.ts";
@@ -19,7 +20,7 @@ const m = await importFixture(path.join(work.directory, "agent.mjs"), {
   ` },
   plugins: [{ name: "fixture", setup(b) {
     b.onResolve({ filter: /\/device\.js$/ }, a => {
-      if (/(?:tools\/core|domains\/ui(?:-inspector)?)\.ts$/.test(a.importer.replaceAll("\\", "/"))) return { path: "hdc", namespace: "fixture" };
+      if (/(?:tools\/ui|domains\/(?:ui(?:-inspector)?|device-resources))\.ts$/.test(a.importer.replaceAll("\\", "/"))) return { path: "hdc", namespace: "fixture" };
     });
     b.onLoad({ filter: /.*/, namespace: "fixture" }, () => ({ contents: `
       import fs from "node:fs";
@@ -30,8 +31,7 @@ const m = await importFixture(path.join(work.directory, "agent.mjs"), {
         fs.writeFileSync(args.at(-1), JSON.stringify(fixture.tree));
         return {stdout:"FileTransfer finish",stderr:"",code:0};
       };
-      export const assertConnected = async () => {};
-      export const deviceInfo = async () => ({});
+      export const deviceScreen = async () => ({});
     ` }));
   } }],
 });
@@ -60,15 +60,26 @@ const button = { type: "Button", id: "Go", text: "Send", clickable: "true", boun
 beforeEach(() => {
   m.invalidate("device");
   f.tree = { attributes: app, children: [{ attributes: { ...button } }] };
-  f.actions = []; f.commands = []; f.inspect = { stdout: inspector }; f.tables = [];
+  f.api = 26; f.identity = "30"; f.actions = []; f.commands = []; f.inspect = { stdout: inspector }; f.tables = [];
   f.shell = async (_target, args) => {
     const line = args.join(" ");
     f.commands.push(line);
     const ok = { code: 0, truncated: false, stdout: "", stderr: "" };
     if (line === "hidumper -s WindowManagerService -a -a") return { ...ok, stdout: f.tables.shift() ?? windows() };
-    if (line === "hidumper -s WindowManagerService -a -w 9 -inspector") return { ...ok, ...f.inspect };
-    if (line.startsWith("uitest dumpLayout") || line.startsWith("rm -f /data/local/tmp/deveco-layout-")) return ok;
-    if (line.startsWith("uitest uiInput ")) { f.actions.push(line); return ok; }
+    if (line.startsWith("param get const.ohos.apiversion")) {
+      assert.match(line, /pidof com\.demo/);
+      return { ...ok, stdout: f.api + "\n" + f.identity + "\n" + (f.tables.shift() ?? windows()) + "\nWINDOWS_DONE\n" };
+    }
+    if (line.startsWith("hidumper ") && line.includes("-w 9 -inspector")) {
+      assert.ok(line.includes("WindowManagerService -a -a"));
+      return { ...ok, ...f.inspect, stdout: f.inspect.stdout + "\nINSPECTION_DONE\n" + (f.tables.shift() ?? windows()) + "\nWINDOWS_DONE\n" };
+    }
+    if (line.includes("uitest dumpLayout")) {
+      const json = Buffer.from(JSON.stringify(f.tree));
+      return { ...ok, stdout: `LAYOUT_BYTES ${json.length}\n${gzipSync(json).toString("base64")}\nLAYOUT_DONE` };
+    }
+    if (line.startsWith("rm -f /data/local/tmp/deveco-layout-")) return ok;
+    if (line.startsWith("uitest uiInput ")) { f.actions.push(line); return { ...ok, stdout: "No Error" }; }
     throw Error("Unexpected device command " + line);
   };
 });
@@ -86,7 +97,10 @@ test("inspector returns an exact source location and validates the whole tree be
   assert.equal(m.inspectorPage(inspector, { depth: 1 }).matched_nodes, 1);
   assert.throws(() => m.inspectorPage(inspector.replace("childSize:1", "childSize:2"), { depth: 1 }), { code: "DEVICE_OUTPUT_INVALID" });
   assert.throws(() => m.parseInspector(inspector + "\n|-> second childSize:0"), { code: "DEVICE_OUTPUT_INVALID" });
-  const malformed = m.inspectorPage(inspector.replace("15.7", "invalid") + "\n      | compid: forged", {});
+  for (const raw of ["bad", "{", "{}", '{"$line":"bad","$packageName":"entry"}']) {
+    assert.throws(() => m.inspectorPage(inspector.replace(/debugLine: .*/, "debugLine: " + raw), {}), {code:"DEVICE_OUTPUT_INVALID"});
+  }
+  const malformed = m.inspectorPage(inspector.replace(/debugLine: .*/, "compid: forged"), {});
   assert.equal(malformed.nodes[1].id, "submit");
   assert.equal(malformed.has_debug_line, false); assert.ok(malformed.warning); assert.ok(malformed.hint);
 });
@@ -116,6 +130,123 @@ test("no support, no evidence, truncation, window changes and ambiguous focus ca
   assert.ok(f.commands.every(cmd => cmd.startsWith("hidumper ")));
 });
 
+const scopedAssertion = (visible, extra) => call({ action: "assert", bundle:"com.demo", timeout_ms:1000, visible, ...extra });
+const component = inspector.replace("compid: root", "compid: root\n    | visible: 1").replace("left: 12.5", "left: 12.5\n      | top: 850\n      | width: 80\n      | clickable: 1");
+
+test("named visible assertions use the foreground ArkUI component tree, clip bounds and recheck ownership", async () => {
+  f.inspect.stdout = component;
+  for (const selector of [{text:"send"}, {key:"submit", clickable:true}, {xpath:"//Text[@key]", regex:{text:"send:"}}]) {
+    f.commands = [];
+    const a = await scopedAssertion(selector);
+    assert.equal(a.passed, true); assert.equal(a.source, "arkui_inspector");
+    assert.deepEqual(a.matches[0].bounds, [12.5,850,92.5,900]);
+    assert.equal(f.commands.length, 2); assert.ok(!f.commands.some(x => x.includes("dumpLayout")));
+  }
+  for (const raw of [component.replace("top: 850", "top: 901"), component.replace("visible: 1","visible: 0")]) {
+    f.inspect.stdout = raw;
+    const result = await scopedAssertion({key:"submit"}, {timeout_ms:100});
+    assert.equal(result.passed, false); assert.equal(result.matches.length, 0);
+  }
+});
+
+test("an explicit selector bundle also identifies a foreground assertion, but a global search keeps its full scope", async () => {
+  f.inspect.stdout = component;
+  const check = visible => call({ action: "assert", timeout_ms: 1000, visible });
+  const named = await check({ bundle: "com.demo", key: "submit" });
+  assert.equal(named.passed, true);
+  assert.equal(named.source, "arkui_inspector");
+  f.commands = [];
+  await assert.rejects(scopedAssertion({ key: "submit", bundle: "com.other" }), { code: "INVALID_INPUT" });
+  assert.equal(f.commands.length, 0);
+  const global = await check({ text: "Send" });
+  assert.equal(global.passed, true);
+  assert.equal(f.commands.length, 1);
+  assert.match(f.commands[0], /uitest dumpLayout/);
+});
+
+test("keyed finds share a fresh foreground tree, preserve duplicate counts and never retry a rejected frame", async () => {
+  const find = args => call({ action: "find", bundle: "com.demo", ...args });
+  const child = component.slice(component.indexOf("    |-> Text"));
+  f.inspect.stdout = component.replace("childSize:1", "childSize:2") + "\n" + child.replace("ID: 42", "ID: 43");
+  const single = await find({ selector: { key: "submit" }, limit: 1 });
+  assert.equal(single.source, "arkui_inspector");
+  assert.equal(single.count, 2);
+  assert.equal(single.next_offset, 1);
+  assert.deepEqual(single.matches[0].bounds, [12.5,850,92.5,900]);
+  f.commands = [];
+  const many = await find({ selectors: [{ key: "submit" }, { key: "submit", text: "now" }] });
+  assert.equal(many.source, "arkui_inspector");
+  assert.deepEqual(many.results.map(r => r.count), [2, 2]);
+  assert.equal(f.commands.length, 2);
+  f.inspect.truncated = true;
+  await assert.rejects(find({ selector: { key: "submit" } }), { code: "DEVICE_OUTPUT_INVALID" });
+  assert.ok(!f.commands.some(line => line.includes("dumpLayout")));
+});
+
+test("mixed or unscoped finds and hidden checks select UITest before reading any components", async () => {
+  const pair = [{ key: "submit" }, { key: "submit", enabled: true }];
+  for (const query of [
+    { action: "find", bundle: "com.demo", selectors: pair },
+    { action: "find", selector: pair[0] },
+    { action: "find", selectors: [{ ...pair[0], bundle: "com.demo" }, pair[0]] },
+    { action: "assert", bundle: "com.demo", hidden: pair[0], timeout_ms: 500 },
+  ]) {
+    f.commands = [];
+    const result = await call(query);
+    assert.equal(result.source, undefined);
+    assert.equal(f.commands.filter(x => x.includes("dumpLayout")).length, 1);
+    assert.ok(!f.commands.some(x => x.includes("-inspector") || x.includes("apiversion")));
+  }
+});
+
+test("an overlay, extra app window or changed type invalidates an in-flight foreground assertion", async () => {
+  for (const table of [
+    windows().replace("Focus window:", "Lock 0 80 40 2110 [0 0 400 900]\nFocus window:"),
+    windows().replace("Focus window:", "Dialog 0 30 41 2 [0 0 400 900]\nFocus window:"),
+    windows().replace("9 1 [", "9 2 ["),
+  ]) {
+    f.commands = []; f.tables = [windows(), table]; f.inspect = { stdout: component };
+    await assert.rejects(scopedAssertion({ key: "submit" }), { code: "EVIDENCE_MISSING" });
+    assert.equal(f.commands.length, 2);
+    assert.ok(!f.commands.some(cmd => cmd.includes("dumpLayout")));
+  }
+});
+
+test("changed, truncated, malformed or late inspector frames never pass or trigger a second reader", async () => {
+  for (const [reply, code] of [
+    [{stdout:component}, "EVIDENCE_MISSING"], [{stdout:component, truncated:true}, "DEVICE_OUTPUT_INVALID"],
+    [{stdout:component.replace("com.demo","com.other")}, "EVIDENCE_MISSING"],
+    [{stdout:component + "\n      | compid: forged"}, "DEVICE_OUTPUT_INVALID"],
+    [{stdout:"unknown option: -inspector"}, "CAPABILITY_UNAVAILABLE"],
+    [{stdout:component, stderr:"access denied"}, "DEVICE_OUTPUT_INVALID"],
+    [{stdout:component + "\nINSPECTION_DONE\n" + windows()}, "DEVICE_OUTPUT_INVALID"],
+  ]) {
+    f.commands = []; f.inspect = reply; f.tables = reply.stdout === component && code === "EVIDENCE_MISSING" ? [windows(), windows(31)] : [];
+    await assert.rejects(scopedAssertion({key:"submit"}), {code});
+    assert.equal(f.commands.length, 2); assert.ok(!f.commands.some(x=>x.includes("dumpLayout")));
+  }
+  f.api = "invalid"; f.commands = [];
+  await assert.rejects(scopedAssertion({key:"submit"}), {code:"DEVICE_OUTPUT_INVALID"});
+  assert.equal(f.commands.length, 1);
+  f.api = 26; f.inspect = {stdout:component}; f.commands = [];
+  const shell = f.shell;
+  f.shell = async (...args) => { const reply = await shell(...args); await new Promise(r => setTimeout(r, 70)); return reply; };
+  await assert.rejects(scopedAssertion({key:"submit"}, {timeout_ms:100}), {code:"TIMEOUT"});
+  assert.ok(!f.commands.some(x=>x.includes("dumpLayout")));
+});
+
+test("accessibility-only filters, other processes and unsupported systems are selected before inspection", async () => {
+  for (const [api, pid, selector] of [[25,"30",{text:"Send"}],[26,"31",{text:"Send"}],[26,"30",{text:"Send",xpath:"//*[@id]"}],[26,"30",{id:"Go"}]]) {
+    f.commands = []; f.api = api; f.identity = pid;
+    const result = await scopedAssertion(selector);
+    assert.equal(result.passed, true); assert.ok(!f.commands.some(x => x.includes("-inspector")));
+    assert.equal(f.commands.filter(x=>x.includes("dumpLayout")).length, 1);
+  }
+  f.commands = [];
+  await assert.rejects(scopedAssertion({key:"submit"}, {bundle:"com.demo;bad"}), {code:"INVALID_INPUT"});
+  assert.deepEqual(f.commands, []);
+});
+
 async function reference() {
   const view = await call({ action: "tree", refs: true, bundle: "com.demo" });
   assert.equal(view.ref_ttl_ms, 60000);
@@ -130,7 +261,7 @@ test("short refs re-read one fresh tree, act once, and never fall back to coordi
   await assert.rejects(click(ref, { target: "another" }), { code: "UI_STALE_REF" });
   await assert.rejects(click(ref, { x: 40 }), { code: "INVALID_INPUT" });
   await assert.rejects(click(ref.replace(".1", ".0")), { code: "UI_STALE_REF" });
-  const reads = () => f.commands.filter(c => c.startsWith("uitest dumpLayout")).length;
+  const reads = () => f.commands.filter(c => c.includes("uitest dumpLayout")).length;
   const before = reads();
   assert.equal((await click(ref)).performed, "click");
   assert.equal(reads(), before + 1);
@@ -180,16 +311,30 @@ test("launch overlap keeps ranked warnings and their evidence while ignoring pas
     [button, { type: "Text", hitTestBehavior: "HitTestMode.None" }, null],
   ]) {
     f.tree.children = [target, cover].map((attrs, i) => ({ attributes: { bounds: button.bounds, ...attrs, id: "item" + i } }));
-    const r = await m.launchOverlap("device", 30, app.bundleName, ctx.signal);
+    const r = await m.launchOverlap("device", 30, app.bundleName, windows(), ctx.signal);
     assert.equal(r.status, "passed", JSON.stringify(r));
     if (confidence === null) assert.deepEqual(r.hits, []);
     else {
       assert.equal(r.warnings, 1); assert.equal(r.hits[0].confidence, confidence);
       assert.equal(r.hits[0].covered.id, "item0"); assert.equal(r.hits[0].cover.id, "item1");
-      assert.ok(r.hits[0].conclusion); assert.equal(r.hits[0].emptyBox, confidence < 0.9);
+      const { conclusion, emptyBox } = r.hits[0];
+      assert.equal(emptyBox, confidence < 0.9);
+      assert.ok(conclusion.includes(`confidence=${confidence}`));
+      if (confidence === 0.5) assert.match(conclusion, /may be covered.*onTouch/);
     }
   }
-  assert.equal((await m.launchOverlap("device", 99, app.bundleName, ctx.signal)).status, "inconclusive");
+  f.tree.children = [
+    button, { ...button, id: "Next", text: "Continue", bounds: "[110,10][190,90]" },
+    { type: "Text", originalText: "Overlay", bounds: "[10,10][190,90]" },
+  ].map(attributes => ({ attributes }));
+  const { hits } = await m.launchOverlap("device", 30, app.bundleName, windows(), ctx.signal);
+  assert.equal(hits.length, 2);
+  for (const hit of hits) {
+    assert.deepEqual(hit.affectedIds, ["Go", "Next"]);
+    assert.ok(hit.conclusion.includes(hit.cover.path));
+    assert.ok(hit.conclusion.includes(`Button#${hit.covered.id} "${hit.covered.text}"`));
+  }
+  assert.equal((await m.launchOverlap("device", 99, app.bundleName, windows(), ctx.signal)).status, "inconclusive");
 });
 
 test("test_export writes static, escaped, standalone HTML and reports missing evidence offline", async () => {

@@ -35,8 +35,8 @@ function setVersion(dir, version) {
     fs.writeFileSync(file, JSON.stringify(pkg, null, 2) + "\n");
   }
 }
-function client(t, dir, entry = "bin/deveco-mcp.mjs") {
-  const c = connect({ DEVECO_STATE_DIR: path.join(dir, "state"), DEVECO_CONFIG: path.join(dir, "none.json") }, path.join(dir, entry));
+function client(t, dir) {
+  const c = connect({ DEVECO_STATE_DIR: path.join(dir, "state"), DEVECO_CONFIG: undefined }, path.join(dir, "bin/deveco-mcp.mjs"));
   connections.get(t).push(c);
   return c;
 }
@@ -81,7 +81,7 @@ test("upgrades bind version to code and preserve old processes' lazy chunks, inc
   fs.mkdirSync(flat);
   fs.writeFileSync(path.join(flat, "app.js"), "// unowned data");
   setVersion(dir, "1.0.1");
-  const updated = client(t, dir, "dist/cli.js");
+  const updated = client(t, dir);
   assert.equal((await updated.initialize()).result.serverInfo.version, "1.0.1");
   assert.match(updated.stderr, /rebuilding/);
   assert.equal((await old.request("prompts/list")).result.prompts.length, 4);
@@ -90,7 +90,7 @@ test("upgrades bind version to code and preserve old processes' lazy chunks, inc
   assert.equal((await old.call("discover", { query: "project.build" })).data.matches[0].id, "project.build");
   assert.equal((await old.initialize()).result.serverInfo.version, "1.0.0");
   const server = path.join(dir, "src/server.ts");
-  fs.writeFileSync(server, fs.readFileSync(server, "utf8").replace("HarmonyOS/ArkTS development tools.", "Same-version source edit."));
+  fs.writeFileSync(server, fs.readFileSync(server, "utf8").replace("HarmonyOS/ArkTS.", "Same-version source edit."));
   const edited = client(t, dir);
   const response = await edited.initialize();
   assert.equal(response.result.serverInfo.version, "1.0.1");
@@ -151,6 +151,19 @@ test("missing/corrupt output is rebuilt locally and rejected in a source-less in
   assert.match(mislabeled.stderr, /does not match/);
 });
 
+test("an unreadable build pointer does not trigger a build or overwrite it", async t => {
+  const dir = fixture(t);
+  const pointer = path.join(dir, "dist/current.json");
+  fs.mkdirSync(pointer, { recursive: true });
+  await assert.rejects(buildPackage(dir), { code: "EISDIR" });
+  const result = run(dir);
+  assert.equal(result.status, 1);
+  assert.doesNotMatch(result.stderr, /rebuilding/);
+  assert.match(result.stderr, /EISDIR/);
+  assert.ok(fs.statSync(pointer).isDirectory());
+  assert.equal(fs.existsSync(path.join(dir, "dist/builds")), false);
+});
+
 test("simultaneous first launches publish complete generations and keep stdout valid JSON-RPC", async (t) => {
   const dir = fixture(t), clients = Array.from({ length: 4 }, () => client(t, dir));
   const results = await Promise.all(clients.map((c) => c.initialize()));
@@ -160,16 +173,15 @@ test("simultaneous first launches publish complete generations and keep stdout v
   assert.equal(fs.existsSync(path.join(dir, 'dist/.build-lock')), false);
   const reused = await buildPackage(dir); assert.equal(reused.entry, manifest.entry);
   await Promise.all(clients.map((c) => c.close()));
-  fs.rmSync(path.join(dir, 'dist/cli.js'));
   assert.equal((await buildPackage(dir)).entry, manifest.entry);
-  assert.match(fs.readFileSync(path.join(dir, 'dist/cli.js'), 'utf8'), /deveco-mcp\.mjs/);
+  assert.equal(fs.existsSync(path.join(dir, "dist/cli.js")), false);
 });
 
 test("npm pack builds current sources and ships only the selected generation, which starts without build tools", async (t) => {
   const dir = fixture(t), old = await buildPackage(dir);
   setVersion(dir, "1.0.1");
-  const npmCli = process.env.npm_execpath ?? path.resolve(path.dirname(process.execPath), "../lib/node_modules/npm/bin/npm-cli.js");
-  const result = execFileSync(process.execPath, [npmCli, "pack", "--json", "--offline", "--pack-destination", dir], {
+  const [npm, ...args] = process.env.npm_execpath ? [process.execPath, process.env.npm_execpath] : ["npm"];
+  const result = execFileSync(npm, [...args, "pack", "--json", "--offline", "--pack-destination", dir], {
     cwd: dir, encoding: "utf8", timeout: 60000, maxBuffer: 4 * 1024 * 1024,
   });
   const [packed] = JSON.parse(result), manifest = verifyBuild(dir);
@@ -178,7 +190,7 @@ test("npm pack builds current sources and ships only the selected generation, wh
   assert.ok(!files.has(`dist/${old.entry}`));
   assert.ok(!files.has("tools/build.mjs"));
   assert.ok(!files.has("src/cli.ts"));
-  const expected = new Set(["dist/cli.js", "dist/current.json", ...Object.keys(manifest.files).map((f) => `dist/${f}`)]);
+  const expected = new Set(["dist/current.json", ...Object.keys(manifest.files).map((f) => `dist/${f}`)]);
   assert.deepEqual([...files].filter((f) => f.startsWith("dist/") && !expected.has(f)), []);
   assert.deepEqual([...expected].filter((f) => !files.has(f)), []);
   // Install outside the checkout: ancestor node_modules must not accidentally provide esbuild.

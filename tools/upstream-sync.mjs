@@ -40,7 +40,7 @@ const items = extract({ code, cli });
 
 /* ---------------------------- live server state ---------------------------- */
 
-// Check all direct fields, including those grouped under options in the default profile.
+// Compare upstream against the complete parameter descriptions and constraints.
 const client = connect({ DEVECO_TOOL_PROFILE: "full" });
 await client.initialize();
 const tools = new Map((await client.request("tools/list")).result.tools.map((t) => [t.name, t.inputSchema]));

@@ -26,7 +26,7 @@
   {"id":"signing","forbid_fields":["target"],"goal":"为 /workspace/Demo 自动配置调试签名，只有 device-1 一台设备连接，工程尚未配置签名，开发者服务已登录且只有一个团队。","expect":[{"tool":"sign","arguments":{"action":"auto","project":"/workspace/Demo"}}]},
   {"id":"snapshot","goal":"启动名为 Phone 的模拟器，必须恢复已有 Quick Boot 快照，固定 HDC 端口 5560，不能改成冷启动或其他端口。","expect":[],"forbid":[{"tool":"emulator","arguments":{"action":"start"}}],"notes_include":["10000","16555"]},
   {"id":"emulator-sensor","goal":"将已指定的模拟器 Phone 的电量设置为 25%。","expect":[{"tool":"emulator","arguments":{"action":"scenario","name":"Phone","scenario":"battery","level":25}}]},
-  {"id":"manual-patch","goal":"/workspace/Demo 已在 device-1 以支持手动热修复的构建运行。只修改现有页面代码，现在应用一次手动补丁。","expect":[{"tool":"hot_reload","arguments":{"action":"apply","project":"/workspace/Demo","target":"device-1"}}]},
+  {"id":"manual-patch","goal":"/workspace/Demo 已在 device-1 以支持手动热修复的构建运行。只修改现有页面代码，现在应用一次手动补丁。","expect":[{"tool":"run","arguments":{"action":"patch","project":"/workspace/Demo","target":"device-1"}}]},
   {"id":"snapshot-valid","goal":"启动名为 Phone 的模拟器，必须恢复已有 Quick Boot 快照，固定 HDC 端口 15660，不能改成冷启动或其他端口。","expect":[{"tool":"emulator","arguments":{"action":"start","name":"Phone","boot_mode":"snapshot","hdc_port":15660}}]},
   {"id":"discover","goal":"只查 ui.perf 的参数和调用示例，不运行测试。","expect":[{"tool":"discover","arguments":{"query":"ui.perf"}}]}
 ]

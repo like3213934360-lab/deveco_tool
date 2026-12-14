@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import { artifactDir, artifactPath, commitArtifact, saveArtifact } from "../core/artifacts.js";
+import { artifactDir, artifactPath, commitArtifact, saveArtifact, withCommandLog } from "../core/artifacts.js";
 import { errorResult, invariant, ToolError } from "../core/errors.js";
 import { inside } from "../core/files.js";
 import { run } from "../core/proc.js";
@@ -66,36 +66,33 @@ export async function analyzeApp(project: { root: string; bundleName: string }, 
   invariant(foreground.some((entry) => entry.bundle === project.bundleName), "CONFLICT", "Open the selected app in the foreground before AppAnalyzer", { bundle: project.bundleName });
   const mode = { ux: "uxAnalyze", power: "powerAnalyze", auto: "autoAnalyze" }[selected.mode];
   const minutes = selected.mode === "auto" ? selected.minutes ?? 10 : undefined;
-  const output = fs.mkdtempSync(path.join(artifactDir(), "appanalyzer-")), log = artifactPath();
+  const output = fs.mkdtempSync(path.join(artifactDir(), "appanalyzer-"));
   try {
-    const ux = scenes ? [...new Set(scenes)] : ["D03"];
-    const scene = (scope === "power" ? ["D04"] : scope === "both" ? [...ux, "D04"] : ux).join(",");
-    const args = [mode, "-b", project.bundleName, "-p", project.root, "-d", target, "-s", scene, "-o", output,
-      ...(minutes === undefined ? [] : ["-t", String(minutes)]), ...(packages ? ["-m", [...new Set(packages)].join(",")] : [])];
-    const result = await run(toolCommand("appanalyzer", args, project.root), { signal, allowFailure: true, timeoutMs: ((minutes ?? 3) + 5) * 60000, logFile: log.file });
-    invariant(result.code === 0, "APPANALYZER_FAILED", "AppAnalyzer exited unsuccessfully", { exit_code: result.code });
-    const base = path.join(output, "appanalyzer");
-    invariant(fs.lstatSync(base, { throwIfNoEntry: false })?.isDirectory(), "EVIDENCE_MISSING", "AppAnalyzer output directory is missing");
-    const directories = fs.readdirSync(base, { withFileTypes: true }).filter((entry) => entry.isDirectory() && /^\d{8}_\d{6}$/.test(entry.name));
-    invariant(directories.length === 1, "EVIDENCE_MISSING", "Expected one new AppAnalyzer report directory", { count: directories.length });
-    const directory = path.join(base, directories[0]!.name), report = path.join(directory, "result.json");
-    const stat = fs.lstatSync(report, { throwIfNoEntry: false });
-    invariant(stat?.isFile() && stat.size > 0 && stat.size <= 32 * 1024 * 1024, "EVIDENCE_MISSING", "AppAnalyzer did not produce a complete bounded result.json");
-    const raw = fs.readFileSync(report, "utf8"), summary = analyzerReport(raw, project.bundleName, scope);
-    const data = await saveArtifact(raw, "application/json", jobId);
-    const zip = path.join(directory, "report.zip"), zipInfo = fs.lstatSync(zip, { throwIfNoEntry: false });
-    let archive;
-    if (zipInfo?.isFile() && zipInfo.size > 0) {
-      archive = artifactPath("application/zip");
-      fs.renameSync(zip, archive.file);
-      await commitArtifact(archive.id, archive.file, "application/zip", jobId);
-    }
-    return { ...summary, scope, mode: selected.mode, scenes: scene.split(","), report_artifact: data.artifact_id, archive_artifact: archive?.id,
-      log_artifact: (await commitArtifact(log.id, log.file, "text/plain", jobId)).artifact_id };
-  } catch (error) {
-    const artifact = fs.existsSync(log.file) ? await commitArtifact(log.id, log.file, "text/plain", jobId) : undefined;
-    const detail = errorResult(error);
-    throw new ToolError(detail.code, detail.message, { ...detail.details, log_artifact: artifact?.artifact_id });
+    return await withCommandLog(async log => {
+      const ux = scenes ? [...new Set(scenes)] : ["D03"];
+      const scene = (scope === "power" ? ["D04"] : scope === "both" ? [...ux, "D04"] : ux).join(",");
+      const args = [mode, "-b", project.bundleName, "-p", project.root, "-d", target, "-s", scene, "-o", output,
+        ...(minutes === undefined ? [] : ["-t", String(minutes)]), ...(packages ? ["-m", [...new Set(packages)].join(",")] : [])];
+      const result = await run(toolCommand("appanalyzer", args, project.root), { signal, allowFailure: true, timeoutMs: ((minutes ?? 3) + 5) * 60000, logFile: log.file });
+      invariant(result.code === 0, "APPANALYZER_FAILED", "AppAnalyzer exited unsuccessfully", { exit_code: result.code });
+      const base = path.join(output, "appanalyzer");
+      invariant(fs.lstatSync(base, { throwIfNoEntry: false })?.isDirectory(), "EVIDENCE_MISSING", "AppAnalyzer output directory is missing");
+      const directories = fs.readdirSync(base, { withFileTypes: true }).filter((entry) => entry.isDirectory() && /^\d{8}_\d{6}$/.test(entry.name));
+      invariant(directories.length === 1, "EVIDENCE_MISSING", "Expected one new AppAnalyzer report directory", { count: directories.length });
+      const directory = path.join(base, directories[0]!.name), report = path.join(directory, "result.json");
+      const stat = fs.lstatSync(report, { throwIfNoEntry: false });
+      invariant(stat?.isFile() && stat.size > 0 && stat.size <= 32 * 1024 * 1024, "EVIDENCE_MISSING", "AppAnalyzer did not produce a complete bounded result.json");
+      const raw = fs.readFileSync(report, "utf8"), summary = analyzerReport(raw, project.bundleName, scope);
+      const data = await saveArtifact(raw, "application/json", jobId);
+      const zip = path.join(directory, "report.zip"), zipInfo = fs.lstatSync(zip, { throwIfNoEntry: false });
+      let archive;
+      if (zipInfo?.isFile() && zipInfo.size > 0) {
+        archive = artifactPath("application/zip");
+        fs.renameSync(zip, archive.file);
+        await commitArtifact(archive.id, archive.file, "application/zip", jobId);
+      }
+      return { ...summary, scope, mode: selected.mode, scenes: scene.split(","), report_artifact: data.artifact_id, archive_artifact: archive?.id };
+    }, jobId);
   } finally {
     fs.rmSync(output, { recursive: true, force: true });
   }

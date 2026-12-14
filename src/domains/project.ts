@@ -1,12 +1,13 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { artifactPath, commitArtifact } from "../core/artifacts.js";
+import { withCommandLog } from "../core/artifacts.js";
 import { config, assetRoot } from "../core/config.js";
 import { invariant, ToolError } from "../core/errors.js";
 import { atomicWrite, fileSha256, isFile, readJson5, walk } from "../core/files.js";
 import { run } from "../core/proc.js";
 import { sdkInfo, toolCommand, toolchain } from "../core/toolchain.js";
+import { compileCommandsPath, hasNativeCode, mergeCompileCommands } from "./native.js";
 import { packageBuildReceipt } from "./hotpath.js";
 
 export interface Module {
@@ -16,6 +17,7 @@ export interface Module {
   target: string;
   /** module.json5 deviceTypes ("phone", "wearable", "default" = phone...) */
   deviceTypes: string[];
+  permissions: string[];
 }
 export interface Project {
   root: string;
@@ -60,6 +62,16 @@ type Profile = {
   modules?: { name: string; srcPath: string; targets?: { name: string; applyToProducts?: string[] }[] }[];
 };
 
+/** Read each manifest once. Both language services and signing use the selected module's permissions. */
+export function moduleManifest(root: string, source: "main" | "ohosTest") {
+  const file = path.join(root, "src", source, "module.json5");
+  if (!fs.statSync(file, { throwIfNoEntry: false })) return undefined;
+  const m = readJson5(file).module as { name?: string; type?: Module["type"]; deviceTypes?: string[]; requestPermissions?: { name: string }[] } | undefined;
+  const requested = m?.requestPermissions ?? [];
+  invariant(Array.isArray(requested) && requested.every(p => typeof p?.name === "string" && p.name.trim()), "PROJECT_INVALID", `Invalid requestPermissions in ${file}`);
+  return { name: m?.name, type: m?.type, deviceTypes: m?.deviceTypes, permissions: requested.map(p => p.name) };
+}
+
 /** Read the project model from build-profile.json5 (cheap; no SDK needed). */
 export function inspectProject(projectPath: string, productName?: string, targets: Record<string, string> = {}): Project {
   const root = path.resolve(projectPath);
@@ -90,17 +102,11 @@ export function inspectProject(projectPath: string, productName?: string, target
     invariant(typeof item.srcPath === "string" && item.srcPath.trim(), "PROJECT_INVALID", `Module ${item.name} has no srcPath`);
     const moduleRoot = path.resolve(root, item.srcPath);
     const external = !isWithin(root, moduleRoot) || (fs.existsSync(moduleRoot) && !isWithin(fs.realpathSync(root), fs.realpathSync(moduleRoot)));
-    let type: Module["type"] = "unknown";
-    let deviceTypes: string[] = [];
-    const manifest = path.join(moduleRoot, "src/main/module.json5");
-    invariant(!external || isFile(manifest), "PROJECT_INVALID", `External module ${item.name} has no module.json5`, { module_path: moduleRoot });
-    if (isFile(manifest)) {
-      const m = readJson5(manifest).module as { name?: string; type?: Module["type"]; deviceTypes?: string[] } | undefined;
-      invariant(!external || m?.name === item.name, "PROJECT_INVALID", `External module ${item.name} has a different manifest name`, { module_path: moduleRoot, manifest_name: m?.name });
-      type = m?.type ?? "unknown";
-      deviceTypes = m?.deviceTypes ?? [];
-    }
-    modules.push({ name: item.name, root: moduleRoot, type, target: target.name, deviceTypes });
+    const manifest = moduleManifest(moduleRoot, "main");
+    invariant(!external || manifest, "PROJECT_INVALID", `External module ${item.name} has no module.json5`, { module_path: moduleRoot });
+    invariant(!external || manifest?.name === item.name, "PROJECT_INVALID", `External module ${item.name} has a different manifest name`, { module_path: moduleRoot, manifest_name: manifest?.name });
+    modules.push({ name: item.name, root: moduleRoot, type: manifest?.type ?? "unknown", target: target.name,
+      deviceTypes: manifest?.deviceTypes ?? [], permissions: manifest?.permissions ?? [] });
   }
   let bundleName: string | undefined;
   const app = path.join(root, "AppScope/app.json5");
@@ -208,19 +214,21 @@ export function selectRunModules(project: Project, options: { modules?: string[]
 }
 
 export function mainAbility(project: Project, moduleName?: string, abilityName?: string) {
-  const module = moduleName ? project.modules.find((m) => m.name === moduleName) : project.modules.find((m) => m.type === "entry");
-  invariant(module, "INVALID_INPUT", moduleName ? `Unknown module ${moduleName}` : "No entry module found");
+  const entries = project.modules.filter(m => moduleName ? m.name === moduleName : m.type === "entry");
+  invariant(entries.length === 1, "INVALID_INPUT", moduleName ? `Unknown module ${moduleName}` : "Choose one entry module", { modules: entries.map(m => m.name) });
+  const module = entries[0]!;
   const manifest = readJson5(path.join(module.root, "src/main/module.json5")).module as { name: string; mainElement?: string; abilities?: { name: string }[] };
-  invariant(abilityName === undefined || manifest.abilities?.some((entry) => entry.name === abilityName),
-    "INVALID_INPUT", "The selected module does not declare this ability", { module: module.name, ability: abilityName });
-  const ability = abilityName ?? manifest.mainElement ?? manifest.abilities?.[0]?.name;
-  invariant(ability, "PROJECT_INVALID", `Module ${module.name} declares no ability`);
+  const declared = manifest.abilities ?? [];
+  const ability = abilityName ?? manifest.mainElement ?? (declared.length === 1 ? declared[0]!.name : undefined);
+  invariant(ability, "PROJECT_INVALID", `Choose an ability for module ${module.name}`, { abilities: declared.map(a => a.name) });
+  invariant(declared.some(a => a.name === ability), abilityName ? "INVALID_INPUT" : "PROJECT_INVALID",
+    "The selected module does not declare this ability", { module: module.name, ability });
   return { module: manifest.name, ability };
 }
 
 /* ----------------------------- build diagnostics ----------------------------- */
 
-export interface Diagnostic {
+interface Diagnostic {
   severity: "error" | "warning";
   file?: string;
   line?: number;
@@ -304,7 +312,7 @@ export class BuildOutputParser {
   }
   private relative(file: string) {
     // hvigor prints real paths (/private/var/... for /var/... on macOS): compare against the real root too.
-    this.realRoot ??= (() => { try { return fs.realpathSync(this.root); } catch { return this.root; } })();
+    this.realRoot ??= fs.statSync(this.root, { throwIfNoEntry: false }) ? fs.realpathSync(this.root) : this.root;
     for (const root of [this.root, this.realRoot]) {
       const rel = path.relative(root, file);
       // Always forward slashes: stable across platforms (Windows hvigor prints either separator).
@@ -361,7 +369,7 @@ export class BuildOutputParser {
  * by API with every location, bounded), dependencies (oh_modules) only counted, since the app cannot
  * change them. Data comes verbatim from the compiler; nothing is inferred.
  */
-export function summarizeDeviceApis(items: DeviceApiWarning[], maxApis = 40, maxLocations = 8) {
+function summarizeDeviceApis(items: DeviceApiWarning[], maxApis = 40, maxLocations = 8) {
   const own = items.filter((w) => !/(^|[\\/])oh_modules[\\/]/.test(w.file));
   const deps = items.length - own.length;
   const byApi = new Map<string, DeviceApiWarning[]>();
@@ -379,59 +387,71 @@ export function summarizeDeviceApis(items: DeviceApiWarning[], maxApis = 40, max
 
 /* --------------------------------- hvigor --------------------------------- */
 
+/** Repeated patches share the SDK compiler. Regular builds stay isolated by default. */
+export function hvigorFlags(mode: "build" | "patch") {
+  const daemon = config().hvigor_daemon ?? (mode === "patch");
+  return [daemon ? "--daemon" : "--no-daemon", "--parallel", "--incremental"];
+}
+
 async function hvigor(project: Project, args: string[], signal: AbortSignal, label: string, jobId?: string) {
-  const { id, file } = artifactPath();
   const parser = new BuildOutputParser(project.root);
-  const daemon = (config() as { hvigor_daemon?: boolean }).hvigor_daemon === true;
-  const cmd = toolCommand("hvigor", [...args, daemon ? "--daemon" : "--no-daemon", "--parallel", "--incremental", "--analyze=normal"], project.root);
-  try {
-    const result = await run(cmd, { signal, timeoutMs: 30 * 60000, logFile: file, keepBytes: 64 * 1024, allowFailure: true, onLine: (line) => parser.line(line) });
-    const log = await commitArtifact(id, file, "text/plain", jobId);
-    const parsed = parser.finish();
-    if (result.code !== 0) {
-      // The code at the first few error locations, so the fix needs no extra file read.
-      const { snippet } = await import("./sourcemap.js");
-      let shown = 0;
-      for (const d of parsed.diagnostics) {
-        if (shown >= 5 || d.severity !== "error" || !d.file || !d.line) continue;
-        const lines = snippet(path.isAbsolute(d.file) ? d.file : path.join(project.root, d.file), d.line, 2);
-        if (lines.length) { (d as Diagnostic & { source?: string[] }).source = lines; shown++; }
-      }
-      throw new ToolError("BUILD_FAILED", `${label} failed (${parsed.counts.error} errors)`, {
-        ...parsed, device_apis: undefined, device_compat: undefined, log_artifact: log.artifact_id, elapsed_ms: result.elapsedMs,
-        ...(parsed.diagnostics.length ? {} : { tail: (result.stderr || result.stdout).slice(-3000) }),
-      }, "Fix the listed diagnostics (knowledge search with the error code helps), then build again. Read the full log with job read artifact_id=" + log.artifact_id);
+  const cmd = toolCommand("hvigor", [...args, ...hvigorFlags("build"), "--analyze=normal"], project.root);
+  const result = await withCommandLog(({ file }) => run(cmd, { signal, timeoutMs: 30 * 60000, logFile: file, keepBytes: 64 * 1024, allowFailure: true, onLine: (line) => parser.line(line) }), jobId);
+  const parsed = parser.finish();
+  if (result.code !== 0) {
+    // The code at the first few error locations, so the fix needs no extra file read.
+    const { snippet } = await import("./sourcemap.js");
+    let shown = 0;
+    for (const d of parsed.diagnostics) {
+      if (shown >= 5 || d.severity !== "error" || !d.file || !d.line) continue;
+      const lines = snippet(path.isAbsolute(d.file) ? d.file : path.join(project.root, d.file), d.line, 2);
+      if (lines.length) { (d as Diagnostic & { source?: string[] }).source = lines; shown++; }
     }
-    return { ...parsed, log_artifact: log.artifact_id, elapsed_ms: result.elapsedMs };
-  } catch (error) {
-    if (!(error instanceof ToolError && error.code === "BUILD_FAILED")) await commitArtifact(id, file, "text/plain", jobId).catch(() => {});
-    throw error;
+    throw new ToolError("BUILD_FAILED", `${label} failed (${parsed.counts.error} errors)`, {
+      ...parsed, device_apis: undefined, device_compat: undefined, log_artifact: result.log_artifact, elapsed_ms: result.elapsedMs,
+      ...(parsed.diagnostics.length ? {} : { tail: (result.stderr || result.stdout).slice(-3000) }),
+    }, "Fix the listed diagnostics (knowledge search with the error code helps), then build again. Read the full log with job read artifact_id=" + result.log_artifact);
+  }
+  return { ...parsed, log_artifact: result.log_artifact, elapsed_ms: result.elapsedMs };
+}
+
+function dependencyFiles(project: Project) {
+  return [path.join(project.root, "oh-package.json5"), path.join(project.root, "build-profile.json5"),
+    ...project.modules.map(m => path.join(m.root, "oh-package.json5"))];
+}
+
+function optionalFile(file: string) {
+  try { return fs.readFileSync(file); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
 }
 
 /** Hash of every dependency manifest (root + modules) and build-profile.json5. */
 export function dependencyStamp(project: Project) {
-  const files = [path.join(project.root, "oh-package.json5"), path.join(project.root, "build-profile.json5"),
-    ...project.modules.map((m) => path.join(m.root, "oh-package.json5"))];
-  const h = crypto.createHash("sha256");
-  for (const f of files) { h.update(f); try { h.update(fs.readFileSync(f)); } catch { h.update("-"); } }
-  return h.digest("hex");
+  const hash = crypto.createHash("sha256");
+  for (const file of dependencyFiles(project)) hash.update(file).update(optionalFile(file) ?? "-");
+  return hash.digest("hex");
 }
+
 const stampFile = (project: Project) => path.join(project.root, ".hvigor", "deveco-mcp-deps.sha256");
 export function readDependencyStamp(project: Project) {
-  try { return fs.readFileSync(stampFile(project), "utf8").trim(); } catch { return undefined; }
+  const stamp = optionalFile(stampFile(project))?.toString("utf8").trim();
+  invariant(stamp === undefined || /^[a-f0-9]{64}$/.test(stamp), "PROJECT_INVALID",
+    "Invalid dependency stamp", { file: stampFile(project) }, "Run project sync to regenerate the stamp");
+  return stamp;
 }
+
 function writeDependencyStamp(project: Project) {
-  try { fs.mkdirSync(path.dirname(stampFile(project)), { recursive: true }); fs.writeFileSync(stampFile(project), dependencyStamp(project)); } catch { /* best effort */ }
+  atomicWrite(stampFile(project), dependencyStamp(project));
 }
-/** ohpm's install marker (oh_modules/.ohpm/lock or oh-package-lock.json5) newer than every oh-package.json5. */
+
+/** For a first build only, recognize a newer installation performed outside this server. */
 function installedAfterManifests(project: Project) {
-  const mtime = (f: string) => { try { return fs.statSync(f).mtimeMs; } catch { return undefined; } };
-  const installed = Math.max(mtime(path.join(project.root, "oh_modules", ".ohpm", "lock.json5")) ?? 0, mtime(path.join(project.root, "oh_modules")) ?? 0,
-    mtime(path.join(project.root, "oh-package-lock.json5")) ?? 0);
-  if (!installed) return false;
-  const manifests = [path.join(project.root, "oh-package.json5"), ...project.modules.map((m) => path.join(m.root, "oh-package.json5"))];
-  return manifests.every((f) => (mtime(f) ?? 0) <= installed);
+  const mtime = (file: string) => fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? 0;
+  const installed = Math.max(...["oh_modules/.ohpm/lock.json5", "oh_modules", "oh-package-lock.json5"]
+    .map(file => mtime(path.join(project.root, file))));
+  return installed > 0 && dependencyFiles(project).every(file => mtime(file) <= installed);
 }
 
 export async function syncProject(project: Project, signal: AbortSignal, install = true, jobId?: string) {
@@ -450,29 +470,6 @@ const taskTypes: Record<BuildTask, Module["type"][]> = {
   assembleHap: ["entry", "feature"], assembleHar: ["har"], assembleHsp: ["shared"], assembleApp: [], compileNative: ["entry", "feature", "har", "shared"],
 };
 const suffix: Record<BuildTask, string> = { assembleHap: ".hap", assembleHar: ".har", assembleHsp: ".hsp", assembleApp: ".app", compileNative: "" };
-
-/** Central compilation database (same location DevEco Studio and deveco-cli use). */
-export function compileCommandsPath(root: string) {
-  return path.join(root, ".idea", ".deveco", "cxx", "compile_commands.json");
-}
-
-/** Merge every module's .cxx/**\/compile_commands.json into the central file. Returns entry count. */
-export function mergeCompileCommands(project: Project): number {
-  const merged: unknown[] = [];
-  for (const m of project.modules) {
-    const cxx = path.join(m.root, ".cxx");
-    if (!fs.existsSync(cxx)) continue;
-    for (const file of walk(cxx, new Set())) {
-      if (path.basename(file) !== "compile_commands.json") continue;
-      try { merged.push(...(JSON.parse(fs.readFileSync(file, "utf8")) as unknown[])); } catch { /* skip partial files */ }
-    }
-  }
-  if (!merged.length) return 0;
-  const out = compileCommandsPath(project.root);
-  fs.mkdirSync(path.dirname(out), { recursive: true });
-  fs.writeFileSync(out, JSON.stringify(merged));
-  return merged.length;
-}
 
 /** First HarmonyOS project root at or below `dir` (breadth-first, bounded, skips build/deps). */
 export function projectRoots(dir: string, maxDepth = 4) {
@@ -505,8 +502,46 @@ export function findProjectRoot(dir: string, maxDepth = 4): string | undefined {
   return projectRoots(dir, maxDepth).candidates[0];
 }
 
-export function hasNativeCode(project: Project) {
-  return project.modules.some((m) => fs.existsSync(path.join(m.root, "src/main/cpp")));
+function captureProfiles(project: Project) {
+  // hvigor rewrites each module's BuildProfile.ets (build mode constants). When those files are
+  // committed, a build would show up as a source change: restore their exact bytes afterwards.
+  const profileFiles = project.modules.map((m) => path.join(m.root, "BuildProfile.ets"));
+  const profiles = new Map<string, Buffer | undefined>();
+  for (const f of profileFiles) {
+    const stat = fs.lstatSync(f, { throwIfNoEntry: false });
+    invariant(!stat || stat.isFile(), "CONFLICT", "BuildProfile.ets must be a regular file", { file: f });
+    profiles.set(f, stat ? fs.readFileSync(f) : undefined);
+  }
+  return () => {
+    const failures: { file: string; error: string }[] = [];
+    for (const [file, bytes] of profiles) {
+      try {
+        const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+        invariant(!stat || stat.isFile(), "CONFLICT", "BuildProfile.ets became a non-regular file");
+        if (bytes) {
+          if (!stat || !fs.readFileSync(file).equals(bytes)) { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, bytes); }
+        } else if (stat) {
+          invariant(/^\/\*\*\s*\* Use these variables when you tailor your ArkTS code\. They must be of the const type\./.test(fs.readFileSync(file, "utf8")), "CONFLICT", "New BuildProfile.ets is not a recognized generated file; preserved");
+          fs.unlinkSync(file);
+        }
+      } catch (error) { failures.push({ file, error: String(error) }); }
+    }
+    invariant(!failures.length, "BUILD_RESTORE_FAILED", "Could not restore all BuildProfile.ets files", { failures });
+  };
+}
+
+function compile(project: Project, args: string[], signal: AbortSignal, jobId: string | undefined, restoreProfiles: () => void) {
+  let buildError: unknown;
+  return hvigor(project, args, signal, "Build", jobId).catch((error: unknown) => { buildError = error; throw error; }).finally(() => {
+    try { restoreProfiles(); }
+    catch (error) { if (error instanceof ToolError && buildError) throw new ToolError(error.code, error.message, { ...error.details, build_error: String(buildError) }); throw error; }
+  });
+}
+
+export function compilePreview(project: Project, mod: Module, signal: AbortSignal, jobId: string) {
+  const args = ["--mode", "module", "-p", `module=${mod.name}@${mod.target}`, "-p", `product=${project.product}`,
+    "-p", "buildMode=debug", `${mod.target}@CompileArkTS`];
+  return compile(project, args, signal, jobId, captureProfiles(project));
 }
 
 export async function buildProject(
@@ -551,17 +586,16 @@ async function compileProject(
     { modes: project.buildModes }, `Available modes: ${project.buildModes?.join(", ")}`);
   // Like devecocli build: dependencies must match oh-package.json5 before compiling. A dependency
   // added after the last install otherwise fails in CompileArkTS with "Cannot find module".
-  const stamp = readDependencyStamp(project);
+  const stamp = options.sync ? undefined : readDependencyStamp(project);
   // No stamp yet (first build through this server): trust an install that is newer than every
   // manifest (DevEco Studio or an earlier sync did it), otherwise install now.
-  const depsChanged = stamp === undefined ? !installedAfterManifests(project) : stamp !== dependencyStamp(project);
-  if (stamp === undefined && !depsChanged) writeDependencyStamp(project);
+  const depsChanged = options.sync || (stamp === undefined ? !installedAfterManifests(project) : stamp !== dependencyStamp(project));
   const noModules = !fs.existsSync(path.join(project.root, "oh_modules")) && isFile(path.join(project.root, "oh-package.json5"));
   let syncReason: string | undefined;
-  if (options.sync || noModules || depsChanged) {
+  if (noModules || depsChanged) {
     await syncProject(project, signal, true, jobId);
     syncReason = options.sync ? "requested" : noModules ? "dependencies not installed" : "oh-package.json5 / build-profile.json5 changed since the last install";
-  }
+  } else if (stamp === undefined) writeDependencyStamp(project);
   // A leftover hot-reload buildConfig.json (e.g. from an interrupted apply) breaks regular ArkTS compiles.
   for (const m of project.modules) fs.rmSync(path.join(m.root, "build", "config", "buildConfig.json"), { force: true });
   const args = task === "assembleApp"
@@ -571,31 +605,7 @@ async function compileProject(
   if (options.debug_line) args.push("-p", "debugLine=true");
   if (options.props) args.push(...options.props);
   args.push(...(options.clean ? ["clean", task] : [task]));
-  // hvigor rewrites each module's BuildProfile.ets (build mode constants). When those files are
-  // committed, a build would show up as a source change: restore their exact bytes afterwards.
-  const profileFiles = project.modules.map((m) => path.join(m.root, "BuildProfile.ets"));
-  const profiles = new Map<string, Buffer | undefined>();
-  for (const f of profileFiles) {
-    const stat = fs.lstatSync(f, { throwIfNoEntry: false });
-    invariant(!stat || stat.isFile(), "CONFLICT", "BuildProfile.ets must be a regular file", { file: f });
-    profiles.set(f, stat ? fs.readFileSync(f) : undefined);
-  }
-  const restoreProfiles = () => {
-    const failures: { file: string; error: string }[] = [];
-    for (const [file, bytes] of profiles) {
-      try {
-        const stat = fs.lstatSync(file, { throwIfNoEntry: false });
-        invariant(!stat || stat.isFile(), "CONFLICT", "BuildProfile.ets became a non-regular file");
-        if (bytes) {
-          if (!stat || !fs.readFileSync(file).equals(bytes)) { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, bytes); }
-        } else if (stat) {
-          invariant(/^\/\*\*\s*\* Use these variables when you tailor your ArkTS code\. They must be of the const type\./.test(fs.readFileSync(file, "utf8")), "CONFLICT", "New BuildProfile.ets is not a recognized generated file; preserved");
-          fs.unlinkSync(file);
-        }
-      } catch (error) { failures.push({ file, error: String(error) }); }
-    }
-    invariant(!failures.length, "BUILD_RESTORE_FAILED", "Could not restore all BuildProfile.ets files", { failures });
-  };
+  const restoreProfiles = captureProfiles(project);
   // Packaging outputs have no build-mode/signing provenance. Regenerate this task's packages,
   // including shared dependencies, so an old signature cannot survive an unsigned build.
   // Keep the compiler's intermediates: only the final package stage needs to run again.
@@ -619,11 +629,7 @@ async function compileProject(
     }
   };
   const inputsBefore = tracksHotInputs ? await capture() : undefined;
-  let buildError: unknown;
-  const result = await hvigor(project, args, signal, "Build", jobId).catch((error: unknown) => { buildError = error; throw error; }).finally(() => {
-    try { restoreProfiles(); }
-    catch (error) { if (error instanceof ToolError && buildError) throw new ToolError(error.code, error.message, { ...error.details, build_error: String(buildError) }); throw error; }
-  });
+  const result = await compile(project, args, signal, jobId, restoreProfiles);
   // Any build of a C/C++ module emits per-module compile_commands.json; keep the central one fresh for clangd.
   const compileCommands = hasNativeCode(project) ? mergeCompileCommands(project) : 0;
   const syncResult = { synced: syncReason !== undefined, ...(syncReason ? { sync_reason: syncReason } : {}) };
@@ -643,10 +649,8 @@ async function compileProject(
   let deviceCompat: unknown = result.device_compat;
   if (result.device_apis.length) {
     const own = result.device_apis.filter((w) => !/(^|[\\/])oh_modules[\\/]/.test(w.file));
-    try {
-      const { verifyDeviceApis, summarizeVerified } = await import("./syscap.js");
-      deviceCompat = summarizeVerified(await verifyDeviceApis(project, own, signal), result.device_apis.length - own.length);
-    } catch { /* keep the compiler's unverified list */ }
+    const { verifyDeviceApis, summarizeVerified } = await import("./syscap.js");
+    deviceCompat = summarizeVerified(await verifyDeviceApis(project, own, signal), result.device_apis.length - own.length);
   }
   const inputsAfter = typeof inputsBefore === "string" ? await capture() : undefined;
   const hotInputs = typeof inputsBefore === "string" && inputsAfter === inputsBefore ? inputsBefore : undefined;

@@ -38,10 +38,11 @@ test("successful skill reads and sanitized Codex events count, discovery and lis
   }, result: { Ok: { isError: false } } } };
   env.unshift({ tool: "deveco_discover", arguments: { query: "环境" }, succeeded: true });
   const perf = events(batch, "performance");
-  if ((process.env.DEVECO_TOOL_PROFILE ?? "focused") === "focused") {
-    const { action, ...options } = perf[2].arguments;
-    perf[2].arguments = { action, options };
-  }
+  const original = perf[2].arguments;
+  const { action, ...options } = original;
+  perf[2].arguments = { action, options };
+  assert.equal(gradeSkills(batch).passed, false);
+  perf[2].arguments = original;
   assert.equal(gradeSkills(batch).passed, true);
   env[1] = { tool: "skills", arguments: { action: "list" }, succeeded: true };
   assert.ok(row(gradeSkills(batch), "environment").failures.includes("missed_skill"));

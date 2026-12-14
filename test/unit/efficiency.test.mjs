@@ -1,43 +1,44 @@
 import { temporaryDirectory } from "../support/workspace.mjs";
-import { bundleInputScan } from "../support/input-scan.mjs";
 // Efficiency features (batch UI steps, screen diff, incremental preflight, ...): pure logic, no device.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { after, test } from "node:test";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { build } from "esbuild";
-import { parseArgs, runCheck } from "../../resources/vendor/arkts-check.cjs";
+import { fileURLToPath } from "node:url";
+import { bundleInputScan, importFixture } from "../support/bundle.mjs";
+import { runCheck } from "../../resources/vendor/arkts-check.cjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const out = temporaryDirectory("deveco-eff-");
-process.on("exit", () => { try { fs.rmSync(out, { recursive: true, force: true }); } catch { /* Windows: file still locked */ } }); // tests leave nothing behind
 process.env.DEVECO_STATE_DIR = path.join(out, "state");
 const src = (f) => JSON.stringify(path.join(root, "src", f));
 const entry = path.join(out, "entry.ts");
 fs.writeFileSync(entry, [
   `export { screenDiff, stepAction, visibleLabels } from ${src("domains/uibatch.ts")};`,
-  `export { snapshotSources, diffSources, importersOf, sourceIdentity, analysisInputs, changedSources, rememberSources } from ${src("domains/preflight.ts")};`,
+  `export { diffSources, importersOf, sourceIdentity, analysisInputs, changedSources, comparePreflight, rememberSources } from ${src("domains/preflight.ts")};`,
   `export { closeDatabase } from ${src("core/db.ts")};`,
   `export { closeAllSessions } from ${src("core/sessions.ts")};`,
   `export { saveExecutedFlow, readFlow } from ${src("domains/flows.ts")};`,
-  `export { parseSourceRefs, resolveRef, locate, snippet, mapPosition } from ${src("domains/sourcemap.ts")};`,
+  `export { parseSourceRefs, resolveRef, locate, snippet, mapPosition, mapBreakpoint } from ${src("domains/sourcemap.ts")};`,
   `export { BuildOutputParser } from ${src("domains/project.ts")};`,
-  `export { noteLaunch, noteTaps, repeatSuggestion, resetRepeats } from ${src("domains/repeat.ts")};`,
-  `export { decideHot, changedInputs, inputsSnapshot } from ${src("domains/hotpath.ts")};`,
-  `export { encodePng, decodeGray, compareGray, annotate, baselinePath } from ${src("domains/visual.ts")};`,
-  `export { pngGray } from ${src("domains/ui.ts")};`,
+  `export { noteLaunch, noteTaps, repeatSuggestion } from ${src("domains/repeat.ts")};`,
+  `export { decideHot, buildSnapshot } from ${src("domains/hotpath.ts")};`,
+  `export { encodePng, compareGray, annotate, baselinePath } from ${src("domains/visual.ts")};`,
+  `export { pngGray } from ${src("domains/ui-media.ts")};`,
   `export { checkLayout } from ${src("domains/layout.ts")};`,
   `export { designSkeleton } from ${src("domains/design-skeleton.ts")};`,
-  `export { parseComposerFps, mergeFrames, frameStats, perfVerdict, parseSpFps, parsePss, composerCoverage } from ${src("domains/perf.ts")};`,
+  `export { parseComposerFps, mergeFrames, frameStats, perfVerdict, parsePss, composerCoverage } from ${src("domains/perf.ts")};`,
   `export { buildFailureHints, parseCrash } from ${src("domains/diagnose.ts")};`,
   `export { artifactHint, artifactIds, validateTool } from ${src("server.ts")};`,
 ].join("\n"));
 await bundleInputScan(out);
-await build({ entryPoints: [entry], outfile: path.join(out, "entry.mjs"), bundle: true, format: "esm", platform: "node", packages: "external", logLevel: "error", nodePaths: [path.join(root, "node_modules")] });
 fs.symlinkSync(path.join(root, "node_modules"), path.join(out, "node_modules"), "junction");
-const m = await import(pathToFileURL(path.join(out, "entry.mjs")).href);
-after(() => m.closeAllSessions());
+const m = await importFixture(path.join(out, "entry.mjs"), { entryPoints: [entry], nodePaths: [path.join(root, "node_modules")] });
+after(async () => {
+  await m.closeAllSessions();
+  m.closeDatabase();
+  fs.rmSync(out, { recursive: true, force: true });
+});
 
 test("task deadlines survive shared validation while synchronous UI waits stay bounded", async () => {
   const task = { action: "test", project: "/fixture", kind: "instrument" };
@@ -67,6 +68,9 @@ test("checker explicit file scopes reject invalid and mixed inputs before check 
   fs.writeFileSync(path.join(project, "types.d.ets"), original);
   fs.writeFileSync(path.join(project, "types.d.ts"), original);
   fs.mkdirSync(path.join(project, "folder.ets"));
+  for (const target of [undefined, source, path.join(project, "missing")]) {
+    assert.equal(runCheck({ project: target, fix: true }).errorCode, "INVALID_INPUT");
+  }
   const invalidScopes = [[], ["missing.ets"], ["folder.ets"], ["notes.txt"], ["types.d.ets"], ["types.d.ts"], [""], [42], "Main.ets", null];
   for (const files of invalidScopes) for (const fix of [false, true]) {
     const result = runCheck({ project, files, fix });
@@ -79,9 +83,6 @@ test("checker explicit file scopes reject invalid and mixed inputs before check 
   assert.equal(mixed.errorCode, "INVALID_INPUT");
   assert.deepEqual(mixed.details.invalid_files.map((entry) => entry.file), ["missing.ets", "notes.txt"]);
   assert.equal(fs.readFileSync(source, "utf8"), original);
-  assert.equal(parseArgs(["node", "checker", "--project", project]).files, undefined, "Only omission selects the project");
-  assert.deepEqual(parseArgs(["node", "checker", "--project", project, "--files"]).files, [], "An empty --files remains explicit");
-  assert.deepEqual(parseArgs(["node", "checker", "--project", project, "Main.ets"]).files, ["Main.ets"]);
 });
 
 let seq = 0;
@@ -133,6 +134,11 @@ test("visibleLabels: app content first, status bar skipped", () => {
 test("stepAction: selector point wins; missing inputs are reported by op", () => {
   assert.deepEqual(m.stepAction({ op: "click", x: 1, y: 2 }, { x: 50, y: 60 }), { action: "click", x: 50, y: 60 });
   assert.deepEqual(m.stepAction({ op: "input", text: "你好" }, { x: 5, y: 6 }), { action: "input", x: 5, y: 6, text: "你好", append: undefined });
+  assert.deepEqual(m.stepAction({ op: "clear_text", x: 5, y: 6 }), { action: "clear_text", x: 5, y: 6 });
+  for (const op of ["clear_text", "input"]) {
+    const field = { key: "Field" };
+    assert.deepEqual(m.stepAction({ op, selector: field, ...(op === "input" && { text: "test" }) }, { x: 5, y: 6 }).selector, field);
+  }
   assert.deepEqual(m.stepAction({ op: "key", keys: ["ctrl", "a"] }), { action: "keys", keys: ["ctrl", "a"] });
   assert.deepEqual(m.stepAction({ op: "scroll", direction: "down" }), { action: "scroll", direction: "down", speed: undefined });
   assert.deepEqual(m.stepAction({ op: "scroll", direction: "up", selector: { key: "nested" } }), { action: "scroll", direction: "up", speed: undefined, selector: { key: "nested" } });
@@ -140,7 +146,7 @@ test("stepAction: selector point wins; missing inputs are reported by op", () =>
   assert.throws(() => m.stepAction({ op: "swipe", x: 1, y: 2 }), /x,y,x2,y2/);
 });
 
-test("preflight: only real content edits count; build rewrites of BuildProfile.ets are ignored", () => {
+test("build snapshots track source bytes, ignoring generated profiles and timestamp changes", () => {
   const proj = fs.mkdtempSync(path.join(out, "pf-"));
   const write = (f, s) => { fs.mkdirSync(path.dirname(path.join(proj, f)), { recursive: true }); fs.writeFileSync(path.join(proj, f), s); };
   write("entry/src/main/ets/pages/Index.ets", "a");
@@ -149,22 +155,28 @@ test("preflight: only real content edits count; build rewrites of BuildProfile.e
   write("entry/build/generated/X.ets", "x");
   write("entry/oh_modules/lib/Y.ets", "y");
   write("entry/src/main/ets/types.d.ts", "declare");
-  const first = m.snapshotSources(proj);
+  const { sources: first, inputs } = m.buildSnapshot(proj);
+  assert.deepEqual(Object.keys(inputs), ["entry/src/main/ets/types.d.ts"]);
   assert.deepEqual(Object.keys(first).sort(), ["entry/src/main/ets/pages/Index.ets", "entry/src/main/ets/pages/Other.ets"]);
   // Touch without changing content (what hvigor does to generated files): not a change.
   const later = new Date(Date.now() + 5000);
   fs.utimesSync(path.join(proj, "entry/src/main/ets/pages/Other.ets"), later, later);
   write("entry/BuildProfile.ets", "gen2");
-  assert.deepEqual(m.diffSources(first, m.snapshotSources(proj)), []);
-  assert.equal(m.sourceIdentity(first), m.sourceIdentity(m.snapshotSources(proj)));
+  const touched = m.buildSnapshot(proj);
+  assert.deepEqual(m.diffSources(first, touched.sources), []);
+  assert.deepEqual(touched.inputs, inputs);
+  assert.equal(m.sourceIdentity(first), m.sourceIdentity(touched.sources));
   assert.equal(m.sourceIdentity(first), m.sourceIdentity(Object.fromEntries(Object.entries(first).reverse())));
   // A real edit and a new file are changes.
   write("entry/src/main/ets/pages/Index.ets", "a2");
   write("entry/src/main/ets/pages/New.ets", "n");
-  assert.deepEqual(m.diffSources(first, m.snapshotSources(proj)), ["entry/src/main/ets/pages/Index.ets", "entry/src/main/ets/pages/New.ets"]);
-  assert.notEqual(m.sourceIdentity(first), m.sourceIdentity(m.snapshotSources(proj)));
+  const edited = m.buildSnapshot(proj).sources;
+  assert.deepEqual(m.diffSources(first, edited), ["entry/src/main/ets/pages/Index.ets", "entry/src/main/ets/pages/New.ets"]);
+  assert.notEqual(m.sourceIdentity(first), m.sourceIdentity(edited));
   fs.rmSync(path.join(proj, "entry/src/main/ets/pages/Index.ets"));
-  assert.notEqual(m.sourceIdentity(first), m.sourceIdentity(m.snapshotSources(proj)));
+  const removed = m.buildSnapshot(proj).sources;
+  assert.deepEqual(m.diffSources(edited, removed), ["entry/src/main/ets/pages/Index.ets"]);
+  assert.notEqual(m.sourceIdentity(edited), m.sourceIdentity(removed));
 });
 
 test("preflight: importers of a changed file are checked too (relative imports)", () => {
@@ -176,10 +188,13 @@ test("preflight: importers of a changed file are checked too (relative imports)"
   put("entry/src/main/ets/view/Other.ets", "import { x } from '@ohos/lib';\n");
   put("entry/src/main/ets/model/Index.ets", "export const a = 1\n");
   put("entry/src/main/ets/view/UsesModel.ets", "import { a } from '../model';\n");
-  const all = Object.keys(m.snapshotSources(proj));
+  const all = Object.keys(m.buildSnapshot(proj).sources);
   assert.deepEqual(m.importersOf(proj, ["entry/src/main/ets/pages/Helper.ets"], all).sort(), ["entry/src/main/ets/pages/Index.ets", "entry/src/main/ets/view/Card.ets"]);
   assert.deepEqual(m.importersOf(proj, ["entry/src/main/ets/model/Index.ets"], all), ["entry/src/main/ets/view/UsesModel.ets"], "directory import resolves to Index");
   assert.deepEqual(m.importersOf(proj, [], all), []);
+  const changed = ["entry/src/main/ets/pages/Helper.ets"];
+  assert.throws(() => m.importersOf(proj, changed, ["gone.ets"]), { code: "ENOENT" });
+  assert.deepEqual(m.importersOf(proj, changed, ["entry/src/main/ets/pages/Index.ets", "gone.ets"], 1), ["entry/src/main/ets/pages/Index.ets"]);
 });
 
 test("parseSourceRefs: debug, release-bundle, normalized OHM and compiler locations; system frames skipped", () => {
@@ -235,9 +250,38 @@ test("stack-frame syntax preserves module names that start with a location label
   }
 });
 
+test("source map readers distinguish missing data, invalid maps and ambiguous project files", () => {
+  const root = fs.mkdtempSync(path.join(out, "map-read-"));
+  const modules = ["entry", "other"].map(name => ({name, root: path.join(root, name), target: "default"}));
+  const project = { root, product: "default", modules };
+  const key = "entry|entry|1.0.0|src/main/ets/Page.ts", stack = key + ":1:1";
+  const file = path.join(modules[0].root, "src/main/ets/Page.ets");
+  const map = path.join(modules[0].root, "build/default/intermediates/loader_out/default/ets/sourceMaps.map");
+  fs.mkdirSync(path.dirname(map), {recursive:true});
+  for (const mod of modules) {
+    const dir = path.join(mod.root, "src/main/ets");
+    fs.mkdirSync(dir, {recursive:true});
+    fs.writeFileSync(path.join(dir, "Page.ets"), mod.name);
+  }
+  assert.match(m.locate(stack, project)[0].mapping_note, /unverified/);
+  assert.deepEqual(m.locate("src/main/ets/Page.ets:1:1", project), []);
+  assert.deepEqual(m.locate("unknown|unknown|1|src/main/ets/Page.ts:1:1", project), []);
+  assert.deepEqual(m.locate("/other-build/src/main/ets/Page.ets:1:1", project), []);
+  for (const bad of ["{", "[]", JSON.stringify({[key]: {mappings: "AAAA"}}), JSON.stringify({[key]: {sources:["Page.ets"], mappings:"AAAA"}}),
+    ...["AAAA!", "g", "AA", "ACAA", "ADAA", "AADA", "AAAA,,EAAA", "gggggggA"].map(mappings =>
+      JSON.stringify({[key]: {version:3, sources:["entry/src/main/ets/Page.ets"], mappings}}))]) {
+    fs.writeFileSync(map, bad);
+    assert.throws(() => m.locate(stack, project), {code:"SOURCE_MAP_INVALID"}, bad);
+    assert.throws(() => m.mapBreakpoint(key, project, file, 1), {code:"SOURCE_MAP_INVALID"}, bad);
+  }
+  fs.rmSync(map); fs.mkdirSync(map);
+  assert.throws(() => m.locate(stack, project), {code:"SOURCE_MAP_INVALID"});
+});
+
 test("each explicit unmapped source-map interval ends the previous original location", () => {
-  assert.deepEqual(m.mapPosition({ sources: ["Page.ets"], mappings: "EAAA" }, 1, 1),
-    { source: "Page.ets", line: 1, column: 1 }, "before the first segment, retain the nearest statement hint");
+  const first = { sources: ["Page.ets"], mappings: "EAAA" };
+  assert.equal(m.mapPosition(first, 1, 1), undefined, "an explicit column before the first mapping has no original position");
+  assert.deepEqual(m.mapPosition(first, 1), { source: "Page.ets", line: 1, column: 1 }, "line-only lookup retains the first statement");
   // Three generated segments at columns 1, 3 and 5. Each mapped one advances the source line.
   for (let mask = 0; mask < 8; mask++) {
     const mapped = [0, 1, 2].map(i => Boolean(mask & (1 << i)));
@@ -305,8 +349,7 @@ test("build parser: a failed signing step reports the signer's cause, not just '
 });
 
 test("repeat detection: the same opening taps after a relaunch are suggested once, with exact selectors", () => {
-  m.resetRepeats();
-  const tools = { text: "工具", exact: true, clickable: true }, gif = { text: "视频转 GIF", exact: true };
+  const tools = { text: "工具", text_match: "exact", clickable: true }, gif = { text: "视频转 GIF", text_match: "exact" };
   m.noteLaunch("d1");
   assert.equal(m.noteTaps("d1", [tools, gif]), undefined, "first walk: nothing to compare with");
   m.noteLaunch("d1");
@@ -327,8 +370,8 @@ test("repeat detection: the same opening taps after a relaunch are suggested onc
 });
 
 test("auto hot reload: only provably equivalent changes are quick-fixed; every other case says why", () => {
-  const src = { "products/phone/src/main/ets/pages/Index.ets": "1:1:a", "features/tools/src/main/ets/A.ets": "1:1:b" };
-  const i1 = { "products/phone/src/main/resources/base/element/string.json": "1:1:r1" };
+  const src = { "products/phone/src/main/ets/pages/Index.ets": "a", "features/tools/src/main/ets/A.ets": "b" };
+  const i1 = { "products/phone/src/main/resources/base/element/string.json": "r1" };
   const modules = [{ name: "phone", target: "phoneTarget" }, { name: "tools", target: "default" }];
   const state = { product: "phoneProduct", moduleTarget: "phoneTarget", modules, module: "phone", moduleRoot: "/p/products/phone", target: "D", install: "100:200", build_identity: "proven-build", sources: src, inputs: i1 };
   const now = (o = {}) => ({ product: "phoneProduct", moduleTarget: "phoneTarget", modules, module: "phone", target: "D", install: "100:200", running: true, sources: src, inputs: i1, moduleRel: "products/phone", ...o });
@@ -336,7 +379,7 @@ test("auto hot reload: only provably equivalent changes are quick-fixed; every o
     assert.equal(m.decideHot(state, now(selection)).unchanged, undefined);
     assert.match(m.decideHot(state, now(selection)).reason, /build product, module or module target changed/);
   }
-  const edit = { ...src, "products/phone/src/main/ets/pages/Index.ets": "2:1:c" };
+  const edit = { ...src, "products/phone/src/main/ets/pages/Index.ets": "c" };
   for (const selection of [modules.slice(0, 1), [...modules, { name: "extra", target: "default" }], [modules[0], { name: "tools", target: "custom" }]]) {
     for (const sources of [src, edit]) {
       const decision = m.decideHot(state, now({ modules: selection, sources }));
@@ -355,15 +398,14 @@ test("auto hot reload: only provably equivalent changes are quick-fixed; every o
   assert.match(reason(state, now({ target: "E", sources: edit })), /another device/);
   assert.match(reason(state, now({ install: "100:300", sources: edit })), /reinstalled/);
   assert.match(reason(state, now({ running: false, sources: edit })), /not running/);
-  assert.match(reason(state, now({ inputs: { "products/phone/src/main/resources/base/element/string.json": "2:1:r2" }, sources: edit })), /resources, manifests or dependencies changed \(products\/phone\/src\/main\/resources/);
-  // A resource touched but restored (same content, new mtime) is not a change.
-  assert.equal(m.decideHot(state, now({ inputs: { "products/phone/src/main/resources/base/element/string.json": "9:1:r1" } })).unchanged, true);
+  assert.match(reason(state, now({ inputs: { "products/phone/src/main/resources/base/element/string.json": "r2" }, sources: edit })), /resources, manifests or dependencies changed \(products\/phone\/src\/main\/resources/);
+  // Only content, independent of object identity and timestamps, determines reuse.
+  assert.equal(m.decideHot(state, now({ inputs: { "products/phone/src/main/resources/base/element/string.json": "r1" } })).unchanged, true);
   assert.match(reason({ ...state, inputs: "legacy-digest" }, now()), /no quick-fix baseline/, "old state format is ignored");
-  assert.match(reason(state, now({ sources: { ...src, "products/phone/src/main/ets/pages/New.ets": "1:1:n" } })), /added/);
-  assert.match(reason(state, now({ sources: { "features/tools/src/main/ets/A.ets": "1:1:b" } })), /deleted/);
-  assert.match(reason(state, now({ sources: { ...src, "features/tools/src/main/ets/A.ets": "2:1:z" } })), /outside module phone/);
-  // A touched file with the same content is not a change.
-  assert.equal(m.decideHot(state, now({ sources: { ...src, "features/tools/src/main/ets/A.ets": "9:1:b" } })).unchanged, true);
+  assert.match(reason(state, now({ sources: { ...src, "products/phone/src/main/ets/pages/New.ets": "n" } })), /added/);
+  assert.match(reason(state, now({ sources: { "features/tools/src/main/ets/A.ets": "b" } })), /deleted/);
+  assert.match(reason(state, now({ sources: { ...src, "features/tools/src/main/ets/A.ets": "z" } })), /outside module phone/);
+  assert.equal(m.decideHot(state, now({ sources: { ...src, "features/tools/src/main/ets/A.ets": "b" } })).unchanged, true);
 });
 
 test("perf: composer timestamps -> fps, percentiles and jank, independent of the idle refresh rate", () => {
@@ -391,7 +433,9 @@ test("perf: composer timestamps -> fps, percentiles and jank, independent of the
   for (let i = 0; i < 100; i++) bad.push((t += i % 4 === 0 ? 4 * frame : frame));
   assert.equal(m.perfVerdict(m.frameStats(bad, 120)), "janky");
   assert.equal(m.frameStats([t0, t0 + frame], 120), undefined, "too few frames: no verdict");
-  assert.deepEqual(m.parseSpFps("set num:4 success\nfps:30|1790762831007\nfps:118|1790762834007\n"), [{ fps: 30, at: 1790762831007 }, { fps: 118, at: 1790762834007 }]);
+  assert.equal(m.parseComposerFps(dump.replace("Id:0", "Id:1")), undefined);
+  assert.equal(m.parseComposerFps(dump + dump.replace("Id:0", "Id:1")), undefined);
+  assert.equal(m.parseComposerFps(dump.replace("32380167659063", "malformed")), undefined);
   assert.equal(m.parsePss("order:45 pss=900413\norder:46 refreshrate=60"), 900413);
 });
 
@@ -427,7 +471,7 @@ test("visual: PNG round trip, unchanged screen = same, a moved card = one boxed 
   };
   const a = screen();
   const png = m.encodePng(W, H, a.gray);
-  assert.deepEqual(m.decodeGray(png), a, "grayscale round trip");
+  assert.deepEqual(m.pngGray(png), a, "grayscale round trip");
   // The RGB annotation decodes with the generic decoder too.
   assert.equal(m.pngGray(m.annotate(a, [{ x: 0, y: 20, w: 30, h: 30 }])).width, W);
   assert.deepEqual(m.compareGray(a, screen({ x: 20, y: 60 }, 255)), { changed_ratio: 0, regions: [] }, "clock change in the status bar is ignored");
@@ -452,6 +496,9 @@ test("visual: PNG round trip, unchanged screen = same, a moved card = one boxed 
   const go = m.compareGray(a, other);
   assert.ok(go.changed_ratio > 0.1, JSON.stringify(go).slice(0, 120));
   assert.match(m.baselinePath("/p", "gif-page", "VYG-AL00"), /\.arkpilot[\\/]baselines[\\/]gif-page@VYG-AL00\.png$/);
+  const name = "flow-" + "a".repeat(64);
+  assert.equal(path.basename(m.baselinePath("/p", name, "m")), name + "@m.png");
+  assert.throws(() => m.baselinePath("/p", "a".repeat(81), "m"), /baseline name/);
   assert.throws(() => m.baselinePath("/p", "../x", "m"), /baseline name/);
 });
 
@@ -529,26 +576,28 @@ test("hot path inputs: resources compared by content", () => {
   fs.mkdirSync(path.dirname(f), { recursive: true });
   fs.writeFileSync(f, "{}");
   fs.writeFileSync(path.join(proj, "entry/src/main/ets.ets"), "code");
-  const a = m.inputsSnapshot(proj);
+  const a = m.buildSnapshot(proj).inputs;
   assert.deepEqual(Object.keys(a), ["entry/src/main/ets.ets", "entry/src/main/resources/base/element/string.json"]);
   const later = new Date(Date.now() + 5000);
   fs.utimesSync(f, later, later);
-  assert.deepEqual(m.changedInputs(a, m.inputsSnapshot(proj)), [], "touched, same content");
+  assert.deepEqual(m.diffSources(a, m.buildSnapshot(proj).inputs), [], "touched, same content");
   fs.writeFileSync(f, '{"x":1}');
-  assert.deepEqual(m.changedInputs(a, m.inputsSnapshot(proj)), ["entry/src/main/resources/base/element/string.json"]);
-  const previousTime=fs.statSync(f), baseline=m.inputsSnapshot(proj);
+  assert.deepEqual(m.diffSources(a, m.buildSnapshot(proj).inputs), ["entry/src/main/resources/base/element/string.json"]);
+  const previousTime=fs.statSync(f), baseline=m.buildSnapshot(proj).inputs;
   fs.writeFileSync(f,'{"y":2}');fs.utimesSync(f,previousTime.atime,previousTime.mtime);
-  assert.deepEqual(m.changedInputs(baseline,m.inputsSnapshot(proj)),["entry/src/main/resources/base/element/string.json"],"restored mtime must not hide a same-size edit");
+  assert.deepEqual(m.diffSources(baseline,m.buildSnapshot(proj).inputs),["entry/src/main/resources/base/element/string.json"],"restored mtime must not hide a same-size edit");
   const har = fs.mkdtempSync(path.join(out, "external-har-"));
   const externalSource = path.join(har, "src/main/ets/Index.ets");
   fs.mkdirSync(path.dirname(externalSource), { recursive: true });
   fs.writeFileSync(externalSource, "old");
-  const withHar = m.inputsSnapshot(proj, [har]);
+  const withHar = m.buildSnapshot(proj, [har]).inputs;
   const key = path.relative(proj, externalSource).split(path.sep).join("/");
   const legacy = { ...withHar, [key]: "1000,1000:3:c00dbbc9dadfbe1e" }; // SHA-1 prefix of "old"
-  assert.deepEqual(m.changedInputs(legacy, withHar), []);
+  assert.deepEqual(m.diffSources(legacy, withHar), [key], "timestamp-based stamps cannot identify the current build");
+  assert.notEqual(m.sourceIdentity(legacy), m.sourceIdentity(withHar));
+  assert.deepEqual(m.diffSources(withHar, a).filter(file => file === key), [key], "removed input");
   fs.writeFileSync(externalSource, "new");
-  assert.deepEqual(m.changedInputs(legacy, m.inputsSnapshot(proj, [har])), [key]);
+  assert.deepEqual(m.diffSources(withHar, m.buildSnapshot(proj, [har]).inputs), [key]);
 });
 
 test("preflight detects a changed source with identical legacy timestamps and size", async (t) => {
@@ -563,6 +612,15 @@ test("preflight detects a changed source with identical legacy timestamps and si
   assert.deepEqual(changed.files, ["Index.ets"]);
   await m.rememberSources(project, changed.snapshot);
   assert.deepEqual((await m.changedSources(project)).files, []);
+});
+
+test("a missing preflight baseline allows a first scan, damaged baselines stop it", () => {
+  const snapshot = { "": "selection", "Index.ets": "source" };
+  assert.equal(m.comparePreflight(out, snapshot, undefined, 200).files, undefined);
+  for (const previous of ["", "null", "{}", "[]", '{"snapshot":[],"failing":[]}', JSON.stringify({ snapshot }),
+    JSON.stringify({ snapshot, failing: "Index.ets" }), JSON.stringify({ snapshot: { x: 2 }, failing: [] })]) {
+    assert.throws(() => m.comparePreflight(out, snapshot, previous, 200));
+  }
 });
 
 test("preflight rechecks after config edits, target changes and deletion of a previously failing file", async () => {
@@ -631,20 +689,24 @@ test("appending historical HiLog leaves the current crash signature unchanged", 
   }
 });
 
-test("state database: a corrupted file is moved aside and recreated, with a one-time note", async () => {
+test("state database rejects damaged bytes without replacing or moving the database", async () => {
   const dir = fs.mkdtempSync(path.join(out, "db-"));
   fs.writeFileSync(path.join(dir, "state.db"), "this is not a sqlite database".repeat(100));
   const prev = process.env.DEVECO_STATE_DIR;
   process.env.DEVECO_STATE_DIR = dir;
   const bundle = path.join(out, "db.mjs");
-  await build({ entryPoints: [path.join(root, "src/core/db.ts")], outfile: bundle, bundle: true, format: "esm", platform: "node", packages: "external", logLevel: "error" });
-  const db = await import(`${pathToFileURL(bundle).href}?t=${Date.now()}`);
+  const db = await importFixture(bundle, { entryPoints: [path.join(root, "src/core/db.ts")] });
   try {
-    const conn = await db.database();
-    assert.equal(conn.prepare("SELECT count(*) AS n FROM jobs").get().n, 0);
-    assert.match(db.takeRecoveryNote(), /corrupted .* recreated/);
-    assert.equal(db.takeRecoveryNote(), undefined, "announced once");
-    assert.equal(fs.readdirSync(dir).filter((f) => f.startsWith("state.db.corrupt-")).length, 1);
+    const file = path.join(dir, "state.db"), before = fs.readFileSync(file);
+    const calls = await Promise.allSettled([db.database(), db.kvGet("example")]);
+    for (const result of calls) {
+      assert.equal(result.status, "rejected");
+      assert.equal(result.reason.code, "STATE_CORRUPT");
+      assert.equal(result.reason.details.file, file);
+      assert.match(result.reason.hint, /Preserve state.db/);
+    }
+    assert.deepEqual(fs.readFileSync(file), before);
+    assert.deepEqual(fs.readdirSync(dir), ["state.db"]);
   } finally {
     db.closeDatabase();
     process.env.DEVECO_STATE_DIR = prev;
@@ -654,15 +716,18 @@ test("state database: a corrupted file is moved aside and recreated, with a one-
 test("saveExecutedFlow: executed batch becomes a replayable flow with secret input variables", () => {
   const proj = fs.mkdtempSync(path.join(out, "flow-"));
   const saved = m.saveExecutedFlow(proj, "open-rain", "打开雨雾悬停", { bundleName: "com.app", module: "entry", ability: "EntryAbility" }, [
-    { action: { action: "click", x: 10, y: 20 }, selector: { text: "工具", exact: true } },
+    { action: { action: "click", x: 10, y: 20 }, selector: { text: "工具", text_match: "exact" } },
     { action: { action: "input", x: 5, y: 5, text: "p@ss-w0rd" }, selector: { key: "search" } },
-    { action: { action: "mouse_move", x: 1, y: 1 } },
     { action: { action: "click", x: 500, y: 1000 } },
   ], { visible: { text: "选择壁纸" } }, { w: 1000, h: 2000 });
   assert.equal(saved.steps, 3);
-  assert.deepEqual(saved.not_saved, ["mouse_move"]);
+  const original = fs.readFileSync(saved.file);
+  assert.throws(() => m.saveExecutedFlow(proj, "open-rain", "replacement", { bundleName:"com.app", module:"entry", ability:"EntryAbility" }, [
+    { action: { action: "click", x: 20, y: 50 } }, { action: { action: "mouse_move", x: 1, y: 1 } },
+  ], { visible: { key:"title" } }, { w:100, h:200 }), { code:"FLOW_INVALID" });
+  assert.deepEqual(fs.readFileSync(saved.file), original, "an incomplete recording must never replace a valid one");
   const flow = m.readFlow(proj, "open-rain");
-  assert.deepEqual(flow.steps[0].selector, { text: "工具", exact: true });
+  assert.deepEqual(flow.steps[0].selector, { text: "工具", text_match: "exact" });
   assert.equal(flow.steps[1].value, "${input1}");
   assert.equal(fs.readFileSync(saved.file, "utf8").includes("p@ss-w0rd"), false, "typed text is not stored in the flow file");
   assert.equal(flow.variables.input1.secret, true);
@@ -687,12 +752,12 @@ test("PNG decoders reject truncated pixels, invalid filters, CRCs and missing en
     const header=Buffer.alloc(13);header.writeUInt32BE(2);header.writeUInt32BE(2,4);header[8]=8;header[9]=color;
     const size=(2*({0:1,2:3,6:4}[color])+1)*2;
     const make=(raw)=>Buffer.concat([Buffer.from([137,80,78,71,13,10,26,10]),chunk('IHDR',header),chunk('IDAT',deflateSync(raw)),chunk('IEND',Buffer.alloc(0))]);
-    const valid=make(Buffer.alloc(size));assert.equal(m.pngGray(valid).gray.length,4);assert.deepEqual(m.decodeGray(valid),m.pngGray(valid));
+    const valid=make(Buffer.alloc(size));assert.equal(m.pngGray(valid).gray.length,4);
     const badFilter=Buffer.alloc(size);badFilter[0]=5;
     const badCrc=Buffer.from(valid);badCrc[29]^=1;
     const badSignature=Buffer.from(valid);badSignature[0]=0;
     for(const bad of [make(Buffer.alloc(1)),make(Buffer.alloc(size+1)),make(badFilter),badCrc,badSignature,valid.subarray(0,-12),Buffer.concat([valid,Buffer.from([0])])]) {
-      assert.equal(m.pngGray(bad),undefined);assert.equal(m.decodeGray(bad),undefined);
+      assert.equal(m.pngGray(bad),undefined);
     }
   }
 });
@@ -701,8 +766,8 @@ test("hot inputs include build scripts, declarations and arbitrary assets", () =
   const project=fs.mkdtempSync(path.join(out,'hot-inputs-'));
   const files=['hvigorfile.ts','hvigor/hvigorconfig.ts','libs/Helper.ts','types.d.ts','.ohpmrc','assets/payload.bin','entry/src/main/ets/.hidden/Value.ets','libs/shared/src/main/ets/Value.ets'];
   for(const file of files){fs.mkdirSync(path.dirname(path.join(project,file)),{recursive:true});fs.writeFileSync(path.join(project,file),'before')}
-  const before=m.inputsSnapshot(project);
-  for(const file of files){fs.writeFileSync(path.join(project,file),'after changed');assert.ok(m.changedInputs(before,m.inputsSnapshot(project)).includes(file))}
+  const before=m.buildSnapshot(project).inputs;
+  for(const file of files){fs.writeFileSync(path.join(project,file),'after changed');assert.ok(m.diffSources(before,m.buildSnapshot(project).inputs).includes(file))}
   assert.deepEqual(Object.keys(before).sort(),files.sort());
 });
 
@@ -710,14 +775,19 @@ test('source mapping stays within selected product/target and detects only its o
   const root=fs.mkdtempSync(path.join(out,'map-identity-')), module=path.join(root,'entry');
   const source=path.join(module,'src/main/ets/A.ets');fs.mkdirSync(path.dirname(source),{recursive:true});fs.writeFileSync(source,'one\ntwo\nthree');
   const key='entry|entry|1|src/main/ets/A.ts';
-  const put=(product,target,mappings,extra={})=>{const file=path.join(module,'build',product,'intermediates/loader_out',target,'ets/sourceMaps.map');fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,JSON.stringify({[key]:{sources:['entry/src/main/ets/A.ets'],mappings},...extra}));return file};
+  const put=(product,target,mappings,extra={})=>{const file=path.join(module,'build',product,'intermediates/loader_out',target,'ets/sourceMaps.map');fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,JSON.stringify({[key]:{version:3,sources:['entry/src/main/ets/A.ets'],mappings},...extra}));return file};
   const selected=put('watch','watchTarget','AACA'), unrelated=put('default','default','AAAA');
   fs.utimesSync(selected,10,10);fs.utimesSync(source,20,20);fs.utimesSync(unrelated,30,30);
   const project={root,product:'watch',modules:[{name:'entry',root:module,target:'watchTarget'}]}, stack='at f (entry|entry|1|src/main/ets/A.ts:1:1)';
   const hit=m.locate(stack,project)[0];assert.equal(hit.line,2);assert.match(hit.stale,/source changed/);
   assert.match(m.locate(stack,{...project,product:undefined})[0].mapping_note,/unverified/);
-  put('watch','watchTarget','AACA',{'entry|entry|2|src/main/ets/A.ts':{sources:['entry/src/main/ets/A.ets'],mappings:'AAAA'}});
-  assert.equal(m.locate(stack,project)[0].mapped_from,undefined);
+  const otherVersion = stack.replace('|1|', '|2|');
+  assert.equal(m.locate(otherVersion,project)[0].mapped_from,undefined, "an unrelated version cannot supply the only map");
+  assert.equal(m.mapBreakpoint(key.replace('|1|','|2|'),project,source,2),undefined);
+  put('watch','watchTarget','AACA',{'entry|entry|2|src/main/ets/A.ts':{version:3,sources:['entry/src/main/ets/A.ets'],mappings:'AAAA'}});
+  assert.equal(m.locate(stack,project)[0].line,2);
+  assert.equal(m.locate(otherVersion,project)[0].line,1);
+  assert.equal(m.locate(stack.replace('entry|entry|','entry|other|'),project)[0].mapped_from,undefined);
 });
 
 test("ArkUI synthesis preserves the DOM reading order of text around hidden and visible children", () => {

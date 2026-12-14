@@ -24,37 +24,38 @@ export const assetRoot = buildInfo.generation ? path.join(packageRoot, "dist", b
 
 const configSchema = z
   .object({
-    studio: z.string().optional(),
-    clt: z.string().optional(),
+    studio: z.string().trim().min(1).optional(),
+    clt: z.string().trim().min(1).optional(),
     appanalyzer_clt: z.string().min(1).optional(),
     profiler_clt: z.string().min(1).optional(),
-    java_home: z.string().optional(),
-    state_dir: z.string().optional(),
+    java_home: z.string().trim().min(1).optional(),
+    hvigor_daemon: z.boolean().optional(),
+    state_dir: z.string().trim().min(1).optional(),
     retention_days: z.literal(1).default(1),
     max_jobs: z.number().int().min(10).max(10000).default(200),
     max_artifact_mb: z.number().int().min(16).max(65536).default(512),
     session_idle_minutes: z.number().int().min(1).max(240).default(10),
     auto_accept_ui_agreements: z.boolean().default(true),
     auto_complete_ui_onboarding: z.boolean().default(true),
-    kb_package: z.string().default("@deveco-mcp/kb"),
+    kb_package: z.string().trim().min(1).default("@deveco-mcp/kb"),
     kb_source: z.enum(["upstream", "pack"]).default("upstream"),
     kb_upstream_tag: z.enum(["latest", "daily"]).default("latest"),
-    kb_upstream_package: z.string().default("@deveco/deveco-cli-knowledgebase"),
+    kb_upstream_package: z.string().trim().min(1).default("@deveco/deveco-cli-knowledgebase"),
     npm_registry: z.string().url().default("https://registry.npmjs.org"),
   })
-  .passthrough();
+  .strict();
 export type Config = z.infer<typeof configSchema>;
 
 let cached: Config | undefined;
 export function config(): Config {
   if (cached) return cached;
   const file = process.env.DEVECO_CONFIG;
-  const raw = file && fs.existsSync(file) ? readJson5(file) : {};
-  // Preserve explicitly configured private pack sources unless the user selects upstream.
-  // Keep invalid non-object configuration inputs subject to the schema rather than spreading them.
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return configSchema.parse(raw);
-  const input = raw as Record<string, unknown>;
-  cached = configSchema.parse({ ...input, ...(input.kb_source === undefined && typeof input.kb_package === "string" && input.kb_package !== "@deveco-mcp/kb" ? { kb_source: "pack" } : {}) });
+  const raw = file === undefined ? {} : readJson5(file);
+  const parsed = configSchema.parse(raw);
+  if (parsed.studio && parsed.clt) throw new Error("Set either studio or clt as the main toolchain, not both");
+  if (parsed.kb_package !== "@deveco-mcp/kb" && !Object.hasOwn(raw as object, "kb_source"))
+    throw new Error("Set kb_source explicitly to pack or upstream when configuring a custom kb_package");
+  cached = parsed;
   return cached;
 }
 export function resetConfig() {

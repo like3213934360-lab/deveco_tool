@@ -8,7 +8,6 @@ import { packageRoot, stateDir } from "./config.js";
 import { database, writeState } from "./db.js";
 import { invariant } from "./errors.js";
 import { processIsGone } from "./pid.js";
-import { withResourceSnapshot } from "./operations.js";
 
 const DAY = 86400000;
 let due = 0;
@@ -77,22 +76,41 @@ export async function temporaryStorage<T>(dir: string, fn: () => Promise<T>): Pr
   }
 }
 
+export function knowledgeVersion(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(value);
+}
+
+function knowledgeDirectory(value: unknown): value is string {
+  return typeof value === "string" && /-[a-f0-9]{16}$/.test(value) && knowledgeVersion(value.slice(0, -17));
+}
+
+export function readKnowledgePointer(root: string) {
+  const message = "Invalid knowledge pointer; preserve installed packs until repaired";
+  let raw: string;
+  let value: { version?: unknown; directory?: unknown; previous?: unknown } | null;
+  try {
+    raw = fs.readFileSync(path.join(root, "current.json"), "utf8");
+    value = JSON.parse(raw);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    invariant(!(error instanceof SyntaxError), "INVALID_INPUT", message);
+    throw error;
+  }
+  const directory = value?.directory;
+  invariant(value && knowledgeDirectory(directory) && knowledgeVersion(value.version) && value.version === directory.slice(0, -17)
+    && (value.previous === null || knowledgeDirectory(value.previous) && value.previous !== directory), "INVALID_INPUT", message);
+  return { raw, directory, version: value.version, previous: value.previous };
+}
+
 function knowledgeReferences() {
   const root = storagePath(path.join(stateDir(), "kb"));
-  let value;
-  try { value = JSON.parse(fs.readFileSync(path.join(root, "current.json"), "utf8")); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return new Set<string>(); throw error; }
-  const names = [value.directory ?? value.version, value.previous].filter((n) => n != null);
-  invariant(names.length > 0 && names.every((n) => typeof n === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(n)), "INVALID_INPUT", "Invalid knowledge pointer; preserve installed packs until repaired");
+  const current = readKnowledgePointer(root);
+  const names = current ? [current.directory, ...(current.previous ? [current.previous] : [])] : [];
   return new Set(names.flatMap((n) => [path.join(root, n), storagePath(path.join(root, n), true)]));
 }
 
 function temporaryExpiry(file: string) {
-  const modified = fs.lstatSync(file).mtimeMs;
-  // Renaming a damaged database preserves its old mtime; the recovery timestamp starts its TTL.
-  const stamp = /^state\.db\.corrupt-(\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z)/i.exec(path.basename(file))?.[1];
-  const recovered = stamp ? Date.parse(stamp.toUpperCase().replace(/T(\d\d)-(\d\d)-(\d\d)-(\d{3})Z/, "T$1:$2:$3.$4Z")) : 0;
-  return Math.max(modified, Number.isFinite(recovered) ? recovered : 0) + DAY;
+  return fs.lstatSync(file).mtimeMs + DAY;
 }
 
 /** A streaming walk keeps memory bounded; one failure stops this tree, with no filesystem retries. */
@@ -107,7 +125,7 @@ async function removeTree(file: string, progress: { count: number }) {
   if (++progress.count % 64 === 0) await yieldTurn();
 }
 
-export async function removeStorage(file: string, eligible: () => boolean = () => true, betweenOperations = false): Promise<CleanupResult> {
+export async function removeStorage(file: string, eligible: () => boolean = () => true, fileOnly = false): Promise<CleanupResult> {
   file = storagePath(file);
   const result: CleanupResult = { removed: 0, failed: 0 };
   const owner = crypto.randomUUID();
@@ -119,14 +137,12 @@ export async function removeStorage(file: string, eligible: () => boolean = () =
   });
   if (!claimed) return result;
   try {
-    // Hot-state writers in older hosts do not pin files. Their resource gate must stay held
-    // through the unlink, without yielding; new writers are also excluded by the delete pin.
-    if (betweenOperations) result.removed = await withResourceSnapshot((owners) => {
-      if (owners.size || !eligible()) return 0;
-      try { fs.unlinkSync(file); return 1; }
-      catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return 0; throw error; }
-    });
-    else { await removeTree(file, { count: 0 }); result.removed = 1; }
+    // Writers pin before publishing. The delete claim excludes them until removal is complete.
+    if (fileOnly) {
+      try { await fs.promises.unlink(file); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return result; throw error; }
+    } else await removeTree(file, { count: 0 });
+    result.removed = 1;
   }
   catch (error) {
     const code = ((error as NodeJS.ErrnoException).code ?? "UNKNOWN").slice(0, 64);
@@ -180,7 +196,7 @@ async function collect(): Promise<CleanupResult> {
   const db = await database();
   await storageGuard((db) => { pins(db); });
   const add = (r: CleanupResult) => { result.removed += r.removed; result.failed += r.failed; result.first_failure ??= r.first_failure; };
-  for (const dir of [kb, backups, root, hotpath, scratch, external]) {
+  for (const dir of [kb, backups, hotpath, scratch, external]) {
     let stream;
     try {
       const stat = await fs.promises.lstat(dir);
@@ -192,9 +208,8 @@ async function collect(): Promise<CleanupResult> {
       const hot = dir === hotpath && entry.isFile() && /^[a-f0-9]{16}\.json$/.test(entry.name);
       const workspace = entry.isDirectory() && (dir === scratch && /^test-[a-z0-9-]+$/.test(entry.name)
         || dir === external && /^deveco-test-[a-z0-9-]+$/.test(entry.name)) ? testWorkspace(file) : undefined;
-      const temporary = dir === backups || dir === root && /^state\.db\.corrupt-/.test(entry.name)
-        || dir === kb && /^\.(?:upstream|tmp|download)-[a-f0-9]+(?:\.tgz)?$/.test(entry.name);
-      const pack = dir === kb && entry.isDirectory() && !entry.name.startsWith(".");
+      const temporary = dir === backups || dir === kb && /^\.(?:upstream|tmp|download)-[a-f0-9]+(?:\.tgz)?$/.test(entry.name);
+      const pack = dir === kb && entry.isDirectory() && knowledgeDirectory(entry.name);
       if ((!temporary && !pack && !hot && !workspace) || db.prepare("SELECT 1 FROM retention_failures WHERE path=?").get(file)) continue;
       if (pack && knowledgeReferences().has(file)) continue;
       let expires = 0;

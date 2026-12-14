@@ -1,6 +1,4 @@
 import { invariant } from "../core/errors.js";
-import { clip } from "../core/files.js";
-import { shell } from "./device.js";
 
 function value(body: string, name: string) {
   const raw = new RegExp(`^ *${name}:[ \\t]*(\\d+(?:\\.\\d+)?)[ \\t]*$`, "m").exec(body)?.[1];
@@ -23,8 +21,7 @@ export function parseDisplays(raw: string) {
     for (const [i, id] of ids.entries()) clients.set(Number(id[1]), body.slice(id.index, ids[i + 1]?.index));
   }
   const displays = sections.filter((s) => s.kind === "Display");
-  // Older SDK dumps expose a single primary display without a numbered section.
-  if (!displays.length && !headers.length && dump.split("[DISPLAY INFO]").length === 2) displays.push({ kind: "Display", id: 0, body: dump });
+  invariant(displays.length, "DEVICE_OUTPUT_INVALID", "DisplayManagerService returned no numbered display");
   const seen = new Set<number>();
   return displays.map(({ id, body }) => {
     const info = body.split("[DISPLAY INFO]")[1]?.split(/^ *(?:\[|-{3,})/m)[0] ?? "";
@@ -33,21 +30,16 @@ export function parseDisplays(raw: string) {
       "DEVICE_OUTPUT_INVALID", "DisplayManagerService returned an incomplete or duplicate display", { id });
     seen.add(id);
     const screen = screens.get(id);
-    const screenId = screen?.id ?? (displays.length === 1 && clients.size === 1 ? clients.keys().next().value : undefined);
+    const screenId = screen?.id;
     const client = screenId === undefined ? "" : clients.get(screenId) ?? "";
     const properties = screen?.body.split("[SCREEN PROPERTY]")[1] ?? "";
     const rotation = value(client, "Rotation") ?? value(properties, "Rotation");
+    const source = [client, properties, screen?.body, info].find(x => x && /^ *VirtualPixelRatio:/m.test(x));
+    const vpr = source ? value(source, "VirtualPixelRatio") : undefined;
+    invariant(!source || typeof vpr === "number" && Number.isFinite(vpr) && vpr > 0, "DEVICE_OUTPUT_INVALID", "Invalid display density", { id });
     return { id, width: width!, height: height!, screen_id: screenId ?? null,
       refresh_rate: value(client, "RefreshRate") ?? value(properties, "RefreshRate") ?? null,
-      vpr: value(client, "VirtualPixelRatio") ?? value(screen?.body ?? "", "VirtualPixelRatio") ?? null,
+      vpr: vpr ?? null,
       rotation: rotation !== undefined && [0, 90, 180, 270].includes(rotation) ? rotation : null };
   });
-}
-
-export async function listDisplays(target: string, all: boolean, signal?: AbortSignal) {
-  const result = await shell(target, ["hidumper", "-s", "DisplayManagerService", "-a", "-a"], signal, 10000);
-  invariant(result.code === 0 && !result.truncated, "DEVICE_OUTPUT_INVALID", "DisplayManagerService query failed or was truncated", { output: clip(result.stderr || result.stdout, 300) });
-  const displays = parseDisplays(result.stdout);
-  invariant(displays.length, "DEVICE_OUTPUT_INVALID", "DisplayManagerService returned no display information");
-  return { target, displays: all ? displays : displays.map(({ id, width, height }) => ({ id, width, height })) };
 }

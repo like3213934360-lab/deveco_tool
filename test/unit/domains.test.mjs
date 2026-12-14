@@ -3,40 +3,61 @@ import { temporaryDirectory } from "../support/workspace.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { test } from "node:test";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { build } from "esbuild";
+import { after, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { importFixture } from "../support/bundle.mjs";
 import { zipFixture } from "../support/zip.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const out = temporaryDirectory("deveco-unit-");
-process.on("exit", () => { try { fs.rmSync(out, { recursive: true, force: true }); } catch { /* Windows: file still locked */ } }); // tests leave nothing behind
+after(() => fs.rmSync(out, { recursive: true, force: true }));
 const entry = path.join(out, "entry.ts");
 fs.writeFileSync(entry, [
   `export { LspMessages } from ${JSON.stringify(path.join(root, "src/core/lsp-client.ts"))};`,
-  `export { parseWindows, pngGray, blankScore, select, flatten, compactTree } from ${JSON.stringify(path.join(root, "src/domains/ui.ts"))};`,
+  `export { previewFrame, validatePreview } from ${JSON.stringify(path.join(root, "src/domains/preview.ts"))};`,
+  `export { pngGray, blankScore } from ${JSON.stringify(path.join(root, "src/domains/ui-media.ts"))};`,
+  `export { parseWindows, select, flatten, compactTree } from ${JSON.stringify(path.join(root, "src/domains/ui.ts"))};`,
   `export { checklist } from ${JSON.stringify(path.join(root, "src/domains/uitest.ts"))};`,
   `export { mergeCodexToml, mergeJsonConfig, installMcp } from ${JSON.stringify(path.join(root, "src/domains/hostconfig.ts"))};`,
-  `export { projectAclPermissions, profileSummary } from ${JSON.stringify(path.join(root, "src/domains/sign.ts"))};`,
+  `export { projectAclPermissions, signedProfile } from ${JSON.stringify(path.join(root, "src/domains/sign.ts"))};`,
   `export { siteAllowed, regionBase } from ${JSON.stringify(path.join(root, "src/domains/auth.ts"))};`,
   `export { regionalRoutes } from ${JSON.stringify(path.join(root, "src/domains/region-services.ts"))};`,
   `export { apiOf, compatibility } from ${JSON.stringify(path.join(root, "src/domains/doctor.ts"))};`,
   `export { faultTime, buildFailureHints, parseCrash } from ${JSON.stringify(path.join(root, "src/domains/diagnose.ts"))};`,
   `export { scrollGesture, chordCodes, treeSignature, subtree, deviceText } from ${JSON.stringify(path.join(root, "src/domains/ui.ts"))};`,
   `export { createArgs, agreementsAccepted, emulatorFailure } from ${JSON.stringify(path.join(root, "src/domains/emulator.ts"))};`,
-  `export { labelCloudSources, packCloudSections, AUTHORITY } from ${JSON.stringify(path.join(root, "src/domains/knowledge.ts"))};`,
+  `export { labelCloudSources, packCloudSections, windows, AUTHORITY } from ${JSON.stringify(path.join(root, "src/domains/knowledge.ts"))};`,
   `export { applicableSyscap, deviceCaps } from ${JSON.stringify(path.join(root, "src/domains/syscap.ts"))};`,
   `export { arktsModuleModels, arktsInitializationOptions } from ${JSON.stringify(path.join(root, "src/domains/arktsModules.ts"))};`,
   `export { parseDuration } from ${JSON.stringify(path.join(root, "src/domains/device.ts"))};`,
-  `export { projectRoots, findProjectRoot, selectRunModules, BuildOutputParser, cleanArguments, buildOutputs } from ${JSON.stringify(path.join(root, "src/domains/project.ts"))};`,
+  `export { mergeCompileCommands, findCompileCommands } from ${JSON.stringify(path.join(root, "src/domains/native.ts"))};`,
+  `export { inspectProject, projectRoots, findProjectRoot, selectRunModules, mainAbility, BuildOutputParser, cleanArguments, buildOutputs, readDependencyStamp, dependencyStamp } from ${JSON.stringify(path.join(root, "src/domains/project.ts"))};`,
   `export { readonlySqlAllowed, readonlyShellArgs, appDatabasePath } from ${JSON.stringify(path.join(root, "src/domains/device.ts"))};`,
   `export { exportDesign } from ${JSON.stringify(path.join(root, "src/domains/design-export.ts"))};`,
   `export { checkStaticHtml } from ${JSON.stringify(path.join(root, "src/domains/design-browser.ts"))};`,
   `export { profilerRuntime, extractLaunchMetrics, parseHiperfReport } from ${JSON.stringify(path.join(root, "src/domains/profiler.ts"))};`,
 ].join("\n"));
-await build({ entryPoints: [entry], outfile: path.join(out, "entry.mjs"), bundle: true, format: "esm", platform: "node", packages: "external", logLevel: "error", nodePaths: [path.join(root, "node_modules")] });
 fs.symlinkSync(path.join(root, "node_modules"), path.join(out, "node_modules"), "junction"); // junction: no admin rights needed on Windows
-const m = await import(pathToFileURL(path.join(out, "entry.mjs")).href);
+const m = await importFixture(path.join(out, "entry.mjs"), { entryPoints: [entry], nodePaths: [path.join(root, "node_modules")] });
+
+test("preview rejects malformed streams and mismatched JPEG dimensions", () => {
+  const header = Buffer.alloc(40);
+  header.writeUInt32BE(0x12345678);
+  for (const i of [4, 12]) header.writeUInt32BE(400, i);
+  for (const i of [8, 16]) header.writeUInt32BE(600, i);
+  const packet = hex => Buffer.concat([header, Buffer.from(hex, "hex")]);
+  const wrongWidth = "ffd8ffc0000b080258019101011100ffda0008010100003f0000ffd9";
+  for (const bad of [Buffer.alloc(0), packet("ffd8ffffd9"), packet("ffd8ffe0ffff0000ffd9"), packet(wrongWidth)])
+    assert.throws(() => m.previewFrame(bad), { code: "PREVIEW_FRAME_INVALID" });
+});
+
+test("preview validates all tap coordinates against the viewport at that step", () => {
+  const resize = { op: "resize", width: 600, height: 400, dpi: 240 };
+  const tap = { op: "tap", x: 599, y: 399 };
+  m.validatePreview({ preview_steps: [resize, tap] });
+  for (const steps of [[tap], [resize, { ...tap, y: 400 }], [resize, resize]])
+    assert.throws(() => m.validatePreview({ preview_steps: steps }), { code: "INVALID_INPUT" });
+});
 
 test("LSP framing preserves message order and content across every pair of cuts", () => {
   const messages = [{ text: "é字🌏�" }, { id: 0 }];
@@ -129,14 +150,16 @@ test("tree depth and interactivity retain their semantics and explain every omit
 
 test("UI selectors combine semantic attributes, text modes, subtree and negative indices", () => {
   const nodes = m.flatten({ attributes: { id: "root", bounds: "[0,0][100,100]" }, children: [
-    { attributes: { id: "a", text: "Save draft", description: "Store locally", scrollable: "true", focused: "true", bounds: "[0,0][50,20]" } },
-    { attributes: { id: "b", text: "Save all", description: "Store remotely", bounds: "[0,20][50,40]" } },
+    { attributes: { id: "local", key: "a", text: "Save draft", description: "Store locally", scrollable: "true", focused: "true", bounds: "[0,0][50,20]" } },
+    { attributes: { id: "remote", key: "b", text: "Save all", description: "Store remotely", bounds: "[0,20][50,40]" } },
   ] });
   assert.equal(m.select(nodes, { text: "save", text_match: "prefix", description: "locally", focused: true, scrollable: true })[0].key, "a");
   assert.equal(m.select(nodes, { text: "save", index: -1 })[0].key, "b");
   assert.equal(m.select(nodes, { text: "all", text_match: "suffix" })[0].key, "b");
-  assert.equal(m.select(nodes, { text: "save", exact: true }).length, 0);
+  assert.equal(m.select(nodes, { text: "save", text_match: "exact" }).length, 0);
   assert.equal(m.select(nodes, { text: "save", within: "a" }).length, 1);
+  assert.equal(m.select(nodes, { id: "local" })[0].key, "a");
+  assert.equal(m.select(nodes, { key: "root" }).length, 0);
   for (const selector of [{}, { text: "save" }, { focused: true }, { text: "absent" }]) {
     const all = m.select(nodes, selector);
     for (let index = -nodes.length - 1; index <= nodes.length + 1; index++) {
@@ -223,6 +246,9 @@ test("parses the WindowManagerService window table", () => {
     "DisplayId: 2 WindowId: 301",
     "Total window num: 4",
   ].join("\n");
+  for (const invalid of ["", "Focus window: 3", raw.split("Focus window:")[0], raw.replace("second_screen", "bad data")]) {
+    assert.throws(() => m.parseWindows(invalid), { code: "DEVICE_OUTPUT_INVALID" });
+  }
   const w = m.parseWindows(raw);
   assert.equal(w.length, 4);
   assert.deepEqual(w[0], { id: 197, name: "nimble_widget_app0", pid: 2494, display: 0, type: 1, focused: true, visible: true, bounds: [0, 0, 1276, 2848] });
@@ -289,7 +315,13 @@ test("derives ACL permissions from module.json5 and SDK definitions", () => {
     { name: "ohos.permission.SYSTEM_FLOAT_WINDOW", availableLevel: "system_basic", availableType: "NORMAL", provisionEnable: true },
     { name: "ohos.permission.X", availableLevel: "system_basic", availableType: "SYSTEM", provisionEnable: true },
   ] }));
-  const r = m.projectAclPermissions([{ root: dir }], defs);
+  fs.writeFileSync(path.join(dir, "build-profile.json5"), '{app:{products:[{name:"default"}]},modules:[{name:"entry",srcPath:"."}]}');
+  const { modules } = m.inspectProject(dir);
+  assert.deepEqual(m.arktsModuleModels(dir, out).models[0].permissions, ["ohos.permission.INTERNET", "ohos.permission.READ_AUDIO"]);
+  const r = m.projectAclPermissions(modules, defs);
+  assert.throws(() => m.projectAclPermissions(modules, path.join(dir, "missing.json")), { code: "TOOLCHAIN_MISSING" });
+  fs.writeFileSync(defs, '{"definePermissions":{}}');
+  assert.throws(() => m.projectAclPermissions(modules, defs), { code: "SDK_DATA_INVALID" });
   assert.deepEqual(r.acl, ["ohos.permission.READ_AUDIO", "ohos.permission.SYSTEM_FLOAT_WINDOW"]);
   assert.equal(r.requested.length, 3);
 });
@@ -300,6 +332,7 @@ test("login region endpoints and site checks", () => {
   assert.ok(m.siteAllowed("cn", "1") && !m.siteAllowed("cn", "5"));
   assert.ok(m.siteAllowed("global", "7") && !m.siteAllowed("global", "1"));
   assert.ok(m.siteAllowed("cn", null));
+  assert.equal(m.siteAllowed("global", null), false);
 });
 
 test("SDK compatibility assessment", () => {
@@ -422,6 +455,29 @@ test("project root auto-detection searches down, never up", () => {
   assert.equal(m.findProjectRoot(path.join(proj, "AppScope")), undefined);
 });
 
+test("launch selection refuses an ambiguous entry or ability before performing a deployment", () => {
+  const root = path.join(out, "launch-choice"), dir = path.join(root, "src/main");
+  fs.mkdirSync(dir, { recursive: true });
+  const proj = { modules: [{ name: "entry", root, type: "entry" }] };
+  const manifest = { name: "entry", abilities: [{ name: "Only" }] };
+  const save = () => fs.writeFileSync(path.join(dir, "module.json5"), JSON.stringify({ module: manifest }));
+  save();
+  assert.equal(m.mainAbility(proj).ability, "Only");
+  manifest.abilities.push({ name: "Second" });
+  save();
+  assert.throws(() => m.mainAbility(proj), { code: "PROJECT_INVALID" });
+  assert.equal(m.mainAbility(proj, "entry", "Second").ability, "Second");
+  manifest.mainElement = "Missing";
+  save();
+  assert.throws(() => m.mainAbility(proj), { code: "PROJECT_INVALID" });
+  assert.throws(() => m.mainAbility(proj, "entry", "Missing"), { code: "INVALID_INPUT" });
+  manifest.mainElement = "Only";
+  save();
+  proj.modules.push({ name: "watch", root, type: "entry" });
+  assert.throws(() => m.mainAbility(proj), { code: "INVALID_INPUT" });
+  assert.equal(m.mainAbility(proj, "entry").ability, "Only");
+});
+
 test("run module selection follows the device type (phone vs watch entry)", () => {
   const mod = (name, type, deviceTypes) => ({ name, type, deviceTypes, root: "/x/" + name, target: "default" });
   const project = { root: "/x", product: "default", products: ["default"], modules: [
@@ -462,12 +518,15 @@ test("emulator CLI failures are detected from output (it exits 0)", () => {
 test("signed profile summary is parsed from the p7b payload", () => {
   const payload = JSON.stringify({ "version-name": "2.0.0", type: "debug", "bundle-info": { "bundle-name": "com.a.b", "developer-id": "d1", "development-certificate": "-----BEGIN CERTIFICATE-----\n{x}\n-----END" }, "debug-info": { "device-ids": ["u1", "u2"] }, validity: { "not-before": 1, "not-after": 4102444800 }, acls: { "allowed-acls": ["ohos.permission.X"] } });
   const p7b = Buffer.concat([Buffer.from([0x30, 0x82, 0x10, 0x00]), Buffer.from(payload), Buffer.from([0xa0, 0x82, 0x7b, 0x7d])]);
-  const s = m.profileSummary(p7b);
+  const { summary: s, payload: parsed } = m.signedProfile(p7b);
+  assert.deepEqual(parsed, JSON.parse(payload));
   assert.equal(s.bundle, "com.a.b");
   assert.equal(s.devices, 2);
   assert.equal(s.expired, false);
   assert.deepEqual(s.acl_permissions, ["ohos.permission.X"]);
-  assert.equal(m.profileSummary(Buffer.from("not a profile")), undefined);
+  assert.equal(m.signedProfile(Buffer.from("not a profile")), undefined);
+  assert.throws(() => m.signedProfile(Buffer.from('{"version-name":"2",broken}')), { code: "SIGN_MATERIAL_INVALID" });
+  assert.throws(() => m.signedProfile(Buffer.from(payload.replace("4102444800", '"bad-date"'))), { code: "SIGN_MATERIAL_INVALID" });
 });
 
 test("ArkTS checker: braces in comments/strings and HMS containers are not errors", async () => {
@@ -475,7 +534,8 @@ test("ArkTS checker: braces in comments/strings and HMS containers are not error
   const chk = createRequire(import.meta.url)(path.join(root, "resources/vendor/arkts-check.cjs"));
   const dir = fs.mkdtempSync(path.join(out, "chk-"));
   const write = (name, text) => { const f = path.join(dir, name); fs.writeFileSync(f, text); return f; };
-  const rules = (fn, f) => fn([f], dir).map((d) => d.rule);
+  const components = new Map([["Image", "atomic"], ["Column", "container"], ["HdsNavigation", "container"]]);
+  const rules = (fn, f) => fn([f], dir, components).map((d) => d.rule);
   // A commented-out `Text() {` used to keep the scan "inside" the builder: every later method was flagged.
   const comment = write("A.ets", "@Component\nstruct A {\n  @Builder\n  item() {\n    Column() {\n      // Text() {\n      Text('a')\n    }\n  }\n  private later(): number {\n    const v: number = 1;\n    for (let i = 0; i < 2; i++) {}\n    return v;\n  }\n  build() { this.item() }\n}\n");
   assert.deepEqual(rules(chk.validateBuilderBodyStatements, comment), []);
@@ -497,10 +557,50 @@ test("ArkTS checker: braces in comments/strings and HMS containers are not error
   // @Entry root: an atomic component is an error; an unknown/custom component is not judged.
   const leaf = write("D.ets", "@Entry\n@Component\nstruct D {\n  build() {\n    Image('x')\n  }\n}\n");
   assert.deepEqual(rules(chk.validateEntryBuildRootNode, leaf), ["entry-build-root-node"]);
+  // A name absent from this SDK can also be a custom component.
+  assert.deepEqual(chk.validateEntryBuildRootNode([leaf], dir, new Map()), []);
   const custom = write("E.ets", "@Entry\n@Component\nstruct E {\n  build() {\n    HdsNavigation(this.stack) {\n      Text('x')\n    }\n  }\n}\n");
   assert.deepEqual(rules(chk.validateEntryBuildRootNode, custom), []);
   const commented = write("F.ets", "@Entry\n@Component\nstruct F {\n  build() {\n    // Row() {\n    Column() {\n      Text('x')\n    }\n  }\n}\n");
   assert.deepEqual(rules(chk.validateEntryBuildRootNode, commented), []);
+});
+
+test("ArkTS checker reads only the chosen SDK and rejects damaged inputs before diagnosis", async () => {
+  const { createRequire } = await import("node:module");
+  const chk = createRequire(import.meta.url)(path.join(root, "resources/vendor/arkts-check.cjs"));
+  const dir = fs.mkdtempSync(path.join(out, "checker-metadata-"));
+  const sdk = path.join(dir, "sdk"), ets = path.join(sdk, "openharmony/ets");
+  const components = path.join(ets, "build-tools/ets-loader/components");
+  fs.mkdirSync(components, { recursive: true });
+  const descriptor = path.join(components, "demo.json");
+  assert.throws(() => chk.loadSdkComponentKinds(sdk), /component/i);
+  fs.writeFileSync(descriptor, "{");
+  assert.throws(() => chk.loadSdkComponentKinds(sdk), /demo.json/);
+  fs.writeFileSync(descriptor, JSON.stringify({ name: "CustomLeaf", atomic: true }));
+  assert.deepEqual([...chk.loadSdkComponentKinds(sdk)], [["CustomLeaf", "atomic"]]);
+  fs.writeFileSync(descriptor, JSON.stringify({ name: "CustomLeaf", atomic: false }));
+  assert.deepEqual([...chk.loadSdkComponentKinds(sdk)], [["CustomLeaf", "container"]]);
+  const metadata = path.join(ets, "oh-uni-package.json");
+  fs.writeFileSync(metadata, JSON.stringify({ apiVersion: "26", platformVersion: "26.0.0" }));
+  const profile = path.join(dir, "build-profile.json5");
+  fs.writeFileSync(profile, "{app:{products:[{name:'phone'},{name:'car'}]}}");
+  assert.throws(() => chk.readProjectSdkConfig(dir, sdk), /product/i);
+  const selected = chk.readProjectSdkConfig(dir, sdk, "phone");
+  assert.equal(selected.compatibleSdkVersion, 26);
+  assert.equal(selected.sdkInfo, "26.0.0");
+  fs.writeFileSync(profile, "{app:{products:[{name:'phone',compatibleSdkVersion:'26.0.0'}]}}");
+  assert.equal(chk.readProjectSdkConfig(dir, sdk).compatibleSdkVersion, 26);
+  fs.writeFileSync(profile, "{app:{products:[{name:'phone',compatibleSdkVersion:'6.1.1(24)'}]}}");
+  assert.equal(chk.readProjectSdkConfig(dir, sdk).compatibleSdkVersion, 24);
+  fs.writeFileSync(profile, "{app:{products:[{name:'phone',compatibleSdkVersion:'wrong'}]}}");
+  assert.throws(() => chk.readProjectSdkConfig(dir, sdk), /compatibleSdkVersion/);
+  fs.writeFileSync(profile, "{app:{products:[{name:'phone'}]}}");
+  fs.writeFileSync(metadata, "{");
+  assert.throws(() => chk.readProjectSdkConfig(dir, sdk), /oh-uni-package.json/);
+  const element = path.join(dir, "entry/src/main/resources/base/element");
+  fs.mkdirSync(element, { recursive: true });
+  fs.writeFileSync(path.join(element, "string.json"), "{");
+  assert.throws(() => chk.loadAppResourceNames(dir, [], [path.join(dir, "entry")]), /string.json/);
 });
 
 test("ArkTS checker: resources of nested modules, AppScope and local libs; comments/strings; directory names", async () => {
@@ -515,12 +615,15 @@ test("ArkTS checker: resources of nested modules, AppScope and local libs; comme
   put("libs/vendor/x/src/main/resources/base/element/string.json", JSON.stringify({ string: [{ name: "vendor_s", value: "x" }] }));
   const lib = put("features/sub/lib/src/main/ets/A.ets", "Text($r('app.string.nested_s'))\nText($r('app.color.app_c'))\nText($r('app.string.entry_s'))\n// Text($r('app.string.nope_c'))\nText(\"$r('app.string.nope_s')\")\nText($r('app.string.missing'))\n");
   const vendor = put("libs/vendor/x/src/main/ets/V.ets", "Text($r('app.string.vendor_s'))\n");
-  const found = chk.validateAppResources([lib, vendor], proj).map((d) => `${path.basename(d.file)}:${d.line}`);
+  const profile = chk.parseJson5(fs.readFileSync(path.join(proj, "build-profile.json5"), "utf8"));
+  const roots = chk.selectModules(proj, profile.modules, "default").modules.map(m => m.root);
+  const names = chk.loadAppResourceNames(proj, [lib, vendor], roots);
+  const found = chk.validateAppResources([lib, vendor], proj, names).map((d) => `${path.basename(d.file)}:${d.line}`);
   assert.deepEqual(found, ["A.ets:6"], "only the really missing resource is reported");
   put("entry/src/main/resources/zz-bogus/element/x.json", "{}");
   put("entry/src/main/resources/zz_ZX/element/x.json", "{}");
   put("features/sub/lib/src/main/resources/dark/bad/x.txt", "");
-  const dirs = chk.validateResourceDirNames(proj).map((d) => d.file.split(path.sep).slice(-2).join("/"));
+  const dirs = chk.validateResourceDirNames(proj, roots).map((d) => d.file.split(path.sep).slice(-2).join("/"));
   assert.deepEqual(dirs.sort(), ["dark/bad", "resources/zz-bogus"]);
 });
 
@@ -529,7 +632,7 @@ test("cloud answers: labelled by text found in official docs, not by title; offi
   const navDoc = "Navigation组件是路由导航的根视图容器，一般作为页面的根容器使用，其内部默认包含了标题栏、内容区和工具栏。NavPathStack提供pushPath等路由跳转接口。";
   const otherDoc = "# 获取和注销Token\n public class TokenAbilitySlice extends AbilitySlice { private static final HiLogLabel LABEL = null; }";
   const docs = { "push/get-token": pushDoc, "arkui/navigation": navDoc, "java/token": otherDoc };
-  const lookup = async () => Object.entries(docs).map(([id, text]) => ({ id, text }));
+  const lookup = async function* () { yield new Map(Object.entries(docs).map(([id, text]) => [id, m.windows(text)])); };
   const sec = (n, title, body) => `[${n}]网页标题：${title}|||网页时间：|||网页分类：无|||网页内容：${body}\n`;
   const content = sec(1, "Push Kit 从入门到精通：全指南", "一、引言：我在项目里踩了很多坑，这篇文章记录我自己的实践经验和心得体会，".repeat(8))
     + sec(2, "HarmonyOS 在线和离线推送（API12+）", `问题解答：${pushDoc}`) // community-looking title, official text
@@ -556,7 +659,7 @@ test("cloud excerpts include truncation marks in the available character budget"
     for (const room of [299, 300, 301, 599, 600, 601, 602, 1200]) {
       for (const length of [room - 1, room, room + 1]) {
         const text = "字".repeat(length);
-        const packed = m.packCloudSections([...first, { n: 2, origin: "community", text }], prefix.length + room);
+        const packed = m.packCloudSections([...first, { n: 2, origin: "unverified", text }], prefix.length + room);
         assert.ok(packed.content.length <= prefix.length + room);
         if (room < 300) assert.equal(packed.shown.has(2), false);
         else if (length <= Math.min(600, room)) {
@@ -571,7 +674,7 @@ test("cloud excerpts include truncation marks in the available character budget"
       }
     }
   }
-  const capped = m.packCloudSections([{ n: 1, origin: "community", text: "x".repeat(700) }], 1000);
+  const capped = m.packCloudSections([{ n: 1, origin: "unverified", text: "x".repeat(700) }], 1000);
   assert.equal(capped.content, "x".repeat(600) + "…\n");
 });
 
@@ -583,11 +686,17 @@ test("cloud source hints never establish official provenance and lookup failures
     "An official document may be newer than the local package. A missing search result does not identify its publisher.",
   ];
   const content = bodies.map((body, i) => sec(i + 1, body)).join("");
-  const unmatched = await m.labelCloudSources(content, async () => []);
+  const unmatched = await m.labelCloudSources(content, async function* () { yield new Map(); });
   assert.ok(unmatched.sources.every((s) => s.origin === "unverified"));
   assert.doesNotMatch(unmatched.content, /【官方文档/);
-  const failed = await m.labelCloudSources(content, async () => { throw new Error("official document unavailable"); });
-  assert.ok(failed.sources.every((s) => s.origin === "unverified" && /official document unavailable/.test(s.why) && /official document unavailable/.test(s.verification_error)));
+  let calls = 0;
+  await assert.rejects(m.labelCloudSources(content, async function* () {
+    calls++;
+    throw new Error("official document unavailable");
+  }), /official document unavailable/);
+  assert.equal(calls, 1);
+  const withoutPack = await m.labelCloudSources(content);
+  assert.ok(withoutPack.sources.every((s) => s.origin === "unverified" && s.why === "local pack unavailable"));
 });
 
 test("device-compatibility: build warnings summarized, capability hints instead of 'missing dependency'", () => {
@@ -698,6 +807,45 @@ test("native crash and freeze keep fault-thread and app-frame attribution", () =
   assert.equal(pf.type, "appfreeze"); assert.equal(pf.kind, "THREAD_BLOCK_6S"); assert.ok(pf.app_frames.length >= 1);
 });
 
+test("missing dependency data differs from unreadable project manifests and corrupt stamps", () => {
+  const root = fs.mkdtempSync(path.join(out, "dependencies-")), project = { root, modules: [] };
+  fs.writeFileSync(path.join(root, "build-profile.json5"), "{}");
+  assert.equal(m.readDependencyStamp(project), undefined);
+  const original = m.dependencyStamp(project);
+  const manifest = path.join(root, "oh-package.json5");
+  fs.writeFileSync(manifest, "{}");
+  assert.notEqual(m.dependencyStamp(project), original);
+  fs.unlinkSync(manifest);
+  fs.mkdirSync(manifest);
+  assert.throws(() => m.dependencyStamp(project), { code: "EISDIR" });
+  const stamp = path.join(root, ".hvigor", "deveco-mcp-deps.sha256");
+  fs.mkdirSync(path.dirname(stamp));
+  fs.writeFileSync(stamp, "broken");
+  assert.throws(() => m.readDependencyStamp(project), { code: "PROJECT_INVALID" });
+  fs.writeFileSync(stamp, original);
+  assert.equal(m.readDependencyStamp(project), original);
+});
+
+test("one broken native compilation database cannot replace the full project index with a partial merge", () => {
+  const root = fs.mkdtempSync(path.join(out, "native-"));
+  const modules = ["first", "second"].map(name => ({ root: path.join(root, name), name }));
+  const files = modules.map(({ root }) => path.join(root, ".cxx", "compile_commands.json"));
+  files.forEach((file, i) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify([{ directory: root, file: i + ".cpp", command: "clang -c " + i + ".cpp" }]));
+  });
+  const project = { root, modules };
+  assert.throws(() => m.findCompileCommands(root), { code: "CONFLICT" });
+  assert.equal(m.mergeCompileCommands(project), 2);
+  const index = path.join(root, ".idea", ".deveco", "cxx", "compile_commands.json"), original = fs.readFileSync(index);
+  assert.equal(m.findCompileCommands(root), index);
+  for (const invalid of ["[", "{}", "[null]", '[{"file":"x.cpp"}]']) {
+    fs.writeFileSync(files[1], invalid);
+    assert.throws(() => m.mergeCompileCommands(project), { code: "PROJECT_INVALID" });
+    assert.deepEqual(fs.readFileSync(index), original);
+  }
+});
+
 test('project root hints are bounded candidates and skip caches without choosing another project', () => {
   const base = path.join(out, 'multi-root');
   const put = (relative) => { const dir = path.join(base, relative); fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, 'build-profile.json5'), '{}'); fs.mkdirSync(path.join(dir, 'AppScope')); fs.writeFileSync(path.join(dir, 'AppScope/app.json5'), '{}'); return dir; };
@@ -794,6 +942,15 @@ test("ArkTS language model uses selected product and applicable module targets",
   assert.equal(phone[0].buildProfileParam.targetName,'p'); assert.equal(phone.length,2);
   assert.equal(watch[0].compatibleSdkLevel,'20'); assert.equal(watch[0].buildProfileParam.targetName,'w'); assert.equal(watch.length,1);
   assert.throws(()=>m.arktsModuleModels(project,out,'missing'),{code:'PRODUCT_AMBIGUOUS'});
+  const lock = path.join(project, 'oh_modules/.ohpm/lock.json5');
+  fs.mkdirSync(path.dirname(lock), {recursive:true});
+  fs.writeFileSync(lock, '{invalid');
+  assert.throws(() => m.arktsModuleModels(project, out), { code: 'PROJECT_INVALID' });
+  fs.writeFileSync(lock, '{}');
+  const pages = path.join(project, 'shared/src/main/resources/base/profile/main_pages.json');
+  fs.mkdirSync(path.dirname(pages), { recursive: true });
+  fs.writeFileSync(pages, '{"src":true}');
+  assert.throws(() => m.arktsModuleModels(project, out), { code: 'PROJECT_INVALID' });
 });
 
 
@@ -814,8 +971,8 @@ test('language-server indexing identity includes the complete project path and p
 
 test('checker parses JSON5 literally and ignores comments/templates in declaration rules',async()=>{
   const {createRequire}=await import('node:module'), chk=createRequire(import.meta.url)(path.join(root,'resources/vendor/arkts-check.cjs'));
-  assert.deepEqual(chk.parseJson5Loose("{app:{products:[{name:'default',compatibleSdkVersion:'6.1.0(23)'}]}, text: 'comma,} and \\'quote\\'',}"),{app:{products:[{name:'default',compatibleSdkVersion:'6.1.0(23)'}]},text:"comma,} and 'quote'"});
-  assert.throws(()=>chk.parseJson5Loose('{broken'),/Invalid JSON5/);
+  assert.deepEqual(chk.parseJson5("{app:{products:[{name:'default',compatibleSdkVersion:'6.1.0(23)'}]}, text: 'comma,} and \\'quote\\'',}"),{app:{products:[{name:'default',compatibleSdkVersion:'6.1.0(23)'}]},text:"comma,} and 'quote'"});
+  assert.throws(()=>chk.parseJson5('{broken'),/Invalid JSON5/);
   const dir=fs.mkdtempSync(path.join(out,'syntax-')), file=path.join(dir,'Main.ets');
   const fake='/*\n@Entry\n@ComponentV2\nstruct Fake {}\n*/\nconst message = `\n@Entry\n@Local x: number = 0\n`\n';
   fs.writeFileSync(file,fake+'@Entry\n@Component\nstruct Main {\n @State x: number = 0\n build() { Text("x") }\n}\n');
@@ -836,7 +993,7 @@ test('unrelated ObservedV2 declarations cannot classify a local imported type by
 });
 
 test('checker confirms repeated component arguments against every same-name declaration', async t => {
-  const { validateRegularPropertyInit, validateNavDestinationRoot } = await import('../../resources/vendor/arkts-check.cjs');
+  const { collectProjectEtsFiles, validateRegularPropertyInit, validateNavDestinationRoot } = await import('../../resources/vendor/arkts-check.cjs');
   const project = fs.mkdtempSync(path.join(out, 'component-declarations-'));
   const dir = path.join(project, 'entry/src/main/ets');
   fs.mkdirSync(dir, { recursive: true });
@@ -859,12 +1016,15 @@ test('checker confirms repeated component arguments against every same-name decl
       fs.writeFileSync(alias, `@Component\nstruct ${name} {\n @Param value: number = 0\n}`);
       fs.writeFileSync(card, `@ComponentV2\nstruct Card {\n value: number = 0\n build() {\n ${rootNode}() {}\n }\n}`);
       unrelatedReads = 0;
-      const issues = validateRegularPropertyInit([caller], project);
+      const files = collectProjectEtsFiles([project]);
+      const issues = validateRegularPropertyInit([caller], project, files);
       assert.deepEqual(issues.map(d => d.rule), Array(name === 'Card' ? 0 : calls).fill('regular-property-init'));
       assert.ok(unrelatedReads <= 1, 'more calls should not rescan unrelated declarations');
-      assert.equal(validateNavDestinationRoot([caller], project).length, rootNode === 'NavDestination' ? 0 : 1);
+      const components = new Map([['Column', 'container'], ['NavDestination', 'container']]);
+      assert.equal(validateNavDestinationRoot([caller], project, components, files).length, rootNode === 'NavDestination' ? 0 : 1);
       failNextAliasRead = true;
-      assert.deepEqual(validateRegularPropertyInit([caller], project), issues);
+      assert.throws(() => validateRegularPropertyInit([caller], project, files), /temporarily unreadable declaration/);
+      assert.deepEqual(validateRegularPropertyInit([caller], project, files), issues);
     }
   }
 });
@@ -875,14 +1035,14 @@ test('warm checker rechecks dependencies and auto-fix rolls back every later fai
   const load=(fakeFs,hooks)=>{
     const localRequire=name=>name==='fs'?fakeFs:req(name);localRequire.cache={};
     const module={exports:{}};
-    vm.runInNewContext(source+"\nmodule.exports.configure=(h)=>{runChecker=h.check;computeProjectDiagnostics=h.project;findDevecoHome=()=>'/fixture';findEtsLoader=()=>'/fixture';readProjectSdkConfig=()=>({});if(h.edits)buildFileEdits=h.edits};module.exports.applyAutoFixes=applyAutoFixes;",{require:localRequire,module,exports:module.exports,process,console,Buffer});
+    vm.runInNewContext(source+"\nmodule.exports.configure=(h)=>{runChecker=h.check;computeProjectDiagnostics=h.project;readProjectSdkConfig=()=>({modules:[]});if(h.edits)buildFileEdits=h.edits};module.exports.applyAutoFixes=applyAutoFixes;",{require:localRequire,module,exports:module.exports,process,console,Buffer});
     module.exports.configure(hooks);return module.exports;
   };
   const dir=fs.mkdtempSync(path.join(out,'checker-failure-')), a=path.join(dir,'Main.ets'), b=path.join(dir,'Model.ets');
   fs.writeFileSync(a,"import {\n Model\n} from './Model'\nconst value = new Model()");fs.writeFileSync(b,'before');let calls=0;
   const warm=load(fs,{project:()=>[],check:()=>{calls++;return fs.readFileSync(b,'utf8')==='after'?[{file:'Main.ets',line:1,column:1,severity:'error',message:'changed dependency'}]:[]}});
-  assert.equal(warm.runCheck({project:dir,files:[a],fix:false,cache:true}).summary.errorCount,0);
-  fs.writeFileSync(b,'after');assert.equal(warm.runCheck({project:dir,files:[a],fix:false,cache:true}).summary.errorCount,1);assert.equal(calls,2);
+  assert.equal(warm.runCheck({project:dir,files:[a],fix:false,etsLoaderPath:'/fixture'}).summary.errorCount,0);
+  fs.writeFileSync(b,'after');assert.equal(warm.runCheck({project:dir,files:[a],fix:false,etsLoaderPath:'/fixture'}).summary.errorCount,1);assert.equal(calls,2);
   for(const failure of ['second-write','project-check','sdk-check','restore']){
     fs.writeFileSync(a,'originalA');fs.writeFileSync(b,'originalB');let edits=0;
     const fake=Object.create(fs);fake.writeFileSync=(file,content,...rest)=>{
@@ -892,7 +1052,7 @@ test('warm checker rechecks dependencies and auto-fix rolls back every later fai
     };
     const checker=load(fake,{project:()=>{if(failure==='project-check')throw new Error('project check failed');return []},check:()=>{throw new Error('SDK check failed')},edits:(content,diags)=>[{start:0,end:content.length,text:'fixed',diag:diags}]});
     const diagnostics=[a,b].map(file=>({file,line:1,column:1,severity:'error',message:'fixable'}));
-    assert.throws(()=>checker.applyAutoFixes(diagnostics,{projectPath:dir,files:[a,b]}),error=>{
+    assert.throws(()=>checker.applyAutoFixes(diagnostics,{projectPath:dir,roots:[dir],files:[a,b],projectFiles:[a,b]}),error=>{
       if(failure==='restore'){assert.match(error.message,/rollback incomplete/);assert.equal(error.rollback_failures[0].file,a)}
       else assert.match(error.message,/edits were rolled back/);
       return true;
@@ -916,12 +1076,16 @@ test('checker recomputes project diagnostics after fixes and reverts without dup
   for (const revert of [false, true]) {
     fs.writeFileSync(file, 'original');
     const initial = projectDiag('original project issue');
-    const env = { projectPath: dir, files: [file, other], projectDiagnostics: [initial] };
+    const env = { projectPath: dir, roots: [dir], files: [file, other], projectFiles: [file, other], projectDiagnostics: [initial] };
     chk.configure({
       edits: (content, diags, options) => options.abs === file ? [{ start: 0, end: content.length, text: 'fixed', diag: diags }] : [],
       project: () => [projectDiag(fs.readFileSync(file, 'utf8') === 'fixed' ? 'updated project issue' : 'original project issue')],
       check: () => [...env.projectDiagnostics, ...(revert ? [fixable, { ...fixable, line: 2, message: 'regression' }] : [])],
     });
+    fs.rmSync(other, { force: true });
+    assert.throws(() => chk.applyAutoFixes([initial, fixable, unrelated], env), /ENOENT/);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'original');
+    fs.writeFileSync(other, 'unrelated');
     const result = chk.applyAutoFixes([initial, fixable, unrelated], env);
     const messages = Array.from(result.diagnostics, d => d.message);
     assert.equal(messages.filter(m => m.includes('project issue')).length, 1);
@@ -974,6 +1138,7 @@ test("profilerRuntime detects official CLT jar and extractLaunchMetrics computes
   fs.writeFileSync(path.join(cltRoot, "tool/jre/release"), 'JAVA_VERSION="24.0.1"\n');
   fs.writeFileSync(javaBin, "stub");
   fs.writeFileSync(jarPath, "stub-jar");
+  fs.writeFileSync(path.join(cltRoot, "version.txt"), "Version: 26.1.0.428");
   fs.writeFileSync(propPath, "cli.mode=local\n");
   const rt = m.profilerRuntime({ kind: "clt", root: cltRoot, content: cltRoot, components: { java: javaBin } });
   assert.equal(rt?.engine, "profiler_cli");

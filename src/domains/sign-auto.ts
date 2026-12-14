@@ -9,21 +9,22 @@ import { atomicWrite, readJson5, sha256 } from "../core/files.js";
 import { run } from "../core/proc.js";
 import { toolchain } from "../core/toolchain.js";
 import { listTargets } from "./device.js";
-import { decryptPassword, encryptPassword, existingSigning, listCertificates, listDevices, registerDevice, request, download, signer, projectAclPermissions, profilePayload, profileSummary, teamId } from "./sign.js";
+import { decryptPassword, encryptPassword, existingSigning, listCertificates, confirmCertificate, issueCertificate, registerDevices, signingDevice, type SigningDevice, request, download, signer, projectAclPermissions, signedProfile, teamId } from "./sign.js";
 
 export interface AutoInput { project: string; product?: string; team?: string; acl?: string[]; force?: boolean; type?: "debug" | "release" }
 type Context = StepContext<AutoInput>;
 interface Prepared {
-  root: string; product: string; bundle: string; team: string; dir: string; lock: string; type?: "debug" | "release"; signingConfig?: string;
+  root: string; product: string; bundle: string; team: string; dir: string; lock: string; type: "debug" | "release"; signingConfig: string; devices: SigningDevice[];
   previous: string; certName: string; beforeIds: string[]; password: string; acl: string[];
 }
 const prepared = (ctx: Context) => {
   invariant(!ctx.outputs.compensation?.closed, "SIGN_ATTEMPT_CLOSED", "This signing attempt was compensated; start a new sign auto job");
   const p = ctx.outputs.prepare as Prepared;
+  invariant(p.signingConfig && p.type && Array.isArray(p.devices), "SIGN_ATTEMPT_CLOSED", "Signing attempt lacks a verified device plan");
   invariant(!fs.existsSync(path.join(p.dir, "compensation.json")), "SIGN_ATTEMPT_CLOSED", "Signing compensation was started; reconcile cleanup before starting a new attempt");
   return p;
 };
-const file = (p: Prepared, ext: string) => path.join(p.dir, `${p.type === "release" ? "release" : "debug"}.${ext}`);
+const file = (p: Prepared, ext: string) => path.join(p.dir, `${p.type}.${ext}`);
 const uncertain = (stage: string, cause?: unknown) => new ToolError("EFFECT_UNCERTAIN", `Auto signing ${stage} may have executed; existing signing remains unchanged`,
   { stage, ...(cause instanceof Error ? { cause: cause.message } : {}) }, "Inspect AGC and job status detail=true, then resume to reconcile. Force never repeats uncertain certificate/profile creation.");
 function releaseLock(ctx: Context, p: Prepared) {
@@ -48,7 +49,7 @@ export async function prepare(ctx: Context): Promise<Prepared> {
     : existingSigning(root, product);
   invariant(!current || ctx.input.force, "SIGN_CONFIGURED", "Project already has signing; nothing changed", current, "Build with existing signing, or explicitly request force=true to prepare a replacement (requires free certificate quota)");
   invariant(!current || current.source === "build-profile.json5", "SIGN_CONFIGURED", `Signing comes from ${current?.source}; edit that override instead`);
-  const team = await teamId(ctx.input.team, true);
+  const team = await teamId(ctx.input.team, "write", ctx.signal);
   const base = path.join(os.homedir(), ".ohos", "config");
   fs.mkdirSync(base, { recursive: true, mode: 0o700 });
   const lock = path.join(base, `.auto-${sha256(root).slice(0, 24)}.lock`);
@@ -59,7 +60,16 @@ export async function prepare(ctx: Context): Promise<Prepared> {
     fs.rmSync(dir, { recursive: true, force: true });
     fs.mkdirSync(dir, { mode: 0o700 });
     const password = crypto.randomBytes(16).toString("hex");
-    const p: Prepared = { root, product, type, signingConfig, bundle: project.bundleName, team, dir, lock,
+    const devices = new Map<string, SigningDevice>();
+    if (type === "debug") {
+      for (const target of await listTargets(ctx.signal)) {
+        const device = await signingDevice(target, ctx.signal);
+        const previous = devices.get(device.udid);
+        invariant(!previous || previous.deviceType === device.deviceType, "DEVICE_OUTPUT_INVALID", "Conflicting types for one physical device");
+        devices.set(device.udid, device);
+      }
+    }
+    const p: Prepared = { root, product, type, signingConfig, devices: [...devices.values()], bundle: project.bundleName, team, dir, lock,
       previous: sha256(fs.readFileSync(path.join(root, "build-profile.json5"))), certName: `auto_${type}_${ctx.job_id}.cer`,
       beforeIds: (await listCertificates(team, ctx.signal)).map((c) => c.id), password: "",
       acl: [...new Set([...projectAclPermissions(project.modules).acl, ...(ctx.input.acl ?? [])])] };
@@ -75,38 +85,21 @@ export async function prepare(ctx: Context): Promise<Prepared> {
   }
 }
 
-async function ownedCertificate(p: Prepared, signal?: AbortSignal) {
-  const list = (await listCertificates(p.team, signal)).filter((c) => c.name === p.certName && !p.beforeIds.includes(c.id));
-  invariant(list.length <= 1, "EFFECT_UNCERTAIN", "Multiple certificates match the exclusive attempt name; inspect AGC");
-  return list[0];
-}
 export async function reconcileCertificate(ctx: Context) {
   const p = prepared(ctx);
   ownsLock(ctx, p);
-  // Absence does not prove that a disconnected POST was not accepted. Never reissue it.
-  return ownedCertificate(p, ctx.signal);
+  return confirmCertificate(p, ctx.signal);
 }
 export async function certificate(ctx: Context) {
   const p = prepared(ctx);
   ownsLock(ctx, p);
   ctx.signal.throwIfAborted();
-  try {
-    await request(p.team, "/api/cps/harmony-cert-manage/v1/cert/add", "POST", { csr: fs.readFileSync(file(p, "csr"), "utf8"), certName: p.certName, certType: p.type === "release" ? "2" : "1" }, ctx.signal);
-    const cert = await ownedCertificate(p, ctx.signal);
-    if (!cert) throw uncertain("certificate");
-    return cert;
-  } catch (error) {
-    if (error instanceof ToolError && error.code === "SIGN_CLOUD_REJECTED") throw error;
-    throw uncertain("certificate", error);
-  }
+  return issueCertificate(p, fs.readFileSync(file(p, "csr"), "utf8"), ctx.signal);
 }
-export async function devices(ctx: Context) {
+export async function devices(ctx: Context, reconcile = false) {
   const p = prepared(ctx);
-  for (const target of await listTargets(ctx.signal)) {
-    // registerDevice reconciles by UDID before writing; registration cannot be rolled back.
-    try { await registerDevice(p.team, target, ctx.signal); } catch (error) { ctx.signal.throwIfAborted(); ctx.log(`device registration: ${(error as Error).message}`); }
-  }
-  const list = await listDevices(p.team, ctx.signal);
+  ownsLock(ctx, p);
+  const { list } = await registerDevices(p.team, p.devices, ctx.signal, reconcile);
   invariant(list.length, "DEVICE_UNAVAILABLE", "No registered devices; keep existing signing and register a device explicitly");
   return { ids: list.map((d) => d.id), udids: list.map((d) => d.udid.toUpperCase()) };
 }
@@ -114,7 +107,7 @@ export async function profile(ctx: Context) {
   const p = prepared(ctx);
   ownsLock(ctx, p);
   ctx.signal.throwIfAborted();
-  invariant(ctx.outputs.certificate.type === (p.type ?? "debug"), "SIGN_MATERIAL_INVALID", "New certificate type differs from the requested signing type");
+  invariant(ctx.outputs.certificate.type === p.type, "SIGN_MATERIAL_INVALID", "New certificate type differs from the requested signing type");
   try {
     const result = await request(p.team, `/api/cps/provision-manage/v1/ide/${p.type === "release" ? "real" : "test"}/provision/add`, "POST", {
       certList: [ctx.outputs.certificate.id], packageName: p.bundle,
@@ -125,7 +118,7 @@ export async function profile(ctx: Context) {
     // Persist the URL as the receipt. AGC returns no deletable profile id; never invent one.
     return { object: result.provisionFileUrl as string, deletion: "IDE endpoint returns no profile id" };
   } catch (error) {
-    if (error instanceof ToolError && error.code === "SIGN_CLOUD_REJECTED") throw error;
+    if (error instanceof ToolError && ["SIGN_CLOUD_REJECTED", "AUTH_REQUIRED"].includes(error.code)) throw error;
     throw uncertain("profile", error);
   }
 }
@@ -133,7 +126,7 @@ export async function profile(ctx: Context) {
 /** Check file integrity, validity, bundle and key correspondence before publishing references. */
 export async function material(ctx: Context) {
   const p = prepared(ctx);
-  invariant(ctx.outputs.certificate.type === (p.type ?? "debug"), "SIGN_MATERIAL_INVALID", "New certificate type differs from the requested signing type");
+  invariant(ctx.outputs.certificate.type === p.type, "SIGN_MATERIAL_INVALID", "New certificate type differs from the requested signing type");
   await download(p.team, ctx.outputs.certificate.object, file(p, "cer"), ctx.signal);
   await download(p.team, ctx.outputs.profile.object, file(p, "p7b"), ctx.signal);
   const cert = new crypto.X509Certificate(fs.readFileSync(file(p, "cer")));
@@ -147,15 +140,17 @@ export async function material(ctx: Context) {
   invariant(pem, "SIGN_MATERIAL_INVALID", "Keystore public key could not be read");
   const publicKey = (c: crypto.X509Certificate) => c.publicKey.export({ type: "spki", format: "der" });
   invariant(publicKey(cert).equals(publicKey(new crypto.X509Certificate(pem))), "SIGN_MATERIAL_INVALID", "New certificate does not match the prepared keypair");
-  const bytes = fs.readFileSync(file(p, "p7b")), summary = profileSummary(bytes), payload = profilePayload(bytes);
-  invariant(summary?.bundle === p.bundle && summary.type === (p.type ?? "debug") && summary.expired === false && summary.valid_from && Date.parse(summary.valid_from) <= Date.now(),
+  const profile = signedProfile(fs.readFileSync(file(p, "p7b")));
+  invariant(profile, "SIGN_MATERIAL_INVALID", "Cannot read the new signing profile");
+  const { summary, payload } = profile;
+  invariant(summary.bundle === p.bundle && summary.type === p.type && summary.expired === false && summary.valid_from && Date.parse(summary.valid_from) <= Date.now(),
     "SIGN_MATERIAL_INVALID", "New profile does not match the requested bundle/type or is expired");
   if (p.type !== "release") {
-    const actual = payload?.["debug-info"]?.["device-ids"];
+    const actual = payload["debug-info"]?.["device-ids"];
     invariant(Array.isArray(actual) && JSON.stringify(actual.map((v: string) => v.toUpperCase()).sort()) === JSON.stringify([...ctx.outputs.devices.udids].sort()),
       "SIGN_MATERIAL_INVALID", "New debug profile device identities differ from the requested set");
   }
-  const embedded = payload?.["bundle-info"]?.[p.type === "release" ? "distribution-certificate" : "development-certificate"];
+  const embedded = payload["bundle-info"]?.[p.type === "release" ? "distribution-certificate" : "development-certificate"];
   invariant(typeof embedded === "string" && new crypto.X509Certificate(embedded).raw.equals(cert.raw), "SIGN_MATERIAL_INVALID", "New profile is bound to a different certificate");
   invariant(p.acl.every((permission) => summary.acl_permissions?.includes(permission)), "SIGN_MATERIAL_INVALID", "New profile is missing requested ACL permissions");
   await signer(["verify-profile", "-inFile", file(p, "p7b")], ctx.signal);
@@ -163,13 +158,13 @@ export async function material(ctx: Context) {
 }
 function committed(p: Prepared) {
   const config = readJson5(path.join(p.root, "build-profile.json5")) as any;
-  const entry = config.app.signingConfigs?.find((c: any) => c.name === (p.signingConfig ?? p.product));
+  const entry = config.app.signingConfigs?.find((c: any) => c.name === p.signingConfig);
   return entry?.material?.storeFile === file(p, "p12") && entry?.material?.certpath === file(p, "cer") && entry?.material?.profile === file(p, "p7b")
     && (p.type === "release" || config.app.products?.find((v: any) => v.name === p.product)?.signingConfig === p.product);
 }
 function result(ctx: Context, p: Prepared) {
-  const signing_config = p.signingConfig ?? p.product;
-  return { signed: true, scope: "signing_material", type: p.type ?? "debug", signing_config, product: p.product, team: p.team, certificate: ctx.outputs.certificate.id, devices: ctx.outputs.devices?.ids.length ?? 0, acl_permissions: p.acl,
+  const signing_config = p.signingConfig;
+  return { signed: true, scope: "signing_material", type: p.type, signing_config, product: p.product, team: p.team, certificate: ctx.outputs.certificate.id, devices: ctx.outputs.devices?.ids.length ?? 0, acl_permissions: p.acl,
     files: { p12: file(p, "p12"), cer: file(p, "cer"), p7b: file(p, "p7b") }, previous_material: "retained; never revoked automatically",
     next: p.type === "release" ? { tool: "project", action: "build", project: p.root, product: p.product, mode: "release", task: "assembleApp", signing_config }
       : { tool: "run", action: "build_run", project: p.root } };
@@ -187,7 +182,7 @@ export async function commit(ctx: Context) {
   const original = fs.readFileSync(profilePath);
   invariant(sha256(original) === p.previous, "CONFLICT", "Project signing configuration changed during preparation; nothing overwritten");
   const config = JSON5.parse(original.toString()) as any;
-  const signingConfig = p.signingConfig ?? p.product;
+  const signingConfig = p.signingConfig;
   config.app.signingConfigs = (config.app.signingConfigs ?? []).filter((c: any) => c.name !== signingConfig);
   config.app.signingConfigs.push({ name: signingConfig, type: "HarmonyOS", material: { certpath: file(p, "cer"), keyAlias: "debugKey", keyPassword: p.password,
     profile: file(p, "p7b"), signAlg: "SHA256withECDSA", storeFile: file(p, "p12"), storePassword: p.password } });

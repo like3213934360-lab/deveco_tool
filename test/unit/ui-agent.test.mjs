@@ -4,23 +4,18 @@ import net from "node:net";
 import path from "node:path";
 import { once } from "node:events";
 import { after, test } from "node:test";
+import { serveAgent } from "../support/hypium.mjs";
 import { importFixture } from "../support/bundle.mjs";
 import { temporaryDirectory } from "../support/workspace.mjs";
 
 const work = temporaryDirectory("ui-agent"), bundle = path.join(work, "agent.mjs");
-const { agentRpc, mp4Video, settledRotation } = await importFixture(bundle, { entryPoints: [path.resolve("src/domains/ui.ts")] });
+const { agentRpc, mp4Video, settledRotation } = await importFixture(bundle, { stdin: { contents: 'export { agentRpc } from "./src/domains/ui-agent.ts"; export { settledRotation } from "./src/domains/ui.ts"; export { mp4Video } from "./src/domains/ui-media.ts";', resolveDir: process.cwd() } });
 after(() => fs.rmSync(work, { recursive: true, force: true }));
 async function connection(t, onRequest) {
-  const sockets = new Set();
-  const server = net.createServer((socket) => {
-    sockets.add(socket); socket.on("error", () => {}); socket.on("close", () => sockets.delete(socket));
-    let pending = "";
-    socket.on("data", (c) => { pending += c; let request; try { request = JSON.parse(pending); } catch { return; } pending = ""; onRequest(socket, request); });
-  });
-  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const server = await serveAgent(t, onRequest);
   const socket = net.createConnection({ host: "127.0.0.1", port: server.address().port }); socket.on("error", () => {});
   await once(socket, "connect");
-  t.after(async () => { socket.destroy(); for (const peer of sockets) peer.destroy(); await new Promise((r) => server.close(r)); });
+  t.after(() => socket.destroy());
   return socket;
 }
 
@@ -39,11 +34,43 @@ test("100 agent replies with fragmented UTF-8 do not leak listeners or timers", 
   assert.equal(calls, 100);
 });
 
+test("nested results, escaped quotes and braces can straddle TCP chunks", async t => {
+  const result = { text: 'A}"\\{', nested: { value: "鸿蒙" } };
+  const socket = await connection(t, peer => {
+    const reply = JSON.stringify({ result });
+    const cut = reply.indexOf("\\") + 1;
+    peer.write(reply.slice(0, cut));
+    setImmediate(() => {
+      peer.write(reply.slice(cut, -1));
+      setImmediate(() => peer.write("}"));
+    });
+  });
+  assert.deepEqual(await agentRpc(socket, "Driver.create", "", []), result);
+});
+
+test("invalid reply types fail immediately and the limit counts bytes, not UTF-16 code units", async t => {
+  for (const reply of ["null", "[]", "{}", '{"pts":1234}', "{invalid}", Buffer.from([123, 34, 255, 34, 58, 49, 125]), JSON.stringify({ result: "鸿".repeat(1400000) })]) {
+    const socket = await connection(t, peer => peer.write(reply));
+    await assert.rejects(agentRpc(socket, "Driver.create", "", [], undefined, 3000), { code: "UI_AGENT_FAILED", details: { outcome: "unknown" }, retryable: false });
+    assert.equal(socket.listenerCount("data"), 0);
+  }
+});
+
 test("agent disconnect is bounded, carries uncertainty and never replays a sent action", async (t) => {
   let calls = 0;
   const socket = await connection(t, (peer) => { calls++; peer.destroy(); });
-  await assert.rejects(agentRpc(socket, "Driver.mouseClick", "driver", [1, 2]), (e) => e.code === "UI_AGENT_CONNECTION" && /unknown/.test(e.message));
+  await assert.rejects(agentRpc(socket, "Driver.mouseClick", "driver", [1, 2]), (e) => e.code === "UI_AGENT_CONNECTION" && e.details.outcome === "unknown" && /unknown/.test(e.message));
   assert.equal(calls, 1); assert.equal(socket.listenerCount("data"), 0);
+});
+
+test("a sent agent request with no reply expires once and closes the connection", async t => {
+  let calls = 0;
+  const socket = await connection(t, () => { calls++; });
+  await assert.rejects(agentRpc(socket, "Driver.mouseClick", "driver", [1, 2], undefined, 250),
+    { code: "UI_AGENT_TIMEOUT", details: { outcome: "unknown" }, retryable: false });
+  assert.equal(calls, 1);
+  assert.equal(socket.destroyed, true);
+  await assert.rejects(agentRpc(socket, "Driver.mouseClick", "driver", [1, 2]), { code: "UI_AGENT_CLOSED", details: undefined });
 });
 
 test("agent cancellation closes the socket and removes request listeners", async (t) => {
@@ -51,7 +78,7 @@ test("agent cancellation closes the socket and removes request listeners", async
   const sent = new Promise((r) => { received = r; });
   const socket = await connection(t, () => received()); const controller = new AbortController();
   const result = agentRpc(socket, "Driver.mouseClick", "driver", [1, 2], controller.signal);
-  await sent; controller.abort(); await assert.rejects(result, (e) => e.code === "CANCELLED");
+  await sent; controller.abort(); await assert.rejects(result, { code: "CANCELLED", details: { outcome: "unknown" }, retryable: false });
   assert.equal(socket.destroyed, true); assert.equal(socket.listenerCount("data"), 0);
 });
 

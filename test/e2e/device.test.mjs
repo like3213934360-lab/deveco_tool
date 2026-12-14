@@ -30,7 +30,7 @@ struct Index {
   fs.writeFileSync(entry, blocked);
   const verifyHit = async (text) => {
     await ui({ action: "act", op: "click", selector: { key: "Covered" } });
-    assert.equal((await ui({ action: "assert", visible: { key: "HitResult", text, exact: true } })).passed, true);
+    assert.equal((await ui({ action: "assert", visible: { key: "HitResult", text, text_match: "exact" } })).passed, true);
   };
   const warning = await deploy();
   assert.equal(warning.smoke, "PASS", JSON.stringify(warning));
@@ -51,7 +51,7 @@ test("device", async (t) => {
 
   await t.test("run.build_run", async () => {
     const d = await job("run", { action: "build_run", project, target, run_mode: "full", hot_reload: true, wait: 0,
-      assert: { visible: { text: "Hello World", exact: true }, timeout_ms: 8000 } });
+      assert: { visible: { text: "Hello World", text_match: "exact" }, timeout_ms: 8000 } });
     assert.equal(d.result.launch.started, true); assert.equal(d.result.assert.passed, true);
   });
   await t.test("device.shell", async () => {
@@ -172,9 +172,13 @@ test("gestures", async (t) => {
   await t.test("ui.act.batch", async () => {
     await launch();
     const d = await act({ steps: [{ op: "click", selector: { key: "TapBox" } }, { op: "click", selector: { key: "HelloWorld" } }],
-      assert: { visible: { text: "Welcome", exact: true } }, save_flow: { project, id: run } });
+      selectors: [{ key: "TapBox" }, { key: "HelloWorld" }, { key: "MissingControl" }],
+      assert: { visible: { text: "Welcome", text_match: "exact" } }, save_flow: { project, id: run } });
     defer(() => call("ui_flow", { action: "delete", project, id: run }));
-    assert.ok(d); await visible("Welcome"); await text("TapBox", "taps:1");
+    assert.ok(d.passed);
+    assert.deepEqual(d.results.map(row => row.count), [1, 1, 0]);
+    assert.deepEqual(d.results.map(row => row.matches[0]?.text), ["taps:1", "Welcome", undefined]);
+    await visible("Welcome"); await text("TapBox", "taps:1");
   });
 
 });
@@ -187,14 +191,46 @@ test("clear text", async (t) => {
   await ui({ action: "act", op: "input", selector, text: "first" }); await visible("typed:first");
   await ui({ action: "act", op: "clear_text" }); await visible("typed:");
   await ui({ action: "act", op: "input", selector, text: "second" }); await visible("typed:second");
-  const result = await ui({ action: "act", steps: [{ op: "clear_text", selector }], assert: { visible: { text: "typed:", exact: true } } });
+  const result = await ui({ action: "act", steps: [{ op: "clear_text", selector }], assert: { visible: { text: "typed:", text_match: "exact" } } });
   assert.equal(result.passed, true);
 });
 
+test("text replay clears the focused field and uses new values for typing and appending", async (t) => {
+  const { call, job, project, target, ui, launch, visible, defer, run: id } = await app(t);
+  const selector = { key: "Field" }, echo = { key: "Echo" };
+  await launch();
+  const saved = await ui({
+    action: "act", steps: [
+      { op: "input", selector, text: "待清空" },
+      { op: "clear_text", selector },
+      { op: "type", text: "first" },
+      { op: "input", selector, text: "end", append: true },
+    ],
+    selectors: [echo], assert: { visible: echo }, save_flow: { project, id },
+  });
+  assert.ok(saved.passed, JSON.stringify(saved.error));
+  defer(() => call("ui_flow", { action: "delete", project, id }));
+  assert.equal(saved.results[0].matches[0].text, "typed:firstend");
+  const flow = await call("ui_flow", { action: "show", project, id });
+  assert.deepEqual(flow.steps.filter(step => step.value).map(step => step.value), ["${input1}", "${input2}", "${input3}"]);
+  const replay = await job("ui_flow", {
+    action: "replay", project, target, id, variables: { input1: "discard", input2: "second", input3: "tail" }, wait: 0,
+  });
+  assert.equal(replay.result.passed, true);
+  await visible("typed:secondtail");
+});
+
 test("gesture endpoints", async (t) => {
-  const { raw, target, project, run, defer, call, job, ui, visible, launch } = await app(t);
+  const { raw, target, project, run, defer, call, job, ui, visible, file } = await app(t);
   const start = { key: "SwipeLeft" }, end = { key: "SwipeRight" };
-  await launch(); await visible("swipe:none");
+  const entry = path.join(project, file), original = fs.readFileSync(entry);
+  const deploy = () => job("run", { action: "build_run", project, target, run_mode: "full", wait: 0 });
+  defer(async () => {
+    fs.writeFileSync(entry, original);
+    await deploy();
+  });
+  fs.copyFileSync(new URL("../fixtures/gesture-page.ets", import.meta.url), entry);
+  await deploy(); await visible("swipe:none");
   const notFound = await raw("ui", { action: "act", target, op: "swipe", selector: start, to: { key: "missing" } });
   assert.equal(notFound.data.error.code, "UI_NOT_FOUND");
   await visible("swipe:none");
@@ -202,7 +238,7 @@ test("gesture endpoints", async (t) => {
   const d = await ui({ action: "act", steps: [
     { op: "swipe", selector: end, to: start },
     { op: "drag", selector: { key: "DragBox" }, to: { key: "Rows" } },
-  ], assert: { visible: { text: "dragged:1", exact: true } }, save_flow: { project, id: run } });
+  ], assert: { visible: { text: "dragged:1", text_match: "exact" } }, save_flow: { project, id: run } });
   assert.equal(d.passed, true);
   defer(() => call("ui_flow", { action: "delete", project, id: run }));
   await visible("swipe:left");
@@ -214,7 +250,8 @@ test("gesture endpoints", async (t) => {
 });
 
 test("flows", async (t) => {
-  const { call, raw, job, run, target, project, bundle, ui, visible, launch, defer, info } = await app(t);
+  const { call, raw, job, run: token, target, project, bundle, ui, visible, launch, defer, info } = await app(t);
+  const run = token.padEnd(64, "x"); // The maximum flow id must also support a flow- prefixed baseline.
 
   await launch(); await visible("Hello World");
   const flow = (args) => call("ui_flow", { project, ...(["record", "stop", "replay"].includes(args.action) ? { target } : {}), ...args });
@@ -223,12 +260,15 @@ test("flows", async (t) => {
   await t.test("ui_flow.record-stop-list-show-replay", async () => {
     await flow({ action: "record", id: run });
     await ui({ action: "act", op: "click", selector: { key: "HelloWorld" } });
-    assert.equal((await flow({ action: "stop", assert: { visible: { text: "Welcome", exact: true } } })).saved, run);
+    assert.equal((await flow({ action: "stop", assert: { visible: { text: "Welcome", text_match: "exact" } } })).saved, run);
     saved = true;
     assert.ok(JSON.stringify(await flow({ action: "list" })).includes(run));
     assert.ok(JSON.stringify(await flow({ action: "show", id: run })).includes("HelloWorld"));
+    const { visual } = claimBaselines(project, info.model, { visual: `flow-${run}` }, defer);
     const replay = await job("ui_flow", { action: "replay", project, target, id: run, snapshot: true, wait: 0 });
     assert.equal(replay.result.passed, true); await visible("Welcome");
+    assert.equal(replay.result.visual.baseline, "created");
+    assert.equal(fs.realpathSync(replay.result.visual.file), visual);
     const again = await job("ui_flow", { action: "replay", project, target, id: run, snapshot: true, wait: 0 });
     assert.equal(again.result.passed, true); assert.equal(again.result.visual.same, true);
   });
@@ -239,7 +279,7 @@ test("flows", async (t) => {
   await t.test("ui.visual", async () => {
     await launch(); await visible("Hello World");
     const name = run;
-    const { visual: expected } = claimBaselines(project, info.model ?? info.name ?? target, { visual: name }, defer);
+    const { visual: expected } = claimBaselines(project, info.model, { visual: name }, defer);
     const baseline = await ui({ action: "visual", project, name });
     assert.equal(baseline.baseline, "created"); assert.equal(fs.realpathSync(baseline.file), expected);
     assert.equal((await ui({ action: "visual", project, name })).same, true);
@@ -330,7 +370,7 @@ test("variants", async (t) => {
       assert.equal(result.onboarding_completed[1].text, "请选择应用主题: 下一步 (system)");
       assert.match(result.onboarding_completed[2].text, /跳过介绍/);
       assert.equal((await ui({ action: "find", selector: { key: "Result" } })).matches[0].text, "orders:0;theme:system");
-      assert.equal((await ui({ action: "test_step", test_id, visible: { text: "orders:0;theme:system", exact: true } })).passed, true);
+      assert.equal((await ui({ action: "test_step", test_id, visible: { text: "orders:0;theme:system", text_match: "exact" } })).passed, true);
       assert.equal((await ui({ action: "test_finish", test_id })).status, "passed");
       await ui({ action: "test_export", test_id, directory: path.join(directory, "onboarding") });
       const report = JSON.parse(fs.readFileSync(path.join(directory, "onboarding/test.json"), "utf8"));
@@ -350,7 +390,7 @@ test("variants", async (t) => {
   } finally {
     fs.writeFileSync(full, original);
     await job("run", { action: "build_run", project, target, run_mode: "full", hot_reload: true, wait: 0,
-      assert: { visible: { text: "Hello World", exact: true }, timeout_ms: 8000 } });
+      assert: { visible: { text: "Hello World", text_match: "exact" }, timeout_ms: 8000 } });
   }
 
 });
@@ -390,7 +430,7 @@ test("lifecycle", async (t) => {
     const d = await call("device", { action: "shell", target, command: `bm dump -n ${bundle}` });
     assert.match(d.output, /not found|failed|error/i); assert.ok(!d.output.includes('"bundleName"'));
   });
-  await t.test("hot_reload.stop_daemon", async () => assert.equal((await call("hot_reload", { action: "stop_daemon", project })).stopped, true));
+  await t.test("project.stop_daemon", async () => assert.equal((await call("project", { action: "stop_daemon", project })).stopped, true));
 
 });
 

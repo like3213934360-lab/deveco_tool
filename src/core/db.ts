@@ -1,4 +1,4 @@
-import fs from "node:fs";
+import { ToolError } from "./errors.js";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { stateDir } from "./config.js";
@@ -60,10 +60,6 @@ CREATE TABLE IF NOT EXISTS credentials (
   provider TEXT PRIMARY KEY,
   data BLOB
 );
-CREATE TABLE IF NOT EXISTS exports (
-  path TEXT PRIMARY KEY,
-  created INTEGER NOT NULL
-);
 CREATE TABLE IF NOT EXISTS exported_files (
   path TEXT PRIMARY KEY,
   created INTEGER NOT NULL,
@@ -93,35 +89,7 @@ CREATE TABLE IF NOT EXISTS ui_tests (
 );
 `;
 
-/** Set when this process found the state database corrupted and replaced it (reported by doctor and errors). */
-export let recovered: { at: string; backup: string; reason: string } | undefined;
-
-const CORRUPT = /not a database|malformed|SQLITE_(CORRUPT|NOTADB)|file is encrypted/i;
-
-async function open(DatabaseSync: typeof import("node:sqlite").DatabaseSync, file: string, signal: AbortSignal) {
-  const handle = new DatabaseSync(file);
-  try {
-    await waitForSqlite(() => handle.exec("PRAGMA busy_timeout=0; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=OFF;"), signal);
-    await writeTransaction(handle, () => {
-      const migrated = handle.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='exported_files'").get();
-      handle.exec(schema);
-      // Older builds share this database and only know path-based exports.
-      if (!migrated) handle.exec("DELETE FROM exports");
-    }, signal);
-    // A truncated file can open and still be unreadable: touch every table once.
-    for (const t of ["jobs", "effects", "events", "artifacts", "audit_events", "credentials", "exports", "exported_files", "retention_failures", "retention_pins", "kv", "ui_tests"]) handle.prepare(`SELECT 1 FROM ${t} LIMIT 1`).get();
-    return handle;
-  } catch (error) {
-    handle.close();
-    throw error;
-  }
-}
-
-/**
- * Lazily opened single state database (WAL, one connection per process). A corrupted file is moved
- * aside (state.db.corrupt-<time>, retained for 24 hours) and a fresh database is created, so one bad
- * file cannot make every job/flow/login call fail with an opaque INTERNAL error.
- */
+/** One shared open per process. Failure leaves the database in place. */
 export async function database(): Promise<DatabaseSync> {
   if (db) return db;
   if (opening) return opening.promise;
@@ -139,30 +107,27 @@ async function openState(signal: AbortSignal) {
   const { DatabaseSync } = await import("node:sqlite");
   signal.throwIfAborted();
   const file = path.join(stateDir(), "state.db");
-  try { return await open(DatabaseSync, file, signal); }
-  catch (error) {
-    const reason = (error as Error).message;
-    if (!CORRUPT.test(reason)) throw error;
-    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-    const backup = `${file}.corrupt-${stamp}`;
-    for (const suffix of ["", "-wal", "-shm"]) if (fs.existsSync(file + suffix)) fs.renameSync(file + suffix, backup + suffix);
-    const handle = await open(DatabaseSync, file, signal);
-    recovered = { at: new Date().toISOString(), backup, reason: reason.slice(0, 200) };
+  const handle = new DatabaseSync(file);
+  try {
+    await waitForSqlite(() => handle.exec("PRAGMA busy_timeout=0; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=OFF;"), signal);
+    await writeTransaction(handle, () => handle.exec(schema), signal);
+    // An existing table can be unreadable even when CREATE IF NOT EXISTS succeeds.
+    for (const t of ["jobs", "effects", "events", "artifacts", "audit_events", "credentials", "exported_files", "retention_failures", "retention_pins", "kv", "ui_tests"])
+      handle.prepare(`SELECT 1 FROM ${t} LIMIT 1`).get();
     return handle;
+  } catch (error) {
+    handle.close();
+    const code = Number((error as { errcode?: number }).errcode) & 255;
+    if (code === 11 || code === 26) // SQLITE_CORRUPT or SQLITE_NOTADB
+      throw new ToolError("STATE_CORRUPT", "Cannot read the MCP state database", { file, reason: (error as Error).message },
+        "Preserve state.db and its WAL/SHM files. Check DEVECO_STATE_DIR or restore a verified backup before continuing");
+    throw error;
   }
 }
 
 export async function writeState<T>(fn: (db: DatabaseSync) => T, signal?: AbortSignal): Promise<T> {
   signal?.throwIfAborted();
   return writeTransaction(await database(), fn, signal);
-}
-
-/** One-line explanation for responses after a recovery (consumed once per process by the server). */
-let announced = false;
-export function takeRecoveryNote() {
-  if (!recovered || announced) return undefined;
-  announced = true;
-  return `The state database was corrupted (${recovered.reason}) and has been recreated; job history, flow recording drafts and logins were lost (log in again with auth). Temporary recovery copy: ${recovered.backup} (expires after 24 hours)`;
 }
 
 export function closeDatabase() {

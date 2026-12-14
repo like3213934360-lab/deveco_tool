@@ -25,7 +25,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const args = process.argv.slice(2);
   assert.ok(args.length === 0 || (args.length === 2 && args[0] === "--snapshot"), "Usage: node test/support/prompts.mjs [--snapshot <file>]");
   const state = temporaryDirectory("deveco-prompt-");
-  const client = connect({ DEVECO_STATE_DIR: state, DEVECO_CONFIG: path.join(state, "none.json") });
+  const client = connect({ DEVECO_STATE_DIR: state, DEVECO_CONFIG: undefined });
   try {
     const init = await client.initialize(), list = await client.request("tools/list");
     assert.ok(!init.error && !list.error, JSON.stringify({ init, list }));

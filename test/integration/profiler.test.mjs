@@ -20,35 +20,49 @@ const app = "com.example.profile";
 const f = globalThis.__profilerFixture = { cmd: [], device: [], api: 26, pid: 123, header: "OHOSPROF", bundle: app };
 const m = await importFixture(path.join(work, "profiler.mjs"), { stdin: { resolveDir: root, contents: `
   export * from "./src/domains/profiler.ts";
+  export * from "./src/domains/profiler-device.ts";
   export * from "./src/domains/memory-capture.ts";
   export * from "./src/domains/perf-compare.ts";
   export { saveArtifact } from "./src/core/artifacts.ts";
   export { closeDatabase } from "./src/core/db.ts";
 ` }, plugins: [{ name: "profiler-boundary", setup(b) {
-  b.onResolve({ filter: /(?:device|proc)\.js$/ }, a => /domains\/(?:memory-capture|profiler)\.ts$/.test(a.importer.replaceAll("\\", "/"))
+  b.onResolve({ filter: /\/(?:device|proc)\.js$/ }, a => /domains\/(?:memory-capture|profiler|profiler-device|device-resources)\.ts$/.test(a.importer.replaceAll("\\", "/"))
     ? { path: path.basename(a.path, ".js"), namespace: "fixture" } : undefined);
+  b.onResolve({ filter: /toolchain\.js$/ }, a => a.importer.endsWith("profiler-device.ts") ? { path: "hdc", namespace: "command" } : undefined);
+  b.onLoad({ filter: /.*/, namespace: "command" }, () => ({ contents: "export function toolCommand(file, args){return {file, args}}" }));
   b.onLoad({ filter: /.*/, namespace: "fixture" }, a => ({ contents: a.path === "proc" ? `
     import fs from 'node:fs';
     import path from 'node:path';
-    export function killTree(){}
-    export function spawnManaged(){ throw new Error("Unexpected real process"); }
-    export async function run({args}){
-      const f=globalThis.__profilerFixture, cmd=args.slice(args.indexOf("-jar")+2); f.cmd.push(cmd);
-      if(cmd[0]==="record") fs.writeFileSync(path.join(cmd[cmd.indexOf("--output")+1],"launch.insight"),"trace");
+    export async function run({file,args}, options){
+      const f=globalThis.__profilerFixture;
+      if(file === "hdc") return f.record(args[3], options);
+      const cmd=args.slice(args.indexOf("-jar")+2);
+      f.cmd.push(cmd);
+      if(cmd[1] === f.failCommand) return f.failure;
+      if (cmd[0] === "record") {
+        const out = cmd[cmd.indexOf("--output")+1];
+        for (const file of f.files ?? ["launch.insight"]) fs.writeFileSync(path.join(out, file), "trace");
+      }
       const data=cmd[1]==="scene-reconstruction"?{scenes:[{bundle:f.bundle,pid:123,start:1000000,end:101000000}]}:{ok:true};
       return {code:0,stdout:JSON.stringify({data}),stderr:""};
     }
   ` : `
     import fs from 'node:fs';
     const f=globalThis.__profilerFixture;
-    export const launch=()=>{},forceStop=async()=>{f.pid=undefined},pidOf=async()=>f.pid;
+    export function hdc(){throw new Error("Unexpected forward operation")}
+    export const launch=()=>{f.launched=true},forceStop=async()=>{f.pid=undefined},pidOf=async()=>f.pid;
+    export const installedBundle=async()=>({hapModuleInfos:[{mainElementName:"EntryAbility",moduleName:"entry"}]});
     export async function sendFile(target,local){f.cfg=fs.readFileSync(local,"utf8")}
     export async function recvFile(target,remote,local){fs.writeFileSync(local,f.header);f.remote=remote}
     export async function shell(target,args){
       f.device.push(args);
+      if(args[0].startsWith("for tool in ")) {
+        const names=args[0].split(";")[0].split(" ").slice(3);
+        return { code:0, stderr:"", stdout:f.probe ?? names.map(n=>n+(f.missing?" 1":" 0")).join("\\n") };
+      }
+      if(args[0]==="rm" && f.cleanupFails)return {code:0,stdout:"",stderr:"permission denied"};
       const stdout=({
-        param:String(f.api),which:f.missing?"":"/system/bin/"+args[1],stat:"8",
-        bm:JSON.stringify({hapModuleInfos:[{mainElementName:"EntryAbility",moduleName:"entry"}]}),
+        param:String(f.api),stat:"8",hitrace:f.traceReply,
         ls:"-rw------- 1 root root 4 2026-01-01 00:00 hidumper-jsheap-old.rawheap"+(f.heap?"\\n-rw------- 1 root root 8 2026-01-01 00:00 hidumper-jsheap-123.rawheap":""),
       })[args[0]]??"";
       if(args[0]==="hidumper")f.heap=true;
@@ -91,18 +105,128 @@ test("allocation checks OHOSPROF, cleans owned files, and links the offline anal
   assert.equal(f.device.at(-1)[0], "rm");
 });
 
-test("modern CLT launch uses positional .insight files, a matched window and main thread", async () => {
+test("allocation reports cleanup failure even when capture failed first", async () => {
+  const original = f.header;
+  f.cleanupFails = true;
+  try {
+    for (const header of ["OHOSPROF", "NOTTRACE"]) {
+      f.header = header;
+      await assert.rejects(m.captureMemory("phone", "allocation", app, 3, signal), error => {
+        assert.equal(error.code, "DEVICE_CLEANUP_FAILED");
+        assert.equal(error.details.original?.code, header === "OHOSPROF" ? undefined : "EVIDENCE_MISSING");
+        assert.ok(error.details.files.includes(f.remote));
+        assert.match(error.details.cleanup[0].details.output, /permission denied/);
+        return true;
+      });
+    }
+  } finally { f.header = original; delete f.cleanupFails; }
+});
+
+test("hitrace rejects failure messages even when the shell reports success", async () => {
+  try {
+    for (const output of ["Invalid parameters", "Trace failed", "ERROR starting trace"]) {
+      f.traceReply = output;
+      await assert.rejects(m.checkedCapture("phone", ["hitrace", "--trace_begin"], signal), { code: "PROFILER_FAILED" });
+    }
+  } finally { delete f.traceReply; }
+});
+
+test("a single capability probe differentiates unsupported tools from invalid transport output", async () => {
+  const tools = ["hiprofiler_cmd", "hitrace", "hiperf"];
+  const before = f.device.length;
+  f.probe = "hiprofiler_cmd 1\nhitrace 0\nhiperf 1";
+  try {
+    assert.deepEqual([...await m.captureTools("phone", tools, signal)], ["hitrace"]);
+    assert.equal(f.device.length, before + 1);
+    for (const reply of ["", "hiprofiler_cmd 1", "hiprofiler_cmd 2\nhitrace 0\nhiperf 0", "[Fail] disconnected"]) {
+      f.probe = reply;
+      await assert.rejects(m.captureTools("phone", tools, signal), { code: "DEVICE_OUTPUT_INVALID" });
+    }
+  } finally { delete f.probe; }
+});
+
+test("failed or cancelled recorders settle before cleanup, with no launch or second recorder", async () => {
+  const options = { bundle: app, ability: "EntryAbility", tempDir: work, seconds: 3, debuggable: true,
+    tools: new Set(["hiprofiler_cmd", "hitrace", "hiperf"]) };
+  for (const mode of ["early-exit", "sampling-error", "cancel"]) {
+    const controller = new AbortController(), started = [], stopped = [];
+    f.launched = false;
+    f.record = async (name, { signal, onOutput }) => {
+      started.push(name);
+      try {
+        if (mode === "early-exit" || name === "hiperf") return { code: 1, stdout: "", stderr: "failed" };
+        if (mode === "cancel") queueMicrotask(() => controller.abort());
+        else onOutput("OK\ntracing...");
+        await new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+      } finally { stopped.push(name); }
+    };
+    try {
+      await assert.rejects(m.captureLaunch("phone", options, controller.signal),
+        e => mode === "cancel" ? e.name === "AbortError" : e.code === "PROFILER_FAILED");
+      assert.deepEqual(started, mode === "sampling-error" ? ["hiprofiler_cmd", "hiperf"] : ["hiprofiler_cmd"]);
+      assert.deepEqual(stopped.sort(), started.sort());
+      assert.equal(f.launched, false);
+      assert.equal(f.device.at(-1)[0], "rm");
+    } finally { delete f.record; }
+  }
+});
+
+test("unverified or retired CLI formats stop before launching, recording or selecting another engine", async () => {
+  const file = path.join(clt, "version.txt"), current = fs.readFileSync(file);
+  const extra = path.join(clt, "profiler/lib/profiler-cli-9.jar");
+  const before = f.cmd.length;
+  f.pid = 123;
+  try {
+    for (const version of [null, "# Version: invalid", "# Version: 26.0.1"]) {
+      if (version === null) fs.rmSync(file); else fs.writeFileSync(file, version);
+      await assert.rejects(m.profileColdStart("phone", { bundle: app }, signal), { code: "CAPABILITY_UNAVAILABLE" });
+    }
+    fs.writeFileSync(file, current);
+    fs.writeFileSync(extra, "other jar");
+    await assert.rejects(m.profileColdStart("phone", { bundle: app }, signal), { code: "CAPABILITY_UNAVAILABLE" });
+    assert.equal(f.cmd.length, before);
+    assert.equal(f.pid, 123, "must not stop the app");
+  } finally { fs.writeFileSync(file, current); fs.rmSync(extra, { force: true }); }
+});
+
+test("CLT launch uses positional .insight files, a matched window and main thread", async () => {
   const opts = { bundle: app, seconds: 6 };
   const a = await m.profileColdStart("phone", opts, signal);
   const b = await m.profileColdStart("phone", opts, signal);
   assert.deepEqual(f.cmd[0].slice(0, 3), ["record", "--template", "launch"]);
-  assert.deepEqual(m.launchCommand(false, "phone", app, 6, "/tmp").slice(0, 2), ["record", "app-launch"]);
+  assert.ok(f.cmd.every(cmd => !cmd.includes("app-launch") && !cmd.includes("--input")));
   const hot = f.cmd.find(c => c[1] === "high-cost-function");
   assert.match(hot[2], /\.insight$/); assert.equal(hot[hot.indexOf("--tid") + 1], "123");
   assert.ok(f.cmd.some(c => c[1] === "hitch-time"));
   const compared = await m.compareArtifacts(a.report_artifact, b.report_artifact);
   assert.equal(compared.metrics.cold_start_ms.before, 100);
   assert.equal(compared.metrics.cold_start_ms.delta, 0);
+});
+
+test("a recording must have exactly one launch file, without retry or alternate input", async () => {
+  for (const files of [[], ["old.htrace", "sample.data"], ["a.insight", "b.insight"]]) {
+    const before = f.cmd.length;
+    f.files = files;
+    try { await assert.rejects(m.profileColdStart("phone", { bundle: app }, signal), { code: "PROFILER_FAILED" }); }
+    finally { delete f.files; }
+    assert.equal(f.cmd.length, before + 1);
+  }
+});
+
+test("a failed or truncated analysis cannot be returned as a captured launch", async () => {
+  for (const [cmd, failure] of [
+    ["hitch-time", { code: 1, stderr: "error" }],
+    ["launch-phases", { code: 0, truncated: true, stdout: "{}", stderr: "" }],
+    ["launch-phases", { code: 0, stdout: "not supported", stderr: "" }],
+    ["launch-phases", { code: 0, stdout: '{"code":9,"message":"failed"}', stderr: "" }],
+    ["scene-reconstruction", { code: 0, stdout: '{"data":{}}', stderr: "" }],
+    ["launch-phases", { code: 0, stdout: "{truncated", stderr: "" }],
+  ]) {
+    f.failCommand = cmd;
+    f.failure = failure;
+    try { await assert.rejects(m.profileColdStart("phone", { bundle: app }, signal), { code: "PROFILER_FAILED" }); }
+    finally { delete f.failCommand; delete f.failure; }
+  }
 });
 
 test("offline cache uses content, filter and runtime, returns independent evidence, and never selects another app", async () => {

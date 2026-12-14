@@ -5,9 +5,8 @@ import path from "node:path";
 import { getEventListeners } from "node:events";
 import { after, test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { importFixture } from "../support/bundle.mjs";
+import { bundleInputScan, importFixture } from "../support/bundle.mjs";
 import { temporaryDirectory } from "../support/workspace.mjs";
-import { bundleInputScan } from "../support/input-scan.mjs";
 
 const work = temporaryDirectory("deveco-checker-process-"), bundle = path.join(work, "checker.mjs");
 const mode = path.join(work, "mode"), started = path.join(work, "started"), requests = path.join(work, "requests");
@@ -25,13 +24,40 @@ fs.mkdirSync(path.join(work, "resources/vendor"), { recursive: true });
 fs.writeFileSync(path.join(work, "resources/vendor/arkts-check.cjs"), `
 const fs=require('node:fs'),readline=require('node:readline');
 fs.appendFileSync(${JSON.stringify(started)},process.pid+'\\n');
-if(fs.readFileSync(${JSON.stringify(mode)},'utf8')==='ready')console.log(JSON.stringify({ready:true}));
+const modeFile=${JSON.stringify(mode)};
+const startup=fs.readFileSync(modeFile,'utf8');
+require('node:assert/strict').deepEqual(process.argv.slice(2), [${JSON.stringify(loader)}]);
+if(startup!=='silent')console.log(JSON.stringify({ready:true,pid:startup==='foreign'?process.pid+1:process.pid,loader:startup==='wrong-sdk'?'other':process.argv[2]}));
 readline.createInterface({input:process.stdin}).on('line',line=>{
- const request=JSON.parse(line);if(request.shutdown)process.exit(0);
+ const request=JSON.parse(line);
+ if(request.shutdown){
+   const mode=fs.readFileSync(modeFile,'utf8');
+   if(mode==='delay-exit'){setTimeout(()=>process.exit(0),200);return}
+   if(mode==='ignore-exit'){setInterval(()=>{},1000);return}
+   process.exit(0);
+ }
  fs.appendFileSync(${JSON.stringify(requests)},JSON.stringify(request)+'\\n');
- const checkedFiles=request.files??[];
- const errors=checkedFiles.filter(file=>fs.readFileSync(file,'utf8').includes('invalid')).map(file=>({file,severity:'error',message:'fixture diagnostic'}));
- console.log(JSON.stringify({id:request.id,result:{checkedFiles,errors,summary:{errorCount:errors.length,warnCount:0,fileCount:checkedFiles.length}}}));
+ const behavior=fs.readFileSync(modeFile,'utf8');
+ if(behavior==='exit'){
+  fs.writeFileSync(require('node:path').join(request.scratch,'work'),'pending');
+  process.exit(1);
+ }
+ if(behavior==='malformed'){console.log(JSON.stringify({id:request.id,result:{summary:{errorCount:0}}}));return}
+ const path=require('node:path'), files=request.files||[];
+ const checkedFiles=files.map(file=>path.relative(request.project,file));
+ const diag={file:checkedFiles[0],line:1,column:1,severity:'error',message:'fixture diagnostic',rule:'test'};
+ const errors=files.filter(file=>fs.readFileSync(file,'utf8').includes('invalid')).map(file=>({...diag,file:path.relative(request.project,file)}));
+ const result={success:!errors.length,checkedFiles,errors,fixed:[],alsoModified:[],summary:{errorCount:errors.length,warnCount:0,fileCount:checkedFiles.length,fixedCount:0,checkerDiagCount:errors.length}};
+ if(behavior==='count')errors.push(diag);
+ if(behavior==='conflict')result.success=!result.success;
+ if(behavior==='wrong-file')checkedFiles[0]='Elsewhere.ets';
+ if(behavior==='missing-file'){checkedFiles.length=0;result.summary.fileCount=0}
+ if(behavior==='legacy'){
+   errors.push({filePath:diag.file,line:1,col:1,message:'obsolete',code:42});
+   result.summary.errorCount++;result.success=false;
+ }
+ if(behavior==='missing-fixes')delete result.fixed;
+ console.log(JSON.stringify({id:request.id,result}));
 });`);
 await bundleInputScan(work);
 const m = await importFixture(bundle, { stdin: { contents: `export {apiScan,arktsCheck} from './src/domains/code.ts';export {scanInputs} from './src/domains/input-scan.ts';export {closeAllSessions} from './src/core/sessions.ts';export {stopCleanup} from './src/core/artifacts.ts';export {closeDatabase} from './src/core/db.ts';`, resolveDir: process.cwd() },
@@ -41,7 +67,7 @@ const m = await importFixture(bundle, { stdin: { contents: `export {apiScan,arkt
     b.onLoad({ filter: /.*/, namespace: "fixture" }, (a) => ({ contents: a.path === "config"
       ? `export const assetRoot=${JSON.stringify(work)};export const stateDir=()=>${JSON.stringify(path.join(work, "state"))};export const config=()=>({session_idle_minutes:10});`
       : `export const toolchain=()=>({root:${JSON.stringify(work)},content:${JSON.stringify(work)},sdk:${JSON.stringify(sdk)},components:{etsLoader:${JSON.stringify(loader)}}});
-        export const component=(name)=>name==='apiscan'?${JSON.stringify(scanner)}:process.execPath;
+        export const component=(name)=>name==='etsLoader'?${JSON.stringify(loader)}:name==='apiscan'?${JSON.stringify(scanner)}:process.execPath;
         export function toolCommand(name,args,cwd,env){if(name!=='apiscan')throw Error('unexpected SDK call');return {file:process.execPath,args:[component(name),...args],cwd,env}}
         export const sdkInfo=()=>({});` }));
   } }] });
@@ -54,14 +80,24 @@ test("API scans remove only their own SDK scratch after success, failure and can
   t.mock.method(os, "tmpdir", () => temp);
   const versions = path.join(sdk, "resources/apiChange");
   fs.mkdirSync(versions, { recursive: true });
+  await assert.rejects(m.apiScan(project, {}, t.signal), { code:"CAPABILITY_UNAVAILABLE" });
   fs.writeFileSync(path.join(versions, "HarmonyOS_6.0.0(20)_Release.json"), "{}");
+  await assert.rejects(m.apiScan(project, { files: [source, "missing.ets"] }, t.signal), { code:"INVALID_INPUT" });
   fs.writeFileSync(scanner, `const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
     const arg = (key) => process.argv[process.argv.indexOf(key) + 1];
     const source = arg('--arkTsFiles'), out = arg('--outputPath');
     const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'api-scan-'));
     fs.writeFileSync(source + '.started', JSON.stringify({ out, scratch }));
     switch (path.basename(source, '.ets')) {
-      case 'success': fs.writeFileSync(path.join(out, 'result.csv'), 'api,change\\na,added\\n'); break;
+      case 'empty': fs.writeFileSync(path.join(out, 'result.csv'), ''); break;
+      case 'invalid': fs.writeFileSync(path.join(out, 'result.csv'), 'error: scan failed'); break;
+      case 'partial':
+      case 'duplicate':
+      case 'success':
+        fs.writeFileSync(path.join(out, 'result.csv'), 'Api Definition,Language,ChangeId,Changed in SDK,Affected Versions,Title,Code Location,Change Type\\na,ArkTS,1,26,24,change,file,added\\n');
+        if (source.endsWith('partial.ets')) process.exitCode = 1;
+        if (source.endsWith('duplicate.ets')) fs.copyFileSync(path.join(out, 'result.csv'), path.join(out, 'other.csv'));
+        break;
       case 'failure': process.exitCode = 1; break;
       default: setInterval(() => {}, 1000);
     }`);
@@ -79,7 +115,7 @@ test("API scans remove only their own SDK scratch after success, failure and can
   const peer = start("peer");
   try {
     const active = await paths(peer);
-    for (const mode of ["success", "failure", "cancel"]) {
+    for (const mode of ["success", "empty", "invalid", "partial", "duplicate", "failure", "cancel"]) {
       const scan = start(mode);
       try {
         if (mode === "success") assert.equal((await scan.result).findings, 1);
@@ -107,7 +143,7 @@ test("warm checker requests release abort listeners after every result", async (
   fs.writeFileSync(mode, "ready");
   const controller = new AbortController();
   for (let i = 0; i < 15; i++) {
-    assert.equal((await m.arktsCheck(project, [], controller.signal, false, {}, false)).passed, true);
+    assert.equal((await m.arktsCheck(project, ["Index.ets"], controller.signal, false, {}, false)).passed, true);
     assert.equal(getEventListeners(controller.signal, "abort").length, 0);
   }
   assert.equal(fs.readFileSync(started, "utf8").trim().split("\n").length, 1);
@@ -115,10 +151,54 @@ test("warm checker requests release abort listeners after every result", async (
   await m.closeAllSessions();
 });
 
+test("closing the checker waits for exit, including when the worker ignores shutdown", { timeout: 10000 }, async () => {
+  for (const behavior of ["delay-exit", "ignore-exit"]) {
+    fs.writeFileSync(mode, behavior);
+    await m.arktsCheck(project, ["Index.ets"], new AbortController().signal, false, {}, false);
+    const pid = Number(fs.readFileSync(started, "utf8").trim().split("\n").at(-1));
+    assert.ok(pid > 0);
+    try {
+      await m.closeAllSessions();
+      assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+    } finally { fs.writeFileSync(mode, "ready"); }
+  }
+});
+
+test("checker exits and malformed results never repeat a fix or certify success", async () => {
+  const signal = new AbortController().signal;
+  const check = () => m.arktsCheck(project, ["Index.ets"], signal, true);
+  const calls = () => fs.readFileSync(requests, "utf8").trim().split("\n").length;
+  try {
+    for (const failure of ["exit", "malformed", "count", "conflict", "wrong-file", "missing-file", "legacy", "missing-fixes"]) {
+      fs.writeFileSync(mode, "ready");
+      assert.equal((await check()).passed, true);
+      const before = calls();
+      fs.writeFileSync(mode, failure);
+      await assert.rejects(check(), { code: "CHECK_FAILED" });
+      assert.equal(calls(), before + 1, "a fix may have edited files before the checker failed");
+      const last = JSON.parse(fs.readFileSync(requests, "utf8").trim().split("\n").at(-1));
+      assert.equal(fs.existsSync(last.scratch), false, "the parent reclaims scratch even after worker exit");
+    }
+    fs.writeFileSync(mode, "ready");
+    assert.equal((await check()).passed, true);
+  } finally { fs.writeFileSync(mode, "ready"); await m.closeAllSessions(); }
+});
+
+test("checker startup identifies the selected SDK and process before sending any work", async () => {
+  const before = fs.readFileSync(requests, "utf8");
+  for (const fault of ["foreign", "wrong-sdk"]) {
+    fs.writeFileSync(mode, fault);
+    try {
+      await assert.rejects(m.arktsCheck(project, ["Index.ets"], new AbortController().signal, false, {}, false), { code: "CHECK_FAILED" });
+      assert.equal(fs.readFileSync(requests, "utf8"), before);
+    } finally { fs.writeFileSync(mode, "ready"); await m.closeAllSessions(); }
+  }
+});
+
 test("cancellation during checker startup rejects promptly and kills its owned process", async () => {
   fs.writeFileSync(mode, "silent");
   fs.writeFileSync(started, "");
-  const controller = new AbortController(), pending = m.arktsCheck(project, [], controller.signal);
+  const controller = new AbortController(), pending = m.arktsCheck(project, ["Index.ets"], controller.signal);
   const waitForStart = async () => {
     const deadline = performance.now() + 5000;
     while (performance.now() < deadline) {
@@ -186,6 +266,15 @@ test("read-only ArkTS checks reuse only unchanged inputs and give each call its 
   fs.writeFileSync(path.join(media, "badge.png"), "new media resource name");
   await check({ product: "phone" });
   assert.equal(calls(), offset + 9);
+
+  const component = path.resolve(path.dirname(loader), "../components/image.json");
+  fs.mkdirSync(path.dirname(component), { recursive: true });
+  for (const atomic of [true, false]) {
+    fs.writeFileSync(component, JSON.stringify({ name: "Image", atomic }));
+    await check({ product: "phone" });
+    await check({ product: "phone" });
+  }
+  assert.equal(calls(), offset + 11, "cached diagnostics must use current SDK descriptors");
 });
 
 test("alternating ArkTS scopes reuse recent results and evict the oldest scope at the bound", async () => {
@@ -204,6 +293,19 @@ test("alternating ArkTS scopes reuse recent results and evict the oldest scope a
   assert.equal(count(), before + 5);
   await check(files[0]);
   assert.equal(count(), before + 6);
+});
+
+test("only known cache limits bypass reuse, malformed inputs abort the scan", async () => {
+  const dir = path.join(work, "scan-boundaries");
+  fs.mkdirSync(dir);
+  const large = path.join(dir, "large.har");
+  fs.writeFileSync(large, "");
+  fs.truncateSync(large, 25 * 1024 * 1024);
+  const request = { kind: "key", project: dir };
+  assert.equal(await m.scanInputs(request), undefined);
+  fs.rmSync(large);
+  fs.writeFileSync(path.join(dir, "oh-package.json5"), "{");
+  await assert.rejects(m.scanInputs(request), /JSON5|invalid|parse/i);
 });
 
 test("an aborted source scan does not block the next worker request", async () => {

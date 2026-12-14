@@ -50,7 +50,6 @@ test("display and screen IDs associate the size and metadata even when dump orde
 test("a malformed display never yields a partial inventory or borrows a neighboring height", () => {
   assert.throws(() => parseDisplays(dump.replace("Height: 1080", "")), { code: "DEVICE_OUTPUT_INVALID" });
   assert.throws(() => parseDisplays(dump.replace("Display ID: 9", "Display ID: 2")), { code: "DEVICE_OUTPUT_INVALID" });
-  assert.deepEqual(parseDisplays("[DISPLAY INFO]\nWidth: 1080\nHeight: 1920\n"), [
-    { id: 0, width: 1080, height: 1920, screen_id: null, refresh_rate: null, vpr: null, rotation: null },
-  ]);
+  assert.throws(() => parseDisplays("[DISPLAY INFO]\nWidth: 1080\nHeight: 1920\n"), { code: "DEVICE_OUTPUT_INVALID" });
+  assert.throws(() => parseDisplays("render resolution=1080x1920"), { code: "DEVICE_OUTPUT_INVALID" });
 });

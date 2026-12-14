@@ -15,8 +15,8 @@ function loadTools() { return loadedTools ??= readTools(); }
 
 // Some hosts repeat this text once per tool. Keep task-specific advice on its own tool.
 const instructions = [
-  "HarmonyOS/ArkTS development tools. Unsure? discover query=<goal or tool.action> for fields and examples. doctor for unknown/failing environments. project build; run deploy; code SDK/LSP; knowledge API docs; device logs/performance; ui interaction/tests/layout/scroll; ui_flow replay; diagnose crashes; emulator controls; hot_reload patches; auth login; sign packages; skills guides; job tracking.",
-  "Pass absolute project paths. Running: job action=wait, never repeat. Inspect needs_input before resume. DEVICE_AMBIGUOUS/TEAM_AMBIGUOUS: ask the user. Invalid parameters execute nothing. Full evidence: job action=read artifact_id=<id>.",
+  "HarmonyOS/ArkTS. discover query=<goal or tool.action>. doctor for unknown/failing setups. project build, run deploy/patch, code SDK/LSP, knowledge docs, device logs/perf, ui tests, ui_flow replay, diagnose crashes, emulator, auth, sign, skills.",
+  "Use absolute project paths. job action=wait, never repeat. Inspect needs_input before resume. DEVICE_AMBIGUOUS/TEAM_AMBIGUOUS: ask the user. Invalid parameters execute nothing. job action=read artifact_id=<id>.",
 ].join(" ");
 
 /** Every artifact id in a response, wherever it is nested (result, error.details, reports[]...). Pure. */
@@ -145,7 +145,6 @@ export async function validateTool(name: string, input: Record<string, unknown>)
   const { z, byName } = await loadTools();
   const definition = byName.get(name);
   if (!definition) throw new ToolError("INVALID_INPUT", `Unknown tool: ${name}`);
-  // Verification plans have their own policy checks on flat inputs. Never unpack host options here.
   const { args } = checkArguments(definition, input);
   const parsed = definition.schema.safeParse(args);
   if (!parsed.success) throw new ToolError("INVALID_INPUT", z.prettifyError(parsed.error));
@@ -181,12 +180,6 @@ function summarize(value: unknown) {
     }
   }
   return Object.keys(omitted).length ? { ...out, summary_omitted: omitted } : out;
-}
-
-/** Told once per process: the state database was found corrupted and recreated. */
-async function recoveryNote() {
-  const { takeRecoveryNote } = await import("./core/db.js");
-  return takeRecoveryNote();
 }
 
 export async function serve(generation?: URL) {
@@ -226,28 +219,24 @@ export async function serve(generation?: URL) {
     };
     let notes: string[] = [];
     try {
-      const { args: unpacked, view } = contracts.unpack(name, raw);
-      const actionId = typeof unpacked.action === "string" ? name + "." + unpacked.action : name;
+      const { args: input, view } = contracts.requestView(name, raw);
+      const actionId = typeof input.action === "string" ? name + "." + input.action : name;
       if (["code.query", "code.map", "code.impact", "ui.inspector", "ui.tree", "ui.observe", "ui.test_start", "ui.test_step", "job.list"].includes(actionId)
-          && unpacked.limit === undefined && (view === "summary" || view === "full")) {
-        unpacked.limit = view === "summary" ? 5 : name === "ui" ? 400 : 100;
+          && input.limit === undefined && (view === "summary" || view === "full")) {
+        input.limit = view === "summary" ? 5 : name === "ui" ? 400 : 100;
       }
-      const checked = checkArguments(tool, unpacked);
+      const checked = checkArguments(tool, input);
       const args = checked.args;
       notes = checked.notes;
       const parsed = tool.schema.safeParse(args);
       if (!parsed.success) throw new ToolError("INVALID_INPUT", z.prettifyError(parsed.error), undefined, "Fix the listed fields and call again");
       const { withOperation } = await import("./core/operations.js");
       const result = await withOperation(name, parsed.data as Record<string, unknown>, signal, () => tool.handler(parsed.data, { signal }));
-      const recovery = await recoveryNote();
-      if (recovery) notes.push(recovery);
       const read = artifactHint(name, result, (params.arguments as Record<string, unknown> | undefined)?.action);
       const extra = { ...(notes.length ? { notes } : {}), ...(read ? { read_full: read } : {}) };
       const payload = view === "summary" && !(name === "job" && raw.action === "read") ? summarize(result) : result;
       return finish(Object.keys(extra).length && isRecord(payload) ? { ...payload, ...extra } : payload);
     } catch (error) {
-      const recovery = await recoveryNote();
-      if (recovery) notes.push(recovery);
       const err = errorResult(error);
       const read = artifactHint(name, err, (params.arguments as Record<string, unknown> | undefined)?.action);
       const help = err.code === "INVALID_INPUT" && name !== "discover"
@@ -283,7 +272,7 @@ export async function serve(generation?: URL) {
     if (stopping) return;
     stopping = true;
     const [{ shutdownJobs }, { closeAllSessions }, { killAll }, { closeDatabase }, { closeCoordination }, { stopCleanup }] = await Promise.all([
-      import("./core/jobs.js"), import("./core/sessions.js"), import("./core/proc.js"), import("./core/db.js"), import("./core/operations.js"), import("./core/artifacts.js"),
+      import("./core/jobs.js"), import("./core/sessions.js"), import("./core/proc.js"), import("./core/db.js"), import("./core/coordination.js"), import("./core/artifacts.js"),
     ]);
     await Promise.race([Promise.all([shutdownJobs(), closeAllSessions()]), new Promise((r) => setTimeout(r, 3000))])
       .catch((error) => process.stderr.write(`[shutdown] Cleanup failed: ${error.message}\n`));

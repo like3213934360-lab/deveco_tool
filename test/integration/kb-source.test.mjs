@@ -39,7 +39,7 @@ async function archive(name, version, upstream = true, marker) {
   fs.mkdirSync(dir, { recursive: true });
   const dbFile = path.join(dir, upstream ? "search.db" : "index.db");
   index(dbFile, marker);
-  fs.writeFileSync(path.join(dir, "docs.zip"), zipFixture({ "doc/one.md": `# Router\n\n## Usage\nrouter navigation official ${version}\n` }));
+  fs.writeFileSync(path.join(dir, "docs.zip"), zipFixture({ [upstream ? "kb/source/doc/one.md" : "doc/one.md"]: `# Router\n\n## Usage\nrouter navigation official ${version}\n` }));
   if (upstream) {
     fs.writeFileSync(path.join(dir, "index.zip"), zipFixture({ "search.db": fs.readFileSync(dbFile) }));
     fs.rmSync(dbFile);
@@ -180,20 +180,33 @@ test("default latest upstream converts, searches, reads, fingerprints, no-ops an
   await m.rollback(); assert.equal(m.activePack().manifest.sources.upstream.version, "1.3.5-Test.1");
 });
 
-test("an explicitly configured legacy upstream package remains usable", async () => {
-  const legacy = "@deveco-test/deveco-cli-knowledgebase";
-  await isolate({ kb_upstream_package: legacy });
-  registry[legacy] = await metadata(legacy, ["1.0.0"], { latest: "1.0.0" });
+test("explicit configuration cannot be missing, empty or use unknown settings", async () => {
+  await isolate({ kb_souce: "pack" });
+  assert.throws(() => m.config(), /kb_souce/);
+  configure({ clt: "tools", studio: "Studio" });
+  assert.throws(() => m.config(), /either studio or clt/);
+  configure({ clt: "   " });
+  assert.throws(() => m.config(), /clt/);
+  await isolate(); fs.unlinkSync(process.env.DEVECO_CONFIG);
+  assert.throws(() => m.config(), /ENOENT|no such file/);
+});
+
+test("a configured upstream package is used exactly as specified", async () => {
+  const custom = "@deveco-test/deveco-cli-knowledgebase";
+  await isolate({ kb_upstream_package: custom });
+  registry[custom] = await metadata(custom, ["1.0.0"], { latest: "1.0.0" });
   const checked = await m.status(true, signal);
-  assert.equal(checked.package, legacy);
+  assert.equal(checked.package, custom);
   assert.equal(checked.available_version, "1.0.0");
   await m.update({}, signal);
-  assert.equal(m.activePack().manifest.sources.upstream.package, legacy);
+  assert.equal(m.activePack().manifest.sources.upstream.package, custom);
   assert.equal(m.activePack().manifest.sources.upstream.version, "1.0.0");
 });
 
-test("private kb_package preserves pack mode, pinned versions and source override checks", async () => {
+test("private kb_package requires an explicit source and supports pins and source overrides", async () => {
   await isolate({ kb_package: "@private/kb" });
+  assert.throws(() => m.config(), /kb_source/);
+  await isolate({ kb_package: "@private/kb", kb_source: "pack" });
   assert.equal(m.config().kb_source, "pack");
   assert.equal((await m.status(true)).source, "pack");
   assert.equal((await m.update({ version: "1.0.0" }, signal)).version, "1.0.0");
@@ -222,18 +235,35 @@ test("daily is opt-in and explicit upstream version is obeyed, including downgra
   await assert.rejects(m.status(true, signal, { version: "" }), code("INVALID_INPUT"));
 });
 
-test("incompatible latest selects highest compatible history semantically, never newer daily", async () => {
+test("incompatible tag fails before download and never chooses a different release", async () => {
   await isolate();
   registry[upstreamName] = await metadata(upstreamName, ["1.3.5-Test.2", "1.3.5-Test.10", "2.0.0", "3.0.0"], { latest: "2.0.0", daily: "3.0.0" });
   registry[upstreamName].versions["2.0.0"].apiVersion = 2;
-  const s = await m.status(true);
-  assert.equal(s.latest, "2.0.0"); assert.equal(s.available_version, "1.3.5-Test.10");
-  assert.equal(s.compatibility.fallback, true); assert.match(s.compatibility.reason, /highest compatible/);
-  const installed = await m.update({}, signal);
-  assert.equal(installed.available_version, s.available_version);
-  assert.equal(m.activePack().manifest.sources.upstream.version, "1.3.5-Test.10");
-  await assert.rejects(m.status(true, signal, { version: "2.0.0" }), code("INVALID_INPUT"));
-  await assert.rejects(m.update({ version: "2.0.0" }, signal), code("INVALID_INPUT"));
+  const count = downloads;
+  for (const options of [{}, { version:"2.0.0" }]) {
+    await assert.rejects(m.status(true, signal, options), code("INVALID_INPUT"));
+    await assert.rejects(m.update(options, signal), code("INVALID_INPUT"));
+  }
+  assert.equal(downloads, count); assert.equal(m.activePack(), undefined);
+  const pinned = {version:"1.3.5-Test.2"};
+  const checked = await m.status(true, signal, pinned);
+  assert.equal(checked.compatibility.latest_compatible, false);
+  assert.equal(checked.available_version, pinned.version);
+  await m.update(pinned, signal);
+  assert.equal(m.activePack().manifest.sources.upstream.version, pinned.version);
+  const before = pointer();
+  await assert.rejects(m.update({force:true}, signal), code("INVALID_INPUT"));
+  assert.equal(pointer(), before);
+});
+
+test("search keeps all terms unless a broader query is requested explicitly", async () => {
+  await isolate(); await m.update({}, signal);
+  const q = "router nonexistent_token";
+  const exact = await m.search(q);
+  assert.equal(exact.match, "all_terms"); assert.equal(exact.total, 0);
+  const broader = await m.search(q, { match:"any_term" });
+  assert.equal(broader.match, "any_term"); assert.equal(broader.results[0].title, "Router");
+  await assert.rejects(m.search("what is the"), code("INVALID_INPUT"));
 });
 
 test("invalid metadata and insufficient compatibility reject both check and update", async (t) => {
@@ -267,7 +297,7 @@ test("check-only rejects file/URL rather than ignoring it; file and URL installs
 });
 
 test("registry pin rejects archives of another version even with valid SHA512", async () => {
-  await isolate({ kb_package: "@private/kb" });
+  await isolate({ kb_package: "@private/kb", kb_source: "pack" });
   await m.update({ version: "1.0.0" }, signal); const before = pointer();
   registry["@private/kb"].versions["2.0.0"].dist = registry["@private/kb"].versions["1.0.0"].dist;
   await assert.rejects(m.update({ version: "2.0.0" }, signal), /Archive version does not match/);
@@ -291,7 +321,7 @@ test("HTTP401/404 and real disconnected registry surface errors, not no-update",
 
 test("interrupted downloads retain their transport cause without retrying or replacing the active pack", async () => {
   for (const source of ["upstream", "pack", "url"]) {
-    await isolate({ kb_package: "@private/kb" });
+    await isolate({ kb_package: "@private/kb", kb_source: "pack" });
     await m.update({ source: "upstream" }, signal);
     const before = pointer(), active = m.activePack().dir, count = downloads;
     transfer = { mode: "disconnect" };
@@ -312,7 +342,7 @@ test("interrupted downloads retain their transport cause without retrying or rep
 
 test("download cancellation stays cancelled and preserves the active pack and cleanup", { timeout: 10000 }, async () => {
   for (const source of ["upstream", "pack", "url"]) {
-    await isolate({ kb_package: "@private/kb" });
+    await isolate({ kb_package: "@private/kb", kb_source: "pack" });
     await m.update({ source: "upstream" }, signal);
     const before = pointer(), active = m.activePack().dir, controller = new AbortController();
     const started = Promise.withResolvers(), closed = Promise.withResolvers();
@@ -349,6 +379,39 @@ test("same-version pointer failure preserves the installed database and caller-o
   assert.equal(m.activePack().manifest.created_at, "new");
   await m.rollback();
   assert.equal(m.activePack().manifest.created_at, "old");
+});
+
+test("corrupt installed knowledge never selects another source or follows an unsafe rollback path", async () => {
+  await isolate();
+  await m.update({}, signal);
+  const file = path.join(state, "kb", "current.json"), before = pointer(), selected = JSON.parse(before);
+  const count = downloads;
+  try {
+    for (const value of ["{", "null", "{}", ...[
+      { version: selected.version }, { directory: selected.directory },
+      { ...selected, directory: selected.version }, { ...selected, previous: selected.version },
+      { ...selected, directory: "../outside" }, { ...selected, previous: "../outside" },
+      { ...selected, directory: "absent" }, { ...selected, version: "wrong" }
+    ].map(v => JSON.stringify(v))]) {
+      fs.writeFileSync(file, value);
+      assert.throws(() => m.activePack(), code("INVALID_INPUT"));
+      await assert.rejects(m.status(), code("INVALID_INPUT"));
+    }
+    fs.writeFileSync(file, JSON.stringify({ ...selected, previous: "../outside" }));
+    await assert.rejects(m.rollback(), code("INVALID_INPUT"));
+    assert.equal(downloads, count);
+  } finally { fs.writeFileSync(file, before); }
+  assert.equal(m.activePack().manifest.version, selected.version);
+});
+
+test("the longest valid version remains readable and protected after adding the installation suffix", async () => {
+  await isolate();
+  const version = "v".repeat(128);
+  const pack = await archive("@private/kb", version, false);
+  await m.update({ source: pack.file }, signal);
+  assert.equal(m.activePack().manifest.version, version);
+  assert.equal((await m.collectStorage(true)).failed, 0);
+  assert.equal(m.activePack().manifest.version, version);
 });
 
 test("unsafe archive version cannot escape the KB directory or alter the active pack", async () => {
@@ -407,21 +470,28 @@ test("fingerprint includes relative paths/bodies, excludes NOTICE, and indexes r
 test("knowledge archives build when the output and system temporary directory are on different volumes", async (t) => {
   await isolate();
   const upstream = await archive(upstreamName, "1.3.5-Test.1"), out = path.join(work, "cross-volume-out");
-  const link = fs.linkSync;
-  let links = 0;
-  const boundary = t.mock.method(fs, "linkSync", (source, destination) => {
-    // Model the Windows C: temp / D: output boundary while retaining actual hard links.
-    const outputVolume = (file) => path.resolve(file).startsWith(out + path.sep);
-    if (outputVolume(source) !== outputVolume(destination)) throw Object.assign(new Error("cross-device link"), { code: "EXDEV" });
-    links++; return link(source, destination);
+  const rename = fs.renameSync, link = fs.linkSync;
+  const published = [];
+  const checkVolume = (source, destination) => {
+    const onOutput = (file) => path.resolve(file).startsWith(out + path.sep);
+    if (onOutput(source) !== onOutput(destination)) throw Object.assign(new Error("cross-device operation"), { code: "EXDEV" });
+  };
+  const boundary = t.mock.method(fs, "renameSync", (source, destination) => {
+    checkVolume(source, destination);
+    if (path.dirname(destination) === out) published.push(path.basename(destination));
+    return rename(source, destination);
+  });
+  const links = t.mock.method(fs, "linkSync", (source, destination) => {
+    checkVolume(source, destination);
+    return link(source, destination);
   });
   try {
     const built = await m.buildKnowledgePack({ upstream: upstream.dir, out, version: "1.0.0" });
-    assert.ok(links > 0, "exercise the archive's hard links across the simulated volume boundary");
+    assert.deepEqual(published, ["1.0.0", "deveco-kb-1.0.0.tgz", "current"]);
     await m.update({ source: built.tarball }, signal);
     assert.match((await m.read("doc/one")).content, /router navigation official/);
     assert.deepEqual(fs.readdirSync(out).filter((name) => name.startsWith(".tmp-")), []);
-  } finally { boundary.mock.restore(); }
+  } finally { boundary.mock.restore(); links.mock.restore(); }
 });
 
 test("integrity and pointer failures preserve active pointer and previous rollback for both sources", async () => {
@@ -432,7 +502,7 @@ test("integrity and pointer failures preserve active pointer and previous rollba
   tamper = true;
   await assert.rejects(m.update({ force: true }, signal), code("INTEGRITY_FAILED"));
   await assert.rejects(m.update({ source: "pack", force: true }, signal), code("HTTP_ERROR")); // default unpublished MCP package has no fixture.
-  configure({ kb_package: "@private/kb" });
+  configure({ kb_package: "@private/kb", kb_source: "pack" });
   await assert.rejects(m.update({ force: true }, signal), code("INTEGRITY_FAILED"));
   assert.equal(pointer(), before); assert.equal(m.activePack().dir, active);
   tamper = false; fault.pointer = true;

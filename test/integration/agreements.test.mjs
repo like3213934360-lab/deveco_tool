@@ -4,23 +4,75 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { after, test } from "node:test";
+import { gzipSync } from "node:zlib";
 import { importFixture } from "../support/bundle.mjs";
 const root = path.resolve(import.meta.dirname, "../.."), work = temporaryDirectory("deveco-consent-");
 process.env.DEVECO_STATE_DIR = work;
 process.env.DEVECO_CONFIG = path.join(work, "config.json");
 fs.writeFileSync(process.env.DEVECO_CONFIG, "{}");
-const f = globalThis.__devecoConsent = { frames: [], clicks: [], taps: 0, jpeg: Buffer.from("/9j/4AAQSkZJRgABAgAAAQABAAD//gAQTGF2YzYyLjI4LjEwMgD/2wBDAAgEBAQEBAUFBQUFBQYGBgYGBgYGBgYGBgYHBwcICAgHBwcGBgcHCAgICAkJCQgICAgJCQoKCgwMCwsODg4RERT/xABLAAEBAAAAAAAAAAAAAAAAAAAACAEBAAAAAAAAAAAAAAAAAAAAABABAAAAAAAAAAAAAAAAAAAAABEBAAAAAAAAAAAAAAAAAAAAAP/AABEIABAAEAMBIgACEQADEQD/2gAMAwEAAhEDEQA/AJ/AB//Z", "base64") };
+const layoutPacket = (tree) => {
+  const json = Buffer.from(JSON.stringify(tree));
+  return `LAYOUT_BYTES ${json.length}\n${gzipSync(json).toString("base64")}\nLAYOUT_DONE`;
+};
+const f = globalThis.__devecoConsent = { layoutPacket, frames: [], clicks: [], taps: 0, jpeg: Buffer.from("/9j/4AAQSkZJRgABAgAAAQABAAD//gAQTGF2YzYyLjI4LjEwMgD/2wBDAAgEBAQEBAUFBQUFBQYGBgYGBgYGBgYGBgYHBwcICAgHBwcGBgcHCAgICAkJCQgICAgJCQoKCgwMCwsODg4RERT/xABLAAEBAAAAAAAAAAAAAAAAAAAACAEBAAAAAAAAAAAAAAAAAAAAABABAAAAAAAAAAAAAAAAAAAAABEBAAAAAAAAAAAAAAAAAAAAAP/AABEIABAAEAMBIgACEQADEQD/2gAMAwEAAhEDEQA/AJ/AB//Z", "base64") };
 const raw = (text, type = "Text", y = 0, attrs = {}) => ({ attributes: { type, text, bounds: `[0,${y}][200,${y + 40}]`, visible: true, enabled: true, ...attrs } });
 const dialog = (body, button, bundle) => ({ attributes: { bundleName: bundle, windowId: "dialog", bounds: "[0,0][400,800]" }, children: [raw(body), raw("不同意", "Button", 100), raw(button, "Button", 200)] });
 const app = () => ({ attributes: { bundleName: "example.application", windowId: "app", bounds: "[0,0][400,800]" }, children: [raw(`taps:${f.taps}`, "Button", 400, { id: "action", clickable: true })] });
-const reset = (frames) => { f.frames = frames; f.clicks = []; f.taps = 0; f.contextReads = 0; f.screenQueries = 0; f.metadataQueries = 0; f.removed = []; f.dumps = []; delete f.windowReply; m.invalidate("test"); };
+const reset = (frames) => { f.frames = frames; f.clicks = []; f.taps = 0; f.contextReads = 0; f.screenQueries = 0; f.metadataQueries = 0; f.removed = []; f.dumps = []; f.inputs = []; f.shots = []; delete f.windowReply; m.invalidate("test"); };
 const bundle = path.join(work, "deveco-consent-integration.mjs");
-const m = await importFixture(bundle, { stdin: { contents: `export {uiTool} from ${JSON.stringify(path.join(root, "src/tools/core.ts"))};export * from ${JSON.stringify(path.join(root, "src/domains/ui.ts"))};export {runBatch} from ${JSON.stringify(path.join(root, "src/domains/uibatch.ts"))};export {replayFlow,writeFlow,readFlow,startRecording as startFlowRecording,stopRecording as stopFlowRecording} from ${JSON.stringify(path.join(root, "src/domains/flows.ts"))};export {resetConfig} from ${JSON.stringify(path.join(root, "src/core/config.ts"))};export {closeDatabase} from ${JSON.stringify(path.join(root, "src/core/db.ts"))};`, resolveDir: root }, plugins: [{ name: "transport", setup(b) {
-  b.onResolve({ filter: /device\.js$/ }, (a) => /(?:domains\/(?:ui|flows|uitest)\.ts|tools\/core\.ts)$/.test(a.importer.replaceAll("\\", "/")) ? { path: "device", namespace: "fixture" } : undefined);
-  b.onLoad({ filter: /.*/, namespace: "fixture" }, () => ({ contents: `import fs from 'node:fs';import {setTimeout as pause} from 'node:timers/promises';const f=()=>globalThis.__devecoConsent;export async function resolveTarget(){return 'test'};export async function assertConnected(){};export async function forceStop(){};export async function launch(){};export async function launchDeepLink(){};export async function installStamp(){return '1:2'};export async function pidOf(){return undefined};export async function deviceInfo(){f().metadataQueries++;return {screen:{width:400,height:800}}};
-    export async function deviceScreen(){f().screenQueries++;return {screen:f().screen??{width:400,height:800},density:2}};
+const m = await importFixture(bundle, { stdin: { contents: `export {screenshot, grayShot} from "./src/domains/ui-media.ts";export {encodePng} from "./src/domains/visual.ts";export {uiTool,uiFlowTool} from ${JSON.stringify(path.join(root, "src/tools/ui.ts"))};export * from ${JSON.stringify(path.join(root, "src/domains/ui.ts"))};export {runBatch} from ${JSON.stringify(path.join(root, "src/domains/uibatch.ts"))};export {replayFlow,writeFlow,readFlow,startRecording as startFlowRecording,stopRecording as stopFlowRecording} from ${JSON.stringify(path.join(root, "src/domains/flows.ts"))};export {resetConfig} from ${JSON.stringify(path.join(root, "src/core/config.ts"))};export {closeDatabase} from ${JSON.stringify(path.join(root, "src/core/db.ts"))};`, resolveDir: root }, plugins: [{ name: "transport", setup(b) {
+  b.onResolve({ filter: /device\.js$/ }, (a) => /(?:domains\/(?:ui|ui-media|ui-agent|device-resources|flows|uitest)\.ts|tools\/ui\.ts)$/.test(a.importer.replaceAll("\\", "/")) ? { path: "device", namespace: "fixture" } : undefined);
+  b.onLoad({ filter: /.*/, namespace: "fixture" }, () => ({ contents: `import fs from 'node:fs';import {setTimeout as pause} from 'node:timers/promises';const f=()=>globalThis.__devecoConsent;export async function resolveTarget(){return 'test'};export async function forceStop(){};export async function launch(){};export async function launchDeepLink(){};export async function installStamp(){return '1:2'};export async function pidOf(){return undefined};
+    export async function deviceInfo(target,signal,display){f().metadataQueries++;return {model:'fixture',...await deviceScreen(target,signal,display)}};
+    export async function hilog(_target,options){if(!options.bundle)throw new Error('unscoped log');f().logQueries?.push(options);if(f().logError)throw f().logError;return {lines:0,errors:[],tail:''}}
+    export async function deviceScreen(_target,_signal,display){f().screenQueries++;f().measuredDisplay=display;return {screen:f().screen??{width:400,height:800},density:2}};
     export async function hdc(args){const local=args.at(-1);const screenshot=/\\.(png|jpg)$/.test(local);const bytes=local.endsWith('.png')?f().png:f().jpeg;fs.writeFileSync(local,screenshot?(f().brokenBytes??bytes):JSON.stringify(f().chosenTree?.(f().dumps.at(-1))??f().frames[0]));return screenshot&&f().badTransfer?{stdout:'',stderr:'interrupted',code:5}:{stdout:'FileTransfer finish',stderr:'',code:0}};
-    export async function shell(_target,args,signal){signal?.throwIfAborted();const command=args.join(' ');if(command.includes('WindowManagerService')){f().contextReads++;if(f().contextDelay)await pause(f().contextDelay,undefined,{signal});return f().windowReply??{code:0,stderr:'',stdout:'WindowName DisplayId Pid WinId Type\\nFixture 0 7 123 1\\nFocus window: 123'}};if(command.includes('dumpLayout')){if(f().dumpFailure)throw new Error('fixture observation unavailable');(f().dumps??=[]).push(command);if(f().dumpDelay)await pause(f().dumpDelay,undefined,{signal:f().ignoreDumpAbort?undefined:signal});return {stdout:'DumpLayout saved',stderr:'',code:0}};if(args[0]==='rm'){(f().removed??=[]).push(args.at(-1));return {stdout:'',stderr:'',code:0}};if(f().scopedCommands&&/(snapshot_display|uiInput)/.test(command)){f().scopedCommands.push(command);f().onScopedCommand?.(command);return {stdout:'success',stderr:'',code:0}};if(command.includes('snapshot_display'))return {stdout:'success',stderr:'',code:0};if(command.startsWith('hilog -x'))return {stdout:'',stderr:'',code:0};if(command==='date +%s')return {stdout:String(Math.floor(Date.now()/1000)),stderr:'',code:0};if(command.includes('uiInput swipe')){f().swipes??=[];f().swipes.push(command);if(f().frames.length>1)f().frames.shift();return {stdout:'No Error',stderr:'',code:0}};const hit=/uiInput click (\\d+) (\\d+)/.exec(command);if(!hit)throw new Error('unexpected command '+command);f().clicks.push(Number(hit[2]));if(Number(hit[2])===220)f().frames.shift();else if(Number(hit[2])===420){f().taps++;f().onTap?.()};return {stdout:'No Error',stderr:'',code:0}};` }));
+    export async function shell(_target,args,signal){signal?.throwIfAborted();const command=args.join(' ');if(command.includes('WindowManagerService')){f().contextReads++;if(f().contextDelay)await pause(f().contextDelay,undefined,{signal});return f().windowReply??{code:0,stderr:'',stdout:'WindowName DisplayId Pid WinId Type\\nFixture 0 7 123 1\\nFocus window: 123'}};
+      if(args[0]==='rm'){(f().removed??=[]).push(args.at(-1));if(f().cleanupFailure)return {stdout:'',stderr:'permission denied',code:1};return {stdout:'',stderr:'',code:0}}
+      if(command.includes('snapshot_display')){
+        const take = command.match(/snapshot_display [^;|]+/)[0].trim();
+        f().scopedCommands?.push(take);
+        f().shots.push(command);
+        const remote = take.split(' ')[2], kind = take.split(' ')[4], display = take.split(' -i ')[1] ?? "0";
+        const receipt = (f().preamble ?? 'fileType: '+kind+'\\nprocess: display '+display+'\\n\\n')+'success: snapshot display '+display+' , write to '+remote+' as '+kind+', width: 400, height: 800\\n';
+        const bytes = f().brokenBytes ?? (kind === 'png' ? f().png : f().jpeg);
+        const payload = f().fileTransfer || f().badTransfer ? 'SHOT_FILE ' + bytes.length :
+          'SHOT_BYTES '+bytes.length+'\\n'+bytes.toString('base64')+'\\nSHOT_DONE';
+        return {stdout: receipt+(f().shotOutput??payload),stderr:'',code:0};
+      }
+      if (command.startsWith('uinput -K ')) {
+        f().inputs.push(command);
+        return f().clearReply;
+      }
+      let receipt = "";
+      if (command.includes('uiInput')) {
+        f().inputs.push(command);
+        if (f().inputReply) return f().inputReply;
+        if (f().scopedCommands) {
+          f().scopedCommands.push(command); f().onScopedCommand?.(command);
+        } else if (command.includes('uiInput swipe')) {
+          f().swipes.push(command);
+          if (f().frames.length > 1) f().frames.shift();
+        } else {
+          const hit=/uiInput click (\\d+) (\\d+)/.exec(command);
+          if(!hit)throw new Error('unexpected command '+command);
+          f().clicks.push(Number(hit[2]));
+          if(Number(hit[2])===220)f().frames.shift();
+          else if(Number(hit[2])===420){f().taps++;f().onTap?.()}
+        }
+        if (!command.includes('dumpLayout')) return {stdout:'No Error',stderr:'',code:0};
+        if (!command.includes("echo INPUT_DONE")) throw new Error("missing input receipt");
+        receipt = "INPUT_DONE\\n";
+      }
+      if (!command.includes("dumpLayout")) throw new Error("unexpected command "+command);
+      if (f().dumpFailure) {
+        if (!receipt) throw new Error('fixture observation unavailable');
+        return {stdout:receipt, stderr:'fixture observation unavailable', code:1};
+      }
+      f().dumps.push(command);
+      if(f().dumpDelay)await pause(f().dumpDelay,undefined,{signal:f().ignoreDumpAbort?undefined:signal});
+      return {stdout:receipt+(f().dumpOutput??f().layoutPacket(f().chosenTree?.(command)??f().frames[0])),stderr:'',code:0}
+    };` }));
 } }] });
 const ctx = { signal: new AbortController().signal };
 after(async () => { await m.closeDatabase(); fs.rmSync(bundle, { force: true }); fs.rmSync(work, { recursive: true, force: true }); delete globalThis.__devecoConsent; });
@@ -32,13 +84,23 @@ test("only recorded coordinates need a screen measurement and each new action ob
   assert.deepEqual([f.metadataQueries, f.screenQueries], [0, 0]);
   await m.startFlowRecording(work, "test", "resized", "Resize", { bundleName: "example.application", module: "entry", ability: "EntryAbility" });
   try {
+    reset([app()]);
+    for (const last of [{ op: "mouse_move", x: 10, y: 20 }, { op: "wait", ms: 80 }]) {
+      await assert.rejects(m.uiTool.handler({ action: "act", target: "test", steps: [
+        { op: "click", selector: { id: "action" } }, last,
+      ] }, ctx), { code: "INVALID_INPUT", message: /cannot be replayed/ });
+    }
+    assert.deepEqual([f.inputs, f.dumps, f.clicks], [[], [], []]);
     await act({ selector: { id: "action" } });
     assert.equal(f.screenQueries, 0);
     for (const [width, height] of [[400, 800], [800, 400]]) {
       f.screen = { width, height };
       await act({ x: 100, y: 200 });
     }
-    await m.stopFlowRecording("test", { assert: { visible: { id: "action" } } });
+    const assertion = { visible: { id: "action" } };
+    for (const options of [{}, { assert: assertion, discard: true }])
+      await assert.rejects(m.uiFlowTool.handler({ action: "stop", target: "test", project: work, ...options }, ctx), { code: "INVALID_INPUT" });
+    await m.stopFlowRecording("test", { project: work, assert: assertion });
     const steps = m.readFlow(work, "resized").steps;
     assert.deepEqual(steps.map(s => s.point), [undefined, { xPercent: 25, yPercent: 25 }, { xPercent: 12.5, yPercent: 50 }]);
     assert.deepEqual([f.metadataQueries, f.screenQueries], [0, 2]);
@@ -81,7 +143,28 @@ test("fresh tree reads never reuse a stale frame even within the same clock tick
   assert.equal(f.dumps.length, 2);
 });
 
-test("only a cached selector miss needs a fresh observation", async () => {
+test("a new action cannot reuse the previous page or guess among repeated labels", async () => {
+  reset([app()]);
+  await m.uiTool.handler({ action: "tree", target: "test" }, ctx);
+  f.frames = [raw("Different page")];
+  const click = selector => m.uiTool.handler({ action: "act", target: "test", op: "click", selector, diff: false }, ctx);
+  await assert.rejects(click({ id: "action" }), { code: "UI_NOT_FOUND" });
+  assert.equal(f.dumps.length, 2);
+  f.frames = [{ attributes: {}, children: [raw("Repeated"), raw("Repeated")] }];
+  await assert.rejects(click({ text: "Repeated" }), { code: "UI_AMBIGUOUS" });
+  assert.deepEqual(f.clicks, []);
+});
+
+test("an incomplete or retired layout cannot establish a hidden assertion", async () => {
+  for (const tree of [null, [], {}, { $attrs: { text: "missing" } }, { attributes: {}, children: [null] },
+    { attributes: {}, children: {} }, { attributes: {}, $children: [raw("missing")] }]) {
+    reset([tree]);
+    await assert.rejects(m.uiTool.handler({ action: "assert", target: "test", hidden: { text: "missing" }, timeout_ms: 0 }, ctx),
+      { code: "UI_DUMP_FAILED" });
+  }
+});
+
+test("selector resolution observes once per request, including after failure and cancellation", async () => {
   reset([raw("Before")]);
   await assert.rejects(m.resolveOne("test", { text: "After" }, ctx.signal), { code: "UI_NOT_FOUND" });
   assert.equal(f.dumps.length, 1);
@@ -134,9 +217,9 @@ test("absent UI matches report platform window context once, without guessing lo
   assert.equal(matched.count,1); assert.equal(f.contextReads,0); assert.equal(matched.ui_context,undefined);
   for (const reply of [{code:1,stderr:'denied',stdout:''},{code:0,stderr:'',stdout:'unsupported output'}]) {
     f.windowReply=reply;
-    const result=await m.uiTool.handler({action:'find',target:'test',selector:{text:'Missing'}},ctx);
-    assert.equal(result.ui_context.status,'unavailable'); assert.equal(result.ui_context.error.code,'DEVICE_OUTPUT_INVALID');
-    assert.match(result.hint,/could not be verified/);
+    const reads = f.contextReads;
+    await assert.rejects(m.uiTool.handler({action:'find',target:'test',selector:{text:'Missing'}},ctx), { code:"DEVICE_OUTPUT_INVALID" });
+    assert.equal(f.contextReads, reads + 1);
   }
 });
 
@@ -149,6 +232,51 @@ test("tree tool reports filtering counts without promoting descendants to roots"
   assert.equal(rootOnly.shown_nodes,1); assert.doesNotMatch(rootOnly.tree,/Ready/);
 });
 
+test("replacement reuses one focused editor, checks every key release and never repeats a partial edit", async (t) => {
+  const editor = (key, focused = true) => raw("old", "TextInput", 400, { key, focused });
+  const current = editor("Field");
+  const root = (...children) => ({ attributes: { type: "Column", focused: true }, children });
+  const replace = { op: "input", selector: { key: "Field" }, text: "next" };
+  const act = options => m.uiTool.handler({ target: "test", action: "act", ...options }, ctx);
+  const released = { code: 0, stderr: "", stdout: "you raised the key 2017\nyou raised the key 2072\nyou raised the key 2055\n" };
+  f.clearReply = released;
+  f.scopedCommands = [];
+  t.after(() => { delete f.clearReply; delete f.scopedCommands; delete f.inputReply; });
+  reset([root(current)]);
+  await act({ ...replace, diff: false });
+  assert.equal(f.inputs.length, 2);
+  assert.match(f.inputs[0], /^uinput -K -d 2072 -d 2017 -u 2017 -u 2072 -i \d+ -d 2055 -u 2055$/);
+  assert.match(f.inputs[1], /uitest uiInput inputText .*dumpLayout/);
+  assert.ok(!f.inputs[1].includes("next"), "Text must remain encoded in the device shell command");
+  reset([root(current)]);
+  await act({ ...replace, append: true, diff: false });
+  assert.equal(f.inputs.length, 1);
+  assert.match(f.inputs[0], /uitest uiInput inputText/);
+
+  for (const broken of [
+    { stdout: "" }, { stdout: released.stdout.split("\n").slice(0, 2).join("\n") },
+    { stderr: "permission denied" }, { truncated: true }, { code: 1 },
+  ]) {
+    reset([root(current)]);
+    f.clearReply = { ...released, ...broken };
+    const result = await act({ steps: [replace, { op: "click", x: 3, y: 6 }] });
+    assert.equal(result.failed_step, 0);
+    assert.equal(result.error.code, "UI_ACTION_FAILED");
+    assert.equal(f.inputs.length, 1, "No typing, replay or subsequent action without a clear receipt");
+  }
+
+  f.inputReply = { code: 1, stdout: "", stderr: "refused" };
+  for (const [tree, args] of [
+    [root(editor("Field", false)), replace], [root(current, editor("Other")), replace],
+    [root(current), { op: "clear_text", x: 100, y: 420 }],
+  ]) {
+    reset([tree]);
+    await assert.rejects(act({ ...args, diff: false }), { code: "UI_ACTION_FAILED" });
+    assert.equal(f.inputs.length, 1);
+    assert.match(f.inputs[0], /uitest uiInput click 100 420/);
+  }
+});
+
 test("window-scoped observations and input use the selected display on the wire", async () => {
   reset([app()]);
   f.windowReply = { code: 0, stderr: "", stdout: "WindowName DisplayId Pid WinId Type\nFixture 2 7 123 1 [0 0 400 800]\nFocus window: 123" };
@@ -158,7 +286,7 @@ test("window-scoped observations and input use the selected display on the wire"
   try {
     const observed = await call({ action: "observe", format: "png" });
     assert.equal(observed.display, 2);
-    assert.match(f.dumps[0], /-w 123 -d 2$/);
+    assert.match(f.dumps[0], /-w 123 -d 2\b/);
     assert.match(f.scopedCommands[0], /^snapshot_display .* -i 2$/);
     await call({ action: "act", op: "fling", x: 60, y: 400, x2: 60, y2: 100, diff: false });
     await call({ action: "act", op: "double_click", x: 60, y: 400, diff: false });
@@ -206,17 +334,56 @@ test("find and assert preserve window scope, wait for changing content and cance
   } finally { clearTimeout(timer); }
 });
 
+test("layout transport requires a complete receipt and chooses file transfer before sending a large tree", async () => {
+  reset([app()]);
+  try {
+    f.dumpOutput = JSON.stringify(app());
+    await assert.rejects(m.dumpTree("test", ctx.signal), { code: "UI_DUMP_FAILED" });
+    assert.equal(f.dumps.length, 1, "no second dump on incomplete output");
+    assert.equal(f.removed.length, 1);
+    const size = Buffer.byteLength(JSON.stringify(app()));
+    f.dumpOutput = `LAYOUT_FILE ${size}\n`;
+    assert.ok((await m.dumpTree("test", ctx.signal)).some(n => n.id === "action"));
+    assert.equal(f.dumps.length, 2);
+    assert.equal(f.removed.length, 2);
+    for (const invalid of [`LAYOUT_FILE ${size + 1}`, layoutPacket(app()).replace(String(size), "1"),
+      layoutPacket(app()).replace(String(size), String(size + 1)), "LAYOUT_BYTES 3\nYWJj\nLAYOUT_DONE",
+      "LAYOUT_BYTES 3\n!!!!\nLAYOUT_DONE"]) {
+      f.dumpOutput = invalid;
+      const before = f.dumps.length;
+      await assert.rejects(m.dumpTree("test", ctx.signal), { code: "UI_DUMP_FAILED" });
+      assert.equal(f.dumps.length, before + 1);
+    }
+    assert.match(f.dumps[0], /exec 3<"\$p" && rm -f "\$p" .*gzip -1c/);
+  } finally { delete f.dumpOutput; }
+});
+
+test("a failed layout cleanup preserves the original dump failure", async () => {
+  reset([app()]);
+  f.dumpOutput = "incomplete";
+  f.cleanupFailure = true;
+  try {
+    await assert.rejects(m.dumpTree("test", ctx.signal), error => {
+      assert.equal(error.code, "DEVICE_CLEANUP_FAILED");
+      assert.equal(error.details.original.code, "UI_DUMP_FAILED");
+      assert.equal(error.details.cleanup.length, 1);
+      return true;
+    });
+  } finally { delete f.cleanupFailure; delete f.dumpOutput; }
+});
+
 test("UI deadlines cancel a device dump and never certify a late matching observation", async () => {
   reset([raw("Expected")]);
-  const selector = { text: "Expected", exact: true };
+  const selector = { text: "Expected", text_match: "exact" };
   f.dumpDelay = 200;
   try {
     await assert.rejects(m.findElements("test", selector, { timeout_ms: 50, window: 123 }, ctx.signal), { code: "TIMEOUT" });
     f.ignoreDumpAbort = true;
-    await assert.rejects(m.waitFor("test", selector, "visible", 50, ctx.signal, false, { window: 123 }), { code: "TIMEOUT" });
+    await assert.rejects(m.waitFor("test", selector, "visible", 50, ctx.signal, { scope: { window: 123 } }), { code: "TIMEOUT" });
     assert.equal(f.dumps.length, 2);
-    assert.equal(f.removed.length, 2);
-    assert.ok(f.removed.every((name, index) => f.dumps[index].includes(name)));
+    assert.equal(f.removed.length, 1, "only the interrupted transfer lacks a cleanup receipt");
+    assert.ok(f.dumps[0].includes(f.removed[0]));
+    assert.ok(!f.dumps[1].includes(f.removed[0]), "a late completion cannot remove the next capture");
   } finally { delete f.dumpDelay; delete f.ignoreDumpAbort; }
 });
 
@@ -243,11 +410,29 @@ test("layout matches the observed bundle window regardless of translation and wi
   }
 });
 
+test("fresh_start requires the project identity and waits for the correct app before taking a baseline", async () => {
+  reset([app()]);
+  const input = { action: "test_start", target: "test", fresh_start: true, plan: "1. Verify the home page" };
+  assert.equal(m.uiTool.schema.safeParse(input).success, false);
+  assert.equal(m.uiTool.schema.safeParse({ ...input, bundle: "example.application" }).success, false);
+  const project = path.join(work, "restart");
+  fs.mkdirSync(path.join(project, "AppScope"), { recursive: true });
+  fs.mkdirSync(path.join(project, "entry/src/main"), { recursive: true });
+  fs.writeFileSync(path.join(project, "AppScope/app.json5"), JSON.stringify({ app: { bundleName: "example.restarted" } }));
+  fs.writeFileSync(path.join(project, "build-profile.json5"), JSON.stringify({ app: { products: [{ name: "default" }] }, modules: [{ name: "entry", srcPath: "./entry" }] }));
+  fs.writeFileSync(path.join(project, "entry/src/main/module.json5"), JSON.stringify({ module: { name: "entry", type: "entry", abilities: [{ name: "Main" }] } }));
+  await assert.rejects(m.uiTool.handler({ ...input, project, bundle: "example.application" }, ctx), { code: "INVALID_INPUT" });
+  assert.equal(f.dumps.length, 0);
+  await assert.rejects(m.uiTool.handler({ ...input, project }, ctx), { code: "UI_NOT_FOUND" });
+  assert.ok(f.dumps.length > 0);
+  assert.equal(f.shots.length, 0, "a different app cannot supply the startup baseline");
+});
+
 test("UI test inherits the selected display and window for steps and capture", async () => {
   reset([app()]);
   f.windowReply = { code: 0, stderr: "", stdout: "WindowName DisplayId Pid WinId Type\nSelected 2 7 123 1\nSeparate 0 8 42 1\nFocus window: 123" };
   f.scopedCommands = [];
-  f.chosenTree = (dump) => dump?.endsWith("-w 123 -d 2")
+  f.chosenTree = (dump) => dump?.includes("-w 123 -d 2")
     ? raw("Selected window", "Text", 0, { bundleName: "example.application", windowId: 123 })
     : raw("Wrong window", "Text", 0, { bundleName: "example.unrelated", windowId: 42 });
   const call = args => m.uiTool.handler({ target: "test", ...args }, ctx);
@@ -255,13 +440,47 @@ test("UI test inherits the selected display and window for steps and capture", a
     const { test_id } = await call({ action: "test_start", plan: "1. Selected window", window: 123, display: 2, bundle: "example.application" });
     const proof = await call({ action: "test_step", test_id, hidden: { text: "Wrong window" }, timeout_ms: 150 });
     assert.equal(proof.passed, true);
-    assert.ok(f.dumps.every((dump) => dump.endsWith("-w 123 -d 2")));
+    assert.ok(f.dumps.every((dump) => dump.includes("-w 123 -d 2")));
     const review = await call({ action: "review", test_id, requirement: "Selected window screenshot" });
     assert.ok(review._image?.data);
     assert.ok(f.scopedCommands.every((command) => command.endsWith("-i 2")));
     const mismatch = await call({ action: "test_step", test_id, window: 42, display: 0, hidden: { text: "Wrong window" }, timeout_ms: 150 });
     assert.equal(mismatch.passed, false, "an explicitly different window must still establish the app's identity");
   } finally { delete f.chosenTree; delete f.scopedCommands; }
+});
+
+test("a failed post-click screenshot stops the test step without repeating the action or passing the session", async () => {
+  reset([app()]);
+  const call = args => m.uiTool.handler({ target: "test", ...args }, ctx);
+  const { test_id } = await call({ action: "test_start", plan: "1. Tap the action" });
+  f.onTap = () => { f.badTransfer = true; };
+  try {
+    const result = await call({ action: "test_step", test_id, op: "click", x: 100, y: 420 });
+    assert.equal(result.passed, false);
+    assert.equal(result.detail.error.code, "SCREENSHOT_FAILED");
+    assert.equal(result.detail.action_completed, true);
+    assert.equal(f.taps, 1);
+    assert.equal((await call({ action: "test_finish", test_id })).status, "failed");
+  } finally { delete f.onTap; delete f.badTransfer; }
+});
+
+test("a scoped test step keeps the assertion observation and reports app log errors", async () => {
+  reset([app()]);
+  const call = args => m.uiTool.handler({ target: "test", ...args }, ctx);
+  const bundle = "example.application";
+  const { test_id } = await call({ action: "test_start", plan: "1. Check action", bundle });
+  const before = f.dumps.length;
+  f.logError = new Error("app log failed");
+  f.logQueries = [];
+  try {
+    const proof = await call({ action: "test_step", test_id, visible: { id: "action" } });
+    assert.equal(proof.passed, false);
+    assert.equal(proof.detail.error.message, "app log failed");
+    assert.equal(proof.detail.assertion.passed, true);
+    assert.equal(f.dumps.length, before + 1);
+    assert.deepEqual(f.logQueries.map(q => q.bundle), [bundle]);
+    assert.equal((await call({ action: "test_finish", test_id })).status, "failed");
+  } finally { delete f.logError; delete f.logQueries; }
 });
 
 test("short UI test replies preserve the rest of the same observation in exported evidence", async () => {
@@ -277,7 +496,9 @@ test("short UI test replies preserve the rest of the same observation in exporte
   const later = app();
   later.children.push(raw("Later second"), raw("Later third"));
   f.frames = [later];
+  const before = f.dumps.length;
   const proof = await call({ action:"test_step", test_id, visible:{text:"Later third"}, limit:2 });
+  assert.equal(f.dumps.length, before + 1, "the exported evidence must come from the assertion itself");
   assert.equal(proof.passed, true);
   assert.match(proof.elements,/Later second/);
   assert.doesNotMatch(proof.elements,/Later third/);
@@ -311,11 +532,74 @@ test("a satisfied hidden assertion completes before optional window metadata", a
   } finally { delete f.contextDelay; }
 });
 
+test("inline screenshot verifies length, contents, dimensions and remote cleanup without recapture", async () => {
+  reset([app()]);
+  f.png = m.encodePng(2, 2, Uint8Array.of(1, 2, 3, 4));
+  const payload = f.png.toString("base64");
+  const read = () => m.grayShot("test", 2, 2, ctx.signal);
+  try {
+    assert.deepEqual((await read()).gray, Uint8Array.of(1, 2, 3, 4));
+    assert.equal(f.shots.length, 1);
+    assert.deepEqual(f.removed, []);
+    await assert.rejects(m.grayShot("test", 1, 2, ctx.signal), { code: "SCREENSHOT_FAILED" });
+    for (const output of [`SHOT_BYTES 1\n${payload}\nSHOT_DONE`, `SHOT_BYTES ${f.png.length}\n${payload}!\nSHOT_DONE`,
+      `SHOT_BYTES ${f.png.length}\n${payload}`]) {
+      f.shotOutput = output;
+      const start = f.shots.length;
+      await assert.rejects(read(), { code: "SCREENSHOT_FAILED" });
+      assert.equal(f.shots.length, start + 1);
+    }
+    assert.equal(f.removed.length, 1, "only an unconfirmed removal needs explicit cleanup");
+    delete f.shotOutput;
+    f.preamble = "Error: permission denied\n";
+    await assert.rejects(read(), { code: "SCREENSHOT_FAILED" });
+  } finally { delete f.png; delete f.shotOutput; delete f.preamble; }
+});
+
+test("invalid visual inputs fail before querying the screen or capturing a baseline", async () => {
+  reset([app()]);
+  for (const args of [
+    { project: work, name: "../page" },
+    { project: work, name: "x".repeat(81) },
+    { candidate_image: "screen.png" },
+    { reference_image: "before.png", name: "page" },
+    { reference_image: "before.png", candidate_image: "after.png", target: "test" },
+  ]) {
+    await assert.rejects(m.uiTool.handler({ action: "visual", ...args }, ctx), { code: "INVALID_INPUT" });
+  }
+  assert.deepEqual([f.metadataQueries, f.screenQueries], [0, 0]);
+});
+
+test("visual baseline checks measure only the requested display once", async () => {
+  reset([app()]);
+  await assert.rejects(m.uiTool.handler({ action: "visual", project: work, name: "missing", require_baseline: true, display: 2 }, ctx),
+    { code: "BASELINE_MISSING", message: /fixture-display-2/ });
+  assert.deepEqual([f.metadataQueries, f.screenQueries, f.measuredDisplay], [1, 1, 2]);
+});
+
+test("gray screenshots require a valid transfer receipt and successful remote cleanup", async () => {
+  reset([app()]);
+  f.png = m.encodePng(2, 2, Uint8Array.of(1, 2, 3, 4));
+  const read = () => m.grayShot("test", 2, 2, ctx.signal);
+  f.fileTransfer = true;
+  try {
+    f.badTransfer = true;
+    await assert.rejects(read(), { code: "SCREENSHOT_FAILED" });
+    f.badTransfer = false;
+    f.cleanupFailure = true;
+    await assert.rejects(read(), { code: "DEVICE_CLEANUP_FAILED" });
+    f.cleanupFailure = false;
+    assert.deepEqual((await read()).gray, Uint8Array.of(1, 2, 3, 4));
+    assert.equal(f.removed.length, 3);
+  } finally { delete f.png; delete f.badTransfer; delete f.cleanupFailure; delete f.fileTransfer; }
+});
+
 test("failed and unfinished screenshot transfers preserve an existing destination", async () => {
   reset([app()]);
   const file = path.join(work, "existing.png"), bytes = "keep the original";
   fs.writeFileSync(file, bytes);
   f.brokenBytes = Buffer.from("partial");
+  f.fileTransfer = true;
   try {
     for (const failure of [true, false]) {
       f.badTransfer = failure;
@@ -323,7 +607,7 @@ test("failed and unfinished screenshot transfers preserve an existing destinatio
       assert.equal(fs.readFileSync(file, "utf8"), bytes);
     }
     assert.equal(f.removed.filter((name) => name.includes("deveco-shot")).length, 2);
-  } finally { delete f.badTransfer; delete f.brokenBytes; fs.rmSync(file, { force: true }); }
+  } finally { delete f.badTransfer; delete f.fileTransfer; delete f.brokenBytes; fs.rmSync(file, { force: true }); }
 });
 
 test("ordinary UI selector resolves after unrelated agreements, and read-only observation never accepts", async () => {
@@ -348,6 +632,96 @@ test("ordinary action accepts an agreement that appears after the requested clic
   assert.equal(result.agreements_accepted.length, 1); assert.equal(f.taps, 1);
   assert.deepEqual(f.clicks, [420, 220]);
 });
+test("a percentage point replay reads display bounds once and uses the measured size", async () => {
+  reset([app()]);
+  const id = "point-replay";
+  m.writeFlow(work, { version: 2, id, name: id, app: { bundleName: "example.application", ability: "EntryAbility", module: "entry" },
+    start: { mode: "attach" }, variables: {}, steps: [{ id: "tap", action: "tap", point: { xPercent: 25, yPercent: 52.5 } }] });
+  const result = await m.replayFlow(work, id, "test", {}, {}, ctx.signal, () => {});
+  assert.equal(result.passed, true);
+  assert.deepEqual([f.metadataQueries, f.screenQueries], [0, 1]);
+  assert.deepEqual(f.clicks, [420]);
+});
+
+test("flow resolution bounds the first read and never issues an action after a timeout", async () => {
+  reset([app()]);
+  const id = "bounded-read";
+  m.writeFlow(work, { version: 2, id, name: id, app: { bundleName: "example.application", ability: "EntryAbility", module: "entry" },
+    start: { mode: "attach" }, variables: {}, steps: [{ id: "tap", action: "tap", timeoutMs: 50, selector: { id: "action" } }] });
+  f.dumpDelay = 1000;
+  try {
+    await assert.rejects(m.replayFlow(work, id, "test", {}, {}, ctx.signal, () => {}), (error) => {
+      assert.equal(error.code, "FLOW_STEP_FAILED");
+      assert.equal(error.details.cause.code, "TIMEOUT");
+      return true;
+    });
+    assert.equal(f.dumps.length, 1);
+    assert.equal(f.taps, 0);
+  } finally { delete f.dumpDelay; }
+});
+
+test("flow selection only checks declared alternatives with repair enabled and promotes the matched one", async () => {
+  reset([app()]);
+  const id = "explicit-repair";
+  const step = { id: "tap", action: "tap", timeoutMs: 0, selector: { id: "missing" }, alternates: [{ id: "action" }] };
+  m.writeFlow(work, { version: 2, id, name: id, app: { bundleName: "example.application", ability: "EntryAbility", module: "entry" },
+    start: { mode: "attach" }, variables: {}, steps: [step] });
+  const play = (options) => m.replayFlow(work, id, "test", {}, options, ctx.signal, () => {});
+  await assert.rejects(play({}), error => error.details.cause.code === "UI_NOT_FOUND");
+  assert.equal(f.dumps.length, 1);
+  assert.equal(f.taps, 0);
+  assert.equal((await play({ repair: true })).repaired, true);
+  assert.equal(f.taps, 1);
+  const saved = JSON.parse(fs.readFileSync(path.join(work, ".arkpilot/flows", id + ".json"), "utf8"));
+  assert.equal(saved.steps[0].selector.id, "action");
+  assert.deepEqual(saved.steps[0].alternates, [step.selector]);
+});
+
+test("explicitly repaired waits and final checks share the same frame and persist only after all checks pass", async () => {
+  reset([app()]);
+  const id = "wait-repair", primary = { id: "renamed" }, replacement = { id: "action" };
+  const flow = { version: 2, id, name: id, app: { bundleName: "example.application", ability: "EntryAbility", module: "entry" },
+    start: { mode: "attach" }, variables: {},
+    steps: [{ id: "wait", action: "waitVisible", timeoutMs: 0, selector: primary, alternates: [replacement] }],
+    assert: { visible: { id: "done" }, timeoutMs: 0 } };
+  const play = (repair) => m.replayFlow(work, id, "test", {}, { repair }, ctx.signal, () => {});
+  m.writeFlow(work, flow);
+  await assert.rejects(play(false), e => e.details.cause.code === "ASSERTION_FAILED");
+  await assert.rejects(play(true), { code: "ASSERTION_FAILED" });
+  assert.deepEqual(m.readFlow(work, id), flow);
+  flow.assert.alternates = [replacement];
+  m.writeFlow(work, flow);
+  reset([app()]);
+  const result = await play(true);
+  assert.equal(result.repaired, true);
+  assert.equal(f.dumps.length, 1);
+  assert.equal(f.inputs.length, 0);
+  const saved = m.readFlow(work, id);
+  assert.deepEqual(saved.steps[0].selector, replacement);
+  assert.deepEqual(saved.steps[0].alternates, [primary]);
+  assert.deepEqual(saved.assert.visible, replacement);
+  assert.deepEqual(saved.assert.alternates, [flow.assert.visible]);
+  assert.throws(() => m.writeFlow(work, { ...flow, assert: { hidden: primary, alternates: [replacement] } }), /absence/);
+});
+
+test("a failed flow observation never starts a second device read for diagnostics", async () => {
+  reset([app()]);
+  const id = "unreadable";
+  m.writeFlow(work, { version: 2, id, name: id, app: { bundleName: "example.application", ability: "EntryAbility", module: "entry" },
+    start: { mode: "attach" }, variables: {}, steps: [{ id: "tap", action: "tap", selector: { id: "action" } }] });
+  let attempts = 0;
+  f.chosenTree = () => { attempts++; throw new Error("layout unavailable"); };
+  try {
+    await assert.rejects(m.replayFlow(work, id, "test", {}, {}, ctx.signal, () => {}), error => {
+      assert.equal(error.code, "FLOW_STEP_FAILED");
+      assert.match(error.details.cause.message, /layout unavailable/);
+      return true;
+    });
+    assert.equal(attempts, 1);
+    assert.equal(f.taps, 0);
+  } finally { delete f.chosenTree; }
+});
+
 test("replay handles consent at startup and in final assertion without recording consent as user steps", async () => {
   reset([dialog("首次使用，请阅读用户协议与隐私政策", "接受", "welcome.vendor"), app()]);
   f.onTap = () => { f.frames.unshift(dialog("Please read our terms of service", "Agree", "terms.vendor")); };
@@ -356,10 +730,37 @@ test("replay handles consent at startup and in final assertion without recording
   delete f.onTap;
   assert.equal(result.passed, true); assert.equal(result.steps, 1); assert.equal(result.agreements_accepted.length, 2);
   assert.deepEqual(f.clicks, [220, 420, 220]);
+  assert.deepEqual([f.metadataQueries, f.screenQueries], [0, 0]);
 });
+test("a short final assertion never waits for a screen arriving past its own deadline", async () => {
+  reset([app()]);
+  const selector = { id: "action" };
+  const result = await m.runBatch("test", [{ op: "wait", selector }], { assert: { hidden: selector, timeout_ms: 100 } }, ctx.signal);
+  assert.equal(result.assert.passed, false);
+  assert.equal(result.passed, false);
+  assert.equal(f.dumps.length, 1, "no extra poll after the 100 ms budget");
+});
+
+test("a fixed wait that cannot fit stops before the step and never sends a later gesture", async () => {
+  reset([app()]);
+  const result = await m.runBatch("test", [{ op: "wait", ms: 5000 }, { op: "click", x: 10, y: 10 }], { budgetMs: 2000 }, ctx.signal);
+  assert.equal(result.passed, false);
+  assert.equal(result.stopped_at, 0);
+  assert.equal(result.error.code, "TIMEOUT");
+  assert.deepEqual(result.steps, []);
+  assert.deepEqual(f.inputs, []);
+});
+
 test("invalid action arguments accept no consent", async () => {
   reset([dialog("用户协议与隐私政策", "同意", "any.vendor")]);
-  for (const args of [{}, { op: "click", steps: [{ op: "click", x: 1, y: 1 }] }, { op: "input", selector: { id: "action" } }, { op: "input", x: 10, text: "x" }, { steps: [{ op: "input", x: 10, text: "x" }] },
+  for (const args of [{}, { op: "key", key: "not-a-key" }, { op: "key", key: "Home", keys: ["Back"] },
+    { steps: [{ op: "click", x: 10, y: 10 }, { op: "key", keys: ["ctrl", "not-a-key"] }] },
+    { steps: [{ op: "wait", selector: { id: "action" }, ms: 10 }] },
+    { steps: [{ op: "wait", timeout_ms: 300 }] }, { steps: [{ op: "click", x: 10, y: 10, ms: 1 }] },
+    { op: "type", selector: { id: "action" }, text: "value" },
+    { op: "click", selector: { id: "action" }, x: 10, y: 20 },
+    { op: "drag", x: 10, y: 20, to: { id: "action" }, x2: 20, y2: 30 },
+    { op: "click", steps: [{ op: "click", x: 1, y: 1 }] }, { op: "input", selector: { id: "action" } }, { op: "input", x: 10, text: "x" }, { steps: [{ op: "input", x: 10, text: "x" }] },
     { op: "click", selector: { id: "action" }, assert: { visible: { text: "Done" } } },
     { op: "click", selector: { id: "action" }, save_flow: { project: work, id: "never-saved" } }])
     await assert.rejects(m.uiTool.handler({ action: "act", target: "test", ...args }, ctx), (e) => e.code === "INVALID_INPUT");
@@ -374,6 +775,18 @@ test("ordinary UI action completes generic onboarding and preserves separate con
   assert.equal(result.onboarding_completed.length, 1); assert.match(result.onboarding_completed[0].text, /跟随系统/);
   assert.equal(result.agreements_accepted.length, 1); assert.deepEqual(f.clicks, [220, 220, 420]);
 });
+test("input stops before select-all if a setup page changes the focused control", async (t) => {
+  const field = (key, focused) => raw("value", "TextInput", 400, { key, focused });
+  reset([field("Field", false)]);
+  f.onTap = () => { f.frames = [onboarding(), field("Other", true)]; };
+  t.after(() => { delete f.onTap; });
+  await assert.rejects(m.uiTool.handler({
+    target: "test", action: "act", op: "input", selector: { key: "Field" }, text: "private", diff: false,
+  }, ctx), { code: "UI_OBSERVATION_FAILED" });
+  assert.deepEqual(f.clicks, [420, 220]);
+  assert.equal(f.inputs.length, 2, "Only focus and setup were allowed");
+});
+
 test("batch and replay complete guides between actions without recording them as user steps", async () => {
   for (const mode of ["batch", "replay"]) {
     reset([app()]);
@@ -422,6 +835,40 @@ test('scroll keeps the nested selector through tool, batch and flow; missing/amb
 });
 
 
+test("a missing batch target returns the observed controls without another device read", async () => {
+  reset([app()]);
+  const result = await m.runBatch("test", [{ op: "click", selector: { id: "missing" }, timeout_ms: 100 },
+    { op: "click", selector: { id: "action" } }], {}, ctx.signal);
+  assert.equal(result.error.code, "UI_NOT_FOUND");
+  assert.equal(result.failed_step, 0);
+  assert.ok(result.visible.length);
+  assert.equal(result.executed.length, 0);
+  assert.equal(f.taps, 0);
+  assert.equal(f.dumps.length, 1);
+});
+
+test("batch actions, wait, assertion and ordered queries share only the final action frame", async () => {
+  reset([app()]);
+  f.taps = 0;
+  const selector = { id: "action" }, tap = { op: "click", selector };
+  const args = { action: "act", target: "test", steps: [tap, tap, { op: "wait", selector }], assert: { visible: selector },
+    selectors: [selector, { id: "missing" }, selector] };
+  await assert.rejects(m.uiTool.handler({ ...args, selectors: [{ regex: { text: "[" } }] }, ctx), { code: "INVALID_INPUT" });
+  assert.equal(f.taps, 0);
+  f.onTap = () => { f.dumpDelay = 1000; f.frames = [app()]; };
+  try {
+    const result = await m.uiTool.handler(args, ctx);
+    assert.equal(result.passed, true);
+    assert.equal(f.taps, 2);
+    assert.equal(f.dumps.length, 3);
+    assert.equal(f.inputs.length, 2);
+    assert.deepEqual(f.dumps.slice(1), f.inputs, "each click and its new frame share one shell call");
+    assert.deepEqual(result.results.map(r => r.count), [1, 0, 1]);
+    assert.deepEqual(result.results[0].matches, result.assert.matches);
+    assert.equal(Object.hasOwn(result, "nodes"), false);
+  } finally { delete f.onTap; delete f.dumpDelay; }
+});
+
 test("batch observation failure retains executed actions without claiming an unchanged screen", async () => {
   for (const automatic of [true, false]) {
     fs.writeFileSync(process.env.DEVECO_CONFIG, JSON.stringify({ auto_accept_ui_agreements: automatic, auto_complete_ui_onboarding: automatic })); m.resetConfig();
@@ -440,6 +887,23 @@ test("batch observation failure retains executed actions without claiming an unc
     } finally { delete f.onTap; delete f.dumpFailure; }
   }
   fs.writeFileSync(process.env.DEVECO_CONFIG, "{}"); m.resetConfig();
+});
+
+test("an unconfirmed input stops a batch without a second injection or a layout claim", async () => {
+  try {
+    for (const stdout of ["", "unsuccessful", "No Error followed by failure", "INPUT_REJECTED"]) {
+      reset([app()]);
+      f.inputReply = { stdout, stderr: "", code: 0 };
+      const click = { op: "click", selector: { id: "action" } };
+      const result = await m.runBatch("test", [click, click], {}, ctx.signal);
+      assert.equal(result.error.code, "UI_ACTION_FAILED");
+      assert.equal(result.executed.length, 0);
+      assert.equal(f.inputs.length, 1);
+      assert.equal(f.dumps.length, 1);
+      assert.equal(result.after, undefined);
+      await assert.rejects(m.act("test", { action: "click", x: 1, y: 1 }, ctx.signal, true), { code: "UI_ACTION_FAILED" });
+    }
+  } finally { delete f.inputReply; }
 });
 
 test("single actions retain the delivered action when post-action observation fails", async () => {
@@ -513,8 +977,8 @@ test("a display-wide setup observation never replaces a requested window's diff"
   try {
     const result = await m.uiTool.handler({ action: "act", target: "test", op: "click", window: 123, x: 60, y: 400 }, ctx);
     assert.equal(result.after.changed, false);
-    assert.equal(f.dumps.filter(command => /-w 123 -d 2$/.test(command)).length, 2);
-    assert.match(f.dumps.at(-1), /-w 123 -d 2$/);
+    assert.equal(f.dumps.filter(command => /-w 123 -d 2\b/.test(command)).length, 2);
+    assert.match(f.dumps.at(-1), /-w 123 -d 2\b/);
   } finally { delete f.scopedCommands; delete f.chosenTree; }
 });
 

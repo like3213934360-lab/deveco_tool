@@ -12,9 +12,9 @@ test("capture", async (t) => {
     const started = await ui({ action: "test_start", project, fresh_start: true, plan: "1. 显示 Hello World\n2. 点击后显示 Welcome" });
     assert.equal(started.checklist.length, 2);
     const test_id = started.test_id;
-    assert.equal((await ui({ action: "test_step", test_id, checklist_item: 1, visible: { text: "Hello World", exact: true } })).passed, true);
+    assert.equal((await ui({ action: "test_step", test_id, checklist_item: 1, visible: { text: "Hello World", text_match: "exact" } })).passed, true);
     assert.equal((await ui({ action: "test_step", test_id, checklist_item: 2, op: "click", selector: { key: "HelloWorld" } })).passed, true);
-    assert.equal((await ui({ action: "test_step", test_id, checklist_item: 2, visible: { text: "Welcome", exact: true } })).passed, true);
+    assert.equal((await ui({ action: "test_step", test_id, checklist_item: 2, visible: { text: "Welcome", text_match: "exact" } })).passed, true);
     const requirement = "Welcome is visible at the top of the test app, with the gesture controls below it";
     const review = await raw("ui", { action: "review", target, test_id, checklist_item: 2, requirement });
     assert.equal(review.isError, false); assert.equal(review.images.length, 1);
@@ -61,7 +61,7 @@ test("finish", async (t) => {
   });
   await t.test("ui.test-failed-assertion", async () => {
     const { test_id } = await ui({ action: "test_start", project, plan: "A missing control must fail the session" });
-    const step = await ui({ action: "test_step", test_id, visible: { text: "MCP_MISSING_CONTROL", exact: true }, timeout_ms: 500 });
+    const step = await ui({ action: "test_step", test_id, visible: { text: "MCP_MISSING_CONTROL", text_match: "exact" }, timeout_ms: 500 });
     assert.equal(step.passed, false);
     assert.equal((await ui({ action: "test_finish", test_id })).status, "failed");
   });

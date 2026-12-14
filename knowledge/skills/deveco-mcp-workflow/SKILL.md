@@ -10,7 +10,7 @@ description: 鸿蒙工程构建、部署、热重载、工具选型和多步骤�
 ## 最短调用路径
 
 - 已知操作和参数就直接调用。不清楚选哪个时用 `discover query="快速滑动掉帧"`，知道操作但缺参数时用 `discover query="ui.perf"`。按第一项的 inputSchema 和示例组装，替换示例路径、设备和坐标。搜索不执行操作。
-- 下文用 `工具 操作` 简写，调用时操作写进 `action`。以当前宿主可见字段为准，专项字段按返回的结构放在 `options` 中。完整模式下直接平铺。不要把同一个参数传两遍。
+- 下文用 `工具 操作` 简写，调用时操作写进 `action`。所有工具参数都放在顶层。需要嵌套的步骤、选择器和断言按 `discover` 返回的结构填写。
 - 首次接手工程用 `code map`，按符号或资源找位置用 `code query`，核对修改波及的模块、测试和 Flow 用 `code impact files=[...]`。静态候选需复核，LSP 索引状态用 `code lsp op=status`。
 - 能用同一条调用完成时就合并。只需要简短列表可用支持的 `view=summary`。要排查工具本身慢、反复试错时用 `job metrics`。统计只覆盖当前进程最近的调用，后台作业另看 elapsed_ms。
 - 内置版本和项目副本独立。需要检查差异时用 `skills compare scope=project project=<root> host=codex`。更新位置由用户管理。
@@ -23,7 +23,7 @@ description: 鸿蒙工程构建、部署、热重载、工具选型和多步骤�
 | 查阅专项指导 | 已知 Skill 名称直接 `skills action=read name=...`，不确定时先 `list`；只读取当前任务需要的指导和参考文件 |
 | 修改 ArkTS／ArkUI | 读取 `hmos-arkui-develop-skill`；只需编译用 `project action=build`，需要设备验证用 `run action=build_run`。两者自带改动文件检查，无需先 `code check` |
 | 反复部署 | 继续 `run build_run`，由工具判断热更新、完整部署或重启；查看 `path` 和原因，不承诺固定耗时。强制完整部署用 `run_mode=full` |
-| 手动热更新 | 已有热更新基线时，用 `hot_reload action=apply` 打补丁，`reset` 重装基线包；日常部署仍用 `run build_run` 自动判断 |
+| 手动热更新 | 已有热更新基线时，用 `run action=patch` 打补丁，`run action=reset_patch` 重装基线包；日常部署仍用 `run build_run` 自动判断 |
 | 工程测试 | 读取 `hmos-test-design` → `project action=test kind=local/instrument`。Instrument 会卸载应用并清数据，获得该范围授权后才传 `allow_data_reset=true` |
 | UI 操作与检查 | 未知页面先 `ui observe`；已知路径用 `ui act steps=[...]`，按 `after` 决定是否继续观察，用 `ui assert` 检查目标。需要重复进入页面时，按下节复用 Flow |
 | 多步验收 | 交互检查用 `ui test_start → test_step → review → test_finish`；工程已有验证计划用 `project action=verify plan=...`。`review` 先取图，实际审查后再提交结论 |
@@ -47,7 +47,7 @@ description: 鸿蒙工程构建、部署、热重载、工具选型和多步骤�
    ```
 
    需要边探索边操作时，用 `ui_flow record → ui act → ui_flow stop(assert=...)`；这只记录通过 `ui act` 发出的可回放动作。检查返回的保存结果、变量和未保存动作；不完整的路径不能直接当作完整回归。
-4. 等待回放任务完成并检查断言。`then_flow` 失败不会让部署失败，必须检查 `flow.passed`；失败后先观察当前页面，再修复路径。`snapshot=true` 首次保存基线，后续才做画面对比。
+4. 等待回放任务完成并检查断言。`then_flow` 失败时任务会报错。根据错误中的启动状态先观察当前页面，再修复路径。`snapshot=true` 首次保存基线，后续才做画面对比。
 
 Flow 保存在工程 `.arkpilot/flows/`，一次性操作无需保存；不把输入明文写入 Flow。
 

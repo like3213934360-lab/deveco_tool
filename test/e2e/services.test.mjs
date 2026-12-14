@@ -27,14 +27,21 @@ test("host", async (t) => {
     assert.equal((await call("knowledge", { action: "status", check: false })).installed.version, state.installed.version);
   });
   await t.test("knowledge.cloud-search", async () => {
-    const d = await call("knowledge", { action: "search", source: "cloud", query: "HarmonyOS ArkUI Scroll 滚动容器", limit: 3 });
+    const d = await call("knowledge", { action: "search", source: "cloud", query: "HarmonyOS ArkUI Scroll 滚动容器" });
+    assert.equal(d.source, "cloud");
     assert.ok(d.full_artifact);
     const text = await call("job", { action: "read", artifact_id: d.full_artifact, limit: 30 });
     assert.ok(text.content.length > 50);
   });
+  await t.test("auth.status", async () => {
+    const { providers } = await call("auth", { action: "status" });
+    assert.deepEqual(providers.map(p => p.provider).sort(), ["codegenie", "developer"]);
+    assert.ok(providers.some(p => p.logged_in === true));
+  });
   await t.test("auth.status-teams", async () => {
-    const status = await call("auth", { action: "status" });
-    assert.ok(JSON.stringify(status).includes('"logged_in":true'));
+    const status = await call("auth", { action: "status", provider: "developer" });
+    assert.equal(status.provider, "developer");
+    assert.equal(status.logged_in, true);
     assert.ok((await call("auth", { action: "teams" })).teams.length > 0);
   });
   await t.test("skills.list-read-search", async () => {

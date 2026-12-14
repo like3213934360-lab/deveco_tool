@@ -1,11 +1,13 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { saveArtifact } from "../core/artifacts.js";
 import { database, writeState } from "../core/db.js";
 import { errorResult, invariant, ToolError } from "../core/errors.js";
-import { forceStop, installStamp, launch, launchDeepLink, pidOf, shell } from "./device.js";
-import { automaticResult, act, compact, compactTree, dumpTree, invalidate, screenshot, waitFor, type Action, type AutomaticAction, type AutomaticResult, type Selector } from "./ui.js";
+import { installStamp, launch, launchDeepLink, hilog } from "./device.js";
+import { screenshot } from "./ui-media.js";
+import { automaticResult, act, compact, compactTree, dumpTree, invalidate, waitFor, type Action, type ActionObservation, type AutomaticAction, type AutomaticResult, type Selector } from "./ui.js";
 
 /*
  * Host-driven UI test sessions (parity with deveco-code verify_ui / get_ui_verification_log /
@@ -15,7 +17,7 @@ import { automaticResult, act, compact, compactTree, dumpTree, invalidate, scree
  * A failed control assertion can never be overridden by a visual review.
  */
 
-export interface StepRecord extends AutomaticResult {
+interface StepRecord extends AutomaticResult {
   n: number;
   checklist_item?: number;
   asserted?: boolean;
@@ -29,7 +31,6 @@ export interface StepRecord extends AutomaticResult {
   after?: string;
   elements?: string;
   elements_artifact?: string;
-  elements_error?: ReturnType<typeof errorResult>;
   log?: string;
   at: number;
 }
@@ -104,45 +105,23 @@ async function shot(target: string, signal?: AbortSignal, display?: number) {
   return (await screenshot(target, { width: 720, display, artifactOnly: true }, signal)).artifact_id;
 }
 
-/** App log for [since, now]: hilog lines of the app process within the step window. */
-async function logWindow(target: string, bundle: string | undefined, since: number, signal?: AbortSignal) {
-  const pid = bundle ? await pidOf(target, bundle, signal) : undefined;
-  const filter = pid ? `-P ${pid}` : "";
-  const out = (await shell(target, [`hilog -x ${filter} | grep -v 'C02C02/PARAM' | tail -n 400`], signal, 20000)).stdout;
-  const clock = (await shell(target, ["date", "+%s"], signal, 5000)).stdout.trim();
-  const deviceNow = Number(clock) * 1000 || Date.now();
-  const skew = deviceNow - Date.now();
-  const year = new Date(deviceNow).getFullYear();
-  const lines = out.split(/\r?\n/).filter((l) => {
-    const m = /^(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})\.(\d{3})/.exec(l);
-    if (!m) return false;
-    const t = new Date(year, +m[1]! - 1, +m[2]!, +m[3]!, +m[4]!, +m[5]!, +m[6]!).getTime() - skew;
-    return t >= since - 500;
-  });
-  return lines.join("\n");
-}
-
 // Retain the observed elements when shortening the reply. A new dump would be a different
 // observation. Failure to save the additional evidence must not cause a gesture to be resent.
 async function elementEvidence(nodes: Awaited<ReturnType<typeof dumpTree>>, bundle: string | undefined, limit: number) {
   const page = compactTree(nodes, { interactive: true, limit, bundle });
   if (!page.truncated) return { elements: page.tree };
-  try {
-    const full = await saveArtifact(compact(nodes, { interactive: true, limit: nodes.length, bundle }));
-    return { elements: page.tree, elements_artifact: full.artifact_id };
-  } catch (error) {
-    return { elements: page.tree, elements_error: errorResult(error) };
-  }
+  const full = await saveArtifact(compact(nodes, { interactive: true, limit: nodes.length, bundle }));
+  return { elements: page.tree, elements_artifact: full.artifact_id };
 }
 
 export async function startTest(target: string, input: { limit?: number; plan: string; bundle?: string; ability?: string; module?: string; fresh_start?: boolean; scope?: TestScope }, signal: AbortSignal) {
   const installation = input.bundle ? await installStamp(target, input.bundle, signal) : undefined;
   invariant(!input.bundle || installation, "EVIDENCE_MISSING", "Cannot identify the installed test app");
-  if (input.fresh_start && input.bundle) {
-    invariant(input.ability, "INVALID_INPUT", "fresh_start needs the app ability (pass project or ability)");
-    await forceStop(target, input.bundle, signal);
-    await launch(target, input.bundle, input.ability, input.module, signal);
-    await waitFor(target, { bundle: input.bundle }, "visible", 10000, signal, true);
+  if (input.fresh_start) {
+    invariant(input.bundle && input.ability, "INVALID_INPUT", "fresh_start requires project with a bundle and launch ability");
+    await launch(target, input.bundle, input.ability, input.module, signal, { restart: true });
+    const visible = await waitFor(target, { bundle: input.bundle }, "visible", 10000, signal, { autoAccept: true });
+    invariant(visible.passed, "UI_NOT_FOUND", "The restarted app did not become visible", { bundle: input.bundle, observation: visible });
   }
   const s: TestSession = {
     id: `t_${Date.now().toString(36)}${crypto.randomBytes(2).toString("hex")}`,
@@ -150,7 +129,7 @@ export async function startTest(target: string, input: { limit?: number; plan: s
     status: "running", started: Date.now(), steps: [], reviews: [], logs: [],
   };
   const baseline = await shot(target, signal, s.scope?.display);
-  const nodes = await dumpTree(target, signal, 0, s.scope);
+  const nodes = await dumpTree(target, signal, s.scope);
   invariant(!input.bundle || await installStamp(target, input.bundle, signal) === installation, "EVIDENCE_MISSING", "Installed app changed during the UI baseline");
   const evidence = await elementEvidence(nodes, input.bundle, input.limit ?? 120);
   s.steps.push({ n: 0, kind: "observe", description: "baseline", after: baseline, ...evidence, at: Date.now() });
@@ -168,7 +147,7 @@ export function validateDeepLink(value: string) {
   "INVALID_INPUT", "Use a custom-scheme URI with a host and path. Omit credentials, ports and fragments");
 }
 
-export async function testStep(s: TestSession, step: { limit?: number; checklist_item?: number; description?: string; action?: Action; selector?: Selector; uri?: string; automatic?: AutomaticAction[];
+export async function testStep(s: TestSession, step: { limit?: number; checklist_item?: number; description?: string; action?: Action; selector?: Selector; uri?: string; automatic?: AutomaticAction[]; prepared?: ActionObservation["nodes"];
   assert?: { visible?: Selector; hidden?: Selector; timeout_ms?: number }; scope?: TestScope }, signal: AbortSignal) {
   invariant(step.action || step.assert || step.uri, "INVALID_INPUT", "Pass op, uri, visible or hidden");
   if (step.uri !== undefined) {
@@ -179,56 +158,65 @@ export async function testStep(s: TestSession, step: { limit?: number; checklist
   const scope = step.uri ? { bundle: s.bundle } : step.scope ?? s.scope ?? { bundle: s.bundle };
   const started = Date.now();
   const record: StepRecord = { n: s.steps.length, checklist_item: item, asserted: !!step.assert, kind: step.uri ? "deeplink" : step.action ? "act" : "assert", description: step.description, action: step.action, selector: step.selector, at: started, ...automaticResult(step.automatic) };
+  const frame: ActionObservation = { window: scope.window, display: scope.display };
+  let actionCompleted = false;
+  let errors: string[] = [];
   try {
+    if (step.uri || step.action) record.before = await shot(s.target, signal, scope.display);
     if (step.uri) {
-      record.before = await shot(s.target, signal, scope.display);
       await launchDeepLink(s.target, s.bundle!, step.uri, signal);
+      actionCompleted = true;
       invalidate(s.target);
-      const visible = await waitFor(s.target, { bundle: s.bundle }, "visible", step.assert?.timeout_ms ?? 5000, signal, false, { bundle: s.bundle });
+      const visible = await waitFor(s.target, { bundle: s.bundle }, "visible", step.assert?.timeout_ms ?? 5000, signal, { scope, observation: frame });
       invariant(visible.passed, "EVIDENCE_MISSING", "The route was accepted but the session app did not become visible");
-      record.passed = true;
-    }
-    if (step.action) {
-      record.before = await shot(s.target, signal, scope.display);
-      const performed = await act(s.target, step.action, signal);
+    } else if (step.action) {
+      // A display-wide post-action tree does not establish ownership for a bundle-scoped test.
+      const actionFrame: ActionObservation = scope.bundle ? {} : frame;
+      actionFrame.nodes = step.prepared;
+      const performed = await act(s.target, step.action, signal, false, actionFrame);
+      actionCompleted = true;
       Object.assign(record, automaticResult(record, performed));
-      await new Promise((r) => setTimeout(r, 600));
-      record.passed = true;
+      if (!frame.nodes) await delay(600, undefined, { signal });
     }
+    record.passed = true;
     if (step.assert) {
       const selector = (step.assert.visible ?? step.assert.hidden)!;
-      const verdict = await waitFor(s.target, selector, step.assert.visible ? "visible" : "hidden", step.assert.timeout_ms ?? 5000, signal, scope.window === undefined, scope);
+      const verdict = await waitFor(s.target, selector, step.assert.visible ? "visible" : "hidden", step.assert.timeout_ms ?? 5000, signal, { autoAccept: scope.window === undefined, scope, observation: frame });
       record.passed = verdict.passed;
       record.detail = verdict;
       Object.assign(record, automaticResult(record, verdict));
     }
+    record.after = await shot(s.target, signal, scope.display);
+    const nodes = frame.nodes ?? await dumpTree(s.target, signal, scope);
+    Object.assign(record, await elementEvidence(nodes, s.bundle, step.limit ?? 80));
+    if (s.bundle) {
+      const log = await hilog(s.target, { bundle: s.bundle, from: `${Date.now() - started + 500}ms`, lines: 400 }, signal);
+      if (log.lines) {
+        record.log = "artifact_id" in log ? log.artifact_id : (await saveArtifact(log.tail)).artifact_id;
+        s.logs.push(record.log);
+        errors = log.errors.slice(-5);
+      }
+    }
+    await checkInstallation(s, signal);
   } catch (error) {
+    const cause = errorResult(error);
     record.passed = false;
-    record.detail = step.uri ? { error: errorResult(error) } : { error: (error as Error).message };
+    record.detail = {
+      error: cause,
+      ...(record.detail ? { assertion: record.detail } : {}),
+      ...(actionCompleted || cause.details?.action_completed ? { action_completed: true } : {}),
+    };
   }
-  record.after = await shot(s.target, signal, scope.display).catch(() => undefined);
-  const evidence = await dumpTree(s.target, signal, 0, scope)
-    .then(nodes => elementEvidence(nodes, s.bundle, step.limit ?? 80))
-    .catch(error => ({ elements: "", elements_error: errorResult(error) }));
-  Object.assign(record, evidence);
-  const log = await logWindow(s.target, s.bundle, started, signal).catch(() => "");
-  if (log) {
-    const artifact = await saveArtifact(log);
-    record.log = artifact.artifact_id;
-    s.logs.push(artifact.artifact_id);
-  }
-  await checkInstallation(s, signal);
   s.steps.push(record);
   await save(s);
-  const errors = log.split("\n").filter((l) => /\s[EF]\s/.test(l)).slice(-5);
+  signal.throwIfAborted();
   return {
-    step: record.n, passed: record.passed, detail: record.detail, after_screenshot: record.after, ...evidence,
-    ...automaticResult(record),
+    step: record.n, passed: record.passed, detail: record.detail, after_screenshot: record.after,
+    elements: record.elements, elements_artifact: record.elements_artifact, ...automaticResult(record),
     ...(errors.length ? { app_errors: errors } : {}),
   };
 }
 
-/** Start a visual review: returns the screenshot for the host to judge; submit with outcome. */
 export async function review(s: TestSession, input: { checklist_item?: number; requirement?: string; outcome?: "passed" | "failed" | "insufficient"; reason?: string; review_id?: number; display?: number }, signal: AbortSignal) {
   if (input.outcome !== undefined) {
     const index = input.review_id ?? s.reviews.findIndex((r) => r.outcome === undefined);

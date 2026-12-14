@@ -1,4 +1,3 @@
-import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7,20 +6,22 @@ import { saveArtifact } from "../core/artifacts.js";
 import { config } from "../core/config.js";
 import { invariant, ToolError } from "../core/errors.js";
 import { fileSha256, isFile } from "../core/files.js";
-import { killTree, run, spawnManaged } from "../core/proc.js";
-import { toolchain, toolCommand, type Toolchain } from "../core/toolchain.js";
-import { forceStop, launch, pidOf, recvFile, sendFile, shell } from "./device.js";
+import { run } from "../core/proc.js";
+import { toolchain, type Toolchain } from "../core/toolchain.js";
+import { captureLaunch, captureTools } from "./profiler-device.js";
+import { setTimeout as delay } from "node:timers/promises";
+import { forceStop, installedBundle, pidOf } from "./device.js";
 import { memoryAnalyzerRuntime } from "./memory-profiler.js";
 import { inspectProject, mainAbility } from "./project.js";
 import { locate, sourceProject, type SourceProject } from "./sourcemap.js";
 
 const BRIDGE_TIMEOUT_MS = 600_000;
 const MAX_LOCAL_TRACE_BYTES = 256 * 1024 * 1024;
-const HITRACE_CATS = ["ability", "app", "ace", "ark", "graphic", "window", "ffrt", "binder", "sched", "disk", "freq", "ohos"];
 
-export type ProfilerRuntime =
-  | { engine: "profiler_cli"; root: string; java: string; jar: string; cli_config?: string }
-  | { engine: "trace_streamer"; binary: string; cwd: string };
+type TraceStreamer = { engine: "trace_streamer"; binary: string; cwd: string };
+type ProfilerRuntime =
+  | { engine: "profiler_cli"; root: string; java: string; jar: string; cli_config?: string; streamer?: TraceStreamer }
+  | TraceStreamer;
 
 export interface ProfileOptions {
   project?: string;
@@ -32,62 +33,45 @@ export interface ProfileOptions {
   limit?: number;
 }
 
-/** Discover official CLT profiler-cli JAR first, then fall back to Studio/CLT trace_streamer. */
-export function profilerRuntime(tc?: Toolchain): ProfilerRuntime | null {
+/** Resolve available tools once, before capture or offline analysis. */
+export function profilerRuntime(tc?: Toolchain, mapSources = false): ProfilerRuntime | null {
   const cfg = config();
-  let resolvedTc = tc;
-  if (!resolvedTc) {
-    try { resolvedTc = toolchain(); } catch { resolvedTc = undefined; }
+  if (!tc) {
+    try { tc = toolchain(); }
+    catch (error) {
+      // An independently configured CLT can run without Studio. Never ignore a bad configured SDK.
+      if (!(error instanceof ToolError && error.code === "TOOLCHAIN_MISSING") || cfg.studio || cfg.clt || process.env.DEVECO_HOME) throw error;
+    }
   }
-  const win = process.platform === "win32";
-  const exe = (name: string) => (win ? `${name}.exe` : name);
-  const cltRoots = [
-    cfg.profiler_clt,
-    resolvedTc?.kind === "clt" ? resolvedTc.root : undefined,
-    process.platform === "darwin" ? path.join(os.homedir(), "Library/Huawei/CommandLineTools") : undefined,
-  ].filter((v): v is string => !!v).map((v) => path.resolve(v));
+  const exe = (name: string) => process.platform === "win32" ? `${name}.exe` : name;
+  const binary = tc && path.join(tc.kind === "studio" ? path.join(tc.content, "tools") : tc.root, "profiler", "dic_server", exe("trace_streamer"));
+  const streamer: TraceStreamer | undefined = binary && isFile(binary) ? { engine: "trace_streamer", binary, cwd: path.dirname(binary) } : undefined;
+  const cli = cfg.profiler_clt ?? (tc?.kind === "clt" ? tc.root :
+    process.platform === "darwin" ? path.join(os.homedir(), "Library/Huawei/CommandLineTools") : undefined);
+  if (!cli) return streamer ?? null;
 
-  for (const root of cltRoots) {
-    const libDir = path.join(root, "profiler", "lib");
-    if (!fs.existsSync(libDir)) continue;
-    let jars: string[] = [];
-    try {
-      jars = fs.readdirSync(libDir).filter((f) => /^profiler-cli-.*\.jar$/i.test(f) && isFile(path.join(libDir, f))).sort((a, b) => a.localeCompare(b, "en", { numeric: true }));
-    } catch { continue; }
-    if (!jars.length) continue;
-    const jreJava = path.join(root, "tool", "jre", "bin", exe("java"));
-    const java = isFile(jreJava) ? jreJava : resolvedTc?.components.java;
-    if (!java || !isFile(java)) continue;
-    const cliProp = path.join(libDir, "conf", "cli.properties");
-    return {
-      engine: "profiler_cli",
-      root,
-      java,
-      jar: path.join(libDir, jars.at(-1)!),
-      ...(isFile(cliProp) ? { cli_config: cliProp } : {}),
-    };
-  }
-
-  const tsCandidates = [
-    resolvedTc ? path.join(resolvedTc.content, "tools", "profiler", "dic_server", exe("trace_streamer")) : undefined,
-    resolvedTc ? path.join(resolvedTc.root, "profiler", "dic_server", exe("trace_streamer")) : undefined,
-    ...(process.platform === "darwin" ? ["/Applications/DevEco-Studio.app/Contents/tools/profiler/dic_server/trace_streamer"] : []),
-    ...(win ? ["C:\\Program Files\\Huawei\\DevEco Studio\\tools\\profiler\\dic_server\\trace_streamer.exe"] : []),
-  ].filter((v): v is string => !!v);
-
-  const binary = tsCandidates.find(isFile);
-  if (binary) return { engine: "trace_streamer", binary, cwd: path.dirname(binary) };
-  return null;
+  const root = path.resolve(cli), lib = path.join(root, "profiler", "lib");
+  const jars = fs.statSync(lib, { throwIfNoEntry: false }) ? fs.readdirSync(lib)
+    .filter(name => /^profiler-cli-.*\.jar$/i.test(name) && isFile(path.join(lib, name))) : [];
+  if (!jars.length) return cfg.profiler_clt ? null : streamer ?? null;
+  const version = path.join(root, "version.txt");
+  const match = isFile(version) && /Version\s*:\s*(\d+)\.(\d+)/i.exec(fs.readFileSync(version, "utf8"));
+  invariant(jars.length === 1 && match && (+match[1]! > 26 || (+match[1]! === 26 && +match[2]! >= 1)),
+    "CAPABILITY_UNAVAILABLE", "Use a CLT 26.1+ installation with version.txt and one profiler-cli JAR", { root, jars });
+  const embedded = path.join(root, "tool", "jre", "bin", exe("java"));
+  const java = isFile(embedded) ? embedded : tc?.components.java;
+  invariant(java && isFile(java), "CAPABILITY_UNAVAILABLE", "Java is unavailable for the selected profiler-cli", { root });
+  const properties = path.join(lib, "conf", "cli.properties");
+  return { engine: "profiler_cli", root, java, jar: path.join(lib, jars[0]!),
+    ...(mapSources && streamer ? { streamer } : {}), ...(isFile(properties) ? { cli_config: properties } : {}) };
 }
 
 function javaMajor(javaPath: string): number {
   const releaseFile = path.join(path.dirname(path.dirname(javaPath)), "release");
   if (!isFile(releaseFile)) return 0;
-  try {
-    const text = fs.readFileSync(releaseFile, "utf8");
-    const m = /^JAVA_VERSION="(\d+)/m.exec(text);
-    return m ? Number(m[1]) : 0;
-  } catch { return 0; }
+  const text = fs.readFileSync(releaseFile, "utf8");
+  const m = /^JAVA_VERSION="(\d+)/m.exec(text);
+  return m ? Number(m[1]) : 0;
 }
 
 function buildJvmArgs(runtime: Extract<ProfilerRuntime, { engine: "profiler_cli" }>): string[] {
@@ -102,29 +86,28 @@ function buildJvmArgs(runtime: Extract<ProfilerRuntime, { engine: "profiler_cli"
 
 async function invokeProfilerCli(runtime: Extract<ProfilerRuntime, { engine: "profiler_cli" }>, args: string[], signal: AbortSignal) {
   const jvmArgs = buildJvmArgs(runtime);
-  return run({ file: runtime.java, args: [...jvmArgs, "-jar", runtime.jar, ...args] }, {
+  const result = await run({ file: runtime.java, args: [...jvmArgs, "-jar", runtime.jar, ...args] }, {
     signal,
     timeoutMs: BRIDGE_TIMEOUT_MS,
     allowFailure: true,
     keepBytes: 256 * 1024,
   });
+  invariant(result.code === 0 && !result.truncated, "PROFILER_FAILED", "Incomplete profiler-cli command",
+    { command: args.slice(0, 2), exit_code: result.code, truncated: result.truncated, stderr: result.stderr.slice(-1000) });
+  return result;
 }
 
-function parseJsonOrText(raw: string): unknown {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  try { return JSON.parse(trimmed); } catch { return trimmed; }
+function analysisResult(raw: string): Record<string, unknown> {
+  let data;
+  try { data = JSON.parse(raw); }
+  catch { throw new ToolError("PROFILER_FAILED", "Malformed JSON from profiler-cli"); }
+  invariant(data && typeof data === "object" && !Array.isArray(data) && Object.keys(data).length &&
+    (!Object.hasOwn(data, "code") || data.code === 0) && !data.error,
+    "PROFILER_FAILED", "Profiler analysis did not return a successful result");
+  return data;
 }
 
-function traceStreamerBinary(runtime: ProfilerRuntime): Extract<ProfilerRuntime, { engine: "trace_streamer" }> | undefined {
-  if (runtime.engine === "trace_streamer") return runtime;
-  const fallback = profilerRuntime(undefined);
-  if (fallback?.engine === "trace_streamer") return fallback;
-  const macDefault = "/Applications/DevEco-Studio.app/Contents/tools/profiler/dic_server/trace_streamer";
-  return process.platform === "darwin" && isFile(macDefault) ? { engine: "trace_streamer", binary: macDefault, cwd: path.dirname(macDefault) } : undefined;
-}
-
-async function runTraceStreamer(ts: Extract<ProfilerRuntime, { engine: "trace_streamer" }>, inputFile: string, outDb: string, signal: AbortSignal) {
+async function runTraceStreamer(ts: TraceStreamer, inputFile: string, outDb: string, signal: AbortSignal) {
   const libDir = path.join(ts.cwd, "lib");
   const res = await run({
     file: ts.binary,
@@ -157,10 +140,8 @@ const STAGE_MATCHERS: [string, RegExp][] = [
 ];
 
 function hasTableColumn(db: DatabaseSync, table: string, column: string): boolean {
-  try {
-    const cols = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
-    return cols.some((c) => c.name === column);
-  } catch { return false; }
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+  return cols.some((c) => c.name === column);
 }
 
 function resolveArkTsRef(sliceName: string, projModel?: SourceProject) {
@@ -209,12 +190,7 @@ export function extractLaunchMetrics(
 ) {
   const db = new DatabaseSync(traceDbPath, { readOnly: true });
   try {
-    let projModel: SourceProject | undefined;
-    if (opts.project) {
-      try {
-        projModel = sourceProject(inspectProject(opts.project, opts.product));
-      } catch { /* non-fatal */ }
-    }
+    const projModel = opts.project ? sourceProject(inspectProject(opts.project, opts.product)) : undefined;
 
     const tableNames = new Set(
       (db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[]).map((r) => r.name),
@@ -557,110 +533,40 @@ export function parseHiperfReport(output: string, limit: number) {
   return hotspots;
 }
 
-function findTraceOutputs(rootPath: string): { htrace?: string; perf?: string } {
-  if (isFile(rootPath)) {
-    return /\.(?:data|perf)$/i.test(rootPath) ? { perf: rootPath } : { htrace: rootPath };
-  }
-  if (!fs.existsSync(rootPath)) return {};
-  const found: { htrace?: string; perf?: string } = {};
-  let insight: string | undefined;
-  const walk = (dir: string) => {
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) walk(full);
-      else if (entry.isFile()) {
-        if (/\.insight$/i.test(entry.name)) insight ??= full;
-        else if (!found.htrace && /\.(?:htrace|trace|ftrace)$/i.test(entry.name)) found.htrace = full;
-        else if (!found.perf && /(?:^perf.*\.data$|\.data$)/i.test(entry.name)) found.perf = full;
-      }
-    }
-  };
-  walk(rootPath);
-  return insight ? { htrace: insight, perf: insight } : found;
-}
-
-/** CLT 26.1 switched the recording verb, file format and analysis arguments together. */
-function modernCli(runtime: Extract<ProfilerRuntime, { engine: "profiler_cli" }>) {
-  const version = path.join(runtime.root, "version.txt");
-  if (!isFile(version)) return false;
-  const match = /Version\s*:\s*(\d+)\.(\d+)/i.exec(fs.readFileSync(version, "utf8"));
-  return !!match && (Number(match[1]) > 26 || (Number(match[1]) === 26 && Number(match[2]) >= 1));
-}
-
-export function launchCommand(modern: boolean, target: string, bundle: string, seconds: number, outDir: string) {
-  return ["record", ...(modern ? ["--template", "launch"] : ["app-launch"]), "--device", target, "--bundle", bundle, "-t", String(seconds), "--output", outDir];
-}
-
 async function runProfilerCliAnalysis(
-  runtime: Extract<ProfilerRuntime, { engine: "profiler_cli" }>,
-  htraceFile: string | undefined,
-  perfFile: string | undefined,
-  options: ProfileOptions,
-  tempDir: string,
-  signal: AbortSignal,
+  runtime: Extract<ProfilerRuntime, { engine: "profiler_cli" }>, trace: string,
+  options: ProfileOptions, tempDir: string, signal: AbortSignal,
 ) {
   const limit = options.limit ?? 10;
-  const insight = !!htraceFile && /\.insight$/i.test(htraceFile);
-  const modern = insight || modernCli(runtime);
-  invariant(!modern || htraceFile, "INVALID_INPUT", "CLT 26.1+ needs .insight or a trace with a launch window. Standalone CPU data lacks that window.");
-  const file = (name: string) => modern ? [name] : ["--input", name];
-  let sceneReconstruction: unknown;
+  const insight = /\.insight$/i.test(trace);
+  const analyze = async (...args: string[]) => analysisResult((await invokeProfilerCli(runtime, args, signal)).stdout);
+  const scene = await analyze("performance", "scene-reconstruction", trace, ...(options.bundle ? ["--bundle", options.bundle] : []));
   type Scene = { bundle?: string; pid?: number; start?: number; end?: number };
-  let picked: Scene | undefined;
-  if (htraceFile) {
-    const sceneRes = await invokeProfilerCli(runtime, ["performance", "scene-reconstruction", ...file(htraceFile),
-      ...(modern && options.bundle ? ["--bundle", options.bundle] : [])], signal);
-    invariant(sceneRes.code === 0, "PROFILER_FAILED", "Scene reconstruction failed", { exit_code: sceneRes.code, stderr: sceneRes.stderr.slice(-500) });
-    sceneReconstruction = parseJsonOrText(sceneRes.stdout);
-    const scenes = (sceneReconstruction as { data?: { scenes?: Scene[] } })?.data?.scenes;
-    if (Array.isArray(scenes)) {
-      const matches = scenes.filter((s) => !options.bundle || s.bundle === options.bundle);
-      if (matches.length === 1) picked = matches[0];
-    }
-  }
-  const scenePid = Number(picked?.pid), start = Number(picked?.start), end = Number(picked?.end);
-  const window = Number.isSafeInteger(scenePid) && scenePid > 0 && Number.isSafeInteger(start) && start >= 0 && Number.isSafeInteger(end) && end > start;
-  if (htraceFile && !window) {
-    return { verdict: "inconclusive", engine: "profiler_cli", bundle: options.bundle, scene_reconstruction: sceneReconstruction,
+  const scenes = (scene.data as { scenes?: Scene[] } | undefined)?.scenes;
+  invariant(Array.isArray(scenes) && scenes.every(s => s && typeof s === "object"), "PROFILER_FAILED", "Malformed launch scene inventory");
+  const matches = scenes.filter(s => !options.bundle || s.bundle === options.bundle);
+  const picked = matches.length === 1 ? matches[0] : undefined;
+  const pid = Number(picked?.pid), start = Number(picked?.start), end = Number(picked?.end);
+  if (!(Number.isSafeInteger(pid) && pid > 0 && Number.isSafeInteger(start) && start >= 0 && Number.isSafeInteger(end) && end > start)) {
+    return { verdict: "inconclusive", engine: "profiler_cli", bundle: options.bundle, scene_reconstruction: scene,
       note: "No unique launch scene with a valid PID and time window for this bundle. Record a single launch." };
   }
-  const frameArgs = window ? ["--start", String(start), "--end", String(end)] : [];
-  const windowArgs = window ? ["--pid", String(scenePid), ...frameArgs] : [];
-  const hotInput = perfFile ?? (insight || !modern ? htraceFile : undefined);
-  const [phaseRes, frameRes, hotRes] = await Promise.all([
-    htraceFile && (modern || options.bundle)
-      ? invokeProfilerCli(runtime, ["performance", "launch-phases", ...file(htraceFile), ...(!modern && options.bundle ? ["--bundle", options.bundle] : []), ...windowArgs], signal)
-      : undefined,
-    htraceFile ? invokeProfilerCli(runtime, ["performance", modern ? "hitch-time" : "lost-frames", ...file(htraceFile), ...frameArgs], signal) : undefined,
-    hotInput ? invokeProfilerCli(runtime, ["analyze", "high-cost-function", ...file(hotInput), ...windowArgs,
-      ...(modern ? ["--tid", String(scenePid)] : []), "--top", String(Math.min(limit, 100))], signal) : undefined,
+  const frameArgs = ["--start", String(start), "--end", String(end)];
+  const windowArgs = ["--pid", String(pid), ...frameArgs];
+  const [phases, hitches, hotspots] = await Promise.all([
+    analyze("performance", "launch-phases", trace, ...windowArgs),
+    analyze("performance", "hitch-time", trace, ...frameArgs),
+    insight ? analyze("analyze", "high-cost-function", trace, ...windowArgs, "--tid", String(pid), "--top", String(Math.min(limit, 100))) : undefined,
   ]);
-  if (hotRes) invariant(hotRes.code === 0, "PROFILER_FAILED", "profiler-cli analyze failed", { exit_code: hotRes.code, stderr: hotRes.stderr.slice(0, 1000) });
-  const analysis = (result: NonNullable<typeof phaseRes>) => result.code === 0 ? parseJsonOrText(result.stdout)
-    : { exit_code: result.code, stderr: result.stderr.slice(0, 500) };
-  const sceneColdStartMs = window ? nsToMs(end - start) : undefined;
-  const payload: Record<string, unknown> = {
-    verdict: "captured", engine: "profiler_cli",
-    bundle: options.bundle ?? picked?.bundle, ability: options.ability,
-    ...(window ? { pid: scenePid, cold_start_ms: sceneColdStartMs } : {}),
-    scene_reconstruction: sceneReconstruction,
-    ...(phaseRes ? { launch_phases: analysis(phaseRes) } : {}),
-    ...(hotRes ? { high_cost_functions: analysis(hotRes) } : {}),
-    ...(frameRes ? { [modern ? "hitch_time" : "lost_frames"]: analysis(frameRes) } : {}),
+  const metrics = { pid, cold_start_ms: nsToMs(end - start) };
+  const payload = {
+    verdict: "captured", engine: "profiler_cli", ...metrics, bundle: options.bundle ?? picked?.bundle, ability: options.ability,
+    scene_reconstruction: scene, launch_phases: phases, hitch_time: hitches, ...(hotspots ? { high_cost_functions: hotspots } : {}),
   };
-
-  const ts = traceStreamerBinary(runtime);
-  if (ts && htraceFile && !insight) {
-    try {
-      const dbPath = path.join(tempDir, "trace.db");
-      await runTraceStreamer(ts, htraceFile, dbPath, signal);
-      Object.assign(payload, extractLaunchMetrics(dbPath, { ...options, pid: scenePid, limit }), {
-        engine: "profiler_cli",
-        ...(sceneColdStartMs !== undefined ? { verdict: "captured", cold_start_ms: sceneColdStartMs } : {}),
-      });
-    } catch { signal.throwIfAborted(); /* preserve profiler_cli output */ }
-  }
-  return payload;
+  if (!runtime.streamer || insight) return payload;
+  const db = path.join(tempDir, "trace.db");
+  await runTraceStreamer(runtime.streamer, trace, db, signal);
+  return { ...payload, source_analysis: extractLaunchMetrics(db, { ...options, pid, limit }) };
 }
 
 async function saveReport<T extends object>(report: T, jobId?: string) {
@@ -690,7 +596,7 @@ export function profilerInfo(operation: "status" | "info" | "clear_cache") {
   const runtime = profilerRuntime();
   return {
     engine: runtime?.engine ?? null, memory_analyzer: !!memoryAnalyzerRuntime(), cache: status,
-    ...(runtime?.engine === "profiler_cli" ? { format: modernCli(runtime) ? "insight" : "legacy" } : {}),
+    ...(runtime?.engine === "profiler_cli" ? { format: "insight" } : {}),
     ...(!runtime ? { hint: "Configure profiler_clt or install DevEco Studio with trace_streamer for cold-start profiling." } : {}),
     actions: {
       profile: "bundle or project for a cold launch (stops app). Absolute local for offline analysis.",
@@ -704,7 +610,7 @@ export function profilerInfo(operation: "status" | "info" | "clear_cache") {
 
 function runtimeIdentity(runtime: ProfilerRuntime) {
   const files = runtime.engine === "profiler_cli" ? [runtime.jar, runtime.java, runtime.cli_config,
-    path.join(runtime.root, "version.txt"), traceStreamerBinary(runtime)?.binary] : [runtime.binary];
+    path.join(runtime.root, "version.txt")] : [runtime.binary];
   return files.map(file => {
     const stat = file && fs.statSync(file, { throwIfNoEntry: false });
     return stat ? [file, stat.size, stat.mtimeMs, stat.ctimeMs] : null;
@@ -715,8 +621,8 @@ export async function analyzeTraceFile(localFile: string, options: ProfileOption
   invariant(path.isAbsolute(localFile), "INVALID_INPUT", "local trace path must be absolute");
   const stat = fs.lstatSync(localFile, { throwIfNoEntry: false });
   invariant(stat?.isFile() && stat.size > 0 && stat.size <= MAX_LOCAL_TRACE_BYTES, "INVALID_INPUT", "local trace must be a regular non-empty file <= 256 MiB", { local: localFile });
-  const runtime = profilerRuntime();
-  invariant(runtime, "CAPABILITY_UNAVAILABLE", "No profiler runtime found", undefined, "Install Studio (with trace_streamer) or set profiler_clt to a CLT with profiler-cli-*.jar");
+  const runtime = profilerRuntime(undefined, !!options.project);
+  invariant(runtime, "CAPABILITY_UNAVAILABLE", "No profiler runtime found", undefined, "Install Studio with trace_streamer or set profiler_clt to a CLT 26.1+ profiler installation");
 
   const limit = options.limit ?? 10;
   const initialGeneration = generation;
@@ -741,8 +647,8 @@ export async function analyzeTraceFile(localFile: string, options: ProfileOption
   try {
     let report: Record<string, unknown>;
     if (runtime.engine === "profiler_cli") {
-      const isPerf = /\.(?:data|perf)$/i.test(localFile);
-      report = await runProfilerCliAnalysis(runtime, isPerf ? undefined : localFile, isPerf ? localFile : undefined, { ...options, limit }, tempDir, signal);
+      invariant(!/\.(?:data|perf)$/i.test(localFile), "INVALID_INPUT", "Provide a trace or .insight file with a launch window");
+      report = await runProfilerCliAnalysis(runtime, localFile, { ...options, limit }, tempDir, signal);
     } else {
       invariant(!/\.insight$/i.test(localFile), "CAPABILITY_UNAVAILABLE", ".insight requires CLT 26.1+ profiler-cli");
       const dbPath = path.join(tempDir, "trace.db");
@@ -776,252 +682,61 @@ async function resolveAppIdentity(target: string, options: ProfileOptions, signa
     }
   }
   invariant(bundle, "INVALID_INPUT", "Pass bundle or project with a declared bundleName");
-  const dump = await shell(target, ["bm", "dump", "-n", bundle], signal, 15000);
-  const text = dump.stdout + dump.stderr;
-  invariant(dump.code === 0 && !/error:|not found|not exist/i.test(text), "NOT_FOUND", `Application ${bundle} is not installed on ${target}`, { bundle, target });
-  const jsonStart = dump.stdout.indexOf("{");
-  let debuggable = false;
-  if (jsonStart >= 0) {
-    try {
-      const parsed = JSON.parse(dump.stdout.slice(jsonStart)) as {
-        applicationInfo?: { debug?: boolean; appProvisionType?: string };
-        hapModuleInfos?: { mainElementName?: string; moduleName?: string; abilityInfos?: { name?: string }[] }[];
-      };
-      debuggable = parsed.applicationInfo?.debug === true || parsed.applicationInfo?.appProvisionType === "debug";
-      if (!ability) {
-        const entry = parsed.hapModuleInfos?.find((m) => m.mainElementName || m.abilityInfos?.length) ?? parsed.hapModuleInfos?.[0];
-        const rawMain = entry?.mainElementName;
-        const shortMain = rawMain && rawMain.startsWith(`${bundle}.`) ? rawMain.slice(bundle.length + 1) : rawMain;
-        const infos = entry?.abilityInfos ?? [];
-        ability = infos.find((a) => a.name === rawMain || a.name === shortMain)?.name ?? shortMain ?? infos[0]?.name;
-        mod ??= entry?.moduleName;
-      }
-    } catch { /* fallback regex below */ }
+  const { applicationInfo, hapModuleInfos } = await installedBundle(target, bundle, signal);
+  const debuggable = applicationInfo?.debug === true || applicationInfo?.appProvisionType === "debug";
+  if (!ability) {
+    const entry = hapModuleInfos?.find(m => mod ? m.moduleName === mod : m.mainElementName || m.abilityInfos?.length);
+    const rawMain = entry?.mainElementName;
+    const shortMain = rawMain?.startsWith(bundle + ".") ? rawMain.slice(bundle.length + 1) : rawMain;
+    const infos = entry?.abilityInfos ?? [];
+    ability = infos.find(a => a.name === rawMain || a.name === shortMain)?.name ?? shortMain ?? infos[0]?.name;
+    mod ??= entry?.moduleName;
   }
-  if (!debuggable) debuggable = /"debug"\s*:\s*true/i.test(text);
-  if (!ability) ability = /"mainElementName"\s*:\s*"([^"]+)"/.exec(text)?.[1];
   invariant(ability, "PROJECT_INVALID", "Could not determine main ability; pass ability explicitly", { bundle });
   return { bundle, ability, module: mod, debuggable };
 }
 
 export async function profileColdStart(target: string, options: ProfileOptions, signal: AbortSignal, jobId?: string) {
-  const runtime = profilerRuntime();
-  invariant(runtime, "CAPABILITY_UNAVAILABLE", "No profiler runtime found", undefined, "Install Studio (with trace_streamer) or set profiler_clt to a CLT with profiler-cli-*.jar");
+  const runtime = profilerRuntime(undefined, !!options.project);
+  invariant(runtime, "CAPABILITY_UNAVAILABLE", "No profiler runtime found", undefined, "Install Studio with trace_streamer or set profiler_clt to a CLT 26.1+ profiler installation");
 
   const { bundle, ability, module: mod, debuggable } = await resolveAppIdentity(target, options, signal);
   const seconds = Math.min(30, Math.max(2, options.seconds ?? 6));
   const limit = options.limit ?? 10;
+  // Choose the recorder and CPU sampler before stopping the app.
+  const tools = runtime.engine === "trace_streamer" ? await captureTools(target, ["hiprofiler_cmd", "hitrace", "hiperf"], signal) : undefined;
+  invariant(!tools || tools.has("hiprofiler_cmd") || tools.has("hitrace"), "CAPABILITY_UNAVAILABLE", "No supported device launch recorder");
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "deveco-prof-"));
 
   try {
     await forceStop(target, bundle, signal);
-    for (let i = 0; i < 6; i++) {
-      if (!(await pidOf(target, bundle, signal))) break;
-      await new Promise((r) => setTimeout(r, 250));
+    for (let i = 0; await pidOf(target, bundle, signal); i++) {
+      invariant(i < 6, "EVIDENCE_MISSING", "App is still running. Cannot verify a cold start.");
+      await delay(250, undefined, { signal });
     }
-
-    invariant(!await pidOf(target, bundle, signal), "EVIDENCE_MISSING", "App is still running. Cannot verify a cold start.");
     const context = { kind: "launch", target, bundle, ability, module: mod, seconds };
     if (runtime.engine === "profiler_cli") {
       const outDir = path.join(tempDir, "launch-data");
       fs.mkdirSync(outDir, { recursive: true });
-      const rec = await invokeProfilerCli(runtime, launchCommand(modernCli(runtime), target, bundle, seconds, outDir), signal);
-      const outputs = findTraceOutputs(outDir);
-      invariant(rec.code === 0 && (!!outputs.htrace || !!outputs.perf), "PROFILER_FAILED", "profiler-cli launch recording failed", {
-        exit_code: rec.code,
-        stderr: rec.stderr.slice(-1500),
-      });
-      const payload = await runProfilerCliAnalysis(runtime, outputs.htrace, outputs.perf, { ...options, bundle, ability, limit }, tempDir, signal);
+      await invokeProfilerCli(runtime, ["record", "--template", "launch", "--device", target, "--bundle", bundle,
+        "-t", String(seconds), "--output", outDir], signal);
+      const traces = fs.readdirSync(outDir, { recursive: true, withFileTypes: true })
+        .filter(entry => entry.isFile() && /\.insight$/i.test(entry.name)).map(entry => path.join(entry.parentPath, entry.name));
+      invariant(traces.length === 1 && fs.statSync(traces[0]!).size > 0, "PROFILER_FAILED",
+        "Expected one non-empty launch .insight recording", { count: traces.length });
+      const payload = await runProfilerCliAnalysis(runtime, traces[0]!, { ...options, bundle, ability, limit }, tempDir, signal);
       const report = { ...payload, ...context };
       return await saveReport(report, jobId);
     }
 
-    const token = crypto.randomBytes(6).toString("hex");
-    const hasHp = await shell(target, ["which", "hiprofiler_cmd"], signal, 5000);
-    const useHiprofiler = hasHp.code === 0 && /hiprofiler_cmd/.test(hasHp.stdout);
-    const remoteCfg = `/data/local/tmp/deveco-prof-${token}.cfg`;
-    const remoteTrace = `/data/local/tmp/deveco-prof-${token}.${useHiprofiler ? "htrace" : "trace"}`;
-    const remotePerf = `/data/local/tmp/deveco-perf-${token}.data`;
-    let traceActive = false;
-    let hpChild: ReturnType<typeof spawnManaged> | undefined;
-    let perfChild: ReturnType<typeof spawnManaged> | undefined;
-    let perfDone: Promise<number | null> | undefined;
-    let cpuSampling: "captured" | "unavailable" | "skipped_non_debug" = debuggable ? "unavailable" : "skipped_non_debug";
-    let failure: unknown;
-
-    try {
-      let hpDone: Promise<{ code: number | null; output: string }> | undefined;
-      if (useHiprofiler) {
-        const localCfg = path.join(tempDir, "hiprofiler.cfg");
-        fs.writeFileSync(localCfg, [
-          "request_id: 1",
-          "session_config {",
-          "  buffers { pages: 32768 }",
-          `  result_file: ${JSON.stringify(remoteTrace)}`,
-          "}",
-          "plugin_configs {",
-          '  plugin_name: "ftrace-plugin"',
-          "  sample_interval: 1000",
-          "  config_data {",
-          '    ftrace_events: "sched/sched_switch"',
-          '    ftrace_events: "sched/sched_wakeup"',
-          '    ftrace_events: "sched/sched_waking"',
-          '    ftrace_events: "sched/sched_blocked_reason"',
-          '    ftrace_events: "ftrace/print"',
-          ...HITRACE_CATS.map((c) => `    hitrace_categories: ${JSON.stringify(c)}`),
-          "    buffer_size_kb: 65536",
-          "    flush_interval_ms: 1000",
-          "    flush_threshold_kb: 4096",
-          "    parse_ksyms: true",
-          '    clock: "boot"',
-          "  }",
-          "}",
-          "",
-        ].join("\n"));
-        await sendFile(target, localCfg, remoteCfg, signal);
-        hpChild = spawnManaged(toolCommand("hdc", ["-t", target, "shell", "hiprofiler_cmd", "-s", "-k", "-c", remoteCfg, "-o", remoteTrace, "-t", String(seconds + 1)]));
-        hpChild.stdin?.end();
-        let hpOutput = "";
-        let exitCode: number | null = null;
-        let exited = false;
-        let onTracingReady: (() => void) | undefined;
-        let onTracingFail: ((err: Error) => void) | undefined;
-        const onOut = (chunk: Buffer) => {
-          hpOutput += chunk.toString();
-          if (hpOutput.includes("tracing ")) onTracingReady?.();
-        };
-        hpChild.stdout?.on("data", onOut);
-        hpChild.stderr?.on("data", onOut);
-        hpDone = new Promise<{ code: number | null; output: string }>((resolve) => {
-          hpChild!.once("exit", (code) => {
-            exited = true;
-            exitCode = code;
-            onTracingFail?.(new ToolError("PROFILER_FAILED", "hiprofiler_cmd exited before tracing began", { exit_code: code, output: hpOutput.slice(-1500) }));
-            resolve({ code, output: hpOutput });
-          });
-          hpChild!.once("error", (err) => {
-            exited = true;
-            onTracingFail?.(new ToolError("PROFILER_FAILED", `hiprofiler_cmd failed to spawn: ${err.message}`));
-            resolve({ code: null, output: hpOutput });
-          });
-        });
-
-        await new Promise<void>((resolve, reject) => {
-          if (hpOutput.includes("tracing ")) return resolve();
-          if (exited) return reject(new ToolError("PROFILER_FAILED", "hiprofiler_cmd exited prematurely", { exit_code: exitCode, output: hpOutput.slice(-1500) }));
-          const timer = setTimeout(() => reject(new ToolError("PROFILER_FAILED", "Timed out waiting for hiprofiler_cmd tracing start", { output: hpOutput.slice(-1500) })), 15_000);
-          const onAbort = () => {
-            killTree(hpChild!);
-            reject(signal.reason instanceof Error ? signal.reason : new Error("Aborted"));
-          };
-          const cleanup = () => { clearTimeout(timer); signal.removeEventListener("abort", onAbort); onTracingReady = undefined; onTracingFail = undefined; };
-          onTracingReady = () => { cleanup(); resolve(); };
-          onTracingFail = (err) => { cleanup(); reject(err); };
-          signal.addEventListener("abort", onAbort, { once: true });
-          if (signal.aborted) { cleanup(); onAbort(); }
-        });
-        await new Promise((r) => setTimeout(r, 250));
-      } else {
-        let begin = await shell(target, ["hitrace", "-b", "65536", "--overwrite", "--trace_begin", ...HITRACE_CATS], signal, 15000);
-        if (begin.code !== 0 || /error|invalid|memory|buffer/i.test(begin.stdout + begin.stderr)) {
-          begin = await shell(target, ["hitrace", "-b", "32768", "--overwrite", "--trace_begin", ...HITRACE_CATS], signal, 15000);
-        }
-        invariant(begin.code === 0 && !/permission denied|error:/i.test(begin.stdout + begin.stderr),
-          "CAPABILITY_UNAVAILABLE", "Device hitrace failed to start", { output: (begin.stdout + begin.stderr).trim().slice(0, 1000) });
-        traceActive = true;
-      }
-
-      if (debuggable) {
-        const hasPerf = await shell(target, ["which", "hiperf"], signal, 5000);
-        if (hasPerf.code === 0 && /hiperf/.test(hasPerf.stdout)) {
-          perfChild = spawnManaged(toolCommand("hdc", [
-            "-t", target, "shell", "hiperf", "record", "--app", bundle, "-d", String(seconds), "-f", "1000", "-s", "fp", "--data-limit", "32M", "-o", remotePerf,
-          ]));
-          perfChild.stdin?.end();
-          perfDone = new Promise<number | null>((resolve) => {
-            perfChild!.once("exit", (code) => resolve(code));
-            perfChild!.once("error", () => resolve(null));
-          });
-          await new Promise((r) => setTimeout(r, 150));
-        }
-      }
-
-      const launchedAt = Date.now();
-      await launch(target, bundle, ability, mod, signal);
-      let pid: number | undefined;
-      for (let i = 0; i < 15 && !pid; i++) {
-        signal.throwIfAborted();
-        pid = await pidOf(target, bundle, signal);
-        if (!pid) await new Promise((r) => setTimeout(r, 200));
-      }
-
-      if (hpDone) {
-        const onAbort = () => { if (hpChild) killTree(hpChild); };
-        signal.addEventListener("abort", onAbort, { once: true });
-        try {
-          const hpRes = await Promise.race([
-            hpDone,
-            new Promise<null>((r) => setTimeout(() => r(null), (seconds + 20) * 1000)),
-          ]);
-          if (hpRes === null) {
-            if (hpChild) killTree(hpChild);
-            throw new ToolError("PROFILER_FAILED", "hiprofiler_cmd timed out waiting for session completion");
-          }
-          invariant(hpRes.code === 0, "PROFILER_FAILED", "hiprofiler_cmd capture failed", { exit_code: hpRes.code, output: hpRes.output.slice(-1500) });
-        } finally {
-          signal.removeEventListener("abort", onAbort);
-        }
-      } else {
-        const remaining = Math.max(0, seconds * 1000 - (Date.now() - launchedAt));
-        if (remaining > 0) await new Promise((r) => setTimeout(r, remaining));
-        const finish = await shell(target, ["hitrace", "--trace_finish", "-o", remoteTrace], signal, 30000);
-        traceActive = false;
-        invariant(finish.code === 0 && !/error:|permission denied/i.test(finish.stdout + finish.stderr),
-          "PROFILER_FAILED", "Device hitrace failed to dump", { output: (finish.stdout + finish.stderr).trim().slice(0, 1000) });
-      }
-
-      if (perfDone) {
-        const perfCode = await Promise.race([perfDone, new Promise<number | null>((r) => setTimeout(() => r(null), 5000))]);
-        if (perfCode === null && perfChild) killTree(perfChild);
-      }
-
-      const localTrace = path.join(tempDir, useHiprofiler ? "launch.htrace" : "launch.ftrace");
-      await recvFile(target, remoteTrace, localTrace, signal);
-
-      let deviceHotspots: ReturnType<typeof parseHiperfReport> | undefined;
-      if (perfDone) {
-        const rep = await shell(target, ["hiperf", "report", "-i", remotePerf, "--sort", "dso,func", "--limit-percent", "0.5"], signal, 20000);
-        if (rep.code === 0) {
-          deviceHotspots = parseHiperfReport(rep.stdout, limit);
-          cpuSampling = deviceHotspots.length ? "captured" : "unavailable";
-        }
-      }
-
-      const traceDb = path.join(tempDir, "trace.db");
-      await runTraceStreamer(runtime, localTrace, traceDb, signal);
-
-      const metrics = extractLaunchMetrics(traceDb, { bundle, ability, pid, project: options.project, product: options.product, limit });
-      const result = {
-        ...metrics,
-        ...(deviceHotspots?.length ? { cpu_hotspots: deviceHotspots } : {}),
-        ...context,
-        cpu_sampling: cpuSampling,
-      };
-      return await saveReport(result, jobId);
-    } catch (error) {
-      failure = error;
-      if (hpChild) killTree(hpChild);
-      if (perfChild) killTree(perfChild);
-      throw error;
-    } finally {
-      if (hpChild) killTree(hpChild);
-      if (perfChild) killTree(perfChild);
-      if (traceActive) await shell(target, ["hitrace", "--trace_finish_nodump"], AbortSignal.timeout(10000)).catch(() => {});
-      const cleanup = await shell(target, ["rm", "-f", `'${remoteCfg}'`, `'${remoteTrace}'`, `'${remotePerf}'`], AbortSignal.timeout(10000)).catch((e) => ({ code: 1, stdout: "", stderr: String(e) }));
-      if (cleanup.code !== 0 || /error|denied|failed/i.test(cleanup.stdout + cleanup.stderr)) {
-        if (!failure) throw new ToolError("CLEANUP_FAILED", "Remote profiler temp cleanup failed", { remoteCfg, remoteTrace, remotePerf, output: cleanup.stdout + cleanup.stderr });
-      }
-    }
+    const capture = await captureLaunch(target, { ...context, debuggable, tools: tools!, tempDir }, signal);
+    const traceDb = path.join(tempDir, "trace.db");
+    await runTraceStreamer(runtime, capture.localTrace, traceDb, signal);
+    const metrics = extractLaunchMetrics(traceDb, { bundle, ability, pid: capture.pid, project: options.project, product: options.product, limit });
+    const hotspots = capture.cpuReport === undefined ? undefined : parseHiperfReport(capture.cpuReport, limit);
+    invariant(!hotspots || hotspots.length, "EVIDENCE_MISSING", "hiperf report contains no usable samples");
+    return await saveReport({ ...metrics, ...context, ...(hotspots ? { cpu_hotspots: hotspots } : {}),
+      cpu_sampling: hotspots ? "captured" : debuggable ? "unavailable" : "skipped_non_debug" }, jobId);
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }

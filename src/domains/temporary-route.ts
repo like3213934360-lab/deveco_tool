@@ -7,8 +7,8 @@ import { stateDir } from "../core/config.js";
 import { errorResult, invariant, ToolError } from "../core/errors.js";
 import { atomicWrite, fileSha256, inside, sha256 } from "../core/files.js";
 import { jobStatus } from "../core/jobs.js";
-import { install, installStamp, launch, launchDeepLink } from "./device.js";
-import { checkedCommand, parseBundleInfo, parseForeground } from "./device-controls.js";
+import { install, installedBundle, installStamp, launch, launchDeepLink } from "./device.js";
+import { checkedCommand, parseForeground } from "./device-controls.js";
 import { installedPatchVersion } from "./hotreload.js";
 import { mainAbility, type Project } from "./project.js";
 import { selectorSchema } from "./selectors.js";
@@ -16,7 +16,7 @@ import { invalidate, waitFor } from "./ui.js";
 import { validateSelector } from "./ui-query.js";
 import { validateDeepLink } from "./uitest.js";
 
-export const routeOptions = z.object({
+const routeOptions = z.object({
   baseline_job: z.string().min(1),
   edits: z.array(z.object({ file: z.string().min(1), before_sha256: z.string().regex(/^[\da-f]{64}$/), content: z.string().min(1).max(256_000) }).strict()).min(1).max(8),
   cases: z.array(z.object({ uri: z.string().min(1).max(4096), visible: selectorSchema.optional(), hidden: selectorSchema.optional(), timeout_ms: z.number().int().min(100).max(30000).optional() }).strict()
@@ -38,7 +38,7 @@ function packageOutputs(project: Project) {
 }
 
 async function installedIdentity(target: string, bundle: string, signal: AbortSignal) {
-  const info = parseBundleInfo(await checkedCommand(target, ["bm", "dump", "-n", bundle], signal));
+  const info = await installedBundle(target, bundle, signal);
   const details = z.object({ name: z.literal(bundle), applicationInfo: z.object({ debug: z.literal(true) }),
     versionCode: z.number().int(), versionName: z.string(), hapModuleInfos: z.array(z.object({ moduleName: z.string() })).min(1) }).safeParse(info);
   invariant(details.success, "CAPABILITY_UNAVAILABLE", "Temporary routes require a verifiable installed debug package");
@@ -124,9 +124,9 @@ export async function verifyTemporaryRoute(project: Project, target: string, opt
     for (const [index, entry] of routes.cases.entries()) {
       await launchDeepLink(target, bundle, entry.uri, signal);
       invalidate(target);
-      const visible = await waitFor(target, { bundle }, "visible", entry.timeout_ms ?? 5000, signal, false, { bundle });
+      const visible = await waitFor(target, { bundle }, "visible", entry.timeout_ms ?? 5000, signal, { scope: { bundle } });
       invariant(visible.passed, "EVIDENCE_MISSING", "The route was accepted but the expected app did not become visible", { case: index + 1 });
-      const verdict = await waitFor(target, (entry.visible ?? entry.hidden)!, entry.visible ? "visible" : "hidden", entry.timeout_ms ?? 5000, signal, false, { bundle });
+      const verdict = await waitFor(target, (entry.visible ?? entry.hidden)!, entry.visible ? "visible" : "hidden", entry.timeout_ms ?? 5000, signal, { scope: { bundle } });
       samples.push({ case: index + 1, ...verdict });
     }
     return { verdict: samples.every((sample) => sample.passed) ? "passed" as const : "failed" as const, cases: samples, restored: true };

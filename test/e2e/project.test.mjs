@@ -90,6 +90,77 @@ test("Chrome isolates successive and concurrent designs and releases the process
   assert.throws(() => process.kill(singlePid, 0), { code: "ESRCH" });
 });
 
+test("ArkUI preview compiles a fresh page, taps and resizes in one offline SDK session", async (t) => {
+  const { call, raw, directory } = await session(t);
+  const project = path.join(directory, "LocalPreview"), page = "pages/Index";
+  await call("project", { action: "create", project, app_name: "Preview", bundle_name: "com.devecomcp.preview" });
+  const source = path.join(project, "entry/src/main/ets/pages/Index.ets");
+  const code = `@Entry
+@Component
+struct Index {
+  @State touched: boolean = false
+  build() {
+    Column() {}
+      .width('100%').height('100%')
+      .backgroundColor(this.touched ? Color.Green : Color.Red)
+      .onClick(() => { this.touched = true })
+  }
+}`;
+  fs.writeFileSync(source, code);
+  const input = { action: "preview", project, page, wait: 55000 };
+  const resize = { op: "resize", width: 854, height: 480, dpi: 240 };
+  const preview = await raw("project", { ...input, preview_steps: [{ op: "tap", x: 270, y: 540 }, resize] });
+  assert.equal(preview.data.status, "succeeded", JSON.stringify(preview.data));
+  assert.equal(preview.images.length, 1);
+  const frames = preview.data.result.frames;
+  assert.deepEqual(frames.map(x => x.op), ["initial", "tap", "resize"]);
+  assert.equal(frames[1].jpeg_changed, true);
+  assert.equal(fs.existsSync(path.join(project, "entry/build/default/outputs/default/entry-default-signed.hap")), false);
+  const captures = [];
+  for (const frame of frames) {
+    const result = await raw("job", { action: "read", artifact_id: frame.artifact_id });
+    assert.equal(result.images[0].bytes, frame.bytes);
+    captures.push(result.content.find(item => item.type === "image").data);
+  }
+  assert.equal(preview.content.find(item => item.type === "image").data, captures[2]);
+  fs.writeFileSync(source, code.replace("Color.Red", "Color.Blue"));
+  const next = await call("project", { ...input, wait: 0 });
+  const updated = await raw("job", { action: "wait", job_id: next.job_id, wait: 55000 });
+  assert.equal(updated.data.status, "succeeded", JSON.stringify(updated.data));
+  captures.push(updated.content.find(item => item.type === "image").data);
+  // Decode independently of Previewer's header and verify the page state at each size.
+  const { withDesignContext } = await importFixture(path.join(directory, "decode.mjs"), {
+    entryPoints: [path.resolve("src/domains/design-browser.ts")],
+  });
+  const decoded = await withDesignContext({ width: 100, height: 100 }, 1, t.signal, "standalone", async context => {
+    const tab = await context.newPage();
+    return tab.evaluate(async images => {
+      const canvas = document.createElement("canvas"), ctx = canvas.getContext("2d");
+      const frames = [];
+      for (const data of images) {
+        const image = new Image();
+        image.src = "data:image/jpeg;base64," + data;
+        await image.decode();
+        ctx.drawImage(image, 0, 0, 100, 100);
+        const rgb = Array.from(ctx.getImageData(50, 50, 1, 1).data).slice(0, 3);
+        frames.push([image.width, image.height, rgb.findIndex(c => c > 95)]);
+      }
+      return frames;
+    }, captures);
+  });
+  assert.deepEqual(decoded, [[540, 1080, 0], [540, 1080, 1], [854, 480, 1], [540, 1080, 2]]);
+  fs.writeFileSync(path.join(project, "entry/src/main/ets/pages/Unused.ets"), code);
+  const missing = await raw("project", { ...input, page: "pages/Unused" });
+  assert.equal(missing.data.error.code, "INVALID_INPUT");
+  assert.match(missing.data.error.message, /not registered/);
+  assert.equal(missing.images.length, 0);
+  fs.writeFileSync(source, code + "\nlet invalid: number = 'broken';\n");
+  const failed = await raw("project", input);
+  assert.equal(failed.data.error.code, "BUILD_FAILED");
+  assert.equal(failed.images.length, 0, "A failed compile must never show an earlier frame");
+});
+
+
 test("reviewed ArkUI page and media import build into a HAP", async (t) => {
   const { call, raw, job, directory } = await session(t);
   const project = path.join(directory, "App");
@@ -514,8 +585,23 @@ test("a declared external HAR builds into the project's HAP", async (t) => {
   fs.writeFileSync(profile, JSON.stringify(model));
   const info = await call("project", { action: "info", project });
   assert.deepEqual(info.modules.map(({ name, path }) => [name, path]), [["entry", "entry"], ["sharedbits", "../ExternalHar"]]);
-  const check = await call("code", { action: "check", project, files: ["../ExternalHar/Index.ets"] });
+  const externalFile = "../ExternalHar/Index.ets";
+  const check = await call("code", { action: "check", project, files: [externalFile] });
   assert.equal(check.errors, 0, JSON.stringify(check));
+  const original = fs.readFileSync(path.join(project, externalFile));
+  try {
+    fs.writeFileSync(path.join(project, externalFile), "export function label(): string { return 123; }\n");
+    for (const files of [[externalFile], undefined]) {
+      const broken = await call("code", { action: "check", project, files });
+      assert.equal(broken.passed, false);
+      assert.ok(broken.issues.some((d) => d.file === path.normalize(externalFile) && d.line === 1 && d.severity === "error"), JSON.stringify(broken));
+    }
+  } finally { fs.writeFileSync(path.join(project, externalFile), original); }
+  const unrelated = path.join(directory, "Other.ets");
+  fs.writeFileSync(unrelated, "export const value: string = 123;\n");
+  const invalid = await raw("code", { action: "check", project, files: [externalFile, unrelated], fix: true });
+  assert.equal(invalid.data.error.code, "INVALID_INPUT");
+  assert.equal(fs.readFileSync(unrelated, "utf8"), "export const value: string = 123;\n");
   const { result } = await job("project", { action: "build", project, preflight: false, wait: 0 });
   const hap = result.artifacts.find(({ path: file }) => file.endsWith(".hap"));
   assert.ok(hap && hap.path.startsWith(path.join(project, "entry", "build") + path.sep));
@@ -594,7 +680,7 @@ test("template SDK build", async (t) => {
       assert.equal(resumed.result.preflight.overruled, undefined);
       assert.notEqual(resumed.result.preflight.source_identity, first.source_identity);
       assert.equal(resumed.result.preflight.source_identity, resumed.result.source_identity);
-      assert.ok(resumed.recent_events.some((line) => line.includes("preflight source changed or unverified")));
+      assert.ok(resumed.recent_events.some((line) => line.includes("preflight source changed; refreshing findings")));
       assert.ok((await call("job", { action: "read", artifact_id: first.report_artifact, limit: 10 })).content);
     } finally { fs.writeFileSync(file, original); }
   });

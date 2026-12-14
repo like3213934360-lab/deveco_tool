@@ -39,7 +39,7 @@ function addPage(root, p) {
   const f = path.join(root, "entry/src/main/resources/base/profile/main_pages.json");
   const j = JSON.parse(fs.readFileSync(f, "utf8")); j.src.push(p); fs.writeFileSync(f, JSON.stringify(j, null, 2));
 }
-function routeMap(root, text) {
+export function routeMap(root, text) {
   fs.writeFileSync(path.join(root, "entry/src/main/resources/base/profile/route_map.json"), text);
   const mf = path.join(root, "entry/src/main/module.json5");
   const j = JSON5.parse(fs.readFileSync(mf, "utf8")); j.module.routerMap = "$profile:route_map"; fs.writeFileSync(mf, JSON.stringify(j, null, 2));

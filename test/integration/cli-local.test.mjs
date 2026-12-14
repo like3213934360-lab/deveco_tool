@@ -41,6 +41,15 @@ function failure(message) {
   };
 }
 
+test("a configured proxy cannot silently become a direct connection", async (t) => {
+  const {work} = localCli(t);
+  const fail = path.join(work, "proxy-failure.cjs");
+  fs.writeFileSync(fail, 'require("node:http").setGlobalProxyFromEnv = () => { throw new Error("invalid proxy"); };');
+  await assert.rejects(exec(process.execPath, ["--require", fail, path.join(root, "bin/deveco-mcp.mjs"), "doctor"], {
+    cwd: work, env:{...process.env, HTTPS_PROXY:"http://127.0.0.1:1", DEVECO_STATE_DIR:path.join(work, "state")}, signal:t.signal,
+  }), failure(/proxy/i));
+});
+
 for (const mode of ["default", "skills-only", "mcp-only"]) {
   test(`init ${mode} respects project scope and preserves unrelated host configuration`, async (t) => {
     const c = localCli(t), project = path.join(c.work, "project with spaces");
@@ -94,7 +103,7 @@ test("init --path exports only to the requested skills directory; missing host f
   await assert.rejects(c.run(["init"]), failure(/usage: deveco-mcp init --host/));
 });
 
-for (const prefix of ["", "docs/", "kb/source/"]) test(`kb-build and kb-update connect SQLite, ZIP and tarball components (prefix=${prefix || "none"})`, async (t) => {
+for (const prefix of ["", "docs/", "kb/source/"]) test(`kb-build only ingests the current upstream structure (prefix=${prefix || "none"})`, async (t) => {
   const c = localCli(t), upstream = path.join(c.work, "upstream docs"), out = path.join(c.work, "built packs");
   fs.mkdirSync(upstream);
   const dbFile = path.join(upstream, "search.db"), db = new DatabaseSync(dbFile);
@@ -111,6 +120,11 @@ for (const prefix of ["", "docs/", "kb/source/"]) test(`kb-build and kb-update c
   const docs = { [`${prefix}cli/local.md`]: "# CLI local knowledge\n\n## Usage\nOnly local files.\n" };
   if (prefix === "kb/source/") Object.assign(docs, { "kb/knowledgebase-meta.json": "{}", "kb/mdfile-state.jsonl": "{}\n", "kb/source/cli/local.json": "{}" });
   fs.writeFileSync(path.join(upstream, "docs.zip"), zipFixture(docs));
+  if (prefix !== "kb/source/") {
+    await assert.rejects(c.run(["kb-build", upstream, out]), failure(/kb\/source/));
+    assert.deepEqual(fs.readdirSync(out), []);
+    return;
+  }
   const version = "2.3.4-cli", built = await c.call(["kb-build", upstream, out, "--version", version, "--name", "@test/cli-kb"]);
   assert.equal(built.version, version);
   assert.equal(built.dir, path.join(out, version));

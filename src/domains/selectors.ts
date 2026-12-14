@@ -1,12 +1,13 @@
 import { z } from "zod";
 
+export const flowId = /^[a-z0-9](?:[a-z0-9_-]{0,62}[a-z0-9])?$/;
+
 /** Shared selector contract for tool arguments and persisted UI flows. */
 export const selectorSchema = z.object({
   xpath: z.string().min(1).max(2048).optional().describe("XPath 1.0"),
   regex: z.record(z.string().regex(/^(text|description|id|key|type|bundle|window|page)$/), z.string().min(1).max(512)).optional(),
   regex_flags: z.string().max(4).optional().describe("i/m/s/u; default iu"),
   text: z.string().optional().describe("Contains"),
-  exact: z.boolean().optional(),
   text_match: z.enum(["contains", "exact", "prefix", "suffix"]).optional(),
   description: z.string().optional(),
   focused: z.boolean().optional(),

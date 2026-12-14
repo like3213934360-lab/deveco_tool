@@ -1,4 +1,5 @@
 import type { Selector } from "./ui.js";
+import type { ExecutedStep } from "./uibatch.js";
 
 /*
  * Repeated-path detection. The opencode session walked "工具 -> 动态锁屏 -> 雨雾悬停" by hand after each
@@ -55,5 +56,13 @@ export function repeatSuggestion(path: Selector[]) {
   };
 }
 
-/** Tests only. */
-export function resetRepeats() { histories.clear(); }
+/**
+ * Repeated-path hint: selector clicks extend the current path; any other action that moves through
+ * the UI (coordinate taps, gestures, keys) breaks it. Text input and waits do not.
+ */
+export function repeatHint(target: string, executed: ExecutedStep[]) {
+  const taps = executed.flatMap(({ action, selector }) =>
+    action.action === "click" ? [selector] : ["input", "clear_text", "type", "wait"].includes(action.action) ? [] : [undefined]);
+  const path = noteTaps(target, taps);
+  return path ? repeatSuggestion(path) : undefined;
+}

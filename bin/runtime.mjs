@@ -53,27 +53,42 @@ export function atomicWrite(file, text) {
   }
 }
 
+class InvalidBuild extends Error {}
+
+/** Missing or changed managed outputs require a new build. Source and filesystem errors propagate. */
+export function checkoutBuild(root) {
+  const fingerprint = sourceFingerprint(root);
+  try { return verifyBuild(root, fingerprint); }
+  catch (error) {
+    if (error instanceof InvalidBuild || error.code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
 /** Verify the complete immutable generation before allowing any code from it to run. */
 export function verifyBuild(root, expectedFingerprint) {
-  const manifest = JSON.parse(fs.readFileSync(path.join(root, "dist/current.json"), "utf8"));
-  const generation = /^builds\/([a-f0-9]{64}-[a-f0-9]{12})\/cli\.js$/.exec(manifest.entry ?? "");
-  if (manifest.schema !== 1 || !generation || !/^[a-f0-9]{64}$/.test(manifest.input_hash)
+  const raw = fs.readFileSync(path.join(root, "dist/current.json"), "utf8");
+  let manifest;
+  try { manifest = JSON.parse(raw); }
+  catch (error) { throw new InvalidBuild("Invalid build manifest JSON", { cause: error }); }
+  const generation = /^builds\/([a-f0-9]{64}-[a-f0-9]{12})\/cli\.js$/.exec(manifest?.entry ?? "");
+  if (manifest?.schema !== 1 || !generation || !/^[a-f0-9]{64}$/.test(manifest.input_hash)
     || !generation[1].startsWith(`${manifest.input_hash}-`)
     || manifest.version !== packageInfo(root).version
     || (expectedFingerprint && manifest.input_hash !== expectedFingerprint))
-    throw new Error("Compiled build does not match this package/source checkout");
+    throw new InvalidBuild("Compiled build does not match this package/source checkout");
   const prefix = `builds/${generation[1]}/`;
   if (!manifest.files || typeof manifest.files !== "object" || Array.isArray(manifest.files)
-    || !Object.hasOwn(manifest.files, manifest.entry)) throw new Error("Incomplete build manifest");
+    || !Object.hasOwn(manifest.files, manifest.entry)) throw new InvalidBuild("Incomplete build manifest");
   const buffer = Buffer.allocUnsafe(64 * 1024);
   for (const [file, hash] of Object.entries(manifest.files)) {
     if (!file.startsWith(prefix) || !file.split("/").every((part) => part.length && !/[\\\x00-\x1f]/.test(part))
       || file.split("/").some((part) => part === ".." || part === ".") || !/^[a-f0-9]{64}$/.test(hash))
-      throw new Error(`Invalid build output: ${file}`);
+      throw new InvalidBuild(`Invalid build output: ${file}`);
     const actual = createHash("sha256");
     hashFile(actual, path.join(root, "dist", file), buffer);
     if (actual.digest("hex") !== hash)
-      throw new Error(`Missing or changed build output: ${file}`);
+      throw new InvalidBuild(`Missing or changed build output: ${file}`);
   }
   return manifest;
 }

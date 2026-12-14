@@ -1,31 +1,25 @@
-# Official UiTest text transport
+# Official UiTest transport
 
-These are unmodified device agents from the official hypium-driver 6.1.210 npm
-release. See provenance.json and NOTICE.hypium for origin and license. They are
-not built by deveco-tool and do not use a company's signing key. A custom native
-extension was rejected by the production phone's loader; the official agent
-loads successfully on that same phone.
+The device agents are unmodified files from the official hypium-driver 6.1.210
+npm release. See provenance.json and NOTICE.hypium for their origin and license.
 
-The host uses only Node's built-in TCP support and HDC to call Driver.create and
-Driver.inputText(point, text, {paste: true}). It does not load hypium-driver's
-JavaScript runtime, telemetry, or optional dependencies. Text travels as UTF-8
-JSON through a temporary HDC port forward, never through a shell argument or a
-request file. Responses are bounded and decoded across TCP fragments.
+The host uses Node's built-in TCP support and a temporary HDC forward to call
+UiTest for text input, gestures and display control. Paste input travels as
+UTF-8 JSON over this connection. Responses are bounded and decoded across TCP
+fragments. The host does not load the hypium-driver JavaScript runtime.
 
-The modern baseline requires UiTest >= 6.0.2.2. Arm64 uses v1.2.2 and a device
-Unix socket; x86_64 uses its v1.1.9 agent and TCP 8012. Older UiTest versions and
-other device architectures are explicitly unsupported. Actual forced
-paste support also depends on the device UiTest version. Packaging an agent is
-not proof of acceptance on every device or OS release.
+On arm64 the MCP uses v1.2.2 and a device Unix socket. On x86_64 it uses
+v1.1.9 and TCP 8012, with the same device-network exposure as upstream Hypium.
+Support for individual commands depends on the device's UiTest version.
 
-An existing service is reused. Otherwise, a uniquely named agent is uploaded and
-started without replacing /data/local/tmp/agent.so or killing other test
-processes. Each call closes its RPC session and removes its port forward and
-uploaded library. The official daemon is shared and uses upstream's idle exit;
-it is not forcibly terminated when a text call ends. The x86_64 agent's TCP endpoint
-has the same device-network exposure as upstream Hypium.
+A batch or flow opens the connection on demand and reuses one Driver. If an
+existing service is active, the MCP releases its own Driver and leaves the
+service running. Otherwise, it uploads a uniquely named agent, starts it once
+and unlinks the library after startup. At task end it checks the process
+identity before stopping the agent it started. Both paths close the connection
+and remove the owned forward. Cleanup failures are reported to the caller.
 
 Input replaces the device clipboard and clicks the target before pasting. It
 does not preserve the prior clipboard, caret, or selection. Apps can filter or
 transform input. A successful API receipt means the operation was accepted;
-inspect the field or use verify_ui to establish the application's outcome.
+inspect the field or use an explicit `ui assert` to verify the expected value.

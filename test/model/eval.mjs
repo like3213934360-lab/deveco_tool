@@ -11,7 +11,6 @@ import { workspace } from "../support/workspace.mjs";
 import { connect } from "../support/mcp.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
-// tools/list can group many actions and expose advanced fields under options.
 // Reuse the dispatcher's validation only. A model plan must never invoke a handler.
 async function loadContracts() {
   const work = workspace("model-contracts");
@@ -21,13 +20,13 @@ async function loadContracts() {
         'export { checkArguments } from "./src/server.ts";',
         'export { ToolError } from "./src/core/errors.ts";',
         'export { isRecord } from "./src/mcp.ts";',
-        'export { unpack } from "./src/tools/contracts.ts";',
+        'export { requestView } from "./src/tools/contracts.ts";',
         'export { allTools } from "./src/tools/index.ts";',
       ].join("\n") },
     });
   } finally { work.remove(); }
 }
-const { allTools, checkArguments, unpack, ToolError, isRecord } = await loadContracts();
+const { allTools, checkArguments, requestView, ToolError, isRecord } = await loadContracts();
 const definitions = new Map(allTools.map(t => [t.name, t]));
 
 export const scenarios = JSON.parse(fs.readFileSync(path.join(root, "test/fixtures/model-scenarios.json"), "utf8"));
@@ -57,7 +56,7 @@ function validateCalls(raw, tools) {
     try {
       const rawArgs = call.arguments === undefined ? {} : call.arguments;
       if (!isRecord(rawArgs)) throw new ToolError("INVALID_INPUT", "Tool arguments must be an object");
-      const { args } = checkArguments(definition, unpack(name, rawArgs).args);
+      const { args } = checkArguments(definition, requestView(name, rawArgs).args);
       const parsed = definition.schema.safeParse(args);
       if (!parsed.success) { failures.push({ invalid_call: call, issues: parsed.error.issues }); continue; }
       // Match only supplied keys, so a default cannot satisfy a required explicit field.

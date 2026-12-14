@@ -1,14 +1,14 @@
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import { artifactPath, commitArtifact, saveArtifact } from "../core/artifacts.js";
+import { saveArtifact, withCommandLog } from "../core/artifacts.js";
 import { errorResult, invariant, ToolError } from "../core/errors.js";
 import { run } from "../core/proc.js";
 import { sha256 } from "../core/files.js";
 import { sdkInfo } from "../core/toolchain.js";
 import { buildInfo } from "../core/config.js";
 import { aggregate, exportEvidence, sourceIdentity, type CheckResult, type Verdict } from "./evidence.js";
-import { qualityBaseline, diagnosticKeys, type Measurement } from "./quality.js";
+import { baselineName, qualityBaseline, diagnosticKeys, type Measurement } from "./quality.js";
 import { inspectProject } from "./project.js";
 import { analyzeApp, analyzerOptions } from "./appanalyzer.js";
 import { readRoutes, verifyTemporaryRoute } from "./temporary-route.js";
@@ -22,7 +22,7 @@ export const planSchema = z.object({
     type: z.enum(["build", "deploy", "test", "flow", "assert", "visual", "perf", "layout", "crash", "diagnostics", "lint", "api_scan", "launch", "command", "entries", "form", "appanalyzer", "deeplink", "profile"]),
     required: z.boolean().default(true), options: z.record(z.string(), z.unknown()).default({}),
     affects: z.array(z.string().min(1)).default([]),
-    baseline: z.string().regex(/^[\w.-]{1,80}$/).optional(),
+    baseline: z.string().regex(baselineName).optional(),
     tolerance_percent: z.number().min(0).max(100).default(0),
     max: z.record(z.string(), z.number().finite()).default({}),
     repeats: z.number().int().min(1).max(10).default(1),
@@ -38,38 +38,51 @@ export const planSchema = z.object({
 });
 type Plan = z.infer<typeof planSchema>;
 type Check = Plan["checks"][number];
-export interface VerifyInput { project: string; product?: string; plan: string; output: string; target?: string; changed_only?: boolean; base?: string; baseline_mode?: "compare" | "record"; allow_commands?: boolean }
+interface VerifyRequest { project: string; product?: string; plan: string; output: string; target?: string; changed_only?: boolean; base?: string; baseline_mode?: "compare" | "record"; allow_commands?: boolean }
+export interface VerifyInput extends VerifyRequest { selection_sha256: string }
 const destinations: Record<string, [string, string]> = { build: ["project", "build"], deploy: ["run", "deploy"], test: ["project", "test"], flow: ["ui_flow", "replay"], assert: ["ui", "assert"], visual: ["ui", "visual"], perf: ["ui", "perf"], layout: ["ui", "layout"], crash: ["diagnose", "crash"], diagnostics: ["code", "check"], lint: ["code", "lint"], api_scan: ["code", "api_scan"], launch: ["run", "launch"], entries: ["project", "entries"], form: ["ui", "form"], profile: ["device", "profile"] };
 const deviceTypes = new Set(["deploy", "flow", "assert", "visual", "perf", "layout", "crash", "launch", "form", "appanalyzer", "deeplink", "profile"]);
 const installationEvidence = new Set(["flow", "assert", "visual", "perf", "layout", "crash", "form", "appanalyzer", "profile"]);
-export function readPlan(input: VerifyInput) {
-  const file = path.resolve(input.project, input.plan);
-  const raw = fs.readFileSync(file, "utf8");
-  return { plan: planSchema.parse(JSON.parse(raw)), file, sha256: sha256(raw) };
-}
-function checkNeedsDevice(check: Check) {
+export function checkNeedsDevice(check: Check) {
   if (check.type === "visual") return check.options.candidate_image === undefined;
   return deviceTypes.has(check.type) || (check.type === "test" && check.options.kind === "instrument");
 }
-export function planNeedsDevice(plan: Plan) { return plan.checks.some(checkNeedsDevice); }
 export function selectChanged(checks: Check[], files: string[]) {
   const matches = (c: Check, file: string) => c.affects.some((prefix) => prefix === "*" || file === prefix || file.startsWith(prefix.replace(/\/$/, "") + "/"));
   return { selected: checks.filter((c) => files.some((f) => matches(c, f))), uncovered: files.filter((f) => !checks.some((c) => c.required && matches(c, f))) };
 }
-async function changedFiles(input: VerifyInput, signal: AbortSignal) {
+async function changedFiles(input: VerifyRequest, signal: AbortSignal) {
   invariant(input.base && !input.base.startsWith("-"), "INVALID_INPUT", "changed_only requires an explicit Git base ref");
-  const diff = await run({ file: "git", args: ["diff", "--name-only", "--relative", "--no-renames", "-z", input.base, "--", "."], cwd: input.project }, { signal });
-  const untracked = await run({ file: "git", args: ["ls-files", "--others", "--exclude-standard", "-z"], cwd: input.project }, { signal });
+  const git = (args: string[]) => run({ file: "git", args, cwd: input.project }, { signal });
+  const [diff, untracked] = await Promise.all([
+    git(["diff", "--name-only", "--relative", "--no-renames", "-z", input.base, "--", "."]),
+    git(["ls-files", "--others", "--exclude-standard", "-z"]),
+  ]);
   invariant(!diff.truncated && !untracked.truncated, "EVIDENCE_MISSING", "Changed-file listing was truncated");
   return [...new Set((diff.stdout + untracked.stdout).split("\0").filter(Boolean))].sort();
+}
+async function selection(input: VerifyRequest, signal: AbortSignal) {
+  const file = path.resolve(input.project, input.plan);
+  const raw = fs.readFileSync(file, "utf8"), plan = planSchema.parse(JSON.parse(raw));
+  const changed = input.changed_only ? await changedFiles(input, signal) : undefined;
+  const { selected, uncovered } = changed ? selectChanged(plan.checks, changed) : { selected: plan.checks, uncovered: [] };
+  const blocked = !!uncovered.length || !selected.length;
+  const digest = sha256(raw);
+  return { file, plan, sha256: digest, changed, selected, uncovered, blocked, needsDevice: !blocked && selected.some(checkNeedsDevice),
+    selection_sha256: changed ? sha256(JSON.stringify([digest, changed])) : digest };
+}
+
+/** Pin both the authorized plan and its changed paths before choosing a device. */
+export async function prepareVerification(input: VerifyRequest, signal: AbortSignal): Promise<VerifyInput> {
+  const { needsDevice, selection_sha256 } = await selection(input, signal);
+  const target = needsDevice ? await (await import("./device.js")).resolveTarget(input.target, signal) : undefined;
+  return { ...input, target, selection_sha256 };
 }
 function callInput(check: Check, input: VerifyInput, bundle: string | undefined) {
   const [tool, action] = destinations[check.type]!;
   invariant(!["project", "target", "product", "action", "request_key", "wait"].some((k) => k in check.options), "INVALID_INPUT", "Plan options cannot override execution identity", { check: check.id });
   if (check.type === "lint" || check.type === "api_scan") {
     invariant(check.options.fix !== true && check.options.output_path === undefined, "INVALID_INPUT", "Verification collects lint and API evidence without source fixes or external report paths", { check: check.id });
-    if (check.type === "api_scan") invariant(!(Array.isArray(check.options.files) && check.options.files.length && Array.isArray(check.options.modules) && check.options.modules.length),
-      "INVALID_INPUT", "Pass API scan files or modules, not both", { check: check.id });
   }
   const args: Record<string, unknown> = { ...check.options, action };
   if (["project", "run", "code", "ui_flow", "diagnose"].includes(tool) || ["visual", "layout", "form", "profile"].includes(check.type)) args.project = input.project;
@@ -114,18 +127,20 @@ async function dispatch(tool: string, args: Record<string, unknown>, signal: Abo
 async function command(cmd: z.infer<typeof commandSchema>, root: string, signal: AbortSignal) {
   const cwd = fs.realpathSync(path.resolve(root, cmd.cwd)), relative = path.relative(fs.realpathSync(root), cwd);
   invariant(relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative)), "INVALID_INPUT", "Command cwd must remain within the project");
-  const log = artifactPath();
   try {
-    const result = await run({ file: cmd.file, args: cmd.args, cwd }, { signal, timeoutMs: cmd.timeout_ms, allowFailure: true, logFile: log.file });
-    const receipt = { exit_code: result.code, log_artifact: (await commitArtifact(log.id, log.file, "text/plain")).artifact_id, command_sha256: sha256(JSON.stringify(cmd)) };
-    if (result.code !== 0) return { ...receipt, verdict: "failed" as const };
-    invariant(!result.truncated, "EVIDENCE_MISSING", "Command output was truncated", receipt);
-    const output = JSON.parse(result.stdout);
-    invariant(["passed", "failed", "blocked", "inconclusive"].includes(output.verdict), "EVIDENCE_MISSING", "Command must output a JSON object with verdict; exit zero is not sufficient", receipt);
-    return { ...output, ...receipt };
+    return await withCommandLog(async log => {
+      const result = await run({ file: cmd.file, args: cmd.args, cwd }, { signal, timeoutMs: cmd.timeout_ms, allowFailure: true, logFile: log.file });
+      const receipt = { exit_code: result.code, command_sha256: sha256(JSON.stringify(cmd)) };
+      if (result.code !== 0) return { ...receipt, verdict: "failed" as const };
+      invariant(!result.truncated, "EVIDENCE_MISSING", "Command output was truncated", receipt);
+      const output = JSON.parse(result.stdout);
+      invariant(["passed", "failed", "blocked", "inconclusive"].includes(output.verdict), "EVIDENCE_MISSING", "Command must output a JSON object with verdict; exit zero is not sufficient", receipt);
+      return { ...output, ...receipt };
+    });
   } catch (error) {
-    const artifact = fs.existsSync(log.file) ? await commitArtifact(log.id, log.file, "text/plain") : undefined;
-    throw new ToolError("COMMAND_FAILED", "Project command did not produce usable evidence", { error: errorResult(error), log_artifact: artifact?.artifact_id });
+    const cause = errorResult(error);
+    if (cause.code === "CANCELLED") throw error;
+    throw new ToolError("COMMAND_FAILED", "Project command did not produce usable evidence", { error: cause, log_artifact: cause.details?.log_artifact });
   }
 }
 export function judge(type: string, result: any): Verdict {
@@ -167,7 +182,10 @@ function measurements(type: string, result: any, elapsed: number): Measurement {
 
 /** A finite composition of existing capabilities. Every required check keeps its independent verdict. */
 export async function runVerification(input: VerifyInput, signal: AbortSignal, jobId?: string) {
-  const project = inspectProject(input.project, input.product), loaded = readPlan(input), { plan } = loaded;
+  const project = inspectProject(input.project, input.product), loaded = await selection(input, signal);
+  const { plan, selected, changed, uncovered, blocked } = loaded;
+  invariant(loaded.selection_sha256 === input.selection_sha256 && loaded.needsDevice === !!input.target,
+    "CONFLICT", "Verification plan or changed paths differ from the submitted selection");
   const { validateTool } = await import("../server.js");
   invariant(path.isAbsolute(input.output) && !fs.existsSync(input.output), "INVALID_INPUT", "output must be a new absolute evidence directory");
   invariant(input.allow_commands || (!plan.prepare && !plan.cleanup && !plan.checks.some((c) => c.command)), "INVALID_INPUT", "Project commands require allow_commands=true; review the plan first");
@@ -187,22 +205,15 @@ export async function runVerification(input: VerifyInput, signal: AbortSignal, j
       "EVIDENCE_MISSING", "The deployed app installation changed or cannot be verified", { bundle: project.bundleName });
   };
   const results: CheckResult[] = [];
-  let checks = plan.checks, changed: string[] | undefined;
-  if (input.changed_only) {
-    changed = await changedFiles(input, signal);
-    const selection = selectChanged(checks, changed); checks = selection.selected;
-    if (selection.uncovered.length || !checks.length) results.push({ id: "change-coverage", type: "selection", required: true, verdict: "blocked", elapsed_ms: 0, detail: { uncovered: selection.uncovered, changed, reason: checks.length ? "Changed paths need explicit required-check mappings" : "No checks selected; this is not a full acceptance pass" } });
-  }
+  if (blocked) results.push({ id: "change-coverage", type: "selection", required: true, verdict: "blocked", elapsed_ms: 0, detail: { uncovered, changed, reason: selected.length ? "Changed paths need explicit required-check mappings" : "No checks selected; this is not a full acceptance pass" } });
   const appendCommand = async (id: string, cmd: z.infer<typeof commandSchema>, sig: AbortSignal) => {
     const start = Date.now();
     try { const detail = await command(cmd, project.root, sig); results.push({ id, type: "command", required: true, verdict: detail.verdict, elapsed_ms: Date.now() - start, detail }); }
     catch (e) { results.push({ id, type: "command", required: true, verdict: "failed", elapsed_ms: Date.now() - start, detail: errorResult(e) }); }
   };
-  let attempted = false;
   try {
-    attempted = !results.length;
-    if (!results.length && plan.prepare) await appendCommand("prepare", plan.prepare, signal);
-    if (results.some((r) => r.verdict !== "passed")) checks = [];
+    if (!blocked && plan.prepare) await appendCommand("prepare", plan.prepare, signal);
+    const checks = results.some((r) => r.verdict !== "passed") ? [] : selected;
     for (const c of checks) {
       const started = Date.now();
       if (signal.aborted) { results.push({ id: c.id, type: c.type, required: c.required, verdict: "not_run", elapsed_ms: 0, detail: "Cancelled" }); continue; }
@@ -268,11 +279,20 @@ export async function runVerification(input: VerifyInput, signal: AbortSignal, j
     }
   } finally {
     // Independent bounded signal: cancellation must not cancel cleanup as well.
-    if (attempted && plan.cleanup) await appendCommand("cleanup", plan.cleanup, AbortSignal.timeout(plan.cleanup.timeout_ms + 5000));
+    if (!blocked && plan.cleanup) await appendCommand("cleanup", plan.cleanup, AbortSignal.timeout(plan.cleanup.timeout_ms + 5000));
   }
   for (const c of plan.checks) if (!results.some((r) => r.id === c.id)) results.push({ id: c.id, type: c.type, required: !input.changed_only && c.required, verdict: "not_run", elapsed_ms: 0, detail: "Not selected or preparation blocked" });
   const after = await sourceIdentity(project.root);
-  results.push({ id: "source-integrity", type: "integrity", required: true, verdict: identity.sha256 === after.sha256 ? "passed" : "failed", elapsed_ms: 0, detail: { before: identity.sha256, after: after.sha256, changed_files: [...new Set([...identity.files.map((f) => f.file), ...after.files.map((f) => f.file)])].filter((file) => identity.files.find((f) => f.file === file)?.sha256 !== after.files.find((f) => f.file === file)?.sha256) } });
+  const changed_files: string[] = [];
+  if (identity.sha256 !== after.sha256) {
+    const before = new Map(identity.files.map(f => [f.file, f.sha256]));
+    for (const f of after.files) {
+      if (before.get(f.file) !== f.sha256) changed_files.push(f.file);
+      before.delete(f.file);
+    }
+    for (const removed of before.keys()) changed_files.push(removed);
+  }
+  results.push({ id: "source-integrity", type: "integrity", required: true, verdict: identity.sha256 === after.sha256 ? "passed" : "failed", elapsed_ms: 0, detail: { before: identity.sha256, after: after.sha256, changed_files } });
   const definition = { ...plan, checks: plan.checks.map((c) => c.type === "deeplink" ? { ...c, options: { sha256: sha256(JSON.stringify(c.options)) } } : c) };
   const report = { schema: 1, verdict: aggregate(results), scope: input.changed_only ? "changed-only" : "full-plan", changed, base: input.base, project: project.root, bundle: project.bundleName, sdk, device, build: buildInfo, plan: { file: loaded.file, sha256: loaded.sha256, definition }, source: identity, audit: await (await import("../core/operations.js")).currentAudit(), results, created_at: new Date().toISOString() };
   const exported = await exportEvidence(input.output, report);

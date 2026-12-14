@@ -4,11 +4,11 @@ import crypto from "node:crypto";
 import { artifactPath, commitArtifact, saveArtifact } from "../core/artifacts.js";
 import { stateDir } from "../core/config.js";
 import { atomicWrite, sha256 } from "../core/files.js";
-import { invariant, errorResult, ToolError } from "../core/errors.js";
-import { shell, sqlite, recvFile, installStamp, appDatabasePath, forceStop } from "./device.js";
+import { invariant } from "../core/errors.js";
+import { cleanupDevice } from "./device-resources.js";
+import { shell, installedBundle, sqlite, recvFile, installStamp, appDatabasePath, forceStop } from "./device.js";
 
 const identifier = (value: string, label: string) => invariant(/^[A-Za-z][\w.-]*$/.test(value), "INVALID_INPUT", `Invalid ${label}`);
-const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 export async function databases(target: string, bundle: string, module: string | undefined, signal: AbortSignal) {
   identifier(bundle, "bundle"); if (module) identifier(module, "module");
   const root = `/data/app/el2/100/database/${bundle}`;
@@ -84,10 +84,10 @@ export async function systemScenario(target: string, input: { operation: "backgr
     return { operation: input.operation, data_reset: true, installation_preserved: true, install_stamp: after };
   }
   invariant(input.permission && /^ohos\.permission\.[A-Z_]+$/.test(input.permission), "INVALID_INPUT", "Valid ohos.permission.* permission required");
-  const dump = await shell(target, ["bm", "dump", "-n", input.bundle], signal);
-  const token = /"accessTokenId"\s*:\s*(\d+)/.exec(dump.stdout)?.[1];
-  invariant(token, "CAPABILITY_UNAVAILABLE", "Bundle dump did not expose a permission token");
-  const result = await shell(target, ["atm", "perm", input.operation === "grant" ? "-g" : "-c", "-i", token, "-p", input.permission], signal);
+  const { applicationInfo } = await installedBundle(target, input.bundle, signal);
+  const token = applicationInfo?.accessTokenId;
+  invariant(token && Number.isSafeInteger(token) && token > 0, "CAPABILITY_UNAVAILABLE", "Bundle dump did not expose a permission token");
+  const result = await shell(target, ["atm", "perm", input.operation === "grant" ? "-g" : "-c", "-i", String(token), "-p", input.permission], signal);
   const text = result.stdout + result.stderr;
   invariant(result.code === 0 && /success/i.test(text) && !/fail|error/i.test(text), "CAPABILITY_UNAVAILABLE", "Permission mutation was not confirmed (only debug HAP tokens can be changed)", { output: text });
   return { operation: input.operation, bundle: input.bundle, permission: input.permission, command_confirmed: true, application_effect_verified: false, receipt_artifact: (await saveArtifact(text)).artifact_id };
@@ -106,8 +106,7 @@ export async function captureTrace(target: string, seconds: number, categories: 
     return { verdict: events ? "captured" : "inconclusive", events, seconds, categories, target, trace_artifact: (await commitArtifact(artifact.id, artifact.file, "text/plain")).artifact_id, attribution: "raw trace; no component/source mapping without matching debug metadata" };
   } catch (e) { failure = e; throw e; }
   finally {
-    if (failure || signal.aborted) await shell(target, ["hitrace", "--trace_finish_nodump"], AbortSignal.timeout(10000));
-    const cleanup = await shell(target, ["rm", "-f", quote(remote)], AbortSignal.timeout(10000));
-    if (cleanup.code !== 0 || /error|denied|failed/i.test(cleanup.stdout + cleanup.stderr)) throw new ToolError("CLEANUP_FAILED", "Trace file cleanup failed", { remote, original_error: failure ? errorResult(failure) : undefined });
+    // Text mode owns one bounded command, not a separate asynchronous tracing session.
+    await cleanupDevice(target, { files: [remote] }, failure);
   }
 }

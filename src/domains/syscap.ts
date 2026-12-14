@@ -67,7 +67,7 @@ function moduleOf(project: Project, file: string) {
   return [...project.modules].sort((a, b) => b.root.length - a.root.length).find((m) => abs.startsWith(m.root + path.sep));
 }
 
-export interface VerifiedDeviceApi extends DeviceApiWarning { syscap?: string; missing_on?: string[] }
+interface VerifiedDeviceApi extends DeviceApiWarning { syscap?: string; missing_on?: string[] }
 type VerificationError = ReturnType<typeof errorResult>;
 type Unverified = DeviceApiWarning & { error?: VerificationError };
 
@@ -87,19 +87,21 @@ export async function verifyDeviceApis(project: Project, items: DeviceApiWarning
   const failedCaps = new Map<string, VerificationError>();
   for (const w of items) {
     const mod = moduleOf(project, w.file);
-    if (!mod || !mod.deviceTypes.length || Date.now() > deadline || signal.aborted) { unverified.push(w); continue; }
+    signal.throwIfAborted();
+    if (!mod || !mod.deviceTypes.length || Date.now() > deadline) { unverified.push(w); continue; }
     const key = `${w.file}:${w.line}:${w.column}`;
     let tag = tagCache.get(key);
     if (!tag) {
       tag = {};
       // hvigor columns are the identifier start; try it and the next character (0/1-based differences).
       for (const column of [w.column + 1, w.column]) {
-        if (signal.aborted || Date.now() > deadline) break;
+        signal.throwIfAborted();
+        if (Date.now() > deadline) break;
         try {
           const h = await lsp({ project: project.root, product: project.product, action: "hover", file: w.file, line: w.line, column }, signal);
           if ("hover" in h && h.hover) tag.cap = applicableSyscap(h.hover, compileApi);
           if (tag.cap) break;
-        } catch (error) { tag.error ??= errorResult(error); }
+        } catch (error) { signal.throwIfAborted(); tag.error = errorResult(error); break; }
       }
       tagCache.set(key, tag);
     }

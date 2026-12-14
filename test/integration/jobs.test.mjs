@@ -1,5 +1,5 @@
 import { temporaryDirectory } from "../support/workspace.mjs";
-import { bundleInputScan } from "../support/input-scan.mjs";
+import { bundleInputScan, importFixture } from "../support/bundle.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -9,7 +9,6 @@ import { once } from "node:events";
 import { Worker } from "node:worker_threads";
 import { spawn } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
-import { build } from "esbuild";
 import { connect } from "../support/mcp.mjs";
 
 // Bundle a small harness that exercises the job runner directly (TS sources -> ESM).
@@ -24,7 +23,7 @@ export * from ${JSON.stringify(path.resolve("src/core/jobs.ts"))};
 export * from ${JSON.stringify(path.resolve("src/core/artifacts.ts"))};
 export * from ${JSON.stringify(path.resolve("src/core/db.ts"))};
 export * from ${JSON.stringify(path.resolve("src/core/storage.ts"))};
-export { closeCoordination, resourceStatus } from ${JSON.stringify(path.resolve("src/core/operations.ts"))};
+export { closeCoordination, resourceStatus } from ${JSON.stringify(path.resolve("src/core/coordination.ts"))};
 export { appendAudit } from ${JSON.stringify(path.resolve("src/core/audit.ts"))};
 export { ToolError } from ${JSON.stringify(path.resolve("src/core/errors.ts"))};
 export { formatCheck } from ${JSON.stringify(path.resolve("src/domains/code.ts"))};
@@ -35,8 +34,7 @@ export { writeState } from ${JSON.stringify(path.resolve("src/domains/hotpath.ts
 // The owned workspace resolves packages from the checkout without leaving shared harness files.
 const bundle = path.join(out, "harness.mjs");
 await bundleInputScan(out);
-await build({ entryPoints: [harness], outfile: bundle, bundle: true, format: "esm", platform: "node", packages: "external", logLevel: "error" });
-const m = await import(`${pathToFileURL(bundle).href}?t=${Date.now()}`);
+const m = await importFixture(bundle, { entryPoints: [harness] });
 after(async () => {
   await m.stopCleanup();
   await m.closeCoordination();
@@ -88,7 +86,7 @@ test("database startup waits for an existing writer before changing journal mode
     const db = await m.database();
     assert.equal(db.prepare("SELECT value FROM kv WHERE key='startup-lock'").get().value, "preserved");
     assert.equal(db.prepare("PRAGMA journal_mode").get().journal_mode, "wal");
-    assert.equal(m.recovered, undefined, "contention must never trigger corruption recovery");
+    assert.ok(!fs.readdirSync(out).some(name => name.startsWith("state.db.corrupt-")));
     assert.deepEqual(await exited, [0]);
   } finally {
     await worker.terminate();
@@ -359,6 +357,27 @@ test("interrupted effect is not replayed without force", async () => {
   assert.equal(runs, 1);
 });
 
+test("command logs preserve partial output, cancellation and the cause of any storage error", async () => {
+  let receipt;
+  await assert.rejects(m.withCommandLog(async log => {
+    fs.writeFileSync(log.file, "partial diagnostic");
+    throw new m.ToolError("CANCELLED", "cancelled", { stage: "compile" }, "inspect", true);
+  }), e => {
+    receipt = e.details.log_artifact;
+    return e.code === "CANCELLED" && e.details.stage === "compile" && e.hint === "inspect" && e.retryable;
+  });
+  assert.match((await m.readArtifact(receipt, {})).content, /partial diagnostic/);
+  await assert.rejects(m.withCommandLog(async () => ({})), { code: "PROCESS_LOG_FAILED" });
+  const db = await m.database();
+  db.exec("CREATE TEMP TRIGGER refuse_log BEFORE INSERT ON artifacts BEGIN SELECT RAISE(ABORT, 'storage error'); END;");
+  try {
+    await assert.rejects(m.withCommandLog(async log => {
+      fs.writeFileSync(log.file, "cancelled");
+      throw new m.ToolError("TIMEOUT", "late");
+    }), e => e.code === "TIMEOUT" && !e.details.log_artifact && /storage error/.test(e.details.log_error.message));
+  } finally { db.exec("DROP TRIGGER refuse_log"); }
+});
+
 test("artifacts page by line and filter with grep", async () => {
   const artifact = await m.saveArtifact(Array.from({ length: 500 }, (_, i) => `line ${i}${i % 50 === 0 ? " ERROR" : ""}`).join("\n"));
   const page = await m.readArtifact(artifact.artifact_id, { limit: 100 });
@@ -388,6 +407,17 @@ test("artifact reads stream long lines, honour cancellation and reject unsafe gr
   const started = performance.now();
   await assert.rejects(m.readArtifact(difficult.artifact_id, { grep: "(a+)+$" }), /100 ms/);
   assert.ok(performance.now() - started < 1500);
+});
+
+test("a failed preflight never advances the job to the compiler", async () => {
+  const project = fs.mkdtempSync(path.join(out, "preflight-error-"));
+  fs.writeFileSync(path.join(project, "build-profile.json5"), "{ app: { products: [{name:'default'}] }, modules: [] }");
+  await m.kvSet(`preflight:${project}`, "{invalid");
+  const { job_id } = await m.startJob("build", { project });
+  const failed = await m.waitJob(job_id, 5000);
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.step, "preflight", JSON.stringify(failed));
+  assert.deepEqual((await m.jobStatus(job_id, true)).outputs, {});
 });
 
 test("checker summaries distinguish dependency scope and retain every diagnostic in a pageable artifact", async () => {
@@ -730,12 +760,13 @@ test("managed storage retains current, rollback and live work; expires repair co
   const kb = path.join(out, "kb"), backups = path.join(out, "backups");
   const keep = path.join(out, "keep-user-data");
   fs.mkdirSync(keep); fs.writeFileSync(path.join(keep, "user.txt"), "keep");
-  for (const name of ["current", "previous", "orphan", ".tmp-aabb", ".upstream-ccdd", ".unknown"]) {
+  const current = "current-1234567890abcdef", previous = "previous-1234567890abcdef", orphan = "orphan-1234567890abcdef";
+  for (const name of [current, previous, orphan, "unmanaged", ".tmp-aabb", ".upstream-ccdd", ".unknown"]) {
     fs.mkdirSync(path.join(kb, name), { recursive: true });
     fs.writeFileSync(path.join(kb, name, "data"), name);
     fs.utimesSync(path.join(kb, name), new Date(0), new Date(0));
   }
-  fs.writeFileSync(path.join(kb, "current.json"), JSON.stringify({ version: "current", directory: "current", previous: "previous" }));
+  fs.writeFileSync(path.join(kb, "current.json"), JSON.stringify({ version: "current", directory: current, previous }));
   for (const name of ["expired", "fresh", "busy"]) {
     fs.mkdirSync(path.join(backups, name), { recursive: true });
     fs.writeFileSync(path.join(backups, name, "copy"), name);
@@ -749,11 +780,11 @@ test("managed storage retains current, rollback and live work; expires repair co
   const releases = await m.storageGuard((db) => [m.pinStorage(db, path.join(backups, "busy")), m.pinStorage(db, path.join(kb, ".upstream-ccdd"))]);
   try {
     assert.equal((await m.collectStorage()).failed, 0);
-    for (const name of ["current", "previous", ".upstream-ccdd", ".unknown"]) assert.ok(fs.existsSync(path.join(kb, name)));
-    for (const name of ["orphan", ".tmp-aabb"]) assert.equal(fs.existsSync(path.join(kb, name)), false);
+    for (const name of [current, previous, "unmanaged", ".upstream-ccdd", ".unknown"]) assert.ok(fs.existsSync(path.join(kb, name)));
+    for (const name of [orphan, ".tmp-aabb"]) assert.equal(fs.existsSync(path.join(kb, name)), false);
     assert.equal(fs.existsSync(path.join(backups, "expired")), false);
-    assert.equal(fs.existsSync(damaged), false);
-    assert.ok(fs.existsSync(recovery), "A new recovery copy starts its own TTL despite retaining an old database mtime");
+    assert.equal(fs.readFileSync(damaged, "utf8"), "old recovery copy");
+    assert.ok(fs.existsSync(recovery), "Database copies are outside managed temporary storage");
     assert.ok(fs.existsSync(path.join(backups, "busy")));
     assert.ok(fs.existsSync(path.join(backups, "fresh")));
     assert.equal(fs.readFileSync(path.join(keep, "user.txt"), "utf8"), "keep");
@@ -764,12 +795,13 @@ test("managed storage retains current, rollback and live work; expires repair co
   } finally {
     for (const release of releases) await release();
     for (const dir of [kb, backups, keep]) fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(damaged, { force: true });
     fs.rmSync(recovery, { force: true });
   }
 });
 
 test("failed knowledge/backup trees are persisted once and skipped before any later directory traversal", async (t) => {
-  const roots = [path.join(out, "kb", "failed-pack"), path.join(out, "backups", "failed-repair")];
+  const roots = [path.join(out, "kb", "failed-pack-1234567890abcdef"), path.join(out, "backups", "failed-repair")];
   for (const dir of roots) { fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, "blocked"), "keep"); fs.utimesSync(dir, new Date(0), new Date(0)); }
   roots.forEach((dir, i) => { roots[i] = canonicalPath(dir); });
   const unlink = fs.promises.unlink;
@@ -797,10 +829,10 @@ test("failed knowledge/backup trees are persisted once and skipped before any la
 test("a pointer change waits for an older sweep then collects the newly unreferenced pack", async (t) => {
   await m.stopCleanup();
   const kb = path.join(out, "kb"), backups = path.join(out, "backups");
-  const old = path.join(kb, "before-change"), current = path.join(kb, "after-change");
+  const old = path.join(kb, "before-change-1234567890abcdef"), current = path.join(kb, "after-change-1234567890abcdef");
   for (const dir of [old, current, backups]) fs.mkdirSync(dir, { recursive: true });
   const pointer = path.join(kb, "current.json");
-  fs.writeFileSync(pointer, JSON.stringify({ directory: "before-change", previous: "after-change" }));
+  fs.writeFileSync(pointer, JSON.stringify({ version: "before-change", directory: path.basename(old), previous: path.basename(current) }));
   let resume, reached;
   const barrier = new Promise((resolve) => { resume = resolve; });
   const paused = new Promise((resolve) => { reached = resolve; });
@@ -815,7 +847,7 @@ test("a pointer change waits for an older sweep then collects the newly unrefere
   try {
     first = m.collectStorage();
     await Promise.race([paused, first.then(() => { throw new Error("Sweep finished before reaching the controlled pointer-change boundary"); })]);
-    fs.writeFileSync(pointer, JSON.stringify({ directory: "after-change", previous: null }));
+    fs.writeFileSync(pointer, JSON.stringify({ version: "after-change", directory: path.basename(current), previous: null }));
     m.requestStorageCleanup();
     second = m.collectStorage(true);
     resume(); await second;
@@ -860,17 +892,17 @@ test("shutdown cancels pending deadlines and later writes cannot rearm cleanup",
 });
 
 test("managed deletion failures remain excluded in a fresh MCP process", async (t) => {
-  const roots = [path.join(out, "kb", "restart-failed-pack"), path.join(out, "backups", "restart-failed-repair")];
+  const roots = [path.join(out, "kb", "restart-failed-pack-1234567890abcdef"), path.join(out, "backups", "restart-failed-repair")];
   for (const dir of roots) { fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, "blocked"), "manual cleanup only"); fs.utimesSync(dir, new Date(0), new Date(0)); }
   const canonical = roots.map(canonicalPath), unlink = fs.promises.unlink;
   const fault = t.mock.method(fs.promises, "unlink", (file) => canonical.includes(path.dirname(file))
     ? Promise.reject(Object.assign(new Error("Access denied"), { code: "EACCES" })) : unlink(file));
   assert.equal((await m.collectStorage()).failed, 2);
   fault.mock.restore();
-  const removable = path.join(out, "kb", "restart-orphan");
+  const removable = path.join(out, "kb", "restart-orphan-1234567890abcdef");
   fs.mkdirSync(removable); fs.writeFileSync(path.join(removable, "data"), "remove");
   await m.stopCleanup(); m.closeDatabase();
-  const client = connect({ DEVECO_STATE_DIR: out, DEVECO_CONFIG: path.join(out, "none.json") });
+  const client = connect({ DEVECO_STATE_DIR: out, DEVECO_CONFIG: undefined });
   try {
     await client.initialize();
     const started = Date.now();
@@ -931,11 +963,10 @@ test("artifact cursors advance and reconstruct every selected line across Unicod
 
 test("actual deploy and flow workflows refuse uncertain effects even under forced resume", async () => {
   const isolated = `${bundle}-effects.mjs`;
-  await build({stdin:{contents:`import ${JSON.stringify(path.resolve("src/jobs.ts"))};export * from ${JSON.stringify(path.resolve("src/core/jobs.ts"))};export {closeDatabase} from ${JSON.stringify(path.resolve("src/core/db.ts"))};export {stopCleanup} from ${JSON.stringify(path.resolve("src/core/artifacts.ts"))};`,resolveDir:process.cwd()},outfile:isolated,bundle:true,format:"esm",platform:"node",packages:"external",logLevel:"error",plugins:[{name:"offline-resource-boundary",setup(b){
+  const runner = await importFixture(isolated, {stdin:{contents:`import ${JSON.stringify(path.resolve("src/jobs.ts"))};export * from ${JSON.stringify(path.resolve("src/core/jobs.ts"))};export {closeDatabase} from ${JSON.stringify(path.resolve("src/core/db.ts"))};export {stopCleanup} from ${JSON.stringify(path.resolve("src/core/artifacts.ts"))};`,resolveDir:process.cwd()},plugins:[{name:"offline-resource-boundary",setup(b){
     b.onResolve({filter:/operations\.js$/},a=>a.importer.replaceAll("\\","/").endsWith("/core/jobs.ts")?{path:"operations",namespace:"fixture"}:undefined);
     b.onLoad({filter:/.*/,namespace:"fixture"},()=>({contents:"export const withOperation=async(_name,_input,_signal,fn)=>fn();"}));
   }}]});
-  const runner=await import(pathToFileURL(isolated).href);
   try {
     const db = await m.database();
     const cases = [
@@ -957,16 +988,15 @@ test("actual deploy and flow workflows refuse uncertain effects even under force
 test("actual auto-deploy binds its baseline to every selected module target", async () => {
   const isolated = `${bundle}-hot-selection.mjs`, projectRoot = path.join(out, "hot-selection");
   const definitions = globalThis.__hotSelectionJobs = new Map();
-  await build({ stdin: { contents: `import ${JSON.stringify(path.resolve("src/jobs.ts"))};export * from ${JSON.stringify(path.resolve("src/domains/hotpath.ts"))};export {closeDatabase} from ${JSON.stringify(path.resolve("src/core/db.ts"))};`, resolveDir: process.cwd() },
-    outfile: isolated, bundle: true, format: "esm", platform: "node", packages: "external", logLevel: "error", plugins: [{ name: "hot-device-compiler-boundary", setup(b) {
+  const hp = await importFixture(isolated, { stdin: { contents: `import ${JSON.stringify(path.resolve("src/jobs.ts"))};export * from ${JSON.stringify(path.resolve("src/domains/hotpath.ts"))};export {closeDatabase} from ${JSON.stringify(path.resolve("src/core/db.ts"))};`, resolveDir: process.cwd() },
+    plugins: [{ name: "hot-device-compiler-boundary", setup(b) {
       b.onResolve({ filter: /(?:core\/jobs|domains\/(?:device|hotreload))\.js$/ }, (a) => a.importer.replaceAll("\\", "/").endsWith("/src/jobs.ts") ? { path: a.path, namespace: "hot-fixture" } : undefined);
       b.onLoad({ filter: /.*/, namespace: "hot-fixture" }, (a) => ({ contents: a.path.includes("core/jobs")
         ? "export const defineJob=d=>globalThis.__hotSelectionJobs.set(d.kind,d);export const startJob=()=>{throw Error('unexpected start')};export const waitJob=startJob,cancelJob=startJob,jobStatus=startJob;"
-        : a.path.includes("hotreload") ? "export const recordBaseline=async(project,_module,_bundle,_target,signal)=>{const hp=await import('./src/domains/hotpath.ts');const snapshot=await hp.scanHotProject(project,signal);return {snapshot,identity:hp.hotIdentity(snapshot),install:'100:200'}};export const applyHotReload=()=>{throw Error('unexpected hot compile')};"
-          : "export const uninstall=async()=>{if(globalThis.__uninstallFailure)throw new Error('uninstall rejected');return {uninstalled:false,reason:'not_installed'}};export const installStamp=async()=> '100:200';export const pidOf=async()=>123;",
+        : a.path.includes("hotreload") ? "export const recordBaseline=async(project,_module,_bundle,_target,signal)=>{const hp=await import('./src/domains/hotpath.ts');const snapshot=await hp.scanHotProject(project,signal);return {snapshot,identity:hp.hotIdentity(snapshot),install:'100:200'}};export const applyHotReload=(_p,_m,_s,_l,o)=>{if(o.process?.install!=='100:200'||o.process.pid!==123)throw Error('missing process receipt');throw Error('unexpected hot compile')};"
+          : "export const uninstall=async()=>{if(globalThis.__uninstallFailure)throw new Error('uninstall rejected');return {uninstalled:false,reason:'not_installed'}};export const installStamp=async()=> '100:200';export const installedProcess=async()=>({install:'100:200',pid:123});",
         resolveDir: process.cwd() }));
     } }] });
-  const hp = await import(pathToFileURL(isolated).href);
   try {
     fs.mkdirSync(path.join(projectRoot, "AppScope"), { recursive: true });
     fs.writeFileSync(path.join(projectRoot, "AppScope/app.json5"), JSON.stringify({ app: { bundleName: "com.devecomcp.selection" } }));
@@ -977,7 +1007,7 @@ test("actual auto-deploy binds its baseline to every selected module target", as
     for (const type of ["entry", "feature"]) {
       const dir = path.join(projectRoot, type, "src/main/ets"); fs.mkdirSync(dir, { recursive: true });
       fs.writeFileSync(path.join(dir, "Index.ets"), "export const value = 1;");
-      fs.writeFileSync(path.join(dir, "../module.json5"), JSON.stringify({ module: { name: type, type, deviceTypes: ["phone"] } }));
+      fs.writeFileSync(path.join(dir, "../module.json5"), JSON.stringify({ module: { name: type, type, deviceTypes: ["phone"], abilities: [{ name: "EntryAbility" }] } }));
     }
     const steps = definitions.get("build_run").steps, step = (id) => steps.find((s) => s.id === id);
     const ctx = { input: { project: projectRoot }, outputs: { target: { target: "offline", device_type: "phone" } }, signal: new AbortController().signal, log() {} };
@@ -993,12 +1023,28 @@ test("actual auto-deploy binds its baseline to every selected module target", as
       assert.deepEqual(saved.modules.map((m) => `${m.name}@${m.target}`), before.map((name) => name.includes("@") ? name : `${name}@default`));
       assert.equal((await step("hot").run(ctx)).path, "relaunch");
       await select(after); ctx.outputs.hot = await step("hot").run(ctx);
-      assert.equal(ctx.outputs.hot.path, "full"); assert.match(ctx.outputs.hot.fallback_reason, /module selection/);
+      assert.equal(ctx.outputs.hot.path, "full"); assert.match(ctx.outputs.hot.selection_reason, /module selection/);
       assert.equal(step("build").when(ctx), true); assert.equal(step("install").when(ctx), true);
       await hp.writeState(file, { ...saved, modules: undefined });
-      assert.equal((await step("hot").run(ctx)).path, "full", "old baselines cannot skip deployment");
+      const invalid = fs.readFileSync(file);
+      await assert.rejects(step("hot").run(ctx), { code: "BASELINE_INVALID" });
+      assert.deepEqual(fs.readFileSync(file), invalid, "invalid state cannot trigger deployment or be replaced silently");
+      await hp.writeState(file, saved);
       delete ctx.outputs.hot;
     }
+    await select(["entry"]);
+    await step("baseline").run(ctx);
+    ctx.input.ability = "EntryAbility";
+    fs.writeFileSync(path.join(projectRoot, "entry/src/main/ets/Index.ets"), "export const value = 222;");
+    assert.equal(step("hot").replay, false);
+    await assert.rejects(step("hot").run(ctx), /unexpected hot compile/);
+    assert.equal(hp.readState(file).pending, true);
+    await assert.rejects(step("hot").run(ctx), { code: "EFFECT_UNCERTAIN" });
+    assert.equal(hp.readState(file).pending, true, "a failed auto patch cannot trigger a full deploy on the next call");
+    hp.clearState(projectRoot, "offline");
+    assert.equal(hp.readState(file), undefined);
+    fs.writeFileSync(file, "{");
+    await assert.rejects(step("hot").run(ctx), { code: "BASELINE_INVALID" });
     const unverified = { ...ctx, input: { ...ctx.input, uninstall_first: true, hot_reload: true },
       outputs: { ...ctx.outputs, build: { hot_input_issue: "dangling input" } } };
     for (const id of ["uninstall", "install"]) await assert.rejects(step(id).run(unverified),

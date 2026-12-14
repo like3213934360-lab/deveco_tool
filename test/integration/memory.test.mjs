@@ -42,7 +42,7 @@ test('offline memory analysis runs native subcommands as cancellable MCP jobs an
   fs.writeFileSync(setup, preload);
   fs.writeFileSync(log, '');
   const client = connect({ DEVECO_MEM_ANALYZER_HOME: dir, DEVECO_STATE_DIR: path.join(dir, 'state'),
-    DEVECO_COORDINATION_DIR: path.join(dir, 'locks'), DEVECO_CONFIG: path.join(dir, 'none.json'),
+    DEVECO_COORDINATION_DIR: path.join(dir, 'locks'), DEVECO_CONFIG: undefined,
     NODE_OPTIONS: '--require ' + JSON.stringify(setup), MEMORY_TEST_LOG: log });
   t.after(async () => { try { await client.close(); } finally { work.remove(); } });
   await client.initialize();

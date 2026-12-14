@@ -8,5 +8,5 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const manifest = await buildPackage(root);
 const generation = path.posix.dirname(manifest.entry);
 atomicWrite(path.join(root, "dist/.npmignore"), [
-  "*", "!cli.js", "!current.json", "!builds/", "builds/*", `!${generation}/`, `!${generation}/**`, "",
+  "*", "!current.json", "!builds/", "builds/*", `!${generation}/`, `!${generation}/**`, "",
 ].join("\n"));

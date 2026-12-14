@@ -15,6 +15,26 @@ export function readJson5(file: string): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
+/** Find the end of one JSON object, including when it spans chunks or is embedded in a larger file. */
+export class JsonObjectBoundary {
+  private depth = 0;
+  private quoted = false;
+  private escaped = false;
+
+  /** Exclusive offset within this chunk, or -1 while the object is incomplete. */
+  scan(chunk: string, start = 0) {
+    for (let i = start; i < chunk.length; i++) {
+      const c = chunk[i];
+      if (this.escaped) this.escaped = false;
+      else if (this.quoted && c === "\\") this.escaped = true;
+      else if (c === '"') this.quoted = !this.quoted;
+      else if (!this.quoted && c === "{") this.depth++;
+      else if (!this.quoted && c === "}" && --this.depth === 0) return i + 1;
+    }
+    return -1;
+  }
+}
+
 /** Write via a sibling temp file so readers never observe partial content. */
 export function atomicWrite(file: string, data: string | Buffer, mode?: number) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -33,8 +53,8 @@ export function sha256(data: string | Buffer) {
 }
 
 /** HDC can report a transfer failure with exit code zero. */
-export function fileTransferCompleted(result: { code: number | null; stdout: string; stderr: string }) {
-  return result.code === 0 && /FileTransfer finish\b/i.test(result.stdout)
+export function fileTransferCompleted(result: { code: number | null; stdout: string; stderr: string; truncated?: boolean }) {
+  return result.code === 0 && !result.truncated && /FileTransfer finish\b/i.test(result.stdout)
     && !/\[Fail\]|\bfailed\b|\berror\b|permission denied/i.test(result.stdout + result.stderr);
 }
 
@@ -78,6 +98,19 @@ export function* walk(dir: string, skip = new Set(["node_modules", "oh_modules",
     if (entry.isDirectory()) yield* walk(full, skip);
     else if (entry.isFile()) yield full;
   }
+}
+
+/** Both compiler diagnostics and LSP locations use one-based source lines here. */
+export function sourceLines(file: string, line: number, context = 3) {
+  let text: string;
+  try { text = fs.readFileSync(file, "utf8"); }
+  catch (error) {
+    // A source map can refer to a file outside the local checkout.
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+  const start = Math.max(0, line - 1 - context);
+  return text.split(/\r?\n/).slice(start, line + context).map((text, i) => ({ number: start + i + 1, text }));
 }
 
 export function isFile(file: string) {

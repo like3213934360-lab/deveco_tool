@@ -12,7 +12,7 @@ import { actualCalls, waitHostExit, actionScenarios, callSet, grade, gradeLive, 
 let client, tools, state;
 before(async () => {
   state = temporaryDirectory("deveco-model-eval-");
-  client = connect({ DEVECO_STATE_DIR: state, DEVECO_CONFIG: path.join(state, "none.json") });
+  client = connect({ DEVECO_STATE_DIR: state, DEVECO_CONFIG: undefined });
   await client.initialize();
   tools = (await client.request("tools/list")).result.tools;
 });
@@ -183,9 +183,7 @@ test("discovery and live grading reject fields belonging to a different action",
   }
 });
 
-test("focused options are validated and matched as flat arguments in both scoring modes", {
-  skip: process.env.DEVECO_TOOL_PROFILE === "full",
-}, () => {
+test("scoring and execution share one flat argument contract for both profiles", () => {
   const expected = { tool: "device", arguments: { action: "sqlite", db: ":memory:", sql: "SELECT 1" } };
   const cases = [{ id: "packed", expect: [expected], require_fields: ["sql"], forbid_fields: ["write"] }];
   const check = (args, passed) => {
@@ -194,7 +192,11 @@ test("focused options are validated and matched as flat arguments in both scorin
     assert.equal(gradeLive(calls, tools, cases)[0].passed, passed);
   };
   const options = { db: ":memory:", sql: "SELECT 1" };
-  check({ action: "sqlite", options, view: "summary" }, true);
+  check({ action: "sqlite", ...options, view: "summary" }, true);
+  check({ action: "sqlite", ...options, write: true }, false);
+  check({ action: "sqlite", ...options, lines: "1" }, false);
+  check({ action: "sqlite", ...options, grep: "oops" }, false);
+  check({ action: "sqlite", options, view: "summary" }, false);
   check({ action: "sqlite", options: { ...options, write: true } }, false);
   check({ action: "sqlite", options: { ...options, lines: "1" } }, false);
   check({ action: "sqlite", options: { ...options, grep: "oops" } }, false);

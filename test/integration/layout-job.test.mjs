@@ -9,16 +9,16 @@ const root = path.resolve(import.meta.dirname, "../.."), work = temporaryDirecto
 process.env.DEVECO_STATE_DIR = work;
 const fixture = globalThis.__devecoLayoutFixture = { instances: [{ name: "deveco_layout_foldable", running: true }], mutations: [], rejectFold: false };
 const bundle = path.join(work, "deveco-layout-harness.mjs");
-const m = await importFixture(bundle, { stdin: { contents: `export { uiTool } from ${JSON.stringify(path.join(root, "src/tools/core.ts"))}; export { layoutCheck, withOwnedEmulator } from ${JSON.stringify(path.join(root, "src/domains/layout.ts"))};`, resolveDir: root }, plugins: [{ name: "sdk", setup(b) {
-    b.onResolve({ filter: /(?:device|project|emulator|ui|jobs|flows)\.js$/ }, (a) => {
-      if (/tools\/core\.ts$/.test(a.importer.replaceAll("\\", "/")) && /core\/jobs\.js$/.test(a.path)) return { path: "jobs", namespace: "fixture" };
-      if (/tools\/core\.ts$/.test(a.importer.replaceAll("\\", "/")) && /device\.js$/.test(a.path)) return { path: "routing", namespace: "fixture" };
-      if (/domains\/layout\.ts$/.test(a.importer.replaceAll("\\", "/"))) return { path: path.basename(a.path, ".js"), namespace: "fixture" };
+const m = await importFixture(bundle, { stdin: { contents: `export { uiTool } from ${JSON.stringify(path.join(root, "src/tools/ui.ts"))}; export { layoutCheck, withOwnedEmulator } from ${JSON.stringify(path.join(root, "src/domains/layout.ts"))};`, resolveDir: root }, plugins: [{ name: "sdk", setup(b) {
+    b.onResolve({ filter: /(?:device|project|emulator|ui|ui-media|jobs|flows)\.js$/ }, (a) => {
+      if (/tools\/jobs\.ts$/.test(a.importer.replaceAll("\\", "/")) && /core\/jobs\.js$/.test(a.path)) return { path: "jobs", namespace: "fixture" };
+      if (/tools\/ui\.ts$/.test(a.importer.replaceAll("\\", "/")) && /device\.js$/.test(a.path)) return { path: "routing", namespace: "fixture" };
+      if (/domains\/layout\.ts$/.test(a.importer.replaceAll("\\", "/"))) return { path: path.basename(a.path, ".js").replace("ui-media", "ui"), namespace: "fixture" };
     });
     b.onLoad({ filter: /.*/, namespace: "fixture" }, (a) => ({ contents: {
       jobs: `export async function startJob(kind,input){globalThis.__devecoLayoutFixture.job={kind,input}; return {job_id:'owned',deduplicated:false}};export async function waitJob(){return {status:'running',job_id:'owned'}};`,
       routing: `export async function resolveTarget(){const e=new Error('Several devices connected');e.code='DEVICE_AMBIGUOUS';throw e};`,
-      flows: `export function readFlow(){return {app:{bundleName:"com.test.layout"},variables:{},assert:{visible:{text:"app"}}}}; export async function replayFlow(){
+      flows: `export { requireFlowVariables } from "./src/domains/flows.ts"; export function readFlow(){return {app:{bundleName:"com.test.layout"},steps:[],variables:{},assert:{visible:{text:"app"}}}}; export async function replayFlow(){
         const state = globalThis.__devecoLayoutFixture;
         if (state.successfulReplays !== undefined) { state.successfulReplays++; return {passed:true} }
         return {passed:false,steps:1,error:{code:"ASSERT_FAILED"}}
@@ -34,7 +34,7 @@ const m = await importFixture(bundle, { stdin: { contents: `export { uiTool } fr
         return f.sizes?.shift() ?? {density:3,screen:{width:1000,height:2000}}
       };`,
       ui: `export async function dumpTree(){return globalThis.__devecoLayoutFixture.nodes??[{i:0,parent:null,type:'Text',text:'app',bundle:'com.test.layout',rect:{x1:0,y1:0,x2:300,y2:100}}]};export async function acceptAgreements(_t,_s,nodes){return {nodes,accepted:[]}};export function select(nodes,selector){return nodes.filter(n=>n.text===selector.text)};export function center(){return {x:1,y:1}};export async function act(){};export function invalidate(){};export async function listWindows(){return globalThis.__devecoLayoutFixture.windows??[{type:1,visible:true,name:'app',bounds:[0,0,1000,2000]}]};export async function saveTree(){return {artifact_id:'fixture'}};export async function screenshot(){if(globalThis.__devecoLayoutFixture.noShot)throw new Error('no image');return {artifact_id:'shot'}};`,
-    }[a.path], loader: "js" }));
+    }[a.path], loader: "js", resolveDir: process.cwd() }));
   } }] });
 after(() => { fs.rmSync(bundle, { force: true }); fs.rmSync(work, { recursive: true, force: true }); delete globalThis.__devecoLayoutFixture; });
 
@@ -91,6 +91,10 @@ test('disposable targets require the installed image and clean after failed/canc
 
 test("a required navigation flow failure makes the whole layout check fail", async () => {
   fixture.rejectFold = false;
+  const before = fixture.mutations.length;
+  await assert.rejects(m.layoutCheck({ project: "/p", forms: ["foldable"], then_flow: "required-path", flow_variables: { extra: "x" } },
+    new AbortController().signal, () => {}, "j_invalid_inputs"), { code: "INVALID_INPUT" });
+  assert.equal(fixture.mutations.length, before);
   const r = await m.layoutCheck({ project: "/p", forms: ["foldable"], then_flow: "required-path" }, new AbortController().signal, () => {}, "j_flow_failed");
   assert.equal(r.passed, false); assert.deepEqual(r.failed, ['foldable/open']); assert.equal(r.checked_states, 0); assert.equal(r.forms[0].results.length, 1);
   assert.ok(r.forms.flatMap((form) => form.results).some((row) => row.passed === false && row.flow?.passed === false));

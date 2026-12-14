@@ -1,14 +1,14 @@
 import fs from "node:fs";
 import path from "node:path";
 import { assetRoot } from "../core/config.js";
-import { invariant, ToolError } from "../core/errors.js";
+import { errorResult, invariant, ToolError } from "../core/errors.js";
 import { saveArtifact } from "../core/artifacts.js";
 import { faultlogNames, readFaultlog } from "./device.js";
 import { locate, sourceProject, type ResolvedRef } from "./sourcemap.js";
 
 /* ------------------------------ crash parsing ------------------------------ */
 
-export interface CrashSignature {
+interface CrashSignature {
   source?: string;
   type: "jscrash" | "cppcrash" | "appfreeze" | "unknown";
   bundle?: string;
@@ -102,7 +102,7 @@ function loadPatterns(): Pattern[] {
   return patterns;
 }
 
-export function matchPatterns(signature: Pick<CrashSignature, "kind" | "message" | "code">) {
+function matchPatterns(signature: Pick<CrashSignature, "kind" | "message" | "code">) {
   const message = (signature.message ?? "").toLowerCase();
   return loadPatterns()
     .filter((p) => p.kind === signature.kind || (p.kind === "Error" && !typeFiles[`${(signature.kind ?? "").toLowerCase()}_patterns`]))
@@ -306,14 +306,10 @@ export async function diagnoseCrash(input: { target?: string; bundle?: string; l
   return { reports: results, dfx_artifact: artifact.artifact_id };
 }
 
-/** Project modules for source lookup; undefined when the path is not a readable project (never throws). */
+/** An explicit project is part of the requested diagnosis. */
 export async function projectModel(root: string) {
-  try {
-    const { inspectProject } = await import("./project.js");
-    return sourceProject(inspectProject(root));
-  } catch {
-    return undefined;
-  }
+  const { inspectProject } = await import("./project.js");
+  return sourceProject(inspectProject(root));
 }
 
 /** Compact crash summary for run/launch failures: what crashed, where in the project, likely causes. */
@@ -329,8 +325,9 @@ export async function crashSummary(target: string, bundle: string, names: string
       candidates: r.candidates.slice(0, 3).map((c) => ({ conclusion: c.conclusion, fix: c.fix })),
       report_artifact: r.report_artifact,
     };
-  } catch {
-    return undefined; // best-effort: the launch result already says it crashed
+  } catch (error) {
+    signal.throwIfAborted();
+    return { diagnosis_error: errorResult(error) };
   }
 }
 

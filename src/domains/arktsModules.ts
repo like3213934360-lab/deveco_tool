@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { inspectProject } from "./project.js";
+import { invariant } from "../core/errors.js";
 import { readJson5 } from "../core/files.js";
 
 /*
@@ -18,8 +19,8 @@ const deviceCode: Record<string, number> = { liteWearable: 1, wearable: 2, tv: 3
 
 interface DepInfo { name: string; version: string; registryType: string; resolved: string }
 
-function readJsonSafe(file: string): any {
-  try { return readJson5(file); } catch { return undefined; }
+function optionalJson(file: string): any {
+  return fs.statSync(file, { throwIfNoEntry: false }) ? readJson5(file) : undefined;
 }
 
 /** Dependencies of one module from the ohpm lock file (the resolved graph hvigor uses). */
@@ -36,15 +37,13 @@ function lockDependencies(lock: any, name: string, key: "dependencies" | "dynami
 }
 
 export function arktsModuleModels(root: string, sdk: string, productName?: string) {
-  const profile = readJsonSafe(path.join(root, "build-profile.json5")) ?? {};
   const project = inspectProject(root, productName);
-  const product = profile.app?.products?.find((p: { name: string }) => p.name === project.product) ?? {};
-  const compat = String(product.compatibleSdkVersion ?? profile.app?.compatibleSdkVersion ?? "");
+  const compat = project.compatibleSdk ?? "";
   const [compatVersion, compatLevel] = /^(.*)\((\d+)\)$/.exec(compat)?.slice(1) ?? [compat, compat];
-  const pkg = readJsonSafe(path.join(sdk, "default", "sdk-pkg.json"))?.data ?? {};
+  const pkg = optionalJson(path.join(sdk, "default", "sdk-pkg.json"))?.data ?? {};
   const api = Number.parseInt(String(pkg.apiVersion ?? ""), 10);
   const compileSdkLevel = api >= 26 && pkg.platformVersion ? String(pkg.platformVersion) : String(pkg.apiVersion ?? "");
-  const lock = readJsonSafe(path.join(root, "oh_modules", ".ohpm", "lock.json5"));
+  const lock = optionalJson(path.join(root, "oh_modules", ".ohpm", "lock.json5"));
   const rootDeps = lock ? [...lockDependencies(lock, ".", "dependencies"), ...lockDependencies(lock, ".", "devDependencies")] : [];
   const paths = {
     aceLoaderPath: unix(path.join(sdk, "default/openharmony/ets/build-tools/ets-loader")),
@@ -54,12 +53,12 @@ export function arktsModuleModels(root: string, sdk: string, productName?: strin
   const models = [];
   for (const m of project.modules) {
     const modulePath = unix(m.root);
-    const manifest = readJsonSafe(path.join(modulePath, "src/main/module.json5"))?.module ?? {};
-    const pages = readJsonSafe(path.join(modulePath, "src/main/resources/base/profile/main_pages.json"))?.src ?? [];
+    const pages = optionalJson(path.join(modulePath, "src/main/resources/base/profile/main_pages.json"))?.src ?? [];
+    invariant(Array.isArray(pages) && pages.every(p => typeof p === "string"), "PROJECT_INVALID", `Invalid src in ${m.name}/main_pages.json`);
     const deps = lock ? [...lockDependencies(lock, m.name, "dependencies"), ...lockDependencies(lock, m.name, "devDependencies"), ...rootDeps] : [];
     const dyn = lock ? lockDependencies(lock, m.name, "dynamicDependencies") : [];
     models.push({
-      deviceType: (manifest.deviceTypes ?? ["default"]).map((t: string) => deviceCode[t] ?? 0),
+      deviceType: (m.deviceTypes.length ? m.deviceTypes : ["default"]).map((t: string) => deviceCode[t] ?? 0),
       ...paths,
       modulePath,
       jsComponentType: "declarative",
@@ -69,7 +68,7 @@ export function arktsModuleModels(root: string, sdk: string, productName?: strin
       apiType: "stageMode", runtimeOs: "HarmonyOS",
       moduleName: m.name, moduleType: m.name, packageName: m.name,
       compileMode: "jsbundle", crossPlatform: false, ignoreCrossPlatform: false, packageManagerType: "ohpm",
-      permissions: (manifest.requestPermissions ?? []).map((p: { name?: string }) => p.name).filter(Boolean),
+      permissions: m.permissions,
       testPermissions: [],
       buildProfileParam: {
         productName: project.product, buildModeName: "debug", targetName: m.target, arkTSVersion: "1.1",

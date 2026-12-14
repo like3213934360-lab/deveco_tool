@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import { once } from "node:events";
 import path from "node:path";
 import { after, before, test } from "node:test";
 import { connect } from "../support/mcp.mjs";
@@ -13,11 +14,15 @@ const work = temporaryDirectory("deveco-cloud-");
 process.on("exit", () => { try { fs.rmSync(work, { recursive: true, force: true }); } catch { /* Windows: file still locked */ } }); // tests leave nothing behind
 const UDID = "A".repeat(32) + "0123456789ABCDEF0123456789ABCDEF";
 const b64 = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
-const JWT = `${b64({ alg: "none" })}.${b64({ userId: "u42", userName: "mock", exp: Math.floor(Date.now() / 1000) + 3600 })}.sig`;
+const JWT = `${b64({ alg: "none" })}.${b64({ userId: "u42", userName: "mock", exp: Math.floor(Date.now() / 1000) + 86400 })}.sig`;
 
 // ------------------------------- mock services -------------------------------
 const agc = { certs: [], devices: [], profiles: [], files: new Map(), calls: [], fail401: 0, deviceLimit: false, refreshes: 0 };
 let server, base, client;
+// Exercise pre-request refresh on the isolated mock client, without waiting 30 minutes.
+const clock = path.join(work, "clock");
+let offset = 0;
+const ageSession = () => fs.writeFileSync(clock, String(offset += 31 * 60000));
 
 function handle(req, res, body) {
   const url = new URL(req.url, base);
@@ -31,18 +36,26 @@ function handle(req, res, body) {
     return res.end(url.searchParams.get("tempToken") === "tmp-ok" ? JWT : "bad");
   }
   if (url.pathname === "/authrouter/auth/api/jwToken/check") {
+    if (agc.badSessionReply) return res.end("unreadable-session-data");
     if (req.headers.refresh === "true") { agc.refreshes++; if (agc.delayRefresh) { agc.pendingRefresh = () => json({ status: true, userInfo: { accessToken: `acc-${agc.refreshes}` } }); return; } }
     return json(req.headers.jwttoken === JWT ? { status: true, userInfo: { accessToken: `acc-${agc.refreshes}`, nationalCode: agc.country } } : { status: false });
   }
   if (url.pathname.startsWith("/file/")) return res.end(agc.files.get(url.pathname.slice(6)));
   // AGC: every call must carry the account headers
+  if (url.pathname === "/codeGenie/bigSearch") {
+    agc.searches = (agc.searches ?? 0) + 1;
+    return json(agc.searchResponse ?? {error_code:4016});
+  }
   agc.calls.push(`${req.method} ${url.pathname}`);
   if (req.headers.uid !== "u42" || !req.headers.oauth2token) return json({}, 401);
+  if (url.pathname === agc.rejectWrite) return json({}, 401);
   if (agc.fail401 > 0) { agc.fail401--; return json({}, 401); }
   const data = body ? JSON.parse(body) : {};
   const file = (name, content) => { agc.files.set(name, content); return { newUrl: `${base}/file/${name}`, sha256: crypto.createHash("sha256").update(content).digest("hex") }; };
   switch (`${req.method} ${url.pathname}`) {
-    case "GET /api/ups/user-permission-service/v1/user-team-list": return agc.teamFailure ? json(agc.teamFailure.body, agc.teamFailure.status) : json({ teams: agc.teams ?? [{ id: 7, name: "Team", userType: 1 }] });
+    case "GET /api/ups/user-permission-service/v1/user-team-list":
+      if (agc.holdTeams) { agc.pendingTeam = res; return; }
+      return agc.teamFailure ? json(agc.teamFailure.body, agc.teamFailure.status) : json({ teams: agc.teams ?? [{ id: 7, name: "Team", userType: 1 }] });
     case "POST /api/cps/harmony-cert-manage/v1/cert/list": return ok({ certList: agc.certs });
     case "POST /api/cps/harmony-cert-manage/v1/cert/add": {
       assert.match(data.csr, /BEGIN NEW CERTIFICATE REQUEST|CSR/);
@@ -83,8 +96,7 @@ function fakeStudio() {
   fs.writeFileSync(path.join(tc, "hdc"), `#!/bin/sh
 case "$*" in
   "list targets") echo FAKEPHONE ;;
-  *"bm get -u"*) echo "udid of current device is :"; echo "${UDID}" ;;
-  *"const.product.devicetype"*) echo phone ;;
+  *"bm get -u"*"const.product.devicetype"*) echo "udid of current device is :"; echo "${UDID}"; echo phone ;;
 esac
 `, { mode: 0o755 });
   return studio;
@@ -96,7 +108,10 @@ before(async () => {
   base = `http://127.0.0.1:${server.address().port}`;
   const config = path.join(work, "config.json");
   fs.writeFileSync(config, JSON.stringify({ studio: fakeStudio() }));
-  client = connect({ DEVECO_STATE_DIR: path.join(work, "state"), DEVECO_CONFIG: config, DEVECO_AGC_URL: base, DEVECO_LOGIN_URL: base });
+  const timer = path.join(work, "time.cjs");
+  fs.writeFileSync(clock, "0");
+  fs.writeFileSync(timer, `const now = Date.now, fs = require("node:fs"); Date.now = () => now() + Number(fs.readFileSync(${JSON.stringify(clock)}, "utf8"));`);
+  client = connect({ NODE_OPTIONS: `--require="${timer}"`, DEVECO_STATE_DIR: path.join(work, "state"), DEVECO_CONFIG: config, DEVECO_AGC_URL: base, DEVECO_LOGIN_URL: base });
   await client.initialize();
 });
 after(async () => { await client?.close(); server?.close(); });
@@ -119,6 +134,31 @@ const waitLogin = async (provider) => {
 const posix = process.platform !== "win32";
 
 // ------------------------------------ tests ------------------------------------
+test("a missing or failed browser opener ends the login without exposing the callback or switching modes", { skip: !posix }, async () => {
+  const dir = fs.mkdtempSync(path.join(work, "opener-"));
+  const file = path.join(dir, process.platform === "darwin" ? "open" : "xdg-open");
+  const c = connect({ PATH: dir, DEVECO_STATE_DIR: path.join(dir, "state"), DEVECO_CONFIG: undefined, DEVECO_LOGIN_URL: base });
+  const provider = "developer";
+  try {
+    await c.initialize();
+    for (const missing of [true, false]) {
+      if (!missing) fs.writeFileSync(file, '#!/bin/sh\necho "private-url:$1" >&2\nexit 7\n', { mode: 0o700 });
+      const result = await c.call("auth", { action: "login", provider, open_browser: true });
+      assert.equal(result.isError, true);
+      assert.equal(result.data.error.code, "BROWSER_OPEN_FAILED");
+      assert.doesNotMatch(JSON.stringify(result.data), /private-url|login_url|appid=|[?&]code=/);
+      const status = await c.call("auth", { action: "status", provider });
+      assert.equal(status.data.logged_in, false);
+      assert.equal(status.data.login_pending, undefined);
+    }
+    const manual = await c.call("auth", { action: "login", provider, open_browser: false });
+    assert.equal(manual.data.browser, "manual");
+    assert.equal(manual.data.pending, true);
+    assert.equal((await c.call("auth", { action: "login", provider, open_browser: true })).data.error.code, "CONFLICT");
+    assert.equal((await c.call("auth", { action: "logout", provider })).data.logged_in, false);
+  } finally { await c.close(); }
+});
+
 test("browser login: forged callbacks are rejected, cancel and success are handled", async () => {
   const started = await call("auth", { action: "login", provider: "developer", open_browser: false });
   assert.equal(started.pending, true);
@@ -166,6 +206,32 @@ test("both login providers support cn/global with region-matched callbacks", asy
   }
 });
 
+test("cloud knowledge rejects expired sessions once and refuses local filters before dispatch", async () => {
+  const args = { action:"search", source:"cloud", query:"router" };
+  const before = agc.refreshes;
+  for (const filter of [{match:"any_term"}, {kind:"rules"}, {offset:0}, {limit:3}]) {
+    assert.equal((await client.call("knowledge", {...args, ...filter})).data.error.code, "INVALID_INPUT");
+    assert.equal(agc.searches, undefined);
+  }
+  assert.equal((await client.call("knowledge", args)).data.error.code, "AUTH_REQUIRED");
+  assert.equal(agc.searches, 1); assert.equal(agc.refreshes, before);
+});
+
+test("cloud knowledge rejects empty, incomplete and duplicate sections without replaying", async () => {
+  const section = "[1]网页标题：Navigation|||网页时间：|||网页分类：|||网页内容：A short paragraph\n";
+  const args = { action:"search", source:"cloud", query:"router" };
+  try {
+    for (const content of ["", "unexpected", section + "[2]网页标题：truncated", section + section, section]) {
+      agc.searchResponse = { code:200, body:{ answer:{ prompt:"【检索信息】：\n" + content } } };
+      const before = agc.searches;
+      const result = await client.call("knowledge", args);
+      assert.equal(agc.searches, before + 1);
+      if (content === section) assert.equal(result.data.sources[0].origin, "unverified");
+      else assert.equal(result.data.error.code, "HTTP_ERROR");
+    }
+  } finally { delete agc.searchResponse; }
+});
+
 test("regional login verifies the account market and keeps the callback site for exchange and refresh", async () => {
   const provider = "developer";
   const begin = async (region) => {
@@ -186,11 +252,11 @@ test("regional login verifies the account market and keeps the callback site for
       assert.equal((await waitLogin(provider)).region, region);
       assert.equal(agc.loginChecks.at(-1).site, country);
       const before = agc.refreshes;
-      agc.fail401 = 1;
+      ageSession();
       await call("sign", { action: "certificates" });
       assert.equal(agc.refreshes, before + 1);
       agc.country = "CN";
-      agc.fail401 = 1;
+      ageSession();
       assert.equal((await client.call("sign", { action: "certificates" })).data.error.code, "AUTH_REQUIRED");
     }
     for (const country of [undefined, "MO"]) {
@@ -255,12 +321,46 @@ test("logout aborts an in-flight token exchange and cannot restore credentials l
   await call("auth", { action: "logout", provider: "codegenie" });
 });
 
-test("teams and token refresh on 401", async () => {
-  assert.deepEqual((await call("auth", { action: "teams" })).teams, [{ id: "7", name: "Te****", role: 1 }]);
-  agc.fail401 = 1;
-  const before = agc.refreshes;
+test("a malformed session response fails without exposing the payload or replacing credentials", async () => {
+  ageSession();
+  agc.badSessionReply = true;
+  try {
+    const reply = await client.call("sign", { action: "certificates" });
+    assert.equal(reply.data.error.code, "AUTH_SERVICE_FAILED");
+    assert.doesNotMatch(JSON.stringify(reply.data), /unreadable-session-data/);
+  } finally { delete agc.badSessionReply; }
   assert.deepEqual((await call("sign", { action: "certificates" })).certificates, []);
-  assert.equal(agc.refreshes, before + 1, "a 401 refreshes the token once and retries");
+});
+
+test("AGC rejection stops on the first read, without refreshing and replaying", async () => {
+  assert.deepEqual((await call("auth", { action: "teams" })).teams, [{ id: "7", name: "Te****", role: 1 }]);
+  for (const action of ["certificates", "devices"]) {
+    agc.fail401 = 1;
+    const before = agc.refreshes, count = agc.calls.length;
+    assert.equal((await client.call("sign", { action })).data.error.code, "AUTH_REQUIRED");
+    assert.equal(agc.refreshes, before); assert.equal(agc.calls.length, count + 1);
+  }
+});
+
+test("cancelling a team lookup closes both direct and pre-signing requests before any write", async () => {
+  for (const [tool, args] of [
+    ["auth", { action: "teams" }],
+    ["sign", { action: "delete_certificate", id: "never-delete" }],
+  ]) {
+    const before = agc.calls.length;
+    agc.holdTeams = true;
+    try {
+      // The test client sends notifications/cancelled when the call times out.
+      await assert.rejects(client.call(tool, args, 750), /tools.call timed out/);
+      assert.ok(agc.pendingTeam);
+      if (!agc.pendingTeam.destroyed) await once(agc.pendingTeam, "close", { signal: AbortSignal.timeout(1500) });
+      assert.deepEqual(agc.calls.slice(before), ["GET /api/ups/user-permission-service/v1/user-team-list"]);
+    } finally {
+      agc.holdTeams = false;
+      agc.pendingTeam?.destroy();
+      delete agc.pendingTeam;
+    }
+  }
 });
 
 test("team display names are masked while IDs and roles remain available for selection", async () => {
@@ -286,6 +386,20 @@ test("register_device is idempotent and maps the device type", { skip: !posix &&
   assert.equal((await call("sign", { action: "devices" })).devices.length, 1);
 });
 
+test("an unauthorized certificate write is never sent again after a token refresh", async () => {
+  const csr = path.join(work, "rejected.csr"), out = path.join(work, "rejected.cer");
+  fs.writeFileSync(csr, "MOCK CSR");
+  const before = agc.refreshes, start = agc.calls.length;
+  agc.rejectWrite = "/api/cps/harmony-cert-manage/v1/cert/add";
+  try {
+    const result = await client.call("sign", { action: "certificate_create", csr, name: "rejected", out });
+    assert.equal(result.data.error.code, "AUTH_REQUIRED");
+    assert.equal(agc.refreshes, before);
+    assert.equal(agc.calls.slice(start).filter(call => call === "POST " + agc.rejectWrite).length, 1);
+    assert.equal(fs.existsSync(out), false);
+  } finally { delete agc.rejectWrite; }
+});
+
 test("itemized chain: certificate_create -> profile_create (debug/release) -> profile_delete -> delete_certificate", async () => {
   const dir = path.join(work, "material");
   fs.mkdirSync(dir);
@@ -294,6 +408,11 @@ test("itemized chain: certificate_create -> profile_create (debug/release) -> pr
   const cert = await call("sign", { action: "certificate_create", csr: path.join(dir, "k.csr"), name: "mcp-test", out: path.join(dir, "k.cer") });
   assert.equal(cert.type, "debug");
   assert.equal(fs.readFileSync(cert.file, "utf8"), "CERT mcp-test");
+  const previous = agc.calls.length;
+  const duplicate = await client.call("sign", { action: "certificate_create", csr: path.join(dir, "k.csr"), name: "mcp-test", out: path.join(dir, "duplicate.cer") });
+  assert.equal(duplicate.data.error.code, "CONFLICT");
+  assert.ok(!agc.calls.slice(previous).some(route => route.endsWith("/cert/add")));
+  assert.equal(fs.existsSync(path.join(dir, "duplicate.cer")), false);
   // Existing output files are never overwritten.
   const conflict = await client.call("sign", { action: "certificate_create", csr: path.join(dir, "k.csr"), name: "mcp-test2", out: path.join(dir, "k.cer") });
   assert.equal(conflict.data.error.code, "CONFLICT");
@@ -359,7 +478,7 @@ test("team lookup failures, invalid responses and empty teams prevent AGC writes
 });
 
 test("logout wins against an in-flight refresh and credentials cannot be resurrected", async () => {
-  agc.fail401 = 1; agc.delayRefresh = true;
+  ageSession(); agc.delayRefresh = true;
   const pending = client.call("sign", { action: "certificates" });
   try {
     for (let i = 0; i < 100 && !agc.pendingRefresh; i++) await new Promise((r) => setTimeout(r, 20));
@@ -370,4 +489,72 @@ test("logout wins against an in-flight refresh and credentials cannot be resurre
     assert.equal((await call("auth", { action: "status", provider: "developer" })).logged_in, false);
     assert.equal((await client.call("sign", { action: "certificates" })).data.error.code, "AUTH_REQUIRED");
   } finally { agc.delayRefresh = false; agc.pendingRefresh?.(); agc.pendingRefresh = undefined; await pending; }
+});
+
+test("credential read errors remain visible in auth and doctor", async () => {
+  const state = path.join(work, "unreadable-auth");
+  const isolated = connect({ DEVECO_STATE_DIR: state, DEVECO_CONFIG: path.join(work, "config.json") });
+  try {
+    await isolated.initialize();
+    const query = () => isolated.call("auth", { action: "status", provider: "developer" });
+    assert.equal((await query()).data.logged_in, false);
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(path.join(state, "state.db"));
+    try { db.prepare("INSERT INTO credentials(provider,data) VALUES(?,?)").run("developer", Buffer.alloc(52)); }
+    finally { db.close(); }
+    const result = await query();
+    assert.equal(result.isError, true);
+    assert.equal(result.data.error.code, "AUTH_REQUIRED");
+    assert.equal(result.data.error.details.provider, "developer");
+    assert.ok(!fs.existsSync(path.join(state, "credential.key")), "read-only status must not create a replacement key");
+    const report = await isolated.call("doctor", { remote: false });
+    const auth = report.data.checks.find(c => c.name === "auth");
+    assert.equal(auth.ok, false);
+    assert.equal(auth.detail.find(p => p.provider === "developer").error.code, "AUTH_REQUIRED");
+  } finally { await isolated.close(); }
+});
+
+test("combined status identifies the incomplete account and preserves its stored data", async () => {
+  const state = path.join(work, "incomplete-auth");
+  const isolated = connect({ DEVECO_STATE_DIR: state, DEVECO_CONFIG: path.join(work, "config.json") });
+  try {
+    await isolated.initialize();
+    const both = () => isolated.call("auth", { action: "status" });
+    assert.equal((await both()).isError, false);
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(path.join(state, "state.db"));
+    try {
+      const provider = "codegenie";
+      const key = crypto.randomBytes(32);
+      fs.writeFileSync(path.join(state, "credential.key"), key, { flag: "wx", mode: 0o600 });
+      const seal = (fields) => {
+        const iv = crypto.randomBytes(12);
+        const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
+        cipher.setAAD(Buffer.from(provider));
+        const stored = { saved: Date.now(), access: "private-placeholder", jwt: "mock", userId: "id", userName: "name", ...fields };
+        const body = Buffer.concat([cipher.update(JSON.stringify(stored)), cipher.final()]);
+        return Buffer.concat([iv, cipher.getAuthTag(), body]);
+      };
+      const put = db.prepare("INSERT OR REPLACE INTO credentials(provider,data) VALUES(?,?)");
+      const market = { region: "cn", site: "CN" };
+      for (const data of [null, seal({}), seal({ ...market, expires: "invalid" })]) {
+        put.run(provider, data);
+        const result = await both();
+        assert.equal(result.isError, true);
+        assert.equal(result.data.error.code, "AUTH_REQUIRED");
+        assert.equal(result.data.error.details.provider, provider);
+        assert.match(result.data.error.hint, /auth action=login provider=codegenie/);
+        assert.doesNotMatch(JSON.stringify(result.data), /private-placeholder/);
+        const row = db.prepare("SELECT data FROM credentials WHERE provider=?").get(provider);
+        assert.deepEqual(row.data && Buffer.from(row.data), data);
+      }
+      const other = await isolated.call("auth", { action: "status", provider: "developer" });
+      assert.equal(other.isError, false);
+      assert.equal(other.data.logged_in, false);
+      put.run(provider, seal({ ...market, expires: 0 }));
+      const expired = await isolated.call("auth", { action: "status", provider });
+      assert.equal(expired.isError, false);
+      assert.equal(expired.data.logged_in, false);
+    } finally { db.close(); }
+  } finally { await isolated.close(); }
 });

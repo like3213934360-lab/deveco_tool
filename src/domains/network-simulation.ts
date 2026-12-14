@@ -8,7 +8,7 @@ interface NetworkInput {
   up_bandwidth?: number; down_bandwidth?: number; up_latency?: number; down_latency?: number; up_drop?: number; down_drop?: number;
 }
 
-export function parseNetworkState(output: string) {
+function parseNetworkState(output: string) {
   const scenarios: { id: number; name: string; active: boolean }[] = [];
   if (/^get active scenario failed, make sure netcopilot is enabled$/i.test(output.trim())) return { enabled: false, scenarios, active_id: null };
   invariant(/^\s*\|\s*ScenarioID\s*\|\s*ScenarioName\s*\|\s*$/m.test(output), "DEVICE_OUTPUT_INVALID", "Unrecognized netcopilot status", { output: output.slice(0, 500) });

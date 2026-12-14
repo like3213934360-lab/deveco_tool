@@ -11,12 +11,14 @@ export type InputScan =
   | (ProjectScan & { kind: "key"; files?: string[] })
   | (ProjectScan & { kind: "identity" })
   | (ProjectScan & { kind: "changed"; previous?: string; maxFiles: number })
+  | { kind: "handlers"; files: SourceSnapshot }
   | { kind: "hot"; project: string; externalModules: string[] };
 type Result = {
   key: string | undefined;
   identity: string;
   changed: { files: string[] | undefined; snapshot: SourceSnapshot; importers?: number };
   hot: { sources: SourceSnapshot; inputs: SourceSnapshot };
+  handlers: SourceSnapshot;
 };
 
 type ScanReply = { id: number; value?: unknown; error?: string };

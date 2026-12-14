@@ -6,8 +6,9 @@ import { crc32 } from "node:zlib";
 import { inside } from "./files.js";
 
 /** Extract entries serially; archive, validation and stream errors reject the operation. */
-export async function extractZip(zipFile: string, destination: string, verifyCrc = false): Promise<string[]> {
+export async function extractZip(zipFile: string, destination: string, signal?: AbortSignal): Promise<string[]> {
   const yauzl = (await import("yauzl")).default;
+  signal?.throwIfAborted();
   fs.mkdirSync(destination, { recursive: true });
   return new Promise((resolve, reject) => {
     yauzl.open(zipFile, { lazyEntries: true, decodeStrings: false }, (error, zip) => {
@@ -17,6 +18,7 @@ export async function extractZip(zipFile: string, destination: string, verifyCrc
       const fail = (error: unknown) => { if (!failed) { failed = true; zip.close(); reject(error); } };
       zip.on("entry", (entry: import("yauzl").Entry) => {
         void (async () => {
+          signal?.throwIfAborted();
           const name = Buffer.isBuffer(entry.fileName) ? (entry.fileName as unknown as Buffer).toString("utf8") : String(entry.fileName);
           const target = inside(destination, name);
           if (name.endsWith("/")) fs.mkdirSync(target, { recursive: true });
@@ -25,12 +27,14 @@ export async function extractZip(zipFile: string, destination: string, verifyCrc
             const stream = await new Promise<NodeJS.ReadableStream>((resolve, reject) => {
               zip.openReadStream(entry, (error, stream) => error || !stream ? reject(error) : resolve(stream));
             });
-            if (verifyCrc) {
-              let checksum = 0, bytes = 0;
-              const verify = new Transform({ transform(chunk: Buffer, _encoding, done) { checksum = crc32(chunk, checksum); bytes += chunk.length; done(null, chunk); } });
-              await pipeline(stream, verify, fs.createWriteStream(target));
-              if (bytes !== entry.uncompressedSize || checksum !== entry.crc32) throw new Error(`ZIP entry checksum mismatch: ${name}`);
-            } else await pipeline(stream, fs.createWriteStream(target));
+            let checksum = 0, bytes = 0;
+            const verify = new Transform({ transform(chunk: Buffer, _encoding, done) {
+              checksum = crc32(chunk, checksum);
+              bytes += chunk.length;
+              done(null, chunk);
+            } });
+            await pipeline(stream, verify, fs.createWriteStream(target), { signal });
+            if (bytes !== entry.uncompressedSize || checksum !== entry.crc32) throw new Error(`ZIP entry checksum mismatch: ${name}`);
             written.push(target);
           }
           if (!failed) zip.readEntry();

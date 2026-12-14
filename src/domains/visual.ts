@@ -5,9 +5,9 @@ import zlib from "node:zlib";
 import { invariant, ToolError } from "../core/errors.js";
 import { artifactDir, commitArtifact, saveArtifact } from "../core/artifacts.js";
 import { atomicWrite, fileSnapshot, sha256 } from "../core/files.js";
-import { assertConnected, hdc, shell } from "./device.js";
 import { run } from "../core/proc.js";
-import { pngGray } from "./ui.js";
+import { baselineName } from "./quality.js";
+import { grayShot, pngGray } from "./ui-media.js";
 
 /*
  * Screenshot baselines: a small grayscale PNG of the screen (360 px wide: enough to see layout changes,
@@ -16,7 +16,7 @@ import { pngGray } from "./ui.js";
  * clock, battery and signal change on every shot.
  */
 
-export interface Gray { width: number; height: number; gray: Uint8Array }
+interface Gray { width: number; height: number; gray: Uint8Array }
 
 /* ------------------------------- PNG writer ------------------------------- */
 
@@ -37,8 +37,6 @@ export function encodePng(width: number, height: number, pixels: Uint8Array, cha
   return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk("IHDR", ihdr), chunk("IDAT", zlib.deflateSync(raw, { level: 9 })), chunk("IEND", Buffer.alloc(0))]);
 }
 
-/** Decode a grayscale PNG written by encodePng (color type 0) or an RGB/RGBA one (pngGray). */
-export const decodeGray = pngGray;
 
 /* ------------------------------- comparison ------------------------------- */
 
@@ -117,27 +115,12 @@ export function annotate(img: Gray, regions: Region[]) {
 
 const WIDTH = 360;
 
-/** A small PNG shot decoded to gray (snapshot_display scales on the device). */
-export async function grayShot(target: string, size: { w: number; h: number } | undefined, signal?: AbortSignal, display?: number): Promise<Gray> {
-  const remote = `/data/local/tmp/deveco-vis-${crypto.randomBytes(4).toString("hex")}.png`;
-  const local = path.join(artifactDir(), `vis-${crypto.randomBytes(4).toString("hex")}.png`);
-  try {
-    const h = size ? Math.round((size.h * WIDTH) / size.w) : 800;
-    const shot = await shell(target, ["snapshot_display", "-f", remote, "-t", "png", "-w", String(WIDTH), "-h", String(h), ...(display === undefined ? [] : ["-i", String(display)])], signal, 20000);
-    if (!/success/i.test(shot.stdout)) await assertConnected(target, signal);
-    invariant(/success/i.test(shot.stdout), "SCREENSHOT_FAILED", `snapshot_display failed: ${shot.stdout.trim().slice(0, 200)}`, undefined, "Wake and unlock the device");
-    await hdc(["-t", target, "file", "recv", remote, local], signal, 20000, true);
-    const img = fs.existsSync(local) ? pngGray(fs.readFileSync(local)) : undefined;
-    invariant(img, "SCREENSHOT_FAILED", "Could not decode the screenshot");
-    return img;
-  } finally {
-    fs.rmSync(local, { force: true });
-    await shell(target, ["rm", "-f", remote], undefined, 5000).catch(() => {}); // awaited: the host may exit right after this call
-  }
+function visualFrame(target: string, size: { w: number; h: number } | undefined, signal?: AbortSignal, display?: number) {
+  return grayShot(target, WIDTH, size ? Math.round(size.h * WIDTH / size.w) : 800, signal, display);
 }
 
 export function baselinePath(project: string, name: string, model: string) {
-  invariant(/^[\w.-]{1,64}$/.test(name), "INVALID_INPUT", "baseline name: letters, digits, . _ - (max 64)");
+  invariant(baselineName.test(name), "INVALID_INPUT", "baseline name: letters, digits, . _ - (max 80)");
   return path.join(path.resolve(project), ".arkpilot", "baselines", `${name}@${model.replace(/[^\w.-]+/g, "_")}.png`);
 }
 
@@ -146,7 +129,7 @@ function visualInput(file: string, field: "reference_image" | "candidate_image")
   invariant(stat && stat.isFile() && stat.size <= 16 * 1024 * 1024, "INVALID_INPUT", `${field} must be an existing absolute PNG path (max 16 MiB)`);
   const snapshot = fileSnapshot(fs.realpathSync(file), 16 * 1024 * 1024);
   invariant(snapshot, "INVALID_INPUT", `${field} disappeared before comparison`);
-  const { bytes } = snapshot, image = decodeGray(bytes);
+  const { bytes } = snapshot, image = pngGray(bytes);
   invariant(image, "INVALID_INPUT", `${field} must be a decodable 8-bit PNG within four million pixels`);
   return { bytes, image };
 }
@@ -228,7 +211,7 @@ export async function visualFiles(reference: string, candidate: string, options:
 /** Compare an explicitly selected design PNG against a fresh device screenshot. */
 export async function visualReference(target: string, file: string, size: { w: number; h: number } | undefined, options: VisualOptions, signal: AbortSignal, display?: number) {
   const reference = visualInput(file, "reference_image");
-  return { ...await compareReference(reference, await grayShot(target, size, signal, display), options), ...(display === undefined ? {} : { display }) };
+  return { ...await compareReference(reference, await visualFrame(target, size, signal, display), options), ...(display === undefined ? {} : { display }) };
 }
 
 /**
@@ -246,13 +229,13 @@ export async function visualCheck(target: string, input: { project: string; name
     invariant(fs.existsSync(metadata), "BASELINE_INCOMPATIBLE", "Visual baseline lacks environment metadata; record and review a new baseline");
     invariant(JSON.parse(fs.readFileSync(metadata, "utf8")).identity === identity && JSON.parse(fs.readFileSync(metadata, "utf8")).image_sha256 === sha256(fs.readFileSync(file)), "BASELINE_INCOMPATIBLE", "Visual baseline device/SDK/method/scenario differs", { file });
   }
-  const current = await grayShot(target, device.size, signal, device.display);
+  const current = await visualFrame(target, device.size, signal, device.display);
   if (input.update || !fs.existsSync(file)) {
     atomicWrite(file, encodePng(current.width, current.height, current.gray));
     atomicWrite(metadata, JSON.stringify({ schema: 1, identity, context, image_sha256: sha256(fs.readFileSync(file)) }, null, 2));
     return { baseline: input.update ? "updated" : "created", file, baseline_artifact: (await saveArtifact(fs.readFileSync(file), "image/png")).artifact_id, context, note: "Later calls with this name compare the screen against it" };
   }
-  const base = decodeGray(fs.readFileSync(file));
+  const base = pngGray(fs.readFileSync(file));
   invariant(base, "VISUAL_BASELINE_INVALID", `Cannot read baseline ${file}`, undefined, "Recreate it with update=true");
   const result = compareGray(base, current, { threshold: input.threshold });
   const same = result.changed_ratio === 0;

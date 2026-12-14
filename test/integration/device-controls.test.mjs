@@ -10,7 +10,7 @@ process.env.DEVECO_STATE_DIR = path.join(work, "state");
 process.env.DEVECO_COORDINATION_DIR = path.join(work, "coordination");
 const bundle = path.join(work, "device-controls-test.mjs");
 const f = globalThis.__controls = { calls: [], respond: () => ({ code: 0, stdout: "success", stderr: "" }) };
-const m = await importFixture(bundle, { stdin: { contents: `export * from './src/domains/device-controls.ts'; export { playback, locationMock } from './src/domains/device-media-location.ts'; export { networkSimulation } from './src/domains/network-simulation.ts'; export { install, validatePackages, resolveTarget, shell, deviceInfo, hilog } from './src/domains/device.ts'; export { ToolError } from './src/core/errors.ts'; export { closeDatabase } from './src/core/db.ts'; export { withOperation, withResources, closeCoordination } from './src/core/operations.ts';`, resolveDir: root }, plugins: [{ name: "transport", setup(b) {
+const m = await importFixture(bundle, { stdin: { contents: `export * from './src/domains/device-controls.ts'; export { playback, locationMock } from './src/domains/device-media-location.ts'; export { networkSimulation } from './src/domains/network-simulation.ts'; export { install, uninstall, parseBundleInfo, installStamp, installedProcess, patchBase, installedBundle, validatePackages, listTargets, resolveTarget, shell, deviceInfo, hilog } from './src/domains/device.ts'; export { ToolError } from './src/core/errors.ts'; export { closeDatabase } from './src/core/db.ts'; export { withOperation } from './src/core/operations.ts'; export { withResources, closeCoordination } from './src/core/coordination.ts';`, resolveDir: root }, plugins: [{ name: "transport", setup(b) {
     b.onResolve({ filter: /(?:proc|toolchain|ui)\.js$/ }, (a) => /domains\/(?:device|device-controls)\.ts$/.test(a.importer.replaceAll("\\", "/")) ? { path: path.basename(a.path, ".js"), namespace: "transport" } : undefined);
     b.onLoad({ filter: /.*/, namespace: "transport" }, (a) => ({ contents: {
       proc: `export async function run(command,options){options.signal?.throwIfAborted();const f=globalThis.__controls;f.calls.push(command.args);return f.respond(command.args,options)}`,
@@ -26,31 +26,122 @@ after(async () => {
 });
 function reply(stdout, code = 0, stderr = "") { return { code, stdout, stderr }; }
 
+const identity = [
+  "const.product.model=fixture", "const.product.name=Fixture", "const.ohos.apiversion=26", "const.product.devicetype=phone",
+];
+const details = [...identity.toReversed(), "    const.product.software.version = 7", "const.ohos.fullname=OpenHarmony", "const.product.cpu.abilist=arm64-v8a"].join("\n");
+
+const displayInfo = (body, id = 0) => `--- Display ID: ${id} ---\n[DISPLAY INFO]\n${body}\n`;
+
+test("installation identity requires a complete matching bundle, never a partial timestamp match", async () => {
+  const name = "com.example.app", dump = JSON.stringify({ name, installTime: 123, updateTime: 456 });
+  const before = f.respond;
+  try {
+    for (const result of [reply(dump.slice(0, -1)), reply(dump.replace(name, "com.example.other")), reply(dump, 1), reply(JSON.stringify({ name, installTime: 123 })), reply('{"installTime":123,"updateTime":456}'),
+      { ...reply(dump), truncated: true }, reply('{"installTime":"123"}'), reply('{"installTime":123,"hapModuleInfos":[null]}')]) {
+      f.respond = () => result;
+      await assert.rejects(m.installStamp("target", name), { code: "DEVICE_OUTPUT_INVALID" });
+    }
+    f.respond = () => reply("error: failed to get information and the parameters may be wrong.");
+    assert.equal(await m.installStamp("target", name), undefined);
+    await assert.rejects(m.installedBundle("target", name), { code: "NOT_FOUND" });
+    f.respond = () => reply(name + ":\n" + dump);
+    assert.equal(await m.installStamp("target", name), "123:456");
+    const status = `bundle name: ${name}\npatch version code: 5`;
+    const patch = `${name}:\n${dump}\nPATCH_STATUS\n${status}\nPATCH_STATUS_DONE\n`;
+    f.respond = () => reply(patch);
+    const prior = f.calls.length;
+    assert.deepEqual(await m.patchBase("target", name, signal), { install: "123:456", status });
+    assert.equal(f.calls.length, prior + 1);
+    for (const bad of [patch.replace("PATCH_STATUS_DONE", ""), patch.replace(dump, "malformed")]) {
+      f.respond = () => reply(bad);
+      await assert.rejects(m.patchBase("target", name, signal), { code: "DEVICE_OUTPUT_INVALID" });
+    }
+    const read = () => m.installedProcess("target", name, signal);
+    const line = `PID 0 42\n${name}:\n${dump}\nBUNDLE_DONE 0\n`;
+    const notInstalled = "error: failed to get information and the parameters may be wrong.";
+    const count = f.calls.length;
+    f.respond = () => reply(line);
+    assert.deepEqual(await read(), { install: "123:456", pid: 42 });
+    assert.equal(f.calls.length, count + 1);
+    assert.match(f.calls.at(-1).at(-1), /pidof com\.example\.app.*bm dump -n com\.example\.app/);
+    f.respond = () => reply(`PID 1 \n${notInstalled}\nBUNDLE_DONE 0\n`);
+    assert.deepEqual(await read(), { install: undefined, pid: undefined });
+    for (const invalid of [line.replace("PID 0", "PID 2"), line.replace("BUNDLE_DONE 0", "BUNDLE_DONE 1"),
+      line.replace("BUNDLE_DONE 0", ""), line.replace(name, "wrong").replace(name, "wrong"),
+      line.replace(dump, dump.slice(0, -2)), `PID 0 42\n${notInstalled}\nBUNDLE_DONE 0`]) {
+      f.respond = () => reply(invalid);
+      await assert.rejects(read(), { code: "DEVICE_OUTPUT_INVALID" });
+    }
+  } finally { f.respond = before; }
+});
+
+test("device selection rejects transport errors and partial target lists", async () => {
+  for (const result of [reply("[Fail] server failed"), { ...reply("only-one"), truncated: true }, reply("device", 0, "error")]) {
+    f.respond = () => result;
+    await assert.rejects(m.listTargets(signal), { code: "DEVICE_OUTPUT_INVALID" });
+  }
+  f.respond = () => reply("[Empty]\r\n");
+  assert.deepEqual(await m.listTargets(signal), []);
+  f.calls.length = 0;
+});
+
 test("device info starts the display query before waiting for parameter results", async () => {
   f.calls = [];
   let release;
   const pending = new Promise((resolve) => { release = resolve; });
   f.respond = async (args) => {
-    if (args[3] === "hidumper") return reply("Width: 1080\nHeight: 2400\nVirtualPixelRatio: 3\n");
+    if (args[3] === "hidumper") return reply(displayInfo("Width: 1080\nHeight: 2400\nVirtualPixelRatio: 3\n"));
     await pending;
-    return reply(args.at(-1) === "const.product.model" ? "fixture" : "");
+    return reply(details);
   };
   const reading = m.deviceInfo("fixture", signal);
   try {
     await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(f.calls.filter((args) => args[3] === "param").length, 7);
+    assert.equal(f.calls.length, 2);
+    assert.equal(f.calls.filter((args) => args[3].includes("param get")).length, 1);
     assert.equal(f.calls.filter((args) => args.includes("DisplayManagerService")).length, 1);
   } finally { release(); }
   const data = await reading;
   assert.equal(data.model, "fixture");
+  assert.equal(data.device_type, "phone");
+  assert.equal(data.emulator, undefined);
+  assert.equal(data.abi, "arm64-v8a");
   assert.deepEqual(data.screen, { width: 1080, height: 2400 });
 });
 
 test("device info reports a transport loss or unreadable metadata", async () => {
-  f.respond = () => reply("[Fail]Not match target founded, check connect-key please");
-  await assert.rejects(m.deviceInfo("fixture", signal), { code: "DEVICE_UNAVAILABLE" });
-  f.respond = () => reply("");
-  await assert.rejects(m.deviceInfo("fixture", signal), { code: "DEVICE_OUTPUT_INVALID" });
+  for (const message of ["[Fail]Not match target founded, check connect-key please", "[Fail][E001005] Device not found or connected"]) {
+    f.respond = () => reply(message);
+    await assert.rejects(m.deviceInfo("fixture", signal), { code: "DEVICE_UNAVAILABLE" });
+  }
+  for (const bad of [reply(""), reply(details, 1), reply(details.replace("model=", "name=")), reply(details.replace("=26", "=error")), { ...reply(details), truncated: true }]) {
+    f.calls = [];
+    f.respond = (args) => args[3] === "hidumper" ? reply(displayInfo("Width: 1080\nHeight: 2400")) : bad;
+    await assert.rejects(m.deviceInfo("fixture", signal), { code: "DEVICE_OUTPUT_INVALID" });
+    assert.equal(f.calls.length, 2);
+  }
+});
+
+test("screen size reads only the display and skips unrelated product metadata", async () => {
+  f.calls = [];
+  f.respond = args => {
+    assert.equal(args[3], "hidumper");
+    return reply(displayInfo("Width: 1280\nHeight: 2832\nVirtualPixelRatio: 3.5"));
+  };
+  assert.deepEqual(await m.screenControl("phone", "size", undefined, signal), { target: "phone", screen: { width: 1280, height: 2832 } });
+  assert.equal(f.calls.length, 1);
+});
+
+test("display metadata requires dimensions and validates the reported density", async () => {
+  for (const display of [reply("DisplayManagerService"), reply("Width: 1080"), reply("render resolution=0x1000"), reply("render resolution=1080x2400"),
+    reply(displayInfo("Width: 1080\nHeight: 2400\nVirtualPixelRatio: NaN")), { ...reply("render resolution=1080x2400"), truncated: true }]) {
+    f.respond = args => args[3] === "hidumper" ? display : reply(details);
+    await assert.rejects(m.deviceInfo("fixture", signal), { code: "DEVICE_OUTPUT_INVALID" });
+  }
+  f.respond = args => args[3] === "hidumper" ? reply(displayInfo("Width: 800\nHeight: 600", 2) +
+    displayInfo("Width: 1080\nHeight: 2400")) : reply(details);
+  assert.deepEqual((await m.deviceInfo("fixture", signal)).screen, { width: 1080, height: 2400 });
 });
 
 test("HiLog follows one stream with same-timestamp cursor ties and a bounded page", async () => {
@@ -107,7 +198,7 @@ test("HDC resolves a device alias once per operation and still reports loss afte
   f.respond = (args) => {
     if (args[0] === "list") return reply("usb-serial\n");
     assert.deepEqual(args.slice(0, 3), ["-t", "usb-serial", "shell"]);
-    if (args[3] === "param") return reply(args.at(-1) === "const.product.model" ? "fixture phone\n" : "\n");
+    if (args[3].includes("param get")) return reply(identity.join("\n").replace("model=fixture", "model=fixture phone"));
     return connected ? reply("window evidence") : reply("[Fail]Not match target founded, check connect-key please");
   };
   const read = (requestedTarget) => {
@@ -270,7 +361,7 @@ test("system time rejects invalid dates before issuing any command; no automatic
   assert.equal(f.calls.length, 0);
   f.respond = () => reply("Current State: SLEEP");
   assert.equal((await m.screenControl("target", "wake", undefined, signal)).verified, false);
-  f.respond = () => reply('Get parameter "persist.ace.darkmode" fail! errNum is:1002!');
+  f.respond = () => reply('AbilityManagerService not found');
   await assert.rejects(m.screenControl("target", "viewmode", undefined, signal), { code: "CAPABILITY_UNAVAILABLE" });
   f.respond = () => reply("unexpected mode");
   await assert.rejects(m.screenControl("target", "viewmode", undefined, signal), { code: "CAPABILITY_UNAVAILABLE" });
@@ -278,6 +369,23 @@ test("system time rejects invalid dates before issuing any command; no automatic
   await assert.rejects(m.screenControl("target", "sleeptime", 60000, signal));
   assert.equal(f.calls.length, 1);
 });
+test("lost or contradictory install receipts never confirm success or cause a second dispatch", async () => {
+  const hap = path.join(work, "receipt.hap");
+  fs.writeFileSync(hap, "test");
+  for (const result of [reply(""), { ...reply("install bundle successfully."), truncated: true }]) {
+    f.calls = []; f.respond = () => result;
+    await assert.rejects(m.install("target", [hap], signal), error =>
+      error.code === "INSTALL_FAILED" && error.details.outcome === "unknown" && !error.retryable);
+    assert.equal(f.calls.length, 1);
+  }
+  f.respond = () => reply("uninstall bundle successfully.");
+  await assert.rejects(m.install("target", [hap], signal), { code: "INSTALL_FAILED" });
+  assert.equal((await m.uninstall("target", "com.test.probe", signal)).uninstalled, true);
+  f.respond = () => reply("install bundle successfully.", 0, "[Fail] disconnected");
+  await assert.rejects(m.install("target", [hap], signal), { code: "INSTALL_FAILED" });
+  await assert.rejects(m.uninstall("target", "com.test.probe", signal), { code: "UNINSTALL_FAILED" });
+});
+
 test("package install shares HAP/HSP staging and cleans it once on failure or cancellation", async () => {
   const hap = path.join(work, "a package.hap"), hsp = path.join(work, "shared.hsp");
   fs.writeFileSync(hap, "fixture"); fs.writeFileSync(hsp, "fixture");
@@ -289,6 +397,10 @@ test("package install shares HAP/HSP staging and cleans it once on failure or ca
   assert.equal(transfers.length, 2);
   assert.equal(path.posix.dirname(transfers[0].at(-1)), path.posix.dirname(transfers[1].at(-1)), "HAP and intra-app HSP must be installed from one directory");
   assert.equal(f.calls.filter((a) => a[3]?.startsWith("rm ")).length, 1);
+  f.calls = []; f.respond = args => args[2] === "file" ? reply("FileTransfer finish", 0, "permission denied") : reply("success");
+  await assert.rejects(m.install("target", [hap, hsp], signal), { code: "PROCESS_FAILED" });
+  assert.equal(f.calls.some(args => args[3] === "bm"), false);
+  assert.equal(f.calls.filter(args => args[3]?.startsWith("rm ")).length, 1);
   f.calls = []; const controller = new AbortController();
   f.respond = (args) => {
     if (args[2] === "file") { controller.abort(); throw new Error("transfer cancelled"); }
@@ -304,15 +416,13 @@ test("package install shares HAP/HSP staging and cleans it once on failure or ca
 });
 
 
-test("viewmode reads the system configuration when the legacy parameter is absent", async () => {
+test("viewmode reads the system configuration directly and rejects failed or ambiguous output", async () => {
   const header = "-----AbilityManagerService-----\n", record = "  AbilityRecord ID #72\n";
   const line = (mode, display = 0) => '          configuration: ' + JSON.stringify({ [display + "#ohos.system.colorMode"]: mode }) + "\n";
   const list = "AbilityRecord ID #12\n state #BACKGROUND\n ready #1\n" + record + " state #FOREGROUND\n ready #1\n";
-  const missing = 'Get parameter "persist.ace.darkmode" fail! errNum is:1002!';
-  let parameter = missing, detail;
+  let detail;
   f.calls = [];
   f.respond = args => {
-    if (args.at(-1) === "param get persist.ace.darkmode") return reply(parameter);
     assert.equal(args[3], "hidumper");
     if (args.at(-1) === "-l") return reply(header + list);
     assert.equal(args.at(-1), "-i 72 -c"); return reply(header + record + detail + " }");
@@ -321,19 +431,21 @@ test("viewmode reads the system configuration when the legacy parameter is absen
     detail = line(mode);
     const result = await m.screenControl("target", "viewmode", undefined, signal);
     assert.equal(result.value, mode); assert.equal(result.source, "AbilityManagerService system configuration");
+    assert.equal(f.calls.length, 2);
+    f.calls = [];
   }
   for (const [text, code] of [[line("light") + line("dark"), "EVIDENCE_MISSING"], ["", "EVIDENCE_MISSING"],
     ["configuration: {invalid}\n", "DEVICE_OUTPUT_INVALID"], [line("dark", 1), "CAPABILITY_UNAVAILABLE"], [line("auto"), "CAPABILITY_UNAVAILABLE"]]) {
     detail = text;
     await assert.rejects(m.screenControl("target", "viewmode", undefined, signal), { code });
   }
-  parameter = "Permission denied";
+  f.respond = () => reply("Permission denied", 1);
   f.calls = [];
   await assert.rejects(m.screenControl("target", "viewmode", undefined, signal), { code: "CAPABILITY_UNAVAILABLE" });
   assert.equal(f.calls.length, 1);
 });
 
-test("viewmode setter does not depend on a missing legacy parameter and accepts only exact idempotent receipt", async () => {
+test("viewmode setter accepts only exact change and idempotent receipts", async () => {
   f.calls = []; f.respond = args => args[3] === 'testhelper' ? reply('Set view mode to dark successfully.') : reply('Get parameter fail!', 1);
   const changed = await m.screenControl('target', 'viewmode', 'dark', signal);
   assert.equal(changed.command_confirmed, true); assert.equal(changed.state_verified, false);

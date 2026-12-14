@@ -1,5 +1,5 @@
 /** Error categories tell the host what kind of fix is needed. */
-export type ErrorCategory =
+type ErrorCategory =
   | "input" // caller supplied invalid or conflicting arguments
   | "environment" // toolchain, SDK, device or login missing
   | "project" // the user's project has a problem (compile error, config)
@@ -9,6 +9,7 @@ export type ErrorCategory =
 
 const categories: Record<string, ErrorCategory> = {
   RESOURCE_BUSY: "environment",
+  STATE_CORRUPT: "environment",
   BASELINE_MISSING: "evidence",
   BASELINE_INCOMPATIBLE: "evidence",
   EVIDENCE_MISSING: "evidence",
@@ -19,6 +20,7 @@ const categories: Record<string, ErrorCategory> = {
   NOT_FOUND: "input",
   CONFLICT: "input",
   DEVICE_OUTPUT_INVALID: "evidence",
+  SOURCE_MAP_INVALID: "project",
   DELETE_NOT_CONFIRMED: "evidence",
   PROJECT_INVALID: "project",
   ASSERTION_FAILED: "evidence",
@@ -64,7 +66,7 @@ export function errorResult(error: unknown) {
   if (error instanceof Error && error.name === "ZodError")
     return { code: "INVALID_INPUT", category: "input" as const, message: error.message, retryable: false };
   if (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError"))
-    return { code: "CANCELLED", category: "tool" as const, message: error.message, retryable: true };
+    return { code: "CANCELLED", category: "tool" as const, message: error.message, retryable: false };
   return {
     code: "INTERNAL",
     category: "internal" as const,

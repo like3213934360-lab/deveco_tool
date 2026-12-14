@@ -2,17 +2,14 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { sourceFingerprint, verifyBuild, useGeneration } from "./runtime.mjs";
+import { checkoutBuild, sourceFingerprint, verifyBuild, useGeneration } from "./runtime.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 try {
   const checkout = fs.existsSync(path.join(root, "src"));
-  let manifest;
-  try {
-    manifest = verifyBuild(root, checkout ? sourceFingerprint(root) : undefined);
-  } catch (error) {
-    if (!checkout || !fs.existsSync(path.join(root, "tools/build.mjs"))) throw error;
-    console.error(`deveco-mcp: rebuilding stale/incomplete local build (${error.message})`);
+  let manifest = checkout ? checkoutBuild(root) : verifyBuild(root);
+  if (!manifest) {
+    console.error("deveco-mcp: rebuilding stale/incomplete local build");
     const { spawnSync } = await import("node:child_process");
     const result = spawnSync(process.execPath, [path.join(root, "tools/build.mjs")], {
       cwd: root, stdio: ["ignore", 2, 2], // stdout is exclusively the CLI/MCP protocol.

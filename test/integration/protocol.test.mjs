@@ -11,10 +11,11 @@ import { connect } from "../support/mcp.mjs";
 import { actionScenarios } from "../model/eval.mjs";
 
 const root = path.resolve(import.meta.dirname, "../..");
-function raw(t) {
+function raw(t, config = {}) {
   const state = temporaryDirectory("deveco-rpc-");
-  const env = { DEVECO_STATE_DIR: state, DEVECO_CONFIG: path.join(state, "none.json") };
-  const child = spawn(process.execPath, [path.join(root, "dist/cli.js"), "mcp"], { env: { ...process.env, ...env } });
+  const env = { DEVECO_STATE_DIR: state, DEVECO_CONFIG: path.join(state, "config.json") };
+  fs.writeFileSync(env.DEVECO_CONFIG, JSON.stringify(config));
+  const child = spawn(process.execPath, [path.join(root, "bin/deveco-mcp.mjs"), "mcp"], { env: { ...process.env, ...env } });
   const messages = [], readers = [];
   let stderr = "";
   child.stderr.on("data", (c) => { stderr += c; });
@@ -59,7 +60,7 @@ test("invalid frames return protocol errors and the subprocess stays usable", as
   c.send({ jsonrpc: "2.0", method: "notifications/initialized" });
   c.send({ jsonrpc: "2.0", id: "list", method: "tools/list" });
   const list = await c.next();
-  assert.equal(list.id, "list"); assert.equal(list.result.tools.length, 16);
+  assert.equal(list.id, "list"); assert.equal(list.result.tools.length, 15);
   // Concurrent string/numeric ids are returned intact without a serialization dependency.
   for (const id of [0, "0", 42, "last"]) c.send({ jsonrpc: "2.0", id, method: "ping" });
   const ids = await Promise.all(Array.from({ length: 4 }, c.next));
@@ -78,7 +79,6 @@ test("oversized fragmented requests are bounded and the next valid request remai
 });
 
 test("inflight requests are bounded and cancellation still frees capacity", { timeout: 10000 }, async (t) => {
-  const c = raw(t);
   let started = 0, closed = 0, ready, drained;
   const begun = new Promise((resolve) => { ready = resolve; });
   const disconnected = new Promise((resolve) => { drained = resolve; });
@@ -88,7 +88,7 @@ test("inflight requests are bounded and cancellation still frees capacity", { ti
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => { server.closeAllConnections(); server.close(); });
-  fs.writeFileSync(c.env.DEVECO_CONFIG, JSON.stringify({ npm_registry: `http://127.0.0.1:${server.address().port}` }));
+  const c = raw(t, { npm_registry: `http://127.0.0.1:${server.address().port}` });
   for (let id = 0; id < 32; id++) c.send({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "knowledge", arguments: { action: "status" } } });
   c.send({ jsonrpc: "2.0", id: "overflow", method: "ping" });
   const overflow = await c.next();
@@ -175,7 +175,7 @@ test("required prompt arguments never interpolate missing or malformed project v
 test("the audited entrypoint set exactly matches discovery and rejects unknown fields before execution", async (t) => {
   const state = temporaryDirectory("deveco-rpc-actions-");
   t.after(() => fs.rmSync(state, { recursive: true, force: true }));
-  const c = connect({ DEVECO_STATE_DIR: state, DEVECO_CONFIG: path.join(state, "none.json"), DEVECO_COORDINATION_DIR: path.join(state, "coordination") });
+  const c = connect({ DEVECO_STATE_DIR: state, DEVECO_CONFIG: undefined, DEVECO_COORDINATION_DIR: path.join(state, "coordination") });
   try {
     await c.initialize();
     const listed = await c.request("tools/list");
@@ -211,14 +211,13 @@ test("the audited entrypoint set exactly matches discovery and rejects unknown f
 });
 
 test("cancelled knowledge metadata closes the HTTP request and leaves other RPCs responsive", async (t) => {
-  const c = raw(t);
   let started, closed;
   const begun = new Promise((r) => { started = r; });
   const disconnected = new Promise((r) => { closed = r; });
   const server = http.createServer((_req, res) => { started(); res.once("close", closed); });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   t.after(() => { server.closeAllConnections(); server.close(); });
-  fs.writeFileSync(c.env.DEVECO_CONFIG, JSON.stringify({ npm_registry: `http://127.0.0.1:${server.address().port}` }));
+  const c = raw(t, { npm_registry: `http://127.0.0.1:${server.address().port}` });
   c.send({ jsonrpc: "2.0", id: "kb", method: "tools/call", params: { name: "knowledge", arguments: { action: "status" } } });
   await begun;
   c.send({ jsonrpc: "2.0", id: "parallel", method: "ping" });

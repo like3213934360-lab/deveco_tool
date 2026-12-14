@@ -1,13 +1,15 @@
-import type { BatchStep as WireStep } from "../tools/core.js";
+import { withAgentSession, type BatchStatus } from "./ui-agent.js";
+import { setTimeout as delay } from "node:timers/promises";
+import type { BatchStep } from "./ui-input.js";
 import { errorResult, ToolError } from "../core/errors.js";
-import { automaticActions, automaticResult, acceptAgreements, act, center, describe, dumpTree, invalidate, nativeScrollBudget, scrollTarget, pickMatch, select, treeSignature, waitFor, type Action, type AutomaticResult, type Selector, type UiNode } from "./ui.js";
+import { chordCodes, singleKey, automaticActions, automaticResult, acceptAgreements, act, center, describe, dumpTree, findOnNodes, invalidate, nativeScrollBudget, scrollTarget, requireMatch, resolveActionTargets, select, treeSignature, waitFor, type Action, type ActionObservation, type AutomaticResult, type Selector, type UiNode } from "./ui.js";
 
 /* ------------------------------ screen diff ------------------------------ */
 
 const SYSTEM_BUNDLE = /^com\.(ohos|huawei\.hmos)\.(systemui|sceneboard|launcher|notificationdialog|permissionmanager)/;
 
 /** The app's bundle: the non-system bundle owning most labelled nodes. Pure. */
-export function appBundle(nodes: UiNode[]) {
+function appBundle(nodes: UiNode[]) {
   const counts = new Map<string, number>();
   for (const n of nodes) if (n.bundle && (n.text || n.key) && !SYSTEM_BUNDLE.test(n.bundle)) counts.set(n.bundle, (counts.get(n.bundle) ?? 0) + 1);
   return [...counts].sort((x, y) => y[1] - x[1])[0]?.[0];
@@ -118,9 +120,7 @@ export function screenDiff(before: UiNode[], after: UiNode[], limit = 10, bundle
 
 /* ------------------------------ batch steps ------------------------------ */
 
-export type BatchStep = Omit<WireStep, "op"> & { op: Action["action"] | "wait" };
-
-export const needsPoint = new Set(["click", "double_click", "long_click", "input", "clear_text", "swipe", "drag", "mouse_click", "mouse_double_click", "mouse_long_click", "mouse_move", "mouse_scroll"]);
+const needsPoint = new Set(["click", "double_click", "long_click", "input", "clear_text", "swipe", "drag", "mouse_click", "mouse_double_click", "mouse_long_click", "mouse_move", "mouse_scroll"]);
 export const SYNC_HOLD_MS = 30000;
 
 export function uiActionJob(input: { action?: string; op?: string; duration_ms?: number; timeout_ms?: number; wait?: number; request_key?: string }) {
@@ -143,8 +143,12 @@ export function stepAction(s: BatchStep, point?: { x: number; y: number }, end?:
   switch (s.op) {
     case "click": case "double_click": need(x !== undefined && y !== undefined, "selector or x,y"); return { action: s.op, x: x!, y: y! };
     case "long_click": need(x !== undefined && y !== undefined, "selector or x,y"); return { action: s.op, x: x!, y: y!, durationMs: s.duration_ms };
-    case "input": need(x !== undefined && y !== undefined && s.text !== undefined, "selector or x,y and text"); return { action: "input", x: x!, y: y!, text: s.text!, append: s.append };
-    case "clear_text": need((x === undefined) === (y === undefined), "both x,y or neither"); return { action: "clear_text", x, y };
+    case "input":
+      need(x !== undefined && y !== undefined && s.text !== undefined, "selector or x,y and text");
+      return { action: "input", x: x!, y: y!, text: s.text!, append: s.append, ...(s.selector && { selector: s.selector }) };
+    case "clear_text":
+      need((x === undefined) === (y === undefined), "both x,y or neither");
+      return { action: "clear_text", x, y, ...(s.selector && { selector: s.selector }) };
     case "pinch": case "rotate": {
       need((s.x === undefined) === (s.y === undefined) && (!s.selector || s.x === undefined), "selector, x,y, or neither for screen center");
       const { scale, degrees, radius } = s.touch ?? {};
@@ -166,7 +170,11 @@ export function stepAction(s: BatchStep, point?: { x: number; y: number }, end?:
       need(s.timeout_ms === undefined || Number.isInteger(s.timeout_ms) && s.timeout_ms >= 1 && s.timeout_ms <= 3600000, "timeout_ms in 1–3600000 for the UITest operation");
       if (s.op === "scroll_find") { need(s.to, "a to matcher"); scrollTarget(s.to!); }
       return { action: s.op, selector: s.selector!, to: s.to, direction: s.direction, speed: s.speed, scrollOffset: s.scroll_offset, timeoutMs: s.timeout_ms };
-    case "key": need(s.key || s.keys, "key or keys"); return s.keys ? { action: "keys", keys: s.keys } : { action: "key", key: s.key! };
+    case "key":
+      need((s.key === undefined) !== (s.keys === undefined), "exactly one of key or keys");
+      if (s.keys) return { action: "keys", keys: s.keys };
+      need(singleKey(s.key!), "a supported key name or numeric code");
+      return { action: "key", key: s.key! };
     case "mouse_click": case "mouse_double_click": case "mouse_long_click":
       need(x !== undefined && y !== undefined, "selector or x,y"); return { action: s.op, x: x!, y: y!, button: s.button, keys: s.keys };
     case "mouse_move": need(x !== undefined && y !== undefined, "selector or x,y"); return { action: "mouse_move", x: x!, y: y! };
@@ -178,30 +186,51 @@ export function stepAction(s: BatchStep, point?: { x: number; y: number }, end?:
   }
 }
 
+/** Resolve both gesture endpoints on the same layout snapshot. */
+export async function buildAction(input: BatchStep & { window?: number; display?: number; bundle?: string }, target: string, signal: AbortSignal, initial?: UiNode[]) {
+  const start = needsPoint.has(input.op) ? input.selector : undefined;
+  let node: UiNode | undefined, end: UiNode | undefined;
+  const finish = input.op === "scroll_find" ? undefined : input.to;
+  let nodes = input.window === undefined && !input.bundle ? initial : undefined;
+  if (start || finish) {
+    nodes ??= await dumpTree(target, signal, { window: input.window, display: input.display, bundle: input.bundle });
+    if (start) node = requireMatch(select(nodes, start), start);
+    if (finish) end = requireMatch(select(nodes, finish), finish);
+  }
+  const action = stepAction(input, node && center(node), end && center(end));
+  if (input.window !== undefined) { action.window = input.window; action.display = input.display; }
+  return { action, resolved: node && describe(node), nodes };
+}
+
 export function validateBatchSteps(steps: BatchStep[]) {
   for (const step of steps) {
     if (step.timeout_ms !== undefined && nativeScrollBudget(step.op) === undefined && step.timeout_ms < 100)
       throw new ToolError("INVALID_INPUT", "Selector waits require at least 100 ms");
-    if (step.op === "wait" && !step.to) continue;
+    if (step.op === "wait") {
+      const fields = step.selector ? ["op", "selector", "timeout_ms"] : ["op", "ms"];
+      if (Object.keys(step).some(key => !fields.includes(key))) throw new ToolError("INVALID_INPUT", "Use wait with ms or selector and timeout_ms");
+      continue;
+    }
+    if (step.ms !== undefined) throw new ToolError("INVALID_INPUT", "ms is only for fixed waits");
+    if (step.keys) chordCodes(step.keys);
+    if (step.selector && (step.x !== undefined || step.y !== undefined) || step.to && (step.x2 !== undefined || step.y2 !== undefined))
+      throw new ToolError("INVALID_INPUT", "Choose coordinates or a selector for each endpoint");
+    if (step.selector && !needsPoint.has(step.op) && !["pinch", "rotate", "scroll"].includes(step.op) && nativeScrollBudget(step.op) === undefined)
+      throw new ToolError("INVALID_INPUT", `${step.op} does not use a selector`);
     const point = { x: 0, y: 0 };
     stepAction(step, step.selector ? point : undefined, step.to ? point : undefined);
   }
 }
 
-const pick = pickMatch;
+export type ExecutedStep = { action: Action | { action: "wait"; window?: never }; selector?: Selector; timeoutMs?: number };
 
-export interface BatchResult extends AutomaticResult {
-  passed: boolean;
+interface BatchResult extends AutomaticResult, BatchStatus {
   steps: { i: number; op: string; ok: boolean; target?: string; ms: number; error?: string }[];
-  failed_step?: number;
-  /** First unexecuted step; inspect any observation failure before continuing. */
-  stopped_at?: number;
-  error?: { code: string; message: string };
   visible?: string[];
   after?: ReturnType<typeof screenDiff>;
-  observation_error?: ReturnType<typeof errorResult>;
   assert?: unknown;
-  executed: { action: Action; selector?: Selector }[];
+  results?: Awaited<ReturnType<typeof findOnNodes>>;
+  executed: ExecutedStep[];
 }
 
 /**
@@ -209,122 +238,113 @@ export interface BatchResult extends AutomaticResult {
  * appears. Each new tree is evidence of the current UI, not proof of business correctness.
  * Stops at the first failing step or observation.
  */
-export async function runBatch(target: string, steps: BatchStep[], options: { assert?: { visible?: Selector; hidden?: Selector; timeout_ms?: number }; bundle?: string; budgetMs?: number }, signal: AbortSignal): Promise<BatchResult> {
+export async function runBatch(target: string, steps: BatchStep[], options: { selectors?: Selector[]; assert?: { visible?: Selector; hidden?: Selector; timeout_ms?: number }; bundle?: string; budgetMs?: number }, signal: AbortSignal): Promise<BatchResult> {
   validateBatchSteps(steps);
   if (steps.some((step) => (step.duration_ms ?? 0) > SYNC_HOLD_MS))
     throw new ToolError("INVALID_INPUT", "Use a single ui act for a long press exceeding 30000 ms");
   if (steps.some((step) => nativeScrollBudget(step.op) !== undefined && (step.timeout_ms ?? 0) > 38000))
     throw new ToolError("INVALID_INPUT", "Use a single ui act for scroll deadlines exceeding 38000 ms");
-  const results: BatchResult["steps"] = [];
-  const executed: BatchResult["executed"] = [];
-  const accepted: { text: string; kind: string }[] = [];
-  const agreements = () => automaticResult(accepted);
-  const ready = async (nodes: UiNode[]) => {
+  return withAgentSession<BatchResult>(target, async () => {
+    const results: BatchResult["steps"] = [];
+    const executed: BatchResult["executed"] = [];
+    const accepted: { text: string; kind: string }[] = [];
+    const agreements = () => automaticResult(accepted);
+    // One call must answer before the host's request timeout: every wait is bounded by what is left.
+    const callDeadline = Date.now() + (options.budgetMs ?? 52000);
+    const left = () => callDeadline - Date.now();
+    const nodes = await dumpTree(target, signal);
     const consent = await acceptAgreements(target, signal, nodes);
     accepted.push(...consent.accepted);
-    return consent.nodes ?? nodes;
-  };
-  // One call must answer before the host's request timeout: every wait is bounded by what is left.
-  const callDeadline = Date.now() + (options.budgetMs ?? 52000);
-  const left = () => callDeadline - Date.now();
-  const first = await ready(await dumpTree(target, signal, 1500));
-  let last = first;
-  let fresh = true; // `last` reflects the screen after the latest action
-  for (let i = 0; i < steps.length; i++) {
-    signal.throwIfAborted();
-    const s = steps[i]!;
-    const started = Date.now();
-    let action: Action | undefined;
-    const scroll = nativeScrollBudget(s.op);
-    const budget = s.duration_ms !== undefined ? s.duration_ms + 7000 : scroll !== undefined ? (s.timeout_ms ?? scroll) + 4000
-      : ["pinch", "rotate"].includes(s.op) ? 26000 : 1500;
-    if (left() < budget) {
-      // Out of time: report what was done and where to resume, instead of letting the host time out.
-      return {
-        passed: false, steps: results, failed_step: i, stopped_at: i, executed, ...agreements(),
-        error: { code: "TIMEOUT", message: `Stopped before step ${i}: one call may take at most ${Math.round((options.budgetMs ?? 52000) / 1000)} s` },
-        observation_error: errorResult(new ToolError("TIMEOUT", "No time remains for a fresh UI observation")),
-      };
+    const first = consent.nodes ?? nodes;
+    const frame: ActionObservation = { nodes: first };
+    const wait = async (selector: Selector, state: "visible" | "hidden", timeout: number) => {
+      const verdict = await waitFor(target, selector, state, timeout, signal, { autoAccept: true, observation: frame });
+      accepted.push(...automaticActions(verdict));
+      return verdict;
+    };
+    for (let i = 0; i < steps.length; i++) {
+      signal.throwIfAborted();
+      const s = steps[i]!;
+      const started = Date.now();
+      let action: Action | undefined;
+      const scroll = nativeScrollBudget(s.op);
+      const fixedWait = s.op === "wait" && !s.selector ? s.ms ?? 500 : 0;
+      const budget = s.duration_ms !== undefined ? s.duration_ms + 7000 : scroll !== undefined ? (s.timeout_ms ?? scroll) + 4000
+        : ["pinch", "rotate"].includes(s.op) ? 26000 : 1500 + fixedWait;
+      if (left() < budget) {
+        // Out of time: report what was done and where to resume, instead of letting the host time out.
+        return {
+          passed: false, steps: results, failed_step: i, stopped_at: i, executed, ...agreements(),
+          error: { code: "TIMEOUT", message: `Stopped before step ${i}: one call may take at most ${Math.round((options.budgetMs ?? 52000) / 1000)} s` },
+          observation_error: errorResult(new ToolError("TIMEOUT", "No time remains for a fresh UI observation")),
+        };
+      }
+      try {
+        if (s.op === "wait") {
+          if (s.selector) {
+            const verdict = await wait(s.selector, "visible", Math.min(s.timeout_ms ?? 10000, left() - 1000));
+            if (!verdict.passed) throw new ToolError("UI_NOT_FOUND", "Element did not appear", { selector: s.selector });
+            executed.push({ action: { action: "wait" }, selector: s.selector, timeoutMs: s.timeout_ms });
+          } else {
+            await delay(fixedWait, undefined, { signal });
+            invalidate(target);
+            delete frame.nodes;
+          }
+          results.push({ i, op: "wait", ok: true, ms: Date.now() - started });
+          continue;
+        }
+        const start = needsPoint.has(s.op) ? s.selector : undefined;
+        let hit: UiNode | undefined, end: UiNode | undefined;
+        const finish = s.op === "scroll_find" ? undefined : s.to;
+        if (start || finish) {
+          const remaining = left() - (s.duration_ms === undefined ? 1000 : budget);
+          if (remaining <= 0) throw new ToolError("TIMEOUT", "No time remains to resolve action targets");
+          ({ hit, end } = await resolveActionTargets(target, frame, accepted, start ? [start] : [], finish,
+            Math.min(s.timeout_ms ?? 10000, remaining), signal));
+        }
+        action = stepAction(s, hit && center(hit), end && center(end));
+        const performed = await act(target, action, signal, false, frame);
+        accepted.push(...automaticActions(performed));
+        executed.push({ action, selector: s.selector, timeoutMs: s.timeout_ms });
+        results.push({ i, op: s.op, ok: true, ...(hit ? { target: label(hit) } : {}), ms: Date.now() - started });
+      } catch (error) {
+        const e = error as ToolError;
+        const completed = action !== undefined && e.details?.action_completed === true;
+        if (completed) {
+          executed.push({ action: action!, selector: s.selector, timeoutMs: s.timeout_ms });
+          accepted.push(...automaticActions(e.details));
+          results.push({ i, op: s.op, ok: true, ms: Date.now() - started });
+        }
+        if (!completed) results.push({ i, op: s.op, ok: false, ms: Date.now() - started, error: e.message });
+        // A failed selector already has an authoritative frame. Never query again after a failed read.
+        const last = frame.nodes;
+        const observation = !action && last && (e.code === "UI_NOT_FOUND" || e.code === "UI_AMBIGUOUS")
+          ? { visible: visibleLabels(last, options.bundle), after: screenDiff(first, last, 10, options.bundle) }
+          : { observation_error: completed ? e.details?.observation_error as ReturnType<typeof errorResult> : !action ? errorResult(error) : undefined };
+        return {
+          passed: false, steps: results, ...(completed ? { stopped_at: i + 1 } : { failed_step: i }), executed, ...agreements(),
+          error: { code: completed ? "UI_OBSERVATION_FAILED" : e.code ?? "UI_ACTION_FAILED", message: e.message, ...(e.details && !completed ? { details: e.details } : {}) },
+          ...observation,
+        };
+      }
     }
     try {
-      if (s.op === "wait") {
-        if (s.selector) {
-          const verdict = await waitFor(target, s.selector, "visible", Math.min(s.timeout_ms ?? 10000, left() - 1000), signal, true);
-          accepted.push(...automaticActions(verdict));
-          if (!verdict.passed) throw new ToolError("UI_NOT_FOUND", "Element did not appear", { selector: s.selector });
-        } else await new Promise((r) => setTimeout(r, Math.min(s.ms ?? 500, 10000, Math.max(0, left() - 1500))));
-        fresh = false;
-        results.push({ i, op: "wait", ok: true, ms: Date.now() - started });
-        continue;
+      let assertion: Awaited<ReturnType<typeof waitFor>> | undefined;
+      if (options.assert && (options.assert.visible || options.assert.hidden)) {
+        const selector = (options.assert.visible ?? options.assert.hidden)!;
+        const remaining = Math.min(options.assert.timeout_ms ?? 5000, left() - 1000);
+        if (remaining <= 0) throw new ToolError("TIMEOUT", "No time remains to check the final assertion");
+        assertion = await wait(selector, options.assert.visible ? "visible" : "hidden", remaining);
       }
-      const start = needsPoint.has(s.op) ? s.selector : undefined;
-      let hit: UiNode | undefined, end: UiNode | undefined;
-      const finish = s.op === "scroll_find" ? undefined : s.to;
-      if (start || finish) {
-        if (!fresh) { await new Promise((r) => setTimeout(r, 250)); invalidate(target); last = await ready(await dumpTree(target, signal)); fresh = true; }
-        const deadline = Date.now() + Math.min(s.timeout_ms ?? 10000, left() - (s.duration_ms === undefined ? 1000 : budget));
-        let ambiguous: UiNode[] | undefined;
-        for (;;) {
-          const matches = start ? select(last, start) : [], ends = finish ? select(last, finish) : [];
-          hit = start && matches.length ? pick(matches, start) : undefined;
-          end = finish && ends.length ? pick(ends, finish) : undefined;
-          if ((!start || hit) && (!finish || end)) break;
-          ambiguous = !hit && matches.length > 1 ? matches : !end && ends.length > 1 ? ends : undefined;
-          // A dump takes ~1s: stop when the next one would end past the deadline.
-          if (Date.now() + 1000 > deadline) {
-            if (ambiguous) throw new ToolError("UI_AMBIGUOUS", `${ambiguous.length} elements match; refine selector or pass index`, { candidates: ambiguous.slice(0, 6).map(describe) });
-            throw new ToolError("UI_NOT_FOUND", "No element matches the selector", { selector: !hit && start ? start : finish });
-          }
-          await new Promise((r) => setTimeout(r, 200));
-          invalidate(target);
-          last = await ready(await dumpTree(target, signal));
-        }
-      }
-      action = stepAction(s, hit && center(hit), end && center(end));
-      const performed = await act(target, action, signal);
-      accepted.push(...automaticActions(performed));
-      executed.push({ action, selector: s.selector });
-      results.push({ i, op: s.op, ok: true, ...(hit ? { target: label(hit) } : {}), ms: Date.now() - started });
-      fresh = false;
-    } catch (error) {
-      const e = error as ToolError;
-      const completed = action !== undefined && e.details?.action_completed === true;
-      if (completed) {
-        executed.push({ action: action!, selector: s.selector });
-        accepted.push(...automaticActions(e.details));
-        results.push({ i, op: s.op, ok: true, ms: Date.now() - started });
-      }
-      if (!completed) results.push({ i, op: s.op, ok: false, ms: Date.now() - started, error: e.message });
-      let observation: Pick<BatchResult, "visible" | "after" | "observation_error">;
-      try {
-        signal.throwIfAborted();
-        if (left() < 1500) throw new ToolError("TIMEOUT", "No time remains for a fresh UI observation");
-        invalidate(target);
-        const nodes = await dumpTree(target, signal);
-        observation = { visible: visibleLabels(nodes, options.bundle), after: screenDiff(first, nodes, 10, options.bundle) };
-      } catch (error) { observation = { observation_error: errorResult(error) }; }
+      const last = frame.nodes ?? await dumpTree(target, signal);
       return {
-        passed: false, steps: results, ...(completed ? { stopped_at: i + 1 } : { failed_step: i }), executed, ...agreements(),
-        error: { code: completed ? "UI_OBSERVATION_FAILED" : e.code ?? "UI_ACTION_FAILED", message: e.message },
-        ...observation,
+        passed: !assertion || assertion.passed, steps: results, executed, ...agreements(), after: screenDiff(first, last, 10, options.bundle),
+        ...(assertion ? { assert: assertion } : {}),
+        ...(options.selectors ? { results: await findOnNodes(last, options.selectors, signal) } : {}),
       };
+    } catch (error) {
+      return { passed: false, steps: results, executed, ...agreements(), observation_error: errorResult(error),
+        error: { code: "UI_OBSERVATION_FAILED", message: "Actions completed but the final observation failed; inspect the UI before deciding whether further actions are needed" } };
     }
-  }
-  try {
-    let assertion: Awaited<ReturnType<typeof waitFor>> | undefined;
-    if (options.assert && (options.assert.visible || options.assert.hidden)) {
-      const selector = (options.assert.visible ?? options.assert.hidden)!;
-      assertion = await waitFor(target, selector, options.assert.visible ? "visible" : "hidden", Math.max(500, Math.min(options.assert.timeout_ms ?? 5000, left() - 1500)), signal, true);
-      accepted.push(...automaticActions(assertion));
-      last = await dumpTree(target, signal, 1500); fresh = true;
-    }
-    if (!fresh) { await new Promise((r) => setTimeout(r, 250)); invalidate(target); last = await dumpTree(target, signal); }
-    return {
-      passed: !assertion || assertion.passed, steps: results, executed, ...agreements(), after: screenDiff(first, last, 10, options.bundle),
-      ...(assertion ? { assert: assertion } : {}),
-    };
-  } catch (error) {
-    return { passed: false, steps: results, executed, ...agreements(), observation_error: errorResult(error),
-      error: { code: "UI_OBSERVATION_FAILED", message: "Actions completed but the final observation failed; inspect the UI before deciding whether further actions are needed" } };
-  }
+  });
 }

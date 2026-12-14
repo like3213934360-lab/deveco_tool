@@ -69,7 +69,7 @@ struct Index {
   }
 }`);
   await deploy();
-  const assertText = async (display, text) => assert.equal((await ui({ action: "assert", display, bundle, visible: { text, exact: true }, timeout_ms: 5000 })).passed, true, `${text} on screen ${display}`);
+  const assertText = async (display, text) => assert.equal((await ui({ action: "assert", display, bundle, visible: { text, text_match: "exact" }, timeout_ms: 5000 })).passed, true, `${text} on screen ${display}`);
   await assertText(0, "Count 0");
   const primary = (await ui({ action: "windows" })).windows.find(w => w.display === 0 && w.focused && w.type === 1);
   assert.ok(primary);
@@ -148,7 +148,7 @@ struct Index {
   const window = (await ui({ action: "windows" })).windows.find(w => w.focused && w.visible && w.type === 1);
   assert.ok(window, "The app should have a focused main window");
   const scope = { window: window.id };
-  const visible = async (text) => assert.equal((await ui({ action: "assert", ...scope, bundle, visible: { text, exact: true }, timeout_ms: 5000 })).passed, true, text);
+  const visible = async (text) => assert.equal((await ui({ action: "assert", ...scope, bundle, visible: { text, text_match: "exact" }, timeout_ms: 5000 })).passed, true, text);
   await visible("Double 0");
   assert.equal((await ui({ action: "observe", ...scope, bundle })).display, window.display);
   const layout = await ui({ action: "layout", ...scope, bundle });
@@ -167,7 +167,7 @@ struct Index {
   assert.deepEqual(diagnostic.captures.map(c => c.name), ["screenshot", "layout", "windows", "installed_bundle", "app_log"]);
   const start = await ui({ action: "test_start", ...scope, bundle, plan: "1. Verify the submitted text" });
   assert.ok(start.installation);
-  const assertion = { action: "test_step", test_id: start.test_id, checklist_item: 1, visible: { text: "Echo 窗口测试", exact: true } };
+  const assertion = { action: "test_step", test_id: start.test_id, checklist_item: 1, visible: { text: "Echo 窗口测试", text_match: "exact" } };
   assert.equal((await ui(assertion)).passed, true);
   const plan = path.join(directory, "install-evidence.json"), output = path.join(directory, "verification");
   fs.writeFileSync(plan, JSON.stringify({ schema: 1, checks: [
@@ -192,7 +192,7 @@ test("UI query selectors on an explicitly selected app", async (t) => {
   const visible = await call("ui", { action: "find", target, bundle, selector: { regex: { text: "\\S" } }, timeout_ms: 5000, limit: 20 });
   assert.ok(visible.matches.length > 0, "The selected app must expose text in its visible UI tree");
   const node = visible.matches[0], pattern = node.text.replace(/[.*+?^{}$()|[\]\\]/g, "\\$&");
-  const expected = await call("ui", { action: "find", target, bundle, selector: { text: node.text, exact: true } });
+  const expected = await call("ui", { action: "find", target, bundle, selector: { text: node.text, text_match: "exact" } });
   const matched = await call("ui", { action: "find", target, bundle, selector: { xpath: "//*[@text]", regex: { text: "^" + pattern + "$" } } });
   assert.ok(matched.count > 0); assert.equal(matched.count, expected.count);
   const assertion = await call("ui", { action: "assert", target, bundle, visible: { xpath: "//*[@text]", regex: { text: "^" + pattern + "$" } }, timeout_ms: 1000 });
@@ -466,7 +466,7 @@ struct Index {
   assert.equal(paused.state, "paused");
   assert.equal((await debug("status", { thread: 0 })).state, "running");
   assert.equal((await debug("resume", { thread })).state, "running");
-  assert.equal((await call("ui", { action: "assert", target, visible: { text: "Worker result completed", exact: true }, timeout_ms: 10000 })).passed, true);
+  assert.equal((await call("ui", { action: "assert", target, visible: { text: "Worker result completed", text_match: "exact" }, timeout_ms: 10000 })).passed, true);
   const forwards = () => execFileSync(hdc, ["-t", target, "fport", "ls"], { encoding: "utf8", timeout: 15000 })
     .split(/\r?\n/).filter((row) => row.includes(`ark:${pid}@`));
   assert.equal(forwards().length, 3);
@@ -511,7 +511,7 @@ struct Index {
     const positive = expected === "Warm URI", suffix = positive ? "success" : "failure";
     const plan = path.join(directory, `deeplink-${suffix}.json`), output = path.join(directory, `check-${suffix}`);
     fs.writeFileSync(plan, JSON.stringify({ schema: 1, checks: [{ id: "route", type: "deeplink", options: {
-      baseline_job: baseline.job_id, edits, cases: [{ uri: "mcpverify://test/open?mode=warm", visible: { text: expected, exact: true }, timeout_ms: 2000 }],
+      baseline_job: baseline.job_id, edits, cases: [{ uri: "mcpverify://test/open?mode=warm", visible: { text: expected, text_match: "exact" }, timeout_ms: 2000 }],
     } }] }));
     const verify = await job("project", { action: "verify", project, target, plan, output, wait: 0 });
     const reportText = fs.readFileSync(path.join(output, "report.json"), "utf8"), evidence = JSON.parse(reportText);
@@ -533,7 +533,7 @@ struct Index {
   assert.equal(bad.data.error.code, "INVALID_INPUT");
   await call("device", { action: "app", operation: "stop", target, bundle });
   for (const [checklist_item, mode, text] of [[1, "cold", "Cold URI"], [2, "warm", "Warm URI"]]) {
-    const result = await act({ checklist_item, uri: `mcpverify://test/open?mode=${mode}`, visible: { text, exact: true } });
+    const result = await act({ checklist_item, uri: `mcpverify://test/open?mode=${mode}`, visible: { text, text_match: "exact" } });
     assert.equal(result.passed, true, JSON.stringify(result));
     assert.ok(result.after_screenshot);
   }
@@ -586,7 +586,7 @@ test("two-finger gestures change the selected surface", async (t) => {
   const batch = await ui({ action: "act", steps: [
     { op: "pinch", selector: pinch, touch: { scale: 0.5 } },
     { op: "rotate", selector: rotate, touch: { degrees: -90 } },
-  ], assert: { visible: { text: "rotation:counterclockwise", exact: true } } });
+  ], assert: { visible: { text: "rotation:counterclockwise", text_match: "exact" } } });
   assert.equal(batch.passed, true);
   await visible("pinch:smaller");
 });
@@ -630,10 +630,10 @@ test("native container scroll reaches both ends and finds a hidden row", async (
   assert.equal((await ui({ action: "find", selector: { key: "row59" } })).count, 0);
   await ui({ action: "act", op: "scroll_end", selector, speed: 3000, timeout_ms: 22000 }); await visible("row 59");
   await ui({ action: "act", op: "scroll_start", selector, speed: 3000, timeout_ms: 22000 }); await visible("row 0");
-  const result = await ui({ action: "act", steps: [{ op: "scroll_find", selector, to: { text: "row 42", exact: true } }],
+  const result = await ui({ action: "act", steps: [{ op: "scroll_find", selector, to: { text: "row 42", text_match: "exact" } }],
     assert: { visible: { key: "row42" } } });
   assert.equal(result.passed, true); await visible("Unchanged footer");
-  const tiles = { key: "Tiles" }, tile = { key: "tile18", text: "tile 18", exact: true, type: "Text", description: "tile description 18", clickable: false, enabled: true };
+  const tiles = { key: "Tiles" }, tile = { key: "tile18", text: "tile 18", text_match: "exact", type: "Text", description: "tile description 18", clickable: false, enabled: true };
   const horizontal = { op: "scroll_find", selector: tiles, direction: "right", to: tile };
   assert.equal((await ui({ action: "find", selector: tile })).count, 0);
   const invalidOffset = await raw("ui", { action: "act", target, ...horizontal, scroll_offset: 9000 });
@@ -661,7 +661,7 @@ test("native container scroll reaches both ends and finds a hidden row", async (
   assert.ok(otherPane.data.error.details.gestures >= 1);
   const missing = await raw("ui", { action: "act", target, ...horizontal, selector: { key: "ShortList" } });
   assert.equal(missing.data.error.code, "UI_NOT_FOUND");
-  const deadline = await raw("ui", { action: "act", target, op: "scroll_find", selector, to: { text: "missing row", exact: true }, timeout_ms: 2600 });
+  const deadline = await raw("ui", { action: "act", target, op: "scroll_find", selector, to: { text: "missing row", text_match: "exact" }, timeout_ms: 2600 });
   assert.equal(deadline.isError, true); assert.equal(deadline.data.error.code, "TIMEOUT");
   assert.equal(deadline.data.error.details.timeout_ms, 2600);
   assert.equal(deadline.data.error.details.action_completed, false);
@@ -715,9 +715,9 @@ export default class EntryAbility extends UIAbility {
   const background = windows.find((w) => w.visible && w.type === 1 && w.pid === popup?.pid && !w.focused);
   assert.ok(popup && background, JSON.stringify(windows));
   const window = popup.id;
-  const check = async (id, text) => assert.equal((await ui({ action: "assert", window: id, visible: { text, exact: true }, timeout_ms: 3000 })).passed, true, text);
+  const check = async (id, text) => assert.equal((await ui({ action: "assert", window: id, visible: { text, text_match: "exact" }, timeout_ms: 3000 })).passed, true, text);
   await check(window, "Secondary window");
-  assert.equal((await ui({ action: "assert", window, display: popup.display, visible: { text: "Secondary window", exact: true } })).passed, true);
+  assert.equal((await ui({ action: "assert", window, display: popup.display, visible: { text: "Secondary window", text_match: "exact" } })).passed, true);
   const wrongDisplay = await raw("ui", { action: "act", op: "click", target, window, display: popup.display + 1, selector: { key: "Echo" } });
   assert.equal(wrongDisplay.data.error.code, "CONFLICT");
 
@@ -746,7 +746,7 @@ export default class EntryAbility extends UIAbility {
 });
 
 test("UI failure boundaries and stability", async (t) => {
-  const { raw, job, target, project, bundle, ui, launch, visible, run, defer, info } = await app(t);
+  const { raw, call, job, target, project, bundle, ui, launch, visible, run, defer, info } = await app(t);
   await launch(); await visible("Hello World");
   await t.test("invalid batches and keys are rejected", async () => {
     for (const args of [
@@ -774,15 +774,15 @@ test("UI failure boundaries and stability", async (t) => {
     await launch();
     const actStart = performance.now(), acted = await ui({ action: "act", ...hello });
     assert.ok(JSON.stringify(acted.after).length <= 1024);
-    // Warm before-tree cache, so this measures a chained action, as in the original regression.
-    const warmStart = performance.now();
+    // The next request must meet the same budget with a fresh view of the page.
+    const chainedStart = performance.now();
     const chained = await ui({ action: "act", ...tap });
-    assert.ok(chained.after); assert.ok(performance.now() - warmStart < 2500);
-    t.diagnostic(`First act: ${Math.round(warmStart - actStart)} ms`);
+    assert.ok(chained.after); assert.ok(performance.now() - chainedStart < 2500);
+    t.diagnostic(`First act: ${Math.round(chainedStart - actStart)} ms`);
   });
   const newVisualBaseline = async (label) => {
     const name = `ui-${label}-${crypto.randomUUID()}`;
-    const { visual: file } = claimBaselines(project, info.model ?? info.name ?? target, { visual: name }, defer);
+    const { visual: file } = claimBaselines(project, info.model, { visual: name }, defer);
     const baseline = await ui({ action: "visual", project, name });
     assert.equal(baseline.baseline, "created"); assert.equal(fs.realpathSync(baseline.file), file);
     return { name, file };
@@ -835,11 +835,16 @@ test("UI failure boundaries and stability", async (t) => {
   });
   await t.test("failed flows remain failed and missing variables fail before deployment", async () => {
     const flowDir = path.join(project, ".arkpilot/flows"); fs.mkdirSync(flowDir, { recursive: true });
-    const fixture = { version: 2, id: run, name: run, app: { bundleName: bundle, module: "entry", ability: "EntryAbility" }, start: { mode: "restart" }, variables: {}, steps: [{ id: "s1", action: "tap", timeoutMs: 3000, selector: { text: "missing-test-element", exact: true } }] };
+    const fixture = { version: 2, id: run, name: run, app: { bundleName: bundle, module: "entry", ability: "EntryAbility" }, start: { mode: "restart" }, variables: {}, steps: [{ id: "s1", action: "tap", timeoutMs: 3000, selector: { text: "missing-test-element", text_match: "exact" } }] };
     const file = path.join(flowDir, `${run}.json`); defer(() => fs.rmSync(file));
     fs.writeFileSync(file, JSON.stringify(fixture));
-    const deploy = await job("run", { action: "build_run", project, target, then_flow: run, wait: 0 });
-    assert.equal(deploy.result.flow.passed, false); assert.ok(deploy.result.flow.hint);
+    const deploy = await waitJob(call, await call("run", { action: "build_run", project, target, then_flow: run, wait: 0 }));
+    assert.equal(deploy.status, "failed");
+    assert.equal(deploy.error.code, "FLOW_STEP_FAILED");
+    assert.equal(deploy.error.details.cause.code, "UI_NOT_FOUND", JSON.stringify(deploy.error));
+    assert.equal(deploy.error.details.cause.details.selector.text, "missing-test-element");
+    assert.equal(deploy.error.details.launched, true);
+    assert.equal(deploy.error.details.flow, run);
     fixture.variables = { input1: { required: true, secret: true } }; fixture.steps = [{ id: "s1", action: "focusInput", value: "${input1}" }];
     fs.writeFileSync(file, JSON.stringify(fixture));
     const before = performance.now();

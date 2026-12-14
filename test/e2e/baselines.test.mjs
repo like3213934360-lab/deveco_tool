@@ -9,7 +9,7 @@ test('baselines: measured SDK/device evidence with explicit record and compare',
   const { call, job, ui, project, target, directory, receipt, defer, info } = await app(t);
   const prefix = `acceptance-${crypto.randomUUID()}`;
   const names = Object.fromEntries(['build', 'diagnostics', 'launch', 'visual'].map((kind) => [kind, `${prefix}-${kind}`]));
-  const { files } = claimBaselines(project, info.model ?? info.name ?? target, names, defer);
+  const { files } = claimBaselines(project, info.model, names, defer);
   receipt('baseline-ownership.json', { names, files });
   let sequence = 0;
   const verify = async (checks, mode = 'compare') => {

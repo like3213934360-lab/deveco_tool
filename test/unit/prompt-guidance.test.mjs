@@ -9,7 +9,7 @@ import { promptMetrics } from "../support/prompts.mjs";
 
 test("guidance covers discovery, standalone tools, safe continuation and evidence rules", async () => {
   const state = temporaryDirectory("deveco-guidance-");
-  const client = connect({ DEVECO_TOOL_PROFILE: "full", DEVECO_STATE_DIR: state, DEVECO_CONFIG: path.join(state, "none.json") });
+  const client = connect({ DEVECO_TOOL_PROFILE: "full", DEVECO_STATE_DIR: state, DEVECO_CONFIG: undefined });
   try {
     const { instructions } = (await client.initialize()).result;
     const { tools } = (await client.request("tools/list")).result;
@@ -50,7 +50,7 @@ test("guidance covers discovery, standalone tools, safe continuation and evidenc
     assert.match(byName.run.description, /then_flow=.*replay after launch; assert then verifies the final screen/);
     assert.match(byName.run.description, /first build_run on the same device/);
     assert.match(byName.code.description, /compiler is the final judge/);
-    assert.match(byName.knowledge.description, /SDK declarations.*successful build win, then official docs; community never defines the API/);
+    assert.match(byName.knowledge.description, /SDK declarations.*successful build win, then official docs; unverified excerpts never define the API/);
     assert.match(byName.job.description, /resume.*needs_input.*only after inspection/);
     assert.match(byName.job.description, /read:.*artifact.*artifact_id.*line\/limit.*grep/);
     assert.match(byName.device.description, /action=log:.*action=sqlite:/);
@@ -90,7 +90,8 @@ test("guidance covers discovery, standalone tools, safe continuation and evidenc
     assert.match(byName.skills.inputSchema.properties.names.description, /export: skill names \(not name\); default all/);
 
     // A merged input schema must still explain which action consumes each ambiguous field.
-    assert.match(byName.project.description, /request_key\/wait: sync\/build\/clean\/test\/verify\/export_page\/testing start\/install\/update only/);
+    assert.match(byName.project.description, /request_key\/wait: sync\/build\/preview\/clean\/test\/verify\/export_page\/testing start\/install\/update only/);
+    assert.match(byName.project.description, /preview: local SDK ArkUI page.*preview_steps.*tap\/resize/);
     assert.match(byName.run.description, /launch: project\/product\/target\/module\/ability\/want only/);
     assert.match(byName.run.description, /wait\/request_key: build_run\/deploy only/);
     assert.match(byName.run.description, /hot_reload=true saves baseline after successful launch/);
@@ -110,14 +111,15 @@ test("guidance covers discovery, standalone tools, safe continuation and evidenc
     assert.match(byName.sign.description, /csr\(keystore\+keystore_password\+out\).*certificate_create\(csr\+name\+out\).*profile_create\(id=certificate ID,out,bundle or project\).*profile_delete\(id=numeric AGC console profile ID\)/);
     assert.match(byName.sign.description, /wait: auto only/);
     assert.match(byName.project.description, /create\(app_name,bundle_name\)/);
-    assert.match(byName.run.inputSchema.properties.then_flow.description, /flow failure does not fail deploy; inspect flow.passed/);
+    assert.match(byName.run.inputSchema.properties.then_flow.description, /flow failure fails the job after launch/);
     assert.match(byName.code.inputSchema.properties.file.description, /except workspace_symbols/);
     assert.match(byName.ui.inputSchema.properties.steps.description, /perf: swipe\/fling\/drag\/scroll only/);
     assert.match(byName.ui.inputSchema.properties.fresh_start.description, /requires project/);
     assert.match(byName.ui.inputSchema.properties.then_flow.description, /without required variables/);
     assert.match(byName.ui_flow.inputSchema.properties.id.description, /1-64.*alphanumeric ends/);
     assert.match(byName.knowledge.description, /source=cloud: only query/);
-    assert.match(byName.knowledge.inputSchema.properties.limit.description, /search: results; read: characters; update: job wait ms/);
+    assert.equal(byName.knowledge.inputSchema.properties.limit.description, "search: results; read: characters");
+    assert.deepEqual(byName.knowledge.inputSchema.properties.wait, byName.run.inputSchema.properties.wait);
     assert.match(byName.sign.description, /sign: file\+out and project signingConfigs or all keystore\/password\/alias\/cert\/profile fields; verify: file/);
     assert.match(byName.sign.description, /keystore_password>=6 chars/);
     assert.match(byName.emulator.inputSchema.properties.names.description, /name or names, not both/);

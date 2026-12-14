@@ -1,8 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline";
-import { artifactPath, commitArtifact, saveArtifact } from "../core/artifacts.js";
-import { invariant, ToolError } from "../core/errors.js";
+import { saveArtifact, withCommandLog } from "../core/artifacts.js";
+import { errorResult, invariant, ToolError } from "../core/errors.js";
 import { run } from "../core/proc.js";
 import { toolCommand, sdkInfo } from "../core/toolchain.js";
 import { fileSha256, walk } from "../core/files.js";
@@ -13,7 +13,7 @@ export interface ProjectTestInput {
   project: string; product?: string; kind: "local" | "instrument"; modules?: string[]; scope?: string[];
   coverage?: boolean; target?: string; timeout_ms?: number; allow_data_reset?: boolean; expected_tests?: number;
 }
-export interface TestCase { suite: string; name: string; outcome: "passed" | "failed" | "error" | "ignored"; detail: string }
+interface TestCase { suite: string; name: string; outcome: "passed" | "failed" | "error" | "ignored"; detail: string }
 
 /** Parse the SDK's test_result.txt, cross-checking case results against its final accounting. */
 export function parseTestReport(text: string) {
@@ -83,38 +83,35 @@ export async function runProjectTests(input: ProjectTestInput, signal: AbortSign
     invariant(input.scope.every((s) => /^[A-Za-z]\w*(?:#\w+)?$/.test(s)), "INVALID_INPUT", "scope entries must be suite or suite#method");
     args.push("-p", `scope=${input.scope.join(",")}`);
   }
-  const log = artifactPath(), started = Date.now();
+  const started = Date.now();
   const parser = new BuildOutputParser(project.root, 10);
   let compileFailed = false;
-  let execution, route: Awaited<ReturnType<typeof openHdcTarget>> | undefined;
-  try {
-    if (target) route = await openHdcTarget(target);
+  const { execution, routing, logFile, log_artifact } = await withCommandLog(async log => {
+    let route: Awaited<ReturnType<typeof openHdcTarget>> | undefined;
     try {
-      execution = await run(toolCommand("hvigor", args, project.root, route ? { OHOS_HDC_SERVER_PORT: String(route.port) } : undefined),
+      if (target) route = await openHdcTarget(target);
+      const execution = await run(toolCommand("hvigor", args, project.root, route ? { OHOS_HDC_SERVER_PORT: String(route.port) } : undefined),
         { signal, timeoutMs: input.timeout_ms ?? 600000, logFile: log.file, allowFailure: true, onLine: (line) => {
           parser.line(line);
           if (/\bCOMPILE RESULT:\s*FAIL\b/.test(line)) compileFailed = true;
         } });
       route?.assertHealthy();
+      return { execution, routing: route?.routing, logFile: log.file };
+    } catch (error) {
+      const cause = errorResult(error);
+      throw new ToolError(cause.code, cause.message, { ...cause.details, target, routing: route?.routing }, cause.hint, cause.retryable);
     } finally { await route?.close(); }
-  }
-  catch (error) {
-    const artifact = fs.existsSync(log.file) ? await commitArtifact(log.id, log.file, "text/plain", jobId)
-      : await saveArtifact(String(error), "text/plain", jobId);
-    if (error instanceof ToolError) throw new ToolError(error.code, error.message, { ...error.details, log_artifact: artifact.artifact_id, target, routing: route?.routing });
-    throw error;
-  }
-  const logArtifact = await commitArtifact(log.id, log.file, "text/plain", jobId);
-  const context = { target, routing: route?.routing, log_artifact: logArtifact.artifact_id };
+  }, jobId);
+  const context = { target, routing, log_artifact };
   const build = parser.finish();
   const compileTask = build.failed_tasks?.some((task) => /@(?:Compile\w*|UnitTestArkTS)$/.test(task));
   if (compileFailed || execution.code !== 0 && compileTask) {
     throw new ToolError("BUILD_FAILED", "SDK test compilation failed; tests did not complete", {
       ...context, stage: "compile", exit_code: execution.code, counts: build.counts,
       diagnostics: build.diagnostics.filter((d) => d.severity === "error").slice(0, 10), failed_tasks: build.failed_tasks,
-    }, "Fix the compiler diagnostics before running tests again; read the full SDK log with job read artifact_id=" + logArtifact.artifact_id);
+    }, "Fix the compiler diagnostics before running tests again; read the full SDK log with job read artifact_id=" + log_artifact);
   }
-  const coverageError = input.coverage !== false ? await sdkCoverageFailure(log.file) : undefined;
+  const coverageError = input.coverage !== false ? await sdkCoverageFailure(logFile) : undefined;
   const results = [];
   for (const report of reports) {
     const stat = fs.statSync(report.result, { throwIfNoEntry: false });
@@ -133,7 +130,7 @@ export async function runProjectTests(input: ProjectTestInput, signal: AbortSign
     const artifact = await saveArtifact(raw, "text/plain", jobId);
     let parsed;
     try { parsed = parseTestReport(raw); }
-    catch (error) { throw new ToolError("TEST_REPORT_INVALID", "SDK report accounting is incomplete", { report_artifact: artifact.artifact_id, log_artifact: logArtifact.artifact_id, reason: String(error) }); }
+    catch (error) { throw new ToolError("TEST_REPORT_INVALID", "SDK report accounting is incomplete", { report_artifact: artifact.artifact_id, log_artifact, reason: String(error) }); }
     let coverage;
     if (input.coverage !== false) {
       invariant(!coverageError, "SDK_COVERAGE_FAILED", "SDK coverage generation failed, regardless of its build exit code", { ...context, module: report.module, counts: parsed.counts, report_artifact: artifact.artifact_id, sdk_error: coverageError,
@@ -151,12 +148,12 @@ export async function runProjectTests(input: ProjectTestInput, signal: AbortSign
   }
   const counts = results.reduce((sum, r) => ({ total: sum.total + r.counts.total, passed: sum.passed + r.counts.passed,
     failed: sum.failed + r.counts.failed, errors: sum.errors + r.counts.errors, ignored: sum.ignored + r.counts.ignored }), { total: 0, passed: 0, failed: 0, errors: 0, ignored: 0 });
-  invariant(!route || route.routing.commands > 0, "EVIDENCE_MISSING", "SDK produced reports without executing through the selected HDC target", { target, log_artifact: logArtifact.artifact_id });
+  invariant(!routing || routing.commands > 0, "EVIDENCE_MISSING", "SDK produced reports without executing through the selected HDC target", { target, log_artifact });
   const executed = results.flatMap((r) => r.cases);
   const scopeMatches = !input.scope?.length || (executed.every((c) => input.scope!.some((s) => s === c.suite || s === `${c.suite}#${c.name}`)) && input.scope.every((s) => executed.some((c) => s === c.suite || s === `${c.suite}#${c.name}`)));
   const verdict = execution.code !== 0 || counts.failed || counts.errors ? "failed"
     : !scopeMatches || counts.total === 0 || counts.ignored || (input.expected_tests !== undefined && counts.total !== input.expected_tests) ? "inconclusive" : "passed";
   return { verdict, kind: input.kind, scope_matches: scopeMatches, counts, discovered, expected_tests: input.expected_tests, results, sdk: sdkInfo(), target,
-    routing: route?.routing,
-    coverage_build: input.coverage !== false ? "serial" : undefined, data_reset: input.kind === "instrument", elapsed_ms: execution.elapsedMs, exit_code: execution.code, log_artifact: logArtifact.artifact_id };
+    routing,
+    coverage_build: input.coverage !== false ? "serial" : undefined, data_reset: input.kind === "instrument", elapsed_ms: execution.elapsedMs, exit_code: execution.code, log_artifact };
 }

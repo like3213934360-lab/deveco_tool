@@ -79,7 +79,7 @@ test("shared module resources patch the installed HSP and restore the package se
   const packages = result.installed.package_files.map(({ path: file, sha256 }) => [file, sha256]);
   await visible("hsp-raw-original"); await visible("hsp-res-original"); await visible("hsp-code-original");
 
-  const patch = (files) => call("hot_reload", { action: "apply", project, target, module: name, files, restart: true });
+  const patch = (files) => call("run", { action: "patch", project, target, module: name, files, restart: true });
   const source = path.join(root, "Index.ets");
   fs.writeFileSync(source, sharedCode.replace("hsp-code-original", "hsp-code-patched"));
   const code = await patch([source]);
@@ -95,7 +95,7 @@ test("shared module resources patch the installed HSP and restore the package se
   await visible("hsp-raw-changed"); await visible("hsp-res-changed"); await visible("hsp-code-patched");
   for (const [file, digest] of packages) assert.equal(sha(fs.readFileSync(file)), digest);
 
-  const reset = await call("hot_reload", { action: "reset", project, target, module: name });
+  const reset = await call("run", { action: "reset_patch", project, target, module: name });
   assert.equal(reset.patch_version, 0); assert.equal(reset.packages.length, 3);
   await launch();
   await visible("hsp-raw-original"); await visible("hsp-res-original"); await visible("hsp-code-original");
@@ -110,14 +110,14 @@ test("shared module resources patch the installed HSP and restore the package se
     await visible("hsp-code-original");
     fs.writeFileSync(source, sharedCode.replace("hsp-code-original", "hsp-group-patch"));
     fs.writeFileSync(page, originalPage.replace("Text(assetLabel())", "Text(assetLabel())\n      Text('entry-group-patch')"));
-    const apply = (files) => call("hot_reload", { action: "apply", project, target, module: "entry", files, restart: true });
+    const apply = (files) => call("run", { action: "patch", project, target, module: "entry", files, restart: true });
     const together = await apply([source, page]);
     assert.deepEqual(together.patches.map((p) => p.module).sort(), ["entry", name]);
     await visible("hsp-group-patch"); await visible("entry-group-patch");
     fs.writeFileSync(rawfile, "hsp-resource-group-patch");
     const patchedPage = fs.readFileSync(page, "utf8");
     fs.writeFileSync(page, patchedPage.replace("entry-group-patch", "unsent-entry-edit"));
-    const refused = await raw("hot_reload", { action: "apply", project, target, module: "entry", files: [rawfile], restart: true });
+    const refused = await raw("run", { action: "patch", project, target, module: "entry", files: [rawfile], restart: true });
     assert.equal(refused.data.error.code, "CONFLICT");
     await visible("entry-group-patch"); await visible("hsp-raw-original");
     fs.writeFileSync(page, patchedPage);
@@ -126,11 +126,11 @@ test("shared module resources patch the installed HSP and restore the package se
     assert.ok(cumulative.patch_version > together.patch_version);
     await visible("hsp-group-patch"); await visible("entry-group-patch"); await visible("hsp-resource-group-patch");
     for (const [file, digest] of originals) assert.equal(sha(fs.readFileSync(file)), digest);
-    const reset = await call("hot_reload", { action: "reset", project, target, module: "entry" });
+    const reset = await call("run", { action: "reset_patch", project, target, module: "entry" });
     assert.equal(reset.patch_version, 0); assert.equal(reset.packages.length, 3);
     await launch();
     await visible("hsp-code-original"); await visible("hsp-raw-original");
-    assert.equal((await call("ui", { action: "find", target, selector: { text: "entry-group-patch", exact: true } })).count, 0);
+    assert.equal((await call("ui", { action: "find", target, selector: { text: "entry-group-patch", text_match: "exact" } })).count, 0);
   });
 });
 
@@ -179,7 +179,7 @@ test("feature module patches and auto runs preserve the installed HAP for source
     fs.writeFileSync(rawfile, "feature-raw-patched");
     fs.writeFileSync(resfile, "feature-res-patched");
     try {
-      const patched = await call("hot_reload", { action: "apply", project, target, module: name, files: [rawfile, resfile], restart: true });
+      const patched = await call("run", { action: "patch", project, target, module: name, files: [rawfile, resfile], restart: true });
       assert.equal(patched.resource_files, 2); assert.equal(patched.launch.started, true);
       const screen = await call("ui", { action: "tree", target, bundle });
       assert.match(screen.tree, /feature-raw-patched/);
@@ -187,7 +187,7 @@ test("feature module patches and auto runs preserve the installed HAP for source
     } finally {
       fs.writeFileSync(rawfile, "feature-raw-original");
       fs.writeFileSync(resfile, "feature-res-original");
-      const reset = await call("hot_reload", { action: "reset", project, target, module: name });
+      const reset = await call("run", { action: "reset_patch", project, target, module: name });
       assert.equal(reset.patch_version, 0); assert.equal(reset.packages.length, 2);
       await call("run", { action: "launch", project, target, module: name });
       await visible("feature-raw-original");
@@ -209,7 +209,7 @@ test("feature module patches and auto runs preserve the installed HAP for source
   const stamp = await installedAt();
   fs.writeFileSync(page, source.replace("code-original", "code-auto-patched"));
   const incremental = (await auto()).result;
-  assert.equal(incremental.path, "hot_reload", incremental.fallback_reason);
+  assert.equal(incremental.path, "hot_reload", incremental.selection_reason);
   assert.deepEqual(incremental.hot_reload.files, [path.relative(project, page)]);
   assert.equal(incremental.build, undefined); assert.equal(incremental.installed, null);
   assert.equal(incremental.launch.started, true);
@@ -223,7 +223,7 @@ test("feature module patches and auto runs preserve the installed HAP for source
 
   fs.writeFileSync(resfile, "feature-res-full-deploy");
   const changedResource = (await auto()).result;
-  assert.equal(changedResource.path, "full"); assert.match(changedResource.fallback_reason, /resources/);
+  assert.equal(changedResource.path, "full"); assert.match(changedResource.selection_reason, /resources/);
   await visible("feature-res-full-deploy");
 });
 
@@ -277,37 +277,37 @@ test("resource patches preserve prior edits and restore the installed baseline",
   assert.ok(packages.length > 0);
   const packageDigests = packages.map((artifact) => sha(fs.readFileSync(artifact)));
   await visible("raw-original"); await visible("res-original"); await visible("har-original"); await visible("har-code-original");
-  const patch = (changed) => ({ action: "apply", project, target, files: [changed], restart: true });
+  const patch = (changed) => ({ action: "patch", project, target, files: [changed], restart: true });
   fs.writeFileSync(rawfile, "raw-updated");
-  const first = await call("hot_reload", patch(rawfile));
+  const first = await call("run", patch(rawfile));
   assert.equal(first.resource_files, 1); assert.equal(first.launch.started, true);
   await visible("raw-updated"); await visible("res-original");
 
   fs.writeFileSync(rawfile, "unsent-edit"); fs.writeFileSync(resfile, "res-updated");
-  const unsent = await raw("hot_reload", patch(resfile));
+  const unsent = await raw("run", patch(resfile));
   assert.equal(unsent.isError, true); assert.equal(unsent.data.error.code, "CONFLICT");
   await visible("raw-updated"); await visible("res-original");
   fs.writeFileSync(rawfile, "raw-updated");
-  const second = await call("hot_reload", patch(resfile));
+  const second = await call("run", patch(resfile));
   assert.equal(second.resource_files, 2); assert.ok(second.patch_version > first.patch_version);
   await visible("raw-updated"); await visible("res-updated");
 
   fs.writeFileSync(harRawfile, "har-updated");
   fs.writeFileSync(manifest, originalManifest);
-  const disconnected = await raw("hot_reload", patch(harRawfile));
+  const disconnected = await raw("run", patch(harRawfile));
   assert.equal(disconnected.isError, true); assert.equal(disconnected.data.error.code, "CONFLICT");
   fs.writeFileSync(manifest, JSON.stringify(pkg));
-  const dependency = await call("hot_reload", { action: "apply", project, target, restart: true });
+  const dependency = await call("run", { action: "patch", project, target, restart: true });
   assert.equal(dependency.resource_files, 3); assert.ok(dependency.patch_version > second.patch_version);
   await visible("har-updated");
 
   fs.writeFileSync(harSource, harCode.replace("har-code-original", "har-code-updated"));
-  const dependencyCode = await call("hot_reload", patch(harSource));
+  const dependencyCode = await call("run", patch(harSource));
   assert.equal(dependencyCode.resource_files, 3); assert.ok(dependencyCode.patch_version > dependency.patch_version);
   await visible("har-code-updated");
 
   fs.writeFileSync(page, fs.readFileSync(page, "utf8").replace("code-original", "code-updated"));
-  const mixed = await call("hot_reload", patch(file));
+  const mixed = await call("run", patch(file));
   assert.equal(mixed.resource_files, 3); assert.ok(mixed.patch_version > dependencyCode.patch_version);
   const output = path.join(project, "entry/build/default/outputs/default");
   const signed = path.join(output, "entry-default-signed.hqf"), unsigned = path.join(output, "entry-default-unsigned.hqf");
@@ -315,7 +315,7 @@ test("resource patches preserve prior edits and restore the installed baseline",
   await visible("code-updated"); await visible("raw-updated"); await visible("res-updated"); await visible("har-updated"); await visible("har-code-updated");
   assert.deepEqual(packages.map((artifact) => sha(fs.readFileSync(artifact))), packageDigests);
 
-  const restored = await call("hot_reload", { action: "reset", project, target });
+  const restored = await call("run", { action: "reset_patch", project, target });
   assert.equal(restored.patch_version, 0);
   await launch();
   await visible("code-original"); await visible("raw-original"); await visible("res-original"); await visible("har-original"); await visible("har-code-original");
@@ -333,7 +333,7 @@ test("resource patches preserve prior edits and restore the installed baseline",
     fs.utimesSync(harSource, times.atime, times.mtime);
     const { result } = await auto();
     assert.equal(result.path, "full");
-    assert.match(result.fallback_reason, /dependencies changed/);
+    assert.match(result.selection_reason, /dependencies changed/);
     await visible("har-code-changed");
   });
 });

@@ -1,6 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { act, center, dumpTree, invalidate, select, subtree, type UiNode } from "./ui.js";
-import { hilog, shell } from "./device.js";
+import { bundleDump, hilog, shell } from "./device.js";
 import { entryGraph } from "./entries.js";
 import { normalizeDeviceType } from "./project.js";
 import { errorResult, invariant, ToolError } from "../core/errors.js";
@@ -9,13 +9,13 @@ export interface FormInput {
   target: string; project?: string; product?: string; bundle?: string;
   form_index?: number; max_pages?: number; then_flow?: string;
 }
-export interface FormInstance {
+interface FormInstance {
   bundle: string; instance_id: string; key: string; page: number | null;
   bounds: UiNode["rect"]; text: string[];
 }
 
 /** A host adapter based on observed system structure; unknown hosts are explicitly unsupported. */
-export function desktopForms(nodes: UiNode[]): FormInstance[] {
+function desktopForms(nodes: UiNode[]): FormInstance[] {
   const result = new Map<string, FormInstance>();
   for (const node of nodes) {
     const match = /^(?:SwiperPage_)?FormItem_(.+)_(-?\d+)$/.exec(node.key ?? "");
@@ -30,7 +30,7 @@ export function desktopForms(nodes: UiNode[]): FormInstance[] {
   return [...result.values()];
 }
 
-export function centerForms(nodes: UiNode[], bundle: string) {
+function centerForms(nodes: UiNode[], bundle: string) {
   return nodes.flatMap((n) => {
     const prefix = `FormCenterFormItem_Stack_${bundle}_`;
     if (!n.key?.startsWith(prefix) || !/^\d+$/.test(n.key.slice(prefix.length))) return [];
@@ -166,10 +166,10 @@ export async function catalogForms(input: FormInput, signal: AbortSignal) {
   return { bundle, previews: [...previews.values()].sort((a, b) => a.index - b.index), complete: false };
 }
 
-export type FormBaseline = Awaited<ReturnType<typeof inventoryForms>>;
-export interface Attachment { target: string; bundle: string; instance: FormInstance; started_at: number; selected_index: number; baseline: FormBaseline }
+type FormBaseline = Awaited<ReturnType<typeof inventoryForms>>;
+interface Attachment { target: string; bundle: string; instance: FormInstance; started_at: number; selected_index: number; baseline: FormBaseline }
 
-export function addedForms(before: FormInstance[], after: FormInstance[], bundle: string) {
+function addedForms(before: FormInstance[], after: FormInstance[], bundle: string) {
   const previous = new Set(before.map((v) => `${v.bundle}:${v.instance_id}`));
   return after.filter((v) => v.bundle === bundle && !previous.has(`${v.bundle}:${v.instance_id}`));
 }
@@ -271,13 +271,10 @@ export function correlateForm(instance: FormInstance, declarations: Record<strin
 export async function formReachability(input: FormInput, signal: AbortSignal) {
   const { bundle, graph } = formContext(input);
   const type = (await shell(input.target, ["param", "get", "const.product.devicetype"], signal)).stdout.trim();
-  const result = await shell(input.target, ["bm", "dump", "-n", bundle], signal);
-  const start = result.stdout.indexOf("{");
-  let installed: unknown;
-  try { installed = start < 0 ? undefined : JSON.parse(result.stdout.slice(start)); } catch { /* Unrecognized dump is unknown, never inferred to be absent. */ }
-  const rawModules = (installed as { hapModuleInfos?: unknown } | undefined)?.hapModuleInfos;
-  const modules = Array.isArray(rawModules) && rawModules.every((m) => m && typeof m.moduleName === "string") ? rawModules as { moduleName: string }[] : undefined;
-  return { device_type: type, installation_scope: modules ? "bm.hapModuleInfos" : "unresolved", installation_output: result.stdout.slice(0, 1000),
+  const { data, output } = await bundleDump(input.target, bundle, signal);
+  const modules = data?.hapModuleInfos;
+  invariant(!modules || modules.every(m => typeof m.moduleName === "string" && m.moduleName), "DEVICE_OUTPUT_INVALID", "Bundle dump contains an unnamed module");
+  return { device_type: type, installation_scope: modules ? "bm.hapModuleInfos" : "unresolved", installation_output: output.slice(0, 1000),
     declarations: (graph?.entries.filter((e) => e.kind === "form") ?? []).map((e) => ({ name: e.name, module: e.module, module_name: e.module_name,
       compatible: type && Array.isArray(e.device_types) ? e.device_types.map(normalizeDeviceType).includes(normalizeDeviceType(type)) : null,
       module_installed: modules ? modules.some((m) => m.moduleName === e.module_name) : null, source: e.source })),

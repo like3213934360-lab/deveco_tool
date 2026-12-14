@@ -18,7 +18,7 @@ async function mediaCommand(target: string, args: string[], signal: AbortSignal)
   return data.data;
 }
 
-export function mediaSessions(sessions: unknown) {
+function mediaSessions(sessions: unknown) {
   invariant(Array.isArray(sessions), "DEVICE_OUTPUT_INVALID", "Media service returned no session list");
   const ids = new Set<string>();
   return sessions.map((session) => {

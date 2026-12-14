@@ -121,6 +121,7 @@ test('prepare failure always attempts cleanup and prevents checks', async () => 
 test('cleanup failure and source contamination cannot pass', async () => {
   const { result, report } = await verify({ schema: 1, cleanup: cmd('console.log(JSON.stringify({verdict:"failed"}))'), checks: [{ id: 'dirty', type: 'command', command: cmd('require("fs").writeFileSync("unexpected.ets","dirty"); console.log(JSON.stringify({verdict:"passed"}))') }] });
   assert.equal(result.result.verdict, 'failed'); assert.equal(report.results.find((r) => r.id === 'source-integrity').verdict, 'failed');
+  assert.deepEqual(report.results.find((r) => r.id === 'source-integrity').detail.changed_files, ['unexpected.ets']);
   fs.unlinkSync(path.join(project, 'unexpected.ets'));
 });
 test('all tool options validate before prepare can mutate anything', async () => {
@@ -129,13 +130,35 @@ test('all tool options validate before prepare can mutate anything', async () =>
     assert.equal(result.status, 'failed'); assert.equal(fs.existsSync(path.join(project, 'should-not-exist')), false);
   }
 });
-test('changed-only reports unmapped files and does not execute checks', async () => {
+test('changed-only only reserves devices for checks that will run and blocks unmapped paths', async () => {
   for (const args of [['init'], ['add', '.'], ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'fixture']]) assert.equal(spawnSync('git', args, { cwd: project }).status, 0);
   fs.writeFileSync(path.join(project, 'unmapped.ets'), 'new');
   const origin = await call('code', { action: 'origin', project, file: 'unmapped.ets', line: 1 });
   assert.equal(origin.locations[0].changed, true); assert.equal(origin.locations[0].tracked, false);
-  const { report } = await verify({ schema: 1, checks: [{ ...check('mapped', 'passed'), affects: ['entry'] }] }, { changed_only: true, base: 'HEAD' });
-  assert.equal(report.verdict, 'blocked'); assert.deepEqual(report.results[0].detail.uncovered, ['unmapped.ets']); fs.unlinkSync(path.join(project, 'unmapped.ets'));
+  const phone = { id: 'screen', type: 'assert', options: { visible: { key: 'button' } }, affects: ['entry'] };
+  const local = { ...check('mapped', 'passed'), affects: ['unmapped.ets'] };
+  const args = { changed_only: true, base: 'HEAD', target: 'unused' };
+  const offline = async checks => {
+    const { result, report } = await verify({ schema: 1, checks }, args);
+    assert.equal(result.status, 'succeeded', JSON.stringify(result.error));
+    assert.equal(report.device, undefined);
+    assert.ok(report.audit.some(e => e.operation === 'job:verify'));
+    assert.ok(!report.audit.some(e => e.resources.some(key => key.startsWith('device:'))));
+    assert.equal(report.results.find(c => c.id === 'screen').verdict, 'not_run');
+    return report;
+  };
+  const empty = await offline([phone]);
+  assert.equal(empty.verdict, 'blocked');
+  assert.deepEqual(empty.results[0].detail.uncovered, ['unmapped.ets']);
+  const selected = await offline([phone, local]);
+  assert.equal(selected.verdict, 'passed');
+  assert.equal(selected.results.find(c => c.id === 'mapped').verdict, 'passed');
+  fs.writeFileSync(path.join(project, 'entry'), 'also changed');
+  const partial = await offline([phone]);
+  assert.equal(partial.verdict, 'blocked');
+  assert.deepEqual(partial.results[0].detail.uncovered, ['unmapped.ets']);
+  fs.unlinkSync(path.join(project, 'entry'));
+  fs.unlinkSync(path.join(project, 'unmapped.ets'));
 });
 test('recording and absent or incompatible baselines remain distinct from pass', async () => {
   const plan = { schema: 1, checks: [{ id: 'metric', type: 'command', baseline: 'sample', command: cmd('console.log(JSON.stringify({verdict:"passed",metrics:{count:1}}))') }] };

@@ -6,7 +6,7 @@ import { ToolError } from "./errors.js";
  * Each entry has a single unref'd idle timer that is re-armed on use, so an
  * idle server costs nothing and never keeps the process alive.
  */
-export interface Closable {
+interface Closable {
   close(): Promise<void> | void;
 }
 interface Entry<T extends Closable> {

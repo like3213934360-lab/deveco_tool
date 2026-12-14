@@ -9,9 +9,9 @@ import { temporaryDirectory } from "../support/workspace.mjs";
 const root = path.resolve(import.meta.dirname, "../..");
 const work = temporaryDirectory("device"), bundle = path.join(work, "device.mjs");
 const fixture = globalThis.__devecoDevice = { calls: [], result: { code: 0, signal: null, stdout: '[{"ok":1}]', stderr: "" } };
-const m = await importFixture(bundle, { stdin: { contents: `export { recvFile, sendFile, clearLog, sqlite, appDatabasePath, launchAndCheck, selectLogLines, hilog } from './src/domains/device.ts';
+const m = await importFixture(bundle, { stdin: { contents: `export { recvFile, sendFile, clearLog, sqlite, appDatabasePath, pidOf, launchAndCheck, selectLogLines, hilog } from './src/domains/device.ts';
   export { grepMatcher } from './src/core/grep.ts';`, resolveDir: root }, plugins: [{ name: "device-process", setup(b) {
-    b.onResolve({ filter: /(?:proc|toolchain|ui|repeat)\.js$/ }, (a) => a.importer.replaceAll("\\", "/").endsWith("/domains/device.ts") ? { path: path.basename(a.path, ".js"), namespace: "fixture" } : undefined);
+    b.onResolve({ filter: /(?:proc|toolchain|ui|ui-media|repeat)\.js$/ }, (a) => a.importer.replaceAll("\\", "/").endsWith("/domains/device.ts") ? { path: path.basename(a.path, ".js").replace("ui-media", "ui"), namespace: "fixture" } : undefined);
     b.onLoad({ filter: /.*/, namespace: "fixture" }, (a) => ({ contents: {
       toolchain: `export function toolCommand(name,args){if(name!=='hdc')throw new Error('unexpected tool '+name);return {file:name,args}}`,
       proc: `export async function run(command,options){options.signal?.throwIfAborted();const f=globalThis.__devecoDevice;f.calls.push({command,options});return f.respond ? f.respond(command) : f.result}`,
@@ -66,6 +66,13 @@ test("snapshot reports HiLog failures independently of the final shell pipe", as
   } finally { delete fixture.respond; }
 });
 
+test("HiLog rejects ambiguous time ranges before reading the clock or process ID", async () => {
+  const before = fixture.calls.length;
+  for (const args of [{ from: '5000h' }, { from: '' }, { from: '1m', to: '2m' }, { follow: true, from: '1m' }, { cursor: '01-01 00:00:00.000' }, { wait_ms: 0 }])
+    await assert.rejects(m.hilog('fixture-device', { bundle: 'com.example.app', ...args }), { code: 'INVALID_INPUT' });
+  assert.equal(fixture.calls.length, before);
+});
+
 test("HiLog snapshot windows and earlier cursors cross December to January", async () => {
   const raw = [
     '12-31 23:58:59.000 I outside the requested window',
@@ -83,11 +90,35 @@ test("HiLog snapshot windows and earlier cursors cross December to January", asy
     assert.equal(window.lines, 2);
     assert.match(window.tail, /before midnight[\s\S]+after midnight/);
     assert.match(fixture.calls.at(-1).command.args.at(-1), /12-31 23:59.*01-01 00:00/);
+    const past = await m.hilog('fixture-device', { from: '4h', to: '15s' });
+    assert.equal(past.lines, 3);
+    assert.match(fixture.calls.at(-1).command.args.at(-1), /12-31 20\|12-31 21\|12-31 22\|12-31 23\|01-01 00:00/);
+    const older = await m.hilog('fixture-device', { to: '1m' });
+    assert.equal(older.lines, 1);
+    assert.match(fixture.calls.at(-1).command.args.at(-1), /12-30\|12-31/);
+    assert.doesNotMatch(fixture.calls.at(-1).command.args.at(-1), /01-01 00/);
     const page = await m.hilog('fixture-device', { follow: true, cursor: '12-31 23:59:58.000#1', wait_ms: 0, lines: 1 });
     assert.match(page.tail, /after midnight$/);
     assert.equal(page.cursor, '01-01 00:00:10.000#1');
     assert.equal(page.scan.has_more, true);
   } finally { delete fixture.respond; }
+});
+
+test("SQLite fails on invalid JSON, command errors or partial output without retrying writes", async () => {
+  const original = fixture.result;
+  try {
+    for (const result of [{ stdout: "not JSON" }, { stdout: "{}" }, { stdout: "[42]" },
+      { stdout: "[]", code: 1 }, { stdout: "[]", truncated: true }, { stdout: "[]", stderr: "cannot access database" }]) {
+      fixture.result = { ...original, ...result };
+      const count = fixture.calls.length;
+      await assert.rejects(m.sqlite("fixture-device", ":memory:", "INSERT INTO example VALUES (1)", { write: true }), { code: "SQLITE_FAILED" });
+      assert.equal(fixture.calls.length, count + 1);
+    }
+    fixture.result = { ...original, stdout: "" };
+    assert.equal((await m.sqlite("fixture-device", ":memory:", "CREATE TABLE example(id)", { write: true })).output, "");
+    fixture.result = { ...original, stdout: "table_name" };
+    assert.equal((await m.sqlite("fixture-device", ":memory:", ".tables")).output, "table_name");
+  } finally { fixture.result = original; }
 });
 
 test("SQLite paths with whitespace or option-like text stay inside one quoted database argument", async () => {
@@ -101,6 +132,20 @@ test("SQLite paths with whitespace or option-like text stay inside one quoted da
   assert.equal(fixture.calls.length, before, "a rejected database path never reaches the process runner");
 });
 
+test("a broken process probe cannot select a full installation", async () => {
+  const probe = () => m.pidOf("fixture-device", "com.example.app");
+  try {
+    fixture.respond = () => ({ code: 0, stdout: "42 43", stderr: "" });
+    assert.equal(await probe(), 42);
+    fixture.respond = () => ({ code: 1, stdout: "", stderr: "" });
+    assert.equal(await probe(), undefined);
+    for (const reply of [{ stdout: "42 error" }, { code: 2 }, { stderr: "permission denied" }, { truncated: true }]) {
+      fixture.respond = () => ({ code: 0, stdout: "", stderr: "", ...reply });
+      await assert.rejects(probe(), { code: "DEVICE_OUTPUT_INVALID" });
+    }
+  } finally { delete fixture.respond; }
+});
+
 test("launch smoke distinguishes missing processes, fresh crashes, old logs and blank screens", async (t) => {
   const app = "com.example.app", old = `jscrash-${app}-old`, fresh = `jscrash-${app}-new`;
   for (const c of [
@@ -112,20 +157,31 @@ test("launch smoke distinguishes missing processes, fresh crashes, old logs and 
     { name: "controls covered", pid: "42", logs: [old], blank: false, overlap: "failed", smoke: "FAIL_UI_OVERLAP", crashed: false, started: true },
     { name: "unavailable layout", pid: "42", logs: [old], blank: false, overlap: "inconclusive", smoke: "INCONCLUSIVE", crashed: false, started: true },
   ]) await t.test(c.name, async () => {
-    let launched = false;
+    let phase = 0;
     fixture.screenChecks = 0; fixture.blank = c.blank; fixture.overlap = c.overlap ?? "passed";
     fixture.respond = ({ args }) => {
       assert.deepEqual(args.slice(0, 3), ["-t", "fixture-device", "shell"]);
-      const command = args.slice(3);
-      let stdout = "";
-      if (command[0] === "ls") stdout = (launched ? c.logs : [old]).join("\n");
-      else if (command[0] === "pidof") stdout = c.pid;
-      else if (command[0] === "aa" && command[1] === "start") { launched = true; stdout = "start ability successfully"; }
-      else assert.deepEqual(command, ["aa", "force-stop", app]);
+      const command = args.slice(3).join(" ");
+      let stdout;
+      if (++phase === 1) {
+        assert.ok(command.includes("Faultlogger"));
+        stdout = ["DIRECTORY", old].join("\n");
+      } else if (phase === 2) {
+        assert.equal(command, `aa force-stop ${app}`);
+        stdout = "force stop process successfully.";
+      } else if (phase === 3) {
+        assert.equal(command, `aa start -b ${app} -a MatrixAbility -m phone`);
+        stdout = "start ability successfully.";
+      } else {
+        assert.equal(phase, 4);
+        assert.ok(command.includes(`pidof ${app}`) && command.includes("Faultlogger") && command.includes("WindowManagerService"));
+        stdout = [`PID ${c.pid ? 0 : 1} ${c.pid}`, "DIRECTORY", ...c.logs, "WINDOWS", "window sample", "SAMPLE_DONE", ""].join("\n");
+      }
       return { code: 0, signal: null, stdout, stderr: "" };
     };
     try {
       const result = await m.launchAndCheck("fixture-device", app, "MatrixAbility", "phone", new AbortController().signal, 0);
+      assert.equal(phase, 4);
       assert.equal(result.smoke, c.smoke); assert.equal(result.started, c.started); assert.equal(result.crashed, c.crashed);
       assert.deepEqual(result.new_crash_logs, c.crashed ? [fresh] : []);
       assert.equal(fixture.screenChecks, c.started ? 1 : 0);
@@ -169,8 +225,46 @@ test('failed file receive preserves old bytes and clean-log failure is not succe
   assert.deepEqual(fs.readdirSync(work).filter(x=>x.startsWith('.deveco-recv-')),[]);delete fixture.respond;
 });
 
-test('restart failure stops before launch',async()=>{
-  fixture.calls=[];fixture.respond=({args})=>({code:args.includes('force-stop')?1:0,stdout:'',stderr:args.includes('force-stop')?'permission denied':''});
-  try {await assert.rejects(m.launchAndCheck('fixture-device','com.test','Main',undefined,new AbortController().signal,0));assert.ok(!fixture.calls.some(c=>c.command.args.includes('start')))}
-  finally{delete fixture.respond}
+test("unreadable crash inventory cannot become a successful launch", async () => {
+  fixture.calls = [];
+  fixture.respond = () => ({ code: 0, stdout: "Permission denied", stderr: "" });
+  try {
+    await assert.rejects(m.launchAndCheck("fixture-device", "com.test", "Main", undefined, new AbortController().signal, 0), { code: "EVIDENCE_MISSING" });
+    assert.equal(fixture.calls.length, 1);
+  } finally { delete fixture.respond; }
+});
+
+test("restart requires a complete stop receipt and never replays a launch or incomplete observation", async () => {
+  const launch = (bundle = "com.test") => m.launchAndCheck("fixture-device", bundle, "Main", undefined, new AbortController().signal, 0);
+  try {
+    for (const reply of ["", "permission denied", "start ability successfully.", "force stop process successfully.\nerror"]) {
+      fixture.calls = [];
+      fixture.respond = ({args}) => ({ code: 0, stdout: args[3].includes("Faultlogger") ? "Fault log list:" : reply, stderr: "" });
+      await assert.rejects(launch(), { code: "DEVICE_COMMAND_FAILED" });
+      assert.equal(fixture.calls.length, 2);
+      assert.ok(!fixture.calls.some(c => c.command.args.join(" ").includes("aa start")));
+    }
+    fixture.calls = [];
+    const replies = ["Fault log list:", "force stop process successfully.", "failed: start ability successfully."];
+    fixture.respond = () => ({ code: 0, stdout: replies.shift(), stderr: "" });
+    await assert.rejects(launch(), { code: "LAUNCH_FAILED" });
+    assert.equal(fixture.calls.length, 3);
+    for (const [sample, code] of [
+      ["PID 0 42\nDIRECTORY\nWINDOWS", "EVIDENCE_MISSING"],
+      ["PID 0 42\nDIRECTORY\nWINDOWS\nSAMPLE_DONE", "EVIDENCE_MISSING"],
+      ["PID 2 \nFault log list:\nWINDOWS\nSAMPLE_DONE", "DEVICE_OUTPUT_INVALID"],
+      ["PID 0 garbage\nFault log list:\nWINDOWS\nSAMPLE_DONE", "DEVICE_OUTPUT_INVALID"],
+      ["PID 0 42\nPermission denied\nWINDOWS\nSAMPLE_DONE", "EVIDENCE_MISSING"],
+    ]) {
+      fixture.calls = [];
+      const replies = ["Fault log list:", "force stop process successfully.", "start ability successfully.", sample];
+      fixture.respond = () => ({ code: 0, stdout: replies.shift(), stderr: "" });
+      await assert.rejects(launch(), { code });
+      assert.equal(fixture.calls.length, 4);
+    }
+    fixture.calls = [];
+    fixture.respond = () => ({ code: 0, stdout: "Fault log list:", stderr: "" });
+    await assert.rejects(launch("com.test; unwanted"), { code: "INVALID_INPUT" });
+    assert.ok(!fixture.calls.some(call => call.command.args.join(" ").includes("unwanted")));
+  } finally { delete fixture.respond; }
 });

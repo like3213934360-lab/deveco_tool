@@ -4,7 +4,7 @@ import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { config, stateDir } from "./config.js";
 import { database, writeState } from "./db.js";
-import { invariant } from "./errors.js";
+import { errorResult, invariant, ToolError } from "./errors.js";
 import { collectStorage, storageDeadline, reportCleanup, type CleanupResult } from "./storage.js";
 import { cleanupAudit, auditDeadline } from "./audit.js";
 
@@ -40,6 +40,25 @@ export async function commitArtifact(id: string, file: string, mime: string, job
   });
   scheduleCleanup(1000, "quota");
   return { artifact_id: id, bytes, mime };
+}
+
+/** Register a real command log once, including partial output on cancellation. */
+export async function withCommandLog<T extends object>(execute: (log: ReturnType<typeof artifactPath>) => Promise<T>, jobId?: string) {
+  const log = artifactPath();
+  const commit = () => commitArtifact(log.id, log.file, "text/plain", jobId);
+  let result: T;
+  try { result = await execute(log); }
+  catch (error) {
+    const cause = errorResult(error);
+    const details = { ...cause.details };
+    try {
+      if (fs.statSync(log.file, { throwIfNoEntry: false })?.isFile()) details.log_artifact = (await commit()).artifact_id;
+    } catch (logError) { details.log_error = errorResult(logError); }
+    throw new ToolError(cause.code, cause.message, details, cause.hint, cause.retryable);
+  }
+  invariant(fs.statSync(log.file, { throwIfNoEntry: false })?.isFile(), "PROCESS_LOG_FAILED", "Command completed without producing its log");
+  const receipt = await commit();
+  return { ...result, log_artifact: receipt.artifact_id };
 }
 
 export async function saveArtifact(data: string | Buffer, mime = "text/plain", jobId?: string) {
@@ -177,7 +196,6 @@ async function sweep(maintenance: boolean, discover: boolean, jobs: boolean, quo
   }
   if (maintenance || Date.now() >= auditDeadline()) await cleanupAudit(cutoff);
   if (maintenance) await writeState((db) => {
-    db.prepare("DELETE FROM exports WHERE created<=?").run(cutoff);
     db.prepare("DELETE FROM ui_tests WHERE updated<=?").run(cutoff);
   });
   if (jobs) {
@@ -266,7 +284,6 @@ export async function trackExport(file: string, publish?: () => void) {
     const identity = publish ? exportIdentity(resolved) : existing;
     invariant(identity, "EVIDENCE_MISSING", "Exported file is missing", { file: resolved });
     db.prepare("INSERT OR REPLACE INTO exported_files(path,created,identity) VALUES(?,?,?)").run(resolved, Date.now(), identity);
-    db.prepare("DELETE FROM exports WHERE path=?").run(resolved);
     db.prepare("DELETE FROM retention_failures WHERE path=?").run(resolved);
   });
   scheduleCleanup(1000);

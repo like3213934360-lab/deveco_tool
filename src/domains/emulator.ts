@@ -14,7 +14,7 @@ import { snapshotBoot } from "./emulator-snapshot.js";
 async function emulator(args: string[], signal?: AbortSignal, timeoutMs = 120000) {
   const result = await run(toolCommand("emulator", args), { signal, timeoutMs, allowFailure: true });
   const output = (result.stdout + result.stderr).trim();
-  if (result.code !== 0 || result.signal) throw new ToolError("EMULATOR_FAILED",
+  if (result.code !== 0 || result.signal || result.truncated) throw new ToolError("EMULATOR_FAILED",
     `Emulator ${args[0]} exited with ${result.signal ?? result.code}`,
     { args: args.filter((a) => a !== "-force"), exit_code: result.code, signal: result.signal, output: clip(output, 1000) });
   return output;
@@ -47,32 +47,38 @@ async function emulatorChecked(op: string, args: string[], signal?: AbortSignal,
   return out;
 }
 
-export async function listEmulators(signal?: AbortSignal, details = false, instancePath?: string) {
-  const where = instancePath ? ["-instancePath", instancePath] : [];
-  const text = await emulatorChecked("list", ["-list", "-details", ...where], signal, 30000);
-  if (details) { try { return JSON.parse(text) as Record<string, string>[]; } catch { /* plain list below */ } }
-  const running = instancePath ? new Set<string>() : await runningNames(signal);
-  const names = text.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !/^\[Empty\]$/.test(l));
-  // `-list -details` returns JSON on current releases; plain names otherwise.
-  try {
-    const parsed = JSON.parse(text) as Record<string, string>[];
-    return parsed.map((e) => ({
-      name: e.name, device_type: e.deviceType, model: e.productModel, os: e["os.osVersion"], api: e["os.apiVersion"],
-      screen: e["hw.lcd.single.width"] ? `${e["hw.lcd.single.width"]}x${e["hw.lcd.single.height"]}` : undefined,
-      running: instancePath ? e.isRunning !== "false" : running.has(e.name!) || e.isRunning === "true",
-    }));
-  } catch {
-    return names.map((name) => ({ name, running: instancePath ? true : running.has(name) }));
-  }
+async function instances(signal?: AbortSignal, instancePath?: string) {
+  const text = await emulatorChecked("list", ["-list", "-details", ...(instancePath ? ["-instancePath", instancePath] : [])], signal, 30000);
+  if (text === "[Empty]") return [];
+  let rows: Record<string, string>[];
+  try { rows = JSON.parse(text); }
+  catch { throw new ToolError("CAPABILITY_UNAVAILABLE", "Emulator cannot provide instance details", { output: clip(text, 500) }); }
+  invariant(Array.isArray(rows) && rows.every(row => row && typeof row.name === "string" && row.name.trim() &&
+    (row.isRunning === "true" || row.isRunning === "false")),
+    "CAPABILITY_UNAVAILABLE", "Emulator returned invalid instance details");
+  return rows;
 }
 
-async function runningNames(signal?: AbortSignal) {
-  const names = new Set<string>();
-  for (const target of await listTargets(signal).catch(() => [])) {
-    const name = (await shell(target, ["param", "get", "ohos.qemu.hvd.name"], signal, 5000).catch(() => undefined))?.stdout.trim();
-    if (name && !/fail|error/i.test(name)) names.add(name);
-  }
-  return names;
+export async function emulatorForTarget(target: string, signal?: AbortSignal) {
+  const name = await emulatorParam(target, "ohos.qemu.hvd.name", signal);
+  if (!name) return;
+  const matches = (await instances(signal)).filter(row => row.name === name);
+  const id = matches[0]?.uuid;
+  invariant(matches.length === 1 && typeof id === "string" && id.trim(), "CAPABILITY_UNAVAILABLE",
+    "Cannot uniquely identify the emulator instance", { target, name });
+  return { id, name };
+}
+
+export async function listEmulators(signal?: AbortSignal, details = false, instancePath?: string) {
+  const rows = await instances(signal, instancePath);
+  if (details || !rows.length) return rows;
+  const targets = instancePath ? [] : await listTargets(signal);
+  const running = new Set(await Promise.all(targets.map(target => emulatorParam(target, "ohos.qemu.hvd.name", signal))));
+  return rows.map(e => ({
+    name: e.name, device_type: e.deviceType, model: e.productModel, os: e["os.osVersion"], api: e["os.apiVersion"],
+    screen: e["hw.lcd.single.width"] ? e["hw.lcd.single.width"] + "x" + e["hw.lcd.single.height"] : undefined,
+    running: e.isRunning === "true" || running.has(e.name!),
+  }));
 }
 
 /*
@@ -96,13 +102,13 @@ async function licenseConfig(signal?: AbortSignal) {
 export function agreementsAccepted(text: string) {
   return ["HarmonyOS_Software_Service_Agreement", "HarmonyOS_SDK_Agreement"].every((k) => new RegExp(`^${k}:\\s*agree\\s*$`, "m").test(text));
 }
-export async function licenseAccepted(signal?: AbortSignal) {
+async function licenseAccepted(signal?: AbortSignal) {
   const file = await licenseConfig(signal);
   // No config yet: the Emulator creates it on first use (and would ask) — treat as not accepted.
   return fs.existsSync(file) && agreementsAccepted(fs.readFileSync(file, "utf8"));
 }
 /** Accept when needed; returns true when this call accepted the agreements. */
-export async function ensureLicense(auto: boolean, signal?: AbortSignal) {
+async function ensureLicense(auto: boolean, signal?: AbortSignal) {
   if (await licenseAccepted(signal)) return false;
   if (!auto) throw new ToolError("LICENSE_REQUIRED", "Emulator license agreements are not accepted", undefined,
     "Review with emulator action=license_view, then emulator action=license (or pass auto_accept_license=true)");
@@ -110,7 +116,7 @@ export async function ensureLicense(auto: boolean, signal?: AbortSignal) {
   return true;
 }
 
-export interface StartInput {
+interface StartInput {
   boot_mode?: "coldboot" | "snapshot" | "reset"; hdc_port?: number; window?: boolean;
   instance_path?: string; image_root?: string; auto_accept_license?: boolean;
 }
@@ -135,13 +141,19 @@ async function freePort(port: number) {
   });
 }
 
-/** Device disappearance during boot is transient; other HDC failures must remain visible. */
+async function emulatorParam(target: string, key: string, signal?: AbortSignal) {
+  const result = await shell(target, ["param", "get", key], signal, 5000);
+  const value = result.stdout.trim();
+  // Physical devices do not define the emulator identity property.
+  if (result.code === 0 && !result.truncated && !result.stderr && value === 'Get parameter "' + key + '" fail! errNum is:1002!') return undefined;
+  invariant(result.code === 0 && !result.truncated && !result.stderr.trim() && !/^\[Fail\]|^Get parameter .* fail!/i.test(value),
+    "PROCESS_FAILED", "Cannot read emulator parameter " + key, { target, exit_code: result.code, output: clip(result.stdout + result.stderr, 500) });
+  return value;
+}
+
+/** Only startup polling may tolerate a target disappearing during boot. */
 async function bootParam(target: string, key: string, signal: AbortSignal) {
-  try {
-    const result = await shell(target, ["param", "get", key], signal, 5000);
-    invariant(result.code === 0, "PROCESS_FAILED", `Cannot read emulator parameter ${key}`, { target, exit_code: result.code, output: clip(result.stdout + result.stderr, 500) });
-    return result.stdout.trim();
-  }
+  try { return await emulatorParam(target, key, signal); }
   catch (error) {
     signal.throwIfAborted();
     if (error instanceof ToolError && error.code === "DEVICE_UNAVAILABLE") return undefined;
@@ -181,15 +193,9 @@ export async function startEmulator(name: string, options: StartInput, signal: A
   let launched = false;
   try {
     pending.throwIfAborted();
-    // Startup needs authoritative metadata. A plain-name list cannot verify Quick Boot or running state.
-    const raw = await emulatorChecked("start", ["-list", "-details", ...(options.instance_path ? ["-instancePath", options.instance_path] : [])], pending, 30000);
-    let rows: Record<string, string>[];
-    try { rows = JSON.parse(raw); } catch { throw new ToolError("CAPABILITY_UNAVAILABLE", "Emulator cannot provide instance details", { output: clip(raw, 500) }); }
-    invariant(Array.isArray(rows) && rows.every((row) => row && typeof row.name === "string"),
-      "CAPABILITY_UNAVAILABLE", "Emulator returned invalid instance details");
-    const instances = rows.filter((e) => e.name === name);
-    invariant(instances.length === 1, instances.length ? "CONFLICT" : "NOT_FOUND", `Expected one emulator named ${name}`, { matches: instances.length });
-    const instance = instances[0]!;
+    const matches = (await instances(pending, options.instance_path)).filter(e => e.name === name);
+    invariant(matches.length === 1, matches.length ? "CONFLICT" : "NOT_FOUND", "Expected one emulator named " + name, { matches: matches.length });
+    const instance = matches[0]!;
     const mode = options.boot_mode;
     const targetBefore = await matchingTargets(name, pending);
     const alreadyRunning = instance.isRunning === "true" || !!targetBefore;
@@ -284,7 +290,7 @@ export async function stopEmulator(name: string, signal?: AbortSignal, instanceP
   throw new ToolError("TIMEOUT", `Emulator ${name} still reports running after stop; do not delete it`);
 }
 
-export interface CreateInput {
+interface CreateInput {
   name: string; device_type: string; os_version: string; memory?: number; storage?: number;
   instance_path?: string; image_root?: string; screen_profile?: string; screen?: string[]; hot_boot?: boolean; force?: boolean;
 }
@@ -309,7 +315,7 @@ export function createArgs(input: CreateInput) {
 }
 export async function createEmulator(input: CreateInput & { auto_accept_license?: boolean }, signal?: AbortSignal) {
   const args = createArgs(input);
-  const existing = (await listEmulators(signal, false, input.instance_path)).find((e) => e.name === input.name);
+  const existing = (await instances(signal, input.instance_path)).find((e) => e.name === input.name);
   if (existing) throw new ToolError(input.force ? "CAPABILITY_UNAVAILABLE" : "CONFLICT",
     input.force ? "The installed Emulator cannot safely overwrite an existing instance; nothing changed" : `Emulator ${input.name} already exists`,
     { name: input.name }, "Create a distinct name, or explicitly stop/delete that instance before recreating it");
@@ -323,7 +329,7 @@ export async function deleteEmulator(name: string, signal?: AbortSignal, instanc
 }
 /** Downloaded images by default (upstream `image list`); all=true lists every downloadable image. */
 export async function images(deviceType?: string, signal?: AbortSignal, all = false) {
-  const out = await emulator(["-imageList", ...(deviceType ? ["-deviceType", deviceType] : []), ...(all ? [] : ["-downloaded", "true"])], signal, 60000);
+  const out = await emulatorChecked("images", ["-imageList", ...(deviceType ? ["-deviceType", deviceType] : []), ...(all ? [] : ["-downloaded", "true"])], signal, 60000);
   // The Emulator prints JSON rows, or a sentence when nothing matches ("No images matching the criteria were found.").
   const start = out.indexOf("[");
   try {
@@ -331,7 +337,7 @@ export async function images(deviceType?: string, signal?: AbortSignal, all = fa
     return { images: rows.map((r) => ({ device_type: r.deviceType, os_version: r.osVersion, software_version: r.SoftWareVersion ?? r.softwareVersion, downloaded: String(r.downloaded) === "true", upgradable: String(r.upgradable) === "true", release: r.releaseType })) };
   } catch {
     if (/No images/i.test(out)) return { images: [] };
-    return { images: [], output: clip(out, 2000) };
+    throw new ToolError("EMULATOR_FAILED", "Invalid emulator image inventory", { output: clip(out, 500) });
   }
 }
 export async function installImage(deviceType: string, osVersion: string, signal: AbortSignal, force = false, autoAcceptLicense = true) {

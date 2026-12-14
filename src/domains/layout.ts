@@ -16,7 +16,7 @@ import type { UiNode, WindowInfo } from "./ui.js";
  *   tiny_target - clickable element smaller than 32x32 vp (hard to tap; WCAG/HarmonyOS guidance is 40+ vp)
  */
 
-export interface LayoutIssue { rule: "offscreen" | "overlap" | "clipped" | "collapsed" | "tiny_target"; element: string; bounds: number[]; other?: string; detail?: string }
+interface LayoutIssue { rule: "offscreen" | "overlap" | "clipped" | "collapsed" | "tiny_target"; element: string; bounds: number[]; other?: string; detail?: string }
 
 const SCROLL = /^(Scroll|List|ListItem|ListItemGroup|Grid|GridItem|WaterFlow|FlowItem|Swiper|Tabs|TabContent|Refresh|ArcList)$/;
 const label = (n: UiNode) => `${n.type}${n.text ? ` "${n.text.slice(0, 30)}"` : n.key ? ` key=${n.key}` : ` #${n.i}`}`;
@@ -118,7 +118,7 @@ export function checkLayout(nodes: UiNode[], screen: { w: number; h: number; x?:
 
 /** Keep the historical defaults. Fixed-size devices are opt-in, never sent a fold command. */
 const DEFAULT_FORMS = ["foldable", "widefold", "triplefold"];
-export const LAYOUT_FORMS: Record<string, { device_type: string; states: string[] }> = {
+const LAYOUT_FORMS: Record<string, { device_type: string; states: string[] }> = {
   phone: { device_type: "phone", states: ["default"] },
   tablet: { device_type: "tablet", states: ["default"] },
   foldable: { device_type: "foldable", states: ["open", "close"] },
@@ -193,7 +193,7 @@ type MatrixState = {
 type MatrixReport = { form: string; results?: MatrixState[]; error?: unknown; skipped?: string };
 
 /** Compare observed rule counts only. A different number of nodes can be intentional on a wider screen. */
-export function compareLayouts(reports: MatrixReport[]) {
+function compareLayouts(reports: MatrixReport[]) {
   const samples = reports.flatMap(({ form, results }) => (results ?? [])
     .filter(row => row.checked && row.viewport_vp && row.counts && row.screenshot && row.tree && row.assertion_passed !== false)
     .map(row => ({ sample: `${form}/${row.state}`, viewport_vp: row.viewport_vp!, counts: row.counts! })));
@@ -216,14 +216,14 @@ async function checkForm(form: string, input: LayoutInput, packages: string[], a
   const spec = LAYOUT_FORMS[form]!;
   const emu = await import("./emulator.js");
   const device = await import("./device.js");
-  const { dumpTree, listWindows, select, saveTree, screenshot } = await import("./ui.js");
+  const { dumpTree, listWindows, select, saveTree } = await import("./ui.js");
+  const { screenshot } = await import("./ui-media.js");
   const osVersion = await newestImage(spec.device_type, signal);
   if (!osVersion) return { form, skipped: `no downloaded ${spec.device_type} image` };
   return withOwnedEmulator({ owner, purpose: form, device_type: spec.device_type, os_version: osVersion, keep_running: input.keep_running }, signal, async ({ name, target, instancePath }) => {
     log(`${form}: installing`);
     await device.install(target, packages, signal);
-    await device.forceStop(target, app.bundle, signal);
-    await device.launch(target, app.bundle, app.ability, app.module, signal);
+    await device.launch(target, app.bundle, app.ability, app.module, signal, { restart: true });
     await settleApp(target, app.bundle, signal, log);
     const results: MatrixState[] = [];
     let navigated = false;
@@ -240,7 +240,7 @@ async function checkForm(form: string, input: LayoutInput, packages: string[], a
         if (!navigated && input.then_flow) {
           const { replayFlow } = await import("./flows.js");
           const flow = await replayFlow(input.project, input.then_flow, target, input.flow_variables ?? {},
-            { attach: true, screen: screen ? { w: screen.width, h: screen.height } : undefined }, signal, log)
+            { attach: true, screen: { w: screen.width, h: screen.height } }, signal, log)
             .catch(error => ({ passed: false, error: errorResult(error) }));
           signal.throwIfAborted();
           if (!flow.passed) {
@@ -249,7 +249,7 @@ async function checkForm(form: string, input: LayoutInput, packages: string[], a
           }
           navigated = true;
         }
-        const [nodes, windows] = await Promise.all([dumpTree(target, signal, 0), listWindows(target, false, signal)]);
+        const [nodes, windows] = await Promise.all([dumpTree(target, signal), listWindows(target, false, signal)]);
         const size = layoutViewport(nodes, app.bundle, windows, screen);
         const check = checkLayout(nodes, size, { bundle: app.bundle, density, min_target_vp: input.min_target_vp, strict_targets: input.strict_targets });
         const selector = assertion?.visible ?? assertion?.hidden;
@@ -322,11 +322,12 @@ export async function layoutCheck(input: LayoutInput, signal: AbortSignal, log: 
   const packages = [...haps, ...hsp].map((p) => p.path);
   const supported = entry.deviceTypes.map((t) => t.toLowerCase());
   const reports: MatrixReport[] = [];
-  const flow = input.then_flow ? (await import("./flows.js")).readFlow(input.project, input.then_flow) : undefined;
-  if (flow) {
+  let flow;
+  if (input.then_flow) {
+    const { readFlow, requireFlowVariables } = await import("./flows.js");
+    flow = readFlow(input.project, input.then_flow);
     invariant(flow.app.bundleName === project.bundleName, "INVALID_INPUT", "Layout flow belongs to a different app");
-    invariant(!Object.entries(flow.variables).some(([key, v]) => v.required && input.flow_variables?.[key] === undefined),
-      "INVALID_INPUT", "Layout flow needs variables. Choose a self-contained flow.");
+    requireFlowVariables(flow, input.flow_variables);
   }
   for (const form of forms) {
     // A foldable is a phone-class device: entry modules declaring only "phone" still install on it.

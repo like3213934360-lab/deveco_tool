@@ -1,16 +1,15 @@
 import crypto from "node:crypto";
-import fs from "node:fs";
-import net from "node:net";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import zlib from "node:zlib";
-import { StringDecoder } from "node:string_decoder";
+import { captureDeviceFile } from "./device-resources.js";
+import { screenshot } from "./ui-media.js";
+import { withAgent, withGestureAgent, type AgentCall } from "./ui-agent.js";
 import { setImmediate as yieldToLoop, setTimeout as delay } from "node:timers/promises";
-import { artifactDir, commitArtifact, saveArtifact, writeExport } from "../core/artifacts.js";
+import { saveArtifact } from "../core/artifacts.js";
 import { config, assetRoot } from "../core/config.js";
 import { errorResult, invariant, ToolError } from "../core/errors.js";
-import { clip, fileTransferCompleted } from "../core/files.js";
-import { assertConnected, deviceInfo, hdc, shell } from "./device.js";
+import { clip } from "../core/files.js";
+import { deviceScreen, shell } from "./device.js";
 
 import type { Selector } from "./selectors.js";
 export type { Selector } from "./selectors.js";
@@ -20,7 +19,7 @@ export { automaticActions, automaticResult, type AutomaticAction, type Automatic
 
 /* --------------------------------- tree --------------------------------- */
 
-export interface Rect { x1: number; y1: number; x2: number; y2: number }
+interface Rect { x1: number; y1: number; x2: number; y2: number }
 export interface UiNode {
   attributes?: Readonly<Record<string, unknown>>;
   i: number;
@@ -65,10 +64,13 @@ export function flatten(raw: unknown): UiNode[] {
       for (let i = cur.value.length - 1; i >= 0; i--) stack.push({ ...cur, value: cur.value[i] });
       continue;
     }
-    if (!cur.value || typeof cur.value !== "object") continue;
+    invariant(cur.value && typeof cur.value === "object", "UI_DUMP_FAILED", "Invalid layout node");
     const node = cur.value as Record<string, unknown>;
-    const attrs = (node.attributes ?? node.$attrs ?? {}) as Record<string, unknown>;
-    const type = String(node.$type ?? attrs.type ?? "");
+    invariant(node.attributes && typeof node.attributes === "object" && !Array.isArray(node.attributes) &&
+      !("$children" in node) && (node.children === undefined || Array.isArray(node.children)),
+      "UI_DUMP_FAILED", "Layout nodes require attributes and a valid child list");
+    const attrs = node.attributes as Record<string, unknown>;
+    const type = String(attrs.type ?? "");
     const bundle = str(attrs.bundleName) ?? cur.bundle;
     const window = str(attrs.hostWindowId ?? attrs.windowId) ?? cur.window;
     const text = [attrs.text, attrs.content, attrs.label, attrs.accessibilityText, attrs.description]
@@ -77,27 +79,28 @@ export function flatten(raw: unknown): UiNode[] {
     nodes.push({
       attributes: attrs,
       i: index, parent: cur.parent, depth: cur.depth,
-      id: str(attrs.id ?? node.$ID), type, key: str(attrs.key ?? attrs.id), text: text ?? "",
-      rect: parseRect(node.$rect ?? attrs.bounds ?? attrs.rect),
+      id: str(attrs.id), type, key: str(attrs.key), text: text ?? "",
+      rect: parseRect(attrs.bounds),
       clickable: flag(attrs.clickable), enabled: flag(attrs.enabled), visible: flag(attrs.visible),
-      checked: flag(attrs.checked ?? attrs.isChecked), selected: flag(attrs.selected ?? attrs.isSelected),
+      checked: flag(attrs.checked), selected: flag(attrs.selected),
       focused: flag(attrs.focused), bundle, window, page: str(attrs.pagePath),
       description: str(attrs.description ?? attrs.accessibilityText) ?? undefined,
       scrollable: flag(attrs.scrollable), long_clickable: flag(attrs.longClickable), checkable: flag(attrs.checkable),
     });
     invariant(nodes.length <= 100000, "UI_TREE_TOO_LARGE", "UI tree exceeds 100000 nodes");
-    const children = node.children ?? node.$children;
+    const children = node.children;
     if (Array.isArray(children))
       for (let i = children.length - 1; i >= 0; i--)
         stack.push({ value: children[i], parent: index, depth: cur.depth + 1, bundle, window });
   }
+  invariant(nodes.length > 0, "UI_DUMP_FAILED", "Empty layout");
   return nodes;
 }
 
 export function select(nodes: UiNode[], s: Selector): UiNode[] {
   const text = s.text?.toLowerCase();
   const type = s.type?.toLowerCase();
-  const mode = s.text_match ?? (s.exact ? "exact" : "contains");
+  const mode = s.text_match ?? "contains";
   const scope = s.within ? new Set(subtree(nodes, s.within).map((n) => n.i)) : undefined;
   const candidates = queryNodes(nodes, s);
   const description = s.description?.toLowerCase();
@@ -179,7 +182,7 @@ export async function consumeRef(target: string, ref: string, signal: AbortSigna
   const hint = "Call ui tree refs=true again and choose a current reference.";
   invariant(snapshot && snapshot.id === match?.[1] && snapshot.shown.has(index) && Date.now() < snapshot.expires,
     "UI_STALE_REF", "Unknown, expired or already consumed UI reference", undefined, hint);
-  const nodes = await dumpTree(target, signal, 0);
+  const nodes = await dumpTree(target, signal);
   const node = nodes[index];
   invariant(snapshots.get(target) === snapshot && Date.now() < snapshot.expires && node?.i === index && usable(node),
     "UI_STALE_REF", "Screen or target changed since the snapshot. No action sent.", undefined, hint);
@@ -236,106 +239,6 @@ export function compact(nodes: UiNode[], options: TreeOptions = {}) {
   return compactTree(nodes, options).tree;
 }
 
-/* ------------------------------ blank screen ------------------------------ */
-
-/** Strict bounded PNG decoder: 8-bit grayscale/RGB/RGBA, non-interlaced. */
-export function pngGray(buf: Buffer): { width: number; height: number; gray: Uint8Array } | undefined {
-  try {
-    if (buf.length < 33 || !buf.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return undefined;
-    let offset = 8, width = 0, height = 0, colorType = 0, depth = 0;
-    let ended = false, dataEnded = false;
-    const idat: Buffer[] = [];
-    while (offset + 12 <= buf.length) {
-      const length = buf.readUInt32BE(offset);
-      if (length > buf.length - offset - 12) return undefined;
-      const type = buf.toString("latin1", offset + 4, offset + 8);
-      const data = buf.subarray(offset + 8, offset + 8 + length);
-      if (!/^[A-Za-z]{4}$/.test(type) || zlib.crc32(buf.subarray(offset + 4, offset + 8 + length)) !== buf.readUInt32BE(offset + 8 + length)) return undefined;
-      if (offset === 8 && type !== "IHDR") return undefined;
-      if (type === "IHDR") {
-        if (offset !== 8 || length !== 13) return undefined;
-        width = data.readUInt32BE(0); height = data.readUInt32BE(4); depth = data[8]!; colorType = data[9]!;
-        if (data[10] || data[11] || data[12]) return undefined;
-      } else if (type === "IDAT") { if (dataEnded) return undefined; idat.push(data); }
-      else if (type === "IEND") { if (length || !idat.length) return undefined; ended = true; offset += 12; break; }
-      else {
-        if (idat.length) dataEnded = true;
-        if (type === "PLTE") { if (idat.length || colorType === 0 || !length || length % 3 || length > 768) return undefined; }
-        else if (type[0] === type[0]!.toUpperCase()) return undefined;
-      }
-      offset += 12 + length;
-    }
-    const channels = colorType === 0 ? 1 : colorType === 2 ? 3 : colorType === 6 ? 4 : 0;
-    if (!ended || offset !== buf.length || !channels || depth !== 8 || !width || !height || width * height > 4_000_000) return undefined;
-    const stride = width * channels;
-    const expected = (stride + 1) * height;
-    const raw = zlib.inflateSync(Buffer.concat(idat), { maxOutputLength: expected });
-    if (raw.length !== expected) return undefined;
-    const pixels = Buffer.alloc(stride * height);
-    for (let y = 0; y < height; y++) {
-      const filter = raw[y * (stride + 1)]!;
-      if (filter > 4) return undefined;
-      const line = raw.subarray(y * (stride + 1) + 1, (y + 1) * (stride + 1));
-      const out = pixels.subarray(y * stride, (y + 1) * stride);
-      const prev = y ? pixels.subarray((y - 1) * stride, y * stride) : undefined;
-      for (let i = 0; i < stride; i++) {
-        const a = i >= channels ? out[i - channels]! : 0, b = prev ? prev[i]! : 0, c = prev && i >= channels ? prev[i - channels]! : 0;
-        const x = line[i]!;
-        let predictor = 0;
-        if (filter === 1) predictor = a;
-        else if (filter === 2) predictor = b;
-        else if (filter === 3) predictor = (a + b) >> 1;
-        else if (filter === 4) { const p = a + b - c, pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c); predictor = pa <= pb && pa <= pc ? a : pb <= pc ? b : c; }
-        out[i] = (x + predictor) & 0xff;
-      }
-    }
-    const gray = new Uint8Array(width * height);
-    for (let i = 0; i < width * height; i++) gray[i] = channels === 1 ? pixels[i]! : (pixels[i * channels]! * 299 + pixels[i * channels + 1]! * 587 + pixels[i * channels + 2]! * 114) / 1000;
-    return { width, height, gray };
-  } catch { return undefined; }
-}
-
-/** A screen is blank when, ignoring status/navigation bars, ≥99.8% of pixels match the dominant shade. */
-export function blankScore(image: { width: number; height: number; gray: Uint8Array }) {
-  const top = Math.floor(image.height * 0.06), bottom = Math.floor(image.height * 0.96);
-  const hist = new Uint32Array(256);
-  for (let y = top; y < bottom; y++) for (let x = 0; x < image.width; x++) hist[image.gray[y * image.width + x]!]!++;
-  const total = (bottom - top) * image.width;
-  let peak = 0;
-  for (let v = 0; v < 256; v++) if (hist[v]! > hist[peak]!) peak = v;
-  let near = 0;
-  for (let v = Math.max(0, peak - 6); v <= Math.min(255, peak + 6); v++) near += hist[v]!;
-  const uniform = near / total;
-  return { uniform: Math.round(uniform * 10000) / 10000, blank: uniform >= 0.998 };
-}
-
-/** Upstream `run` smoke parity (FAIL_BLANK): one tiny PNG snapshot, decoded in-process. */
-export async function blankScreen(target: string, signal?: AbortSignal) {
-  const remote = `/data/local/tmp/deveco-blank-${crypto.randomBytes(4).toString("hex")}.png`;
-  const local = path.join(artifactDir(), `blank-${crypto.randomBytes(4).toString("hex")}.png`);
-  try {
-    const known = nativeSizes.get(target);
-    const h = known ? Math.round((known.h * 128) / known.w) : 256;
-    const shot = await shell(target, ["snapshot_display", "-f", remote, "-t", "png", "-w", "128", "-h", String(h)], signal, 20000);
-    if (!/success/i.test(shot.stdout)) return undefined;
-    await hdc(["-t", target, "file", "recv", remote, local], signal, 20000, true);
-    const image = pngGray(fs.readFileSync(local));
-    return image ? blankScore(image) : undefined;
-  } catch {
-    return undefined; // the smoke check is best-effort; never fail a launch because of it
-  } finally {
-    fs.rmSync(local, { force: true });
-    await shell(target, ["rm", "-f", remote], undefined, 5000).catch(() => {}); // awaited: the host may exit right after this call
-  }
-}
-
-/** Copy a produced file to a user-chosen absolute path (file, or directory => keep the name). */
-function saveCopy(file: string, target: string) {
-  invariant(path.isAbsolute(target), "INVALID_INPUT", "save_path must be an absolute path");
-  const dest = fs.existsSync(target) && fs.statSync(target).isDirectory() ? path.join(target, path.basename(file)) : target;
-  return writeExport(dest, (temporary) => fs.promises.copyFile(file, temporary, fs.constants.COPYFILE_EXCL));
-}
-
 /* -------------------------------- windows -------------------------------- */
 
 export interface WindowInfo { id: number; name: string; pid: number; display: number; type: number; focused: boolean; bounds?: number[]; visible: boolean }
@@ -344,119 +247,104 @@ export interface WindowInfo { id: number; name: string; pid: number; display: nu
 export function parseWindows(raw: string): WindowInfo[] {
   const lines = raw.split("\n");
   const header = lines.findIndex((l) => l.trimStart().startsWith("WindowName"));
-  if (header < 0) return [];
-  const focus = Number(/Focus window:\s*(\d+)/.exec(raw)?.[1]);
+  const focus = Number(/^[ \t]*Focus window:[ \t]*(-?\d+)[ \t]*\r?$/m.exec(raw)?.[1]);
   const displayFocus = new Map([...raw.matchAll(/^\s*DisplayId:\s*(\d+)\s+WindowId:\s*(-?\d+)\s*$/gm)]
     .map(([, display, id]) => [Number(display), Number(id)]));
+  invariant(header >= 0 && (Number.isInteger(focus) || displayFocus.size), "DEVICE_OUTPUT_INVALID", "Incomplete window inventory");
   const out: WindowInfo[] = [];
   let visible = true;
   for (const line of lines.slice(header + 1)) {
     const t = line.trim();
     if (/^-{5,}$/.test(t)) { visible = false; continue; } // below the separator: hidden windows
-    if (/^(Focus window|All Focus|Total window)/.test(t)) break;
+    if (/^(Focus window|All Focus|Total window|DisplayId:)/.test(t)) break;
     if (t.startsWith("WindowName")) { visible = true; continue; }
     if (!t || /^(?:-+)?ScreenGroup/.test(t)) continue;
     const tok = t.split(/\s+/);
-    if (tok.length < 5) continue;
+    invariant(tok.length >= 5, "DEVICE_OUTPUT_INVALID", "Incomplete WindowManager row");
     const [name, display, pid, id, type] = [tok[0]!, Number(tok[1]), Number(tok[2]), Number(tok[3]), Number(tok[4])];
-    if (![display, pid, id, type].every(Number.isFinite)) continue;
+    invariant([display, pid, id, type].every(Number.isSafeInteger), "DEVICE_OUTPUT_INVALID", "Invalid WindowManager row");
     const rect = /\[\s*(-?\d+)\s+(-?\d+)\s+(\d+)\s+(\d+)\s*\]/.exec(t);
     out.push({ id, name, pid, display, type, focused: id === (displayFocus.get(display) ?? focus), visible, ...(rect ? { bounds: rect.slice(1, 5).map(Number) } : {}) });
   }
   return out;
 }
 
-export async function listWindows(target: string, all = false, signal?: AbortSignal) {
-  const dump = await shell(target, ["hidumper", "-s", "WindowManagerService", "-a", "-a"], signal, 15000);
-  invariant(dump.code === 0 && !dump.truncated, "DEVICE_OUTPUT_INVALID", "Window table unavailable or truncated");
+export async function listWindows(target: string, all = false, signal?: AbortSignal, timeoutMs = 15000) {
+  const dump = await shell(target, ["hidumper", "-s", "WindowManagerService", "-a", "-a"], signal, timeoutMs);
+  invariant(dump.code === 0 && !dump.truncated && !dump.stderr.trim(), "DEVICE_OUTPUT_INVALID", "Window table unavailable or truncated");
   const windows = parseWindows(dump.stdout);
   // Type 1 = application main window (upstream convention); system windows are 2000+.
   return all ? windows : windows.filter((w) => w.type < 2000 || w.focused);
 }
 
 /** Inspect the launched process's focused window with the same geometry rules as DevEco CLI. */
-export async function launchOverlap(target: string, pid: number, bundle: string, signal: AbortSignal) {
-  try {
-    const windows = (await listWindows(target, true, signal)).filter(w => w.pid === pid && w.focused && w.visible);
-    if (windows.length !== 1) return { status: "inconclusive", reason: "no unique focused window for the launched process" };
-    const win = windows[0]!;
-    const nodes = await dumpTree(target, signal, 0, { window: win.id, display: win.display });
-    const own = nodes.filter(n => n.window === String(win.id) && n.bundle === bundle);
-    if (!own.length || own.length > 512 || own.some(n => n.depth > 64))
-      return { status: "inconclusive", reason: "window identity missing or layout exceeds analysis budget", nodes: own.length };
-    type Tree = { attributes: UiNode["attributes"]; children: Tree[] };
-    const roots: Tree[] = [], byId = new Map<number, Tree>();
-    for (const n of own) {
-      const item: Tree = { attributes: n.attributes, children: [] };
-      (byId.get(n.parent ?? -1)?.children ?? roots).push(item);
-      byId.set(n.i, item);
-    }
-    const { analyzeOverlap } = await import(pathToFileURL(path.join(assetRoot, "resources/vendor/smoke-overlap.mjs")).href);
-    const analysis: { noBounds: boolean; hits: { confidence: number }[] } = analyzeOverlap(roots.length === 1 ? roots[0] : { children: roots });
-    if (analysis.noBounds) return { status: "inconclusive", reason: "window has no geometry" };
-    // Geometry alone cannot establish who receives a tap. Retain the ranked evidence even on a pass.
-    const warnings = analysis.hits.filter(hit => hit.confidence < 1).length;
-    return { status: analysis.hits.some(hit => hit.confidence >= 1) ? "failed" : "passed", window: win.id, display: win.display, hits: analysis.hits,
-      ...(warnings ? { warnings, hint: "Possible occlusion. Verify the intended control with ui act and an explicit ui assert before treating it as blocked." } : {}) };
-  } catch (error) {
-    signal.throwIfAborted();
-    return { status: "inconclusive", error: errorResult(error) };
+export async function launchOverlap(target: string, pid: number, bundle: string, table: string, signal: AbortSignal) {
+  const windows = parseWindows(table).filter(w => w.pid === pid && w.focused && w.visible);
+  if (windows.length !== 1) return { status: "inconclusive", reason: "no unique focused window for the launched process" };
+  const win = windows[0]!;
+  const nodes = await dumpTree(target, signal, { window: win.id, display: win.display });
+  const own = nodes.filter(n => n.window === String(win.id) && n.bundle === bundle);
+  if (!own.length || own.length > 512 || own.some(n => n.depth > 64))
+    return { status: "inconclusive", reason: "window identity missing or layout exceeds analysis budget", nodes: own.length };
+  type Tree = { attributes: UiNode["attributes"]; children: Tree[] };
+  const roots: Tree[] = [], byId = new Map<number, Tree>();
+  for (const n of own) {
+    const item: Tree = { attributes: n.attributes, children: [] };
+    (byId.get(n.parent ?? -1)?.children ?? roots).push(item);
+    byId.set(n.i, item);
   }
+  const { analyzeOverlap } = await import(pathToFileURL(path.join(assetRoot, "resources/vendor/smoke-overlap.mjs")).href);
+  const analysis: { noBounds: boolean; hits: { confidence: number }[] } = analyzeOverlap(roots.length === 1 ? roots[0] : { children: roots });
+  if (analysis.noBounds) return { status: "inconclusive", reason: "window has no geometry" };
+  // Geometry alone cannot establish who receives a tap. Retain the ranked evidence even on a pass.
+  const warnings = analysis.hits.filter(hit => hit.confidence < 1).length;
+  return { status: analysis.hits.some(hit => hit.confidence >= 1) ? "failed" : "passed", window: win.id, display: win.display, hits: analysis.hits,
+    ...(warnings ? { warnings, hint: "Possible occlusion. Verify the intended control with ui act and an explicit ui assert before treating it as blocked." } : {}) };
 }
 
 /** One bounded query after an absent match, never on each poll or a successful visible match. */
 async function missingUiContext(target: string, scope: { window?: number; bundle?: string; display?: number }, signal?: AbortSignal) {
-  try {
-    const dump = await shell(target, ["hidumper", "-s", "WindowManagerService", "-a", "-a"], signal, 3000);
-    invariant(dump.code === 0 && !dump.truncated && /^\s*WindowName\s/m.test(dump.stdout) && /Focus window:\s*-?\d+/.test(dump.stdout),
-      "DEVICE_OUTPUT_INVALID", "Window context is unavailable or incomplete");
-    const windows = parseWindows(dump.stdout), visible = windows.filter((w) => w.visible);
-    const requested = windows.find((w) => w.id === scope.window);
-    const selectedDisplay = scope.display ?? requested?.display;
-    const focused = visible.find((w) => w.focused && (selectedDisplay === undefined || w.display === selectedDisplay));
-    // OpenHarmony wm_common.h WindowType: KEYGUARD=2110, DESKTOP=2001. Names vary by host.
-    const display = selectedDisplay ?? focused?.display;
-    const keyguard = visible.find((w) => w.type === 2110 && (display === undefined || w.display === display));
-    const status = keyguard ? "lockscreen_visible" : focused?.type === 2001 ? "desktop"
-      : focused ? focused.type < 2000 ? "application" : "system_window" : "no_focused_window";
-    return { ui_context: { status, source: "WindowManagerService", focused_window: focused ?? null,
-      visible_app_windows: visible.filter((w) => w.type < 2000).length,
-      ...(keyguard ? { lockscreen_window: keyguard.id } : {}),
-      ...(scope.window !== undefined ? { requested_window_visible: visible.some((w) => w.id === scope.window) } : {}),
-    }, hint: keyguard ? "The lock screen is visible. Unlock the device before checking app controls; a passcode cannot be unlocked remotely."
-      : focused?.type === 2001 ? "The desktop is focused. For app controls, launch/select the intended app; desktop selectors remain valid."
-      : "No selector match in the queried tree. Check the window/bundle scope with ui observe; absence alone does not verify the app state." };
-  } catch (error) {
-    signal?.throwIfAborted();
-    return { ui_context: { status: "unavailable", error: errorResult(error) },
-      hint: "No selector match; window context could not be verified. Inspect ui observe and the context error before changing the selector." };
-  }
+  const windows = await listWindows(target, true, signal, 3000), visible = windows.filter((w) => w.visible);
+  const requested = windows.find((w) => w.id === scope.window);
+  const selectedDisplay = scope.display ?? requested?.display;
+  const focused = visible.find((w) => w.focused && (selectedDisplay === undefined || w.display === selectedDisplay));
+  // OpenHarmony wm_common.h WindowType: KEYGUARD=2110, DESKTOP=2001. Names vary by host.
+  const display = selectedDisplay ?? focused?.display;
+  const keyguard = visible.find((w) => w.type === 2110 && (display === undefined || w.display === display));
+  const status = keyguard ? "lockscreen_visible" : focused?.type === 2001 ? "desktop"
+    : focused ? focused.type < 2000 ? "application" : "system_window" : "no_focused_window";
+  return { ui_context: { status, source: "WindowManagerService", focused_window: focused ?? null,
+    visible_app_windows: visible.filter((w) => w.type < 2000).length,
+    ...(keyguard ? { lockscreen_window: keyguard.id } : {}),
+    ...(scope.window !== undefined ? { requested_window_visible: visible.some((w) => w.id === scope.window) } : {}),
+  }, hint: keyguard ? "The lock screen is visible. Unlock the device before checking app controls; a passcode cannot be unlocked remotely."
+    : focused?.type === 2001 ? "The desktop is focused. For app controls, launch/select the intended app; desktop selectors remain valid."
+    : "No selector match in the queried tree. Check the window/bundle scope with ui observe; absence alone does not verify the app state." };
 }
 
 /* ------------------------------- snapshots ------------------------------- */
 
-const cache = new Map<string, { at: number; nodes: UiNode[] }>();
-const nativeSizes = new Map<string, { w: number; h: number }>();
-
-export async function dumpTree(target: string, signal?: AbortSignal, maxAgeMs = 0, scope: { window?: number; bundle?: string; display?: number; all_windows?: boolean } = {}): Promise<UiNode[]> {
+export async function dumpTree(target: string, signal?: AbortSignal, scope: { window?: number; bundle?: string; display?: number; all_windows?: boolean } = {}): Promise<UiNode[]> {
   signal?.throwIfAborted();
   if (scope.all_windows) {
     // Every window on every display (upstream --all-windows): one unmerged dump per display.
     invariant(scope.window === undefined && scope.display === undefined, "INVALID_INPUT", "all_windows excludes window and display");
     const displays = [...new Set((await listWindows(target, true, signal)).map((w) => w.display))];
     const all: UiNode[] = [];
-    for (const d of displays.length ? displays : [0]) {
+    invariant(displays.length, "EVIDENCE_MISSING", "No displays were identified for the all-windows layout");
+    for (const d of displays) {
       const part = await dumpRaw(target, ["-i", "-d", String(d)], signal);
       all.push(...part.map((n) => ({ ...n, i: n.i + all.length, parent: n.parent === null ? null : n.parent + all.length })));
     }
     return all;
   }
   const scoped = scope.window !== undefined || scope.bundle !== undefined || scope.display !== undefined;
-  const hit = cache.get(target);
-  if (!scoped && maxAgeMs > 0 && hit && Date.now() - hit.at <= maxAgeMs) return hit.nodes;
   const extra: string[] = [];
   if (scope.window !== undefined) extra.push("-w", String(scope.window));
-  else if (scope.bundle && /^[\w.]+$/.test(scope.bundle)) extra.push("-b", scope.bundle);
+  else if (scope.bundle !== undefined) {
+    invariant(/^[\w][\w.]*$/.test(scope.bundle), "INVALID_INPUT", "Invalid bundle name");
+    extra.push("-b", scope.bundle);
+  }
   if (scope.display !== undefined) extra.push("-d", String(scope.display));
   const nodes = await dumpRaw(target, extra, signal);
   if (scope.window !== undefined && scope.bundle) {
@@ -467,104 +355,28 @@ export async function dumpTree(target: string, signal?: AbortSignal, maxAgeMs = 
   if (!scoped) {
     const pending = snapshots.get(target);
     if (pending && (Date.now() >= pending.expires || pending.digest !== digest(nodes))) snapshots.delete(target);
-    cache.set(target, { at: Date.now(), nodes });
   }
   return nodes;
 }
 
-async function dumpRaw(target: string, extra: string[], signal?: AbortSignal): Promise<UiNode[]> {
-  const remote = `/data/local/tmp/deveco-layout-${crypto.randomBytes(4).toString("hex")}.json`;
-  const local = path.join(artifactDir(), `layout-${crypto.randomBytes(4).toString("hex")}.json`);
-  try {
-    const args = ["uitest", "dumpLayout", "-p", remote, ...extra];
-    const dump = await shell(target, args, signal, 30000);
-    if (/fail|error/i.test(dump.stdout) && !/DumpLayout saved/i.test(dump.stdout)) {
-      await assertConnected(target, signal);
-      throw new ToolError("UI_DUMP_FAILED", `uitest dumpLayout failed: ${dump.stdout.trim().slice(0, 300)}`, undefined, "Make sure the screen is on and unlocked");
-    }
-    const transfer = await hdc(["-t", target, "file", "recv", remote, local], signal, 30000, true);
-    signal?.throwIfAborted();
-    if (!fileTransferCompleted(transfer) || !fs.existsSync(local)) { await assertConnected(target, signal); throw new ToolError("UI_DUMP_FAILED", "Layout file transfer failed"); }
-    return flatten(JSON.parse(fs.readFileSync(local, "utf8")));
-  } finally {
-    fs.rmSync(local, { force: true });
-    await shell(target, ["rm", "-f", remote], undefined, 5000).catch(() => {}); // awaited: the host may exit right after this call
+function decodeLayout(json: string) {
+  try { return flatten(JSON.parse(json)); }
+  catch (error) {
+    if (error instanceof SyntaxError) throw new ToolError("UI_DUMP_FAILED", "Invalid layout JSON");
+    throw error;
   }
 }
+
+async function dumpRaw(target: string, extra: string[], signal?: AbortSignal, input?: { command: string; confirmed: boolean }): Promise<UiNode[]> {
+  const remote = `/data/local/tmp/deveco-layout-${crypto.randomBytes(4).toString("hex")}.json`;
+  invariant(extra.every(arg => /^[\w.-]+$/.test(arg)), "INVALID_INPUT", "Invalid dump scope");
+  const create = 'uitest dumpLayout -p "$p" ' + extra.join(" ") + ' >/dev/null';
+  const raw = await captureDeviceFile(target, { kind: "LAYOUT", remote, create, input }, signal);
+  return decodeLayout(raw.toString("utf8"));
+}
+
 export function invalidate(target: string) {
   snapshots.delete(target);
-  cache.delete(target);
-}
-
-type ScreenshotOptions = { format?: "jpeg" | "png"; width?: number; display?: number; save_path?: string; measuredScreen?: { width: number; height: number } };
-type Screenshot = { artifact_id: string; bytes: number; mime: string; saved?: string };
-
-async function finalizedScreenshot(file: string, format: "jpeg" | "png", signal?: AbortSignal) {
-  const handle = await fs.promises.open(file, "r");
-  try {
-    const { size } = await handle.stat();
-    const png = format === "png";
-    if (size < (png ? 45 : 16)) return false;
-    const head = Buffer.alloc(png ? 24 : 3), tail = Buffer.alloc(png ? 12 : 2);
-    const [start, end] = await Promise.all([handle.read(head, 0, head.length, 0), handle.read(tail, 0, tail.length, size - tail.length)]);
-    signal?.throwIfAborted();
-    if (start.bytesRead !== head.length || end.bytesRead !== tail.length) return false;
-    return png ? head.subarray(0, 16).toString("hex") === "89504e470d0a1a0a0000000d49484452"
-      && head.readUInt32BE(16) > 0 && head.readUInt32BE(20) > 0 && tail.toString("hex") === "0000000049454e44ae426082"
-      : head.toString("hex") === "ffd8ff" && tail.toString("hex") === "ffd9";
-  } finally { await handle.close(); }
-}
-
-export function screenshot(target: string, options: ScreenshotOptions & { artifactOnly: true }, signal?: AbortSignal): Promise<Screenshot>;
-export function screenshot(target: string, options?: ScreenshotOptions, signal?: AbortSignal): Promise<Screenshot & { data: string }>;
-export async function screenshot(target: string, options: ScreenshotOptions & { artifactOnly?: boolean } = {}, signal?: AbortSignal) {
-  const format = options.format ?? "jpeg";
-  const remote = `/data/local/tmp/deveco-shot-${crypto.randomBytes(4).toString("hex")}.${format}`;
-  const mime = format === "png" ? "image/png" : "image/jpeg";
-  const id = `a_${crypto.randomBytes(8).toString("hex")}`;
-  const local = path.join(artifactDir(), `${id}.${format === "png" ? "png" : "jpg"}`);
-  const capture = async (args: string[]) => {
-    const result = await shell(target, args, signal, 30000);
-    if (result.code !== 0 || !/success/i.test(result.stdout) || /\[Fail\]|\bfailed\b/i.test(result.stdout + result.stderr)) {
-      await assertConnected(target, signal);
-      throw new ToolError("SCREENSHOT_FAILED", "snapshot_display did not confirm a screenshot", { output: clip(result.stdout + result.stderr, 300) },
-        "Check whether the selected display is awake and unlocked");
-    }
-    return result;
-  };
-  let committed = false;
-  try {
-    const args = ["snapshot_display", "-f", remote, "-t", format, ...(options.display !== undefined ? ["-i", String(options.display)] : [])];
-    // Downscale on-device: bytes drive token cost; ~1080px wide keeps text legible.
-    // The native size is cached per device so a single capture is usually enough.
-    const width = options.width ?? 1080;
-    const screenKey = options.display ? `${target}/${options.display}` : target;
-    // A fresh matrix measurement supersedes the previous fold state's aspect ratio.
-    const known = options.measuredScreen ? { w: options.measuredScreen.width, h: options.measuredScreen.height } : nativeSizes.get(screenKey);
-    if (known && known.w > width) args.push("-w", String(width), "-h", String(Math.round((known.h * width) / known.w)));
-    const probe = await capture(args);
-    const native = /process:[^\n]*?width:\s*(\d+)[^\n]*?height:\s*(\d+)/i.exec(probe.stdout) ?? /width:\s*(\d+)[^\n]*?height:\s*(\d+)/i.exec(probe.stdout);
-    if (native) {
-      const size = { w: Number(native[1]), h: Number(native[2]) };
-      nativeSizes.set(screenKey, size);
-      if (!known && size.w > width)
-        await capture([...args, "-w", String(width), "-h", String(Math.round((size.h * width) / size.w))]);
-    }
-    const transfer = await hdc(["-t", target, "file", "recv", remote, local], signal, 30000, true);
-    if (!fileTransferCompleted(transfer) || !fs.existsSync(local)) {
-      await assertConnected(target, signal);
-      throw new ToolError("SCREENSHOT_FAILED", "Screenshot transfer failed", { output: clip(transfer.stdout + transfer.stderr, 300) });
-    }
-    invariant(await finalizedScreenshot(local, format, signal), "SCREENSHOT_FAILED", `Screenshot is not a finalized ${format.toUpperCase()} file`);
-    const data = options.artifactOnly ? undefined : await fs.promises.readFile(local, { signal });
-    const saved = options.save_path ? await saveCopy(local, options.save_path) : undefined;
-    const artifact = await commitArtifact(id, local, mime);
-    committed = true;
-    return { artifact_id: artifact.artifact_id, bytes: artifact.bytes, mime, ...(data ? { data: data.toString("base64") } : {}), ...(saved ? { saved } : {}) };
-  } finally {
-    if (!committed) fs.rmSync(local, { force: true });
-    await shell(target, ["rm", "-f", remote], undefined, 5000).catch(() => {}); // awaited: the host may exit right after this call
-  }
 }
 
 /* -------------------------------- actions -------------------------------- */
@@ -576,7 +388,7 @@ export type Action = { window?: number; display?: number } & (
   | { action: "scroll"; direction: "up" | "down" | "left" | "right"; speed?: number; selector?: Selector }
   | { action: "scroll_start" | "scroll_end" | "scroll_find"; selector: Selector; to?: Selector; direction?: "up" | "down" | "left" | "right"; speed?: number; scrollOffset?: number; timeoutMs?: number }
   | { action: "key"; key: string }
-  | { action: "input"; x: number; y: number; text: string; append?: boolean }
+  | { action: "input"; x: number; y: number; text: string; append?: boolean; selector?: Selector }
   | { action: "clear_text"; x?: number; y?: number; selector?: Selector }
   | { action: "type"; text: string }
   | { action: "keys"; keys: string[] }
@@ -589,6 +401,11 @@ export type Action = { window?: number; display?: number } & (
 export const windowActions = new Set(["click", "double_click", "long_click", "input", "type", "clear_text", "swipe", "drag", "fling", "scroll", "pinch", "rotate"]);
 
 const keyAliases: Record<string, string> = { back: "Back", home: "Home", power: "Power", enter: "2054", delete: "2055", backspace: "2055", tab: "2049", menu: "2067", volume_up: "16", volume_down: "17" };
+export function singleKey(key: string) {
+  const code = keyAliases[key.toLowerCase()] ?? key;
+  return typeof code === "string" && /^(Back|Home|Power|\d{1,5})$/.test(code) ? code : undefined;
+}
+
 /** Keys usable in chords (OpenHarmony KeyCode values). */
 const chordKeys: Record<string, number> = {
   ctrl: 2072, ctrl_left: 2072, ctrl_right: 2073, shift: 2047, shift_left: 2047, shift_right: 2048, alt: 2045, alt_left: 2045, alt_right: 2046,
@@ -602,7 +419,7 @@ export function chordCodes(keys: string[]): number[] {
   invariant(keys.length >= 1 && keys.length <= 3, "INVALID_INPUT", "keys: 1 to 3 keys, e.g. [\"ctrl\", \"c\"]");
   return keys.map((k) => {
     const code = /^\d{1,5}$/.test(k) ? Number(k) : chordKeys[k.toLowerCase()];
-    invariant(code !== undefined, "INVALID_INPUT", `Unknown key ${k}`, { keys: Object.keys(chordKeys).slice(0, 40) });
+    invariant(typeof code === "number", "INVALID_INPUT", `Unknown key ${k}`, { keys: Object.keys(chordKeys).slice(0, 40) });
     return code;
   });
 }
@@ -625,8 +442,8 @@ function uiInput(a: Action): string[] {
     case "fling": return ["fling", String(a.x), String(a.y), String(a.x2), String(a.y2), String(a.speed ?? 600)];
     case "scroll": return ["dircFling", String({ left: 0, right: 1, up: 2, down: 3 }[a.direction]), String(a.speed ?? 600)];
     case "key": {
-      const key = keyAliases[a.key.toLowerCase()] ?? a.key;
-      invariant(/^(Back|Home|Power|\d{1,5})$/.test(key), "INVALID_INPUT", `Unknown key ${a.key}`, { aliases: Object.keys(keyAliases) });
+      const key = singleKey(a.key);
+      invariant(key, "INVALID_INPUT", `Unknown key ${a.key}`, { aliases: Object.keys(keyAliases) });
       return ["keyEvent", key];
     }
     case "type": return ["text", deviceText(a.text)];
@@ -652,7 +469,11 @@ function mouseRequest(a: Extract<Action, { action: `mouse_${string}` }>): { api:
   }
 }
 
-const uiInputOk = (out: string, code: number | null) => code === 0 && (!out || /No Error|success/i.test(out));
+function requireInput(result: Awaited<ReturnType<typeof shell>>) {
+  invariant(result.code === 0 && !result.truncated && !result.stderr && result.stdout.trim() === "No Error",
+    "UI_ACTION_FAILED", "Missing uiInput success receipt", { outcome: "unknown", output: clip(result.stdout || result.stderr, 300) },
+    "Inspect the UI before repeating this action");
+}
 
 export async function visibleWindow(target: string, id: number, display?: number, signal?: AbortSignal) {
   const windows = await listWindows(target, true, signal);
@@ -682,7 +503,7 @@ export async function diagnoseScreen(target: string, bundle: string, scope: { wi
   const json = async (data: unknown) => (await saveArtifact(JSON.stringify(data), "application/json")).artifact_id;
   const captures = await Promise.all([
     capture("screenshot", async () => (await screenshot(target, { display: window.display, format: "png", artifactOnly: true }, captureSignal)).artifact_id),
-    capture("layout", async () => json(await dumpTree(target, captureSignal, 0, layoutScope))),
+    capture("layout", async () => json(await dumpTree(target, captureSignal, layoutScope))),
     capture("windows", () => json(windows)),
     capture("installed_bundle", async () => json(await appControl(target, { operation: "info", bundle }, captureSignal))),
     capture("app_log", async () => json(await hilog(target, { bundle, lines: 200 }, captureSignal))),
@@ -692,7 +513,7 @@ export async function diagnoseScreen(target: string, bundle: string, scope: { wi
   return { ...result, manifest_artifact: await json(result) };
 }
 
-export async function requireActionWindow(target: string, id: number, signal?: AbortSignal, options: { allowUnfocused?: boolean; display?: number } = {}) {
+async function requireActionWindow(target: string, id: number, signal?: AbortSignal, options: { allowUnfocused?: boolean; display?: number } = {}) {
   const match = await visibleWindow(target, id, options.display, signal);
   invariant(match.bounds && match.bounds[2]! > 0 && match.bounds[3]! > 0, "EVIDENCE_MISSING", `Window ${id} has no input bounds`);
   invariant(match.focused || options.allowUnfocused, "CONFLICT", `Window ${id} must have focus before sending keyboard input`);
@@ -700,7 +521,7 @@ export async function requireActionWindow(target: string, id: number, signal?: A
 }
 
 /** The merged, filtered UiTest tree reports the exposed bounds and owning window on a display. */
-export function checkExposedGesture(nodes: UiNode[], window: number, points: number[][]) {
+function checkExposedGesture(nodes: UiNode[], window: number, points: number[][]) {
   invariant(points.length, "CONFLICT", "Input to an unfocused window needs an exposed point");
   const id = String(window), visible = nodes.filter(n => n.window && n.visible !== false && n.rect && n.rect.x2 > n.rect.x1 && n.rect.y2 > n.rect.y1);
   const inside = (p: number[], r: Rect) => p[0]! >= r.x1 && p[0]! < r.x2 && p[1]! >= r.y1 && p[1]! < r.y2;
@@ -778,13 +599,17 @@ export async function acceptAgreements(target: string, signal?: AbortSignal, ini
   const { auto_accept_ui_agreements: agreements, auto_complete_ui_onboarding: onboarding } = config();
   if (!agreements && !onboarding) return { nodes: initial, accepted: [] as { text: string; kind: string }[] };
   const { resolveAgreements } = await import("./agreements.js");
-  return resolveAgreements(initial ?? await dumpTree(target, signal, 1500, { display }), {
-    settleMs, agreements, onboarding,
-    read: async () => { await new Promise((r) => setTimeout(r, 500)); invalidate(target); return dumpTree(target, signal, 0, { display }); },
+  // The first post-input read is part of the settling period, even over a slow transport.
+  const started = performance.now();
+  if (!initial && settleMs) await delay(Math.min(250, settleMs), undefined, { signal });
+  const nodes = initial ?? await dumpTree(target, signal, { display });
+  return resolveAgreements(nodes, {
+    settleMs: Math.max(0, settleMs - (performance.now() - started)), agreements, onboarding,
+    read: async () => { await delay(500, undefined, { signal }); invalidate(target); return dumpTree(target, signal, { display }); },
     click: async (node) => {
       const point = center(node);
       const r = await shell(target, ["uitest", "uiInput", "click", String(point.x), String(point.y), ...(display === undefined ? [] : [String(display)])], signal, 15000);
-      invariant(uiInputOk((r.stdout + r.stderr).trim(), r.code), "UI_ACTION_FAILED", "Automatic UI click failed");
+      requireInput(r);
       invalidate(target);
     },
   }, signal);
@@ -799,10 +624,39 @@ export function scrollGesture(rect: Rect, direction: "up" | "down" | "left" | "r
     x2: Math.round(rect.x1 + w * (horizontal ? end : .5)), y2: Math.round(rect.y1 + h * (horizontal ? .5 : end)), speed };
 }
 
+async function clearFocusedText(target: string, display: number | undefined, signal?: AbortSignal) {
+  const [ctrl, keyA, backspace] = chordCodes(["ctrl", "a", "backspace"]);
+  if (display) return withAgent(target, signal, async (call, driver) => {
+    await call("Driver.triggerCombineKeys", driver, [ctrl, keyA, 0, display]);
+    await call("Driver.triggerKey", driver, [backspace, display]);
+  });
+
+  // Keep Ctrl+A and Backspace in one keyboard invocation, including the selection delay.
+  const command = `uinput -K -d ${ctrl} -d ${keyA} -u ${keyA} -u ${ctrl} -i 250 -d ${backspace} -u ${backspace}`;
+  const result = await shell(target, [command], signal, 15000);
+  const expected = [keyA, ctrl, backspace].map(code => `you raised the key ${code}`).join("\n");
+  invariant(result.code === 0 && !result.truncated && !result.stderr && result.stdout.trim().replaceAll("\r\n", "\n") === expected,
+    "UI_ACTION_FAILED", "Text selection and deletion were not confirmed",
+    { outcome: "unknown", output: clip(result.stdout || result.stderr, 300) }, "Check the focused field before retrying");
+}
+
+// The root and ancestor containers can be focused too. Only reuse an unambiguous
+// text field from the same observation that supplied the requested point.
+function sameFocusedEditor(nodes: UiNode[] | undefined, field: Extract<Action, { action: "input" | "clear_text" }>) {
+  if (!nodes || !field.selector) return false;
+  const editors = nodes.filter(n => n.focused && (n.type === "TextInput" || n.type === "TextArea"));
+  const node = editors[0];
+  if (editors.length !== 1 || !node?.rect || node.visible === false || node.enabled === false) return false;
+  const hits = select(nodes, field.selector);
+  const point = center(node);
+  return hits.length === 1 && hits[0] === node && point.x === field.x && point.y === field.y;
+}
+
 /** One caller-owned, same-action observation. Never serialize the raw tree in a tool result. */
 export interface ActionObservation { window?: number; display?: number; nodes?: UiNode[] }
 
 export async function act(target: string, a: Action, signal?: AbortSignal, exactSnapshot = false, observation?: ActionObservation) {
+  const prepared = observation?.nodes;
   if (observation) delete observation.nodes;
   invariant(a.window === undefined || windowActions.has(a.action), "INVALID_INPUT", `${a.action} cannot be scoped to a window`);
   invariant(a.display === undefined || a.window !== undefined, "INVALID_INPUT", "A display-scoped action requires a window");
@@ -814,10 +668,14 @@ export async function act(target: string, a: Action, signal?: AbortSignal, exact
   const displayScope = inputWindow ? inputWindow.display : undefined;
   invariant(!inputWindow?.display || a.action !== "long_click" || a.durationMs === undefined, "CAPABILITY_UNAVAILABLE",
     "Custom press duration is unavailable on a secondary display; omit duration_ms to use its default");
+  // Only the current caller can supply a display it already checked. Refs authorize one exact interaction.
+  const consent = exactSnapshot || prepared ? { nodes: prepared, accepted: [] as { text: string; kind: string }[] }
+    : await acceptAgreements(target, signal, undefined, 0, displayScope);
+  const initial = scoped === undefined ? consent.nodes : undefined;
   const scroll = a.action === "scroll" && a.selector ? a : undefined;
   let before: string | undefined;
   if (scroll) {
-    const nodes = await dumpTree(target, signal, 0, { window: scoped, display: displayScope }), matches = select(nodes, scroll.selector!);
+    const nodes = initial ?? await dumpTree(target, signal, { window: scoped, display: displayScope }), matches = select(nodes, scroll.selector!);
     invariant(matches.length === 1, matches.length ? "UI_AMBIGUOUS" : "UI_NOT_FOUND", "Scroll requires exactly one visible target", { selector: scroll.selector, matches: matches.length });
     const node = matches[0]!;
     before = treeSignature(subtree(nodes, node.i));
@@ -829,21 +687,24 @@ export async function act(target: string, a: Action, signal?: AbortSignal, exact
     if ("x2" in a) points.push([a.x2, a.y2]);
     invariant(points.every(([x, y]) => x! >= left! && x! < left! + width! && y! >= top! && y! < top! + height!),
       "UI_NO_BOUNDS", `Gesture points must be inside window ${scoped}`, { bounds: inputWindow.bounds });
-    if (!inputWindow.focused) checkExposedGesture(await dumpTree(target, signal, 0, { display: inputWindow.display }), scoped, points);
+    if (!inputWindow.focused) checkExposedGesture(await dumpTree(target, signal, { display: inputWindow.display }), scoped, points);
   }
-  // A reference authorizes this one interaction on exactly the observed screen.
-  const consent = exactSnapshot ? { accepted: [] as { text: string; kind: string }[] } : await acceptAgreements(target, signal, undefined, 0, displayScope);
-  const completed = async (result: { performed: string; method?: string }) => {
+  const completed = async (result: { performed: string; method?: string }, command?: string) => {
+    const input = command ? { command, confirmed: false } : undefined;
     try {
-      // Input preparation can have repopulated the cache before the final key or paste.
       invalidate(target);
-      const settled = exactSnapshot ? undefined : await acceptAgreements(target, signal, undefined, 1000, displayScope);
+      // UiTest waits for idle on dump. Count that read towards the setup window.
+      const start = performance.now();
+      const next = input ? await dumpRaw(target, [], signal, input) : undefined;
+      const settle = a.action === "mouse_move" ? 250 : 1000;
+      const settled = exactSnapshot ? undefined : await acceptAgreements(target, signal, next,
+        Math.max(0, settle - (performance.now() - start)), displayScope);
       if (settled) consent.accepted.push(...settled.accepted);
       // Automatic setup observes a whole display. A window-specific result needs its own dump.
       let nodes = scoped === undefined ? settled?.nodes : undefined;
       let motion;
       if (scroll) {
-        nodes ??= await dumpTree(target, signal, 0, { window: scoped, display: displayScope });
+        nodes ??= await dumpTree(target, signal, { window: scoped, display: displayScope });
         const matches = select(nodes, scroll.selector!), node = matches.length === 1 ? matches[0] : undefined;
         motion = { selector: scroll.selector, status: !node ? "target_unresolved" : treeSignature(subtree(nodes, node.i)) !== before ? "changed" : "unchanged",
           scope: "selected-subtree", note: "Visible subtree change is evidence of motion, not proof of business correctness" };
@@ -852,6 +713,7 @@ export async function act(target: string, a: Action, signal?: AbortSignal, exact
       if (nodes && observation && !exactSnapshot && scoped === observation.window && displayScope === observation.display) observation.nodes = nodes;
       return { ...result, ...(scroll ? { performed: "scroll", method: "bounded-swipe", motion } : {}), ...automaticResult(consent.accepted) };
     } catch (error) {
+      if (input && !input.confirmed) throw error;
       throw new ToolError("UI_OBSERVATION_FAILED", "Action completed but its subsequent UI observation failed", {
         action_completed: true, performed: scroll ? "scroll" : result.performed, ...automaticResult(consent.accepted), observation_error: errorResult(error),
       }, "Inspect the UI before repeating this action");
@@ -861,34 +723,21 @@ export async function act(target: string, a: Action, signal?: AbortSignal, exact
   if (a.action === "clear_text" || a.action === "input" && (!a.append || inputWindow)) {
     const clear = a.action === "clear_text" || !a.append;
     invariant((a.x === undefined) === (a.y === undefined), "INVALID_INPUT", "Clearing needs both x,y or neither");
-    const focus = a.x !== undefined ? [["click", String(a.x), String(a.y), ...(inputWindow ? [String(inputWindow.display)] : [])]] : [];
-    const secondary = inputWindow && inputWindow.display !== 0;
-    const clearKeys = clear && !secondary ? [["keyEvent", "2072", "2017"], ["keyEvent", "2055"]] : [];
-    for (const args of [...focus, ...clearKeys]) {
-      const r = await shell(target, ["uitest", "uiInput", ...args], signal, 15000);
-      invariant(uiInputOk((r.stdout + r.stderr).trim(), r.code), "UI_ACTION_FAILED", `Preparing the input field failed: ${r.stdout.trim()}`);
-      await new Promise((resolve) => setTimeout(resolve, 250));
-      if (args[0] === "click") {
-        const setup = await acceptAgreements(target, signal, undefined, 1000, displayScope);
-        consent.accepted.push(...setup.accepted);
-        if (scoped !== undefined) await requireActionWindow(target, scoped, signal, { display: displayScope });
-        if (setup.accepted.length && scoped !== undefined) {
-          invariant(a.action === "clear_text" && a.selector, "UI_OBSERVATION_FAILED", "Input setup changed the UI. Select the field again");
-          const nodes = await dumpTree(target, signal, 0, { window: scoped, display: displayScope });
-          const field = requireMatch(select(nodes, a.selector), a.selector);
-          if (!field.focused) {
-            const point = center(field);
-            const click = await shell(target, ["uitest", "uiInput", "click", String(point.x), String(point.y), String(inputWindow!.display)], signal, 15000);
-            invariant(uiInputOk((click.stdout + click.stderr).trim(), click.code), "UI_ACTION_FAILED", "Cannot return focus to the requested field");
-            await requireActionWindow(target, scoped, signal, { display: displayScope });
-          }
-        }
+    if (a.x !== undefined && !(clear && sameFocusedEditor(initial, a))) {
+      const focus = ["uitest", "uiInput", "click", String(a.x), String(a.y), ...(inputWindow ? [String(inputWindow.display)] : [])];
+      requireInput(await shell(target, focus, signal, 15000));
+      const setup = await acceptAgreements(target, signal, undefined, 1000, displayScope);
+      consent.accepted.push(...setup.accepted);
+      if (scoped !== undefined) await requireActionWindow(target, scoped, signal, { display: displayScope });
+      if (setup.accepted.length) {
+        const nodes = scoped === undefined ? setup.nodes : await dumpTree(target, signal, { window: scoped, display: displayScope });
+        invariant(sameFocusedEditor(nodes, a), "UI_OBSERVATION_FAILED", "Input focus changed during setup. Select the field again",
+          { action_completed: false, focus_clicked: true, ...automaticResult(setup.accepted) });
       }
+      // With automatic checks disabled there was no post-click observation.
+      if (!setup.nodes) await delay(250, undefined, { signal });
     }
-    if (clear && secondary) await withAgent(target, signal, async (call, driver) => {
-      await call("Driver.triggerCombineKeys", driver, [2072, 2017, 0, inputWindow.display]);
-      await call("Driver.triggerKey", driver, [2055, inputWindow.display]);
-    });
+    if (clear) await clearFocusedText(target, displayScope, signal);
   }
   if (a.action === "clear_text") return completed({ performed: a.action });
   if (a.action === "long_click" && a.durationMs !== undefined) {
@@ -896,7 +745,7 @@ export async function act(target: string, a: Action, signal?: AbortSignal, exact
     return { ...await completed({ performed: a.action, method: "uinput" }), duration_ms: a.durationMs };
   }
   if (a.action === "pinch" || a.action === "rotate") {
-    await twoFingerGesture(target, a, inputWindow, signal);
+    await twoFingerGesture(target, a, inputWindow, signal, initial);
     return completed({ performed: a.action, method: "uitest-agent" });
   }
   if (a.action === "scroll_start" || a.action === "scroll_end" || a.action === "scroll_find") {
@@ -905,7 +754,7 @@ export async function act(target: string, a: Action, signal?: AbortSignal, exact
       const element = await layoutScroll(target, a, a.to, signal);
       return { ...await completed({ performed: a.action, method: "uitest-layout" }), scroll_match: describe(element) };
     }
-    await nativeScroll(target, a, match, signal);
+    await nativeScroll(target, a, match, signal, initial);
     return completed({ performed: a.action, method: "uitest-agent" });
   }
   if (a.action === "input" && /[^\x20-\x7e]|['"`]/.test(a.text)) {
@@ -926,17 +775,16 @@ export async function act(target: string, a: Action, signal?: AbortSignal, exact
     // For non-primary displays UiTest needs the step length before the display ID.
     if (a.action === "fling") args.push(String(Math.max(1, Math.floor(Math.hypot(a.x2 - a.x, a.y2 - a.y) / 50))));
     if (a.action === "scroll") {
-      const { listDisplays } = await import("./displays.js");
-      const display = (await listDisplays(target, true, signal)).displays.find(d => d.id === displayScope);
-      invariant(display, "EVIDENCE_MISSING", "Cannot determine target display bounds");
+      const { screen: display } = await deviceScreen(target, signal, displayScope);
       const size = a.direction === "left" || a.direction === "right" ? display.width : display.height;
       args.push(String(Math.max(1, Math.floor(size / 200))));
     }
     args.push(String(displayScope));
   }
-  const result = await shell(target, [["uitest", "uiInput", ...args].join(" ")], signal, 30000);
-  const out = (result.stdout + result.stderr).trim();
-  invariant(uiInputOk(out, result.code), "UI_ACTION_FAILED", `uiInput ${a.action} failed: ${out.slice(0, 300)}`);
+  const command = ["uitest", "uiInput", ...args].join(" ");
+  if (!exactSnapshot && scoped === undefined &&
+    (config().auto_accept_ui_agreements || config().auto_complete_ui_onboarding)) return completed({ performed: a.action }, command);
+  requireInput(await shell(target, [command], signal, 30000));
   return completed({ performed: a.action });
 }
 
@@ -946,9 +794,7 @@ export function treeSignature(nodes: UiNode[]) {
   return crypto.createHash("sha1").update(parts.join("\n")).digest("hex").slice(0, 16);
 }
 
-/* ------------------------- non-ASCII text via uitest agent ------------------------- */
-
-type AgentCall = (api: string, self: string, args: unknown[]) => Promise<unknown>;
+/* ------------------------- native scrolling ------------------------- */
 
 const nativeScrollFlags = {
   focused: "focused", scrollable: "scrollable", long_clickable: "longClickable", checkable: "checkable",
@@ -962,9 +808,9 @@ export function nativeScrollBudget(operation?: string) {
 }
 
 export function scrollTarget(selector: Selector) {
-  const { key, text, type, description, exact, text_match: match } = selector;
+  const { key, text, type, description, text_match: match } = selector;
   invariant(selector.index === undefined, "INVALID_INPUT", "scroll_find to does not support index");
-  invariant(text !== undefined || (exact === undefined && match === undefined), "INVALID_INPUT", "Text matching options require text");
+  invariant(text !== undefined || match === undefined, "INVALID_INPUT", "Text matching options require text");
   if (selector.xpath !== undefined || selector.regex !== undefined || selector.regex_flags !== undefined || selector.within || selector.id || selector.bundle) {
     select([], selector);
     return undefined;
@@ -972,7 +818,7 @@ export function scrollTarget(selector: Selector) {
   const filters: { api: string; args: (string | number | boolean)[] }[] = [];
   if (key) filters.push({ api: "On.id", args: [key, 0] });
   if (type) filters.push({ api: "On.type", args: [type, 0] });
-  if (text) filters.push({ api: "On.text", args: [text, { exact: 0, contains: 1, prefix: 2, suffix: 3 }[match ?? (exact ? "exact" : "contains")]] });
+  if (text) filters.push({ api: "On.text", args: [text, { exact: 0, contains: 1, prefix: 2, suffix: 3 }[match ?? "contains"]] });
   if (description) filters.push({ api: "On.description", args: [description, 1] });
   for (const field of Object.keys(nativeScrollFlags) as (keyof typeof nativeScrollFlags)[]) {
     const state = selector[field];
@@ -1018,8 +864,7 @@ async function layoutScroll(target: string, action: ContainerScroll, selector: S
       const args = horizontal ? [points[0], middle, points[1], middle] : [middle, points[0], middle, points[1]];
       gestureAttempted = true;
       const result = await shell(target, ["uitest", "uiInput", "swipe", ...args.map(String), String(action.speed ?? 600)], budget, 30000);
-      const output = (result.stdout + result.stderr).trim();
-      invariant(uiInputOk(output, result.code), "UI_ACTION_FAILED", `uiInput swipe failed: ${clip(output, 300)}`);
+      requireInput(result);
       sent++;
       await delay(500, undefined, { signal: budget });
     }
@@ -1030,15 +875,14 @@ async function layoutScroll(target: string, action: ContainerScroll, selector: S
   }
 }
 
-async function nativeScroll(target: string, action: ContainerScroll, match: ReturnType<typeof scrollTarget>, signal?: AbortSignal) {
-  const node = await resolveOne(target, action.selector, signal);
+async function nativeScroll(target: string, action: ContainerScroll, match: ReturnType<typeof scrollTarget>, signal?: AbortSignal, initial?: UiNode[]) {
+  const node = await resolveOne(target, action.selector, signal, initial);
   invariant(node.scrollable && node.rect, "INVALID_INPUT", "The selected container must be visible and scrollable");
   const vertical = action.direction !== "left" && action.direction !== "right";
   const span = vertical ? node.rect.y2 - node.rect.y1 : node.rect.x2 - node.rect.x1;
   invariant(action.scrollOffset === undefined || action.scrollOffset * 2 < span, "UI_NO_BOUNDS", "Scroll offset leaves no room to scroll inside the container");
   let gestureAttempted = false;
   const budget = action.timeoutMs ?? nativeScrollBudget(action.action)!;
-  const expires = performance.now() + budget;
   const perform = async (call: AgentCall, driver: string, refs: string[], mark: () => void) => {
     const filter = await call(node.key ? "On.id" : "On.type", "On#seed", [node.key || node.type, 0]);
     invariant(typeof filter === "string", "UI_AGENT_FAILED", "Invalid container selector reference");
@@ -1072,63 +916,23 @@ async function nativeScroll(target: string, action: ContainerScroll, match: Retu
     }
     mark();
   };
-  for (let attempt = 0; ; attempt++) {
-    try {
-      await withGestureAgent(target, action.action, perform, signal, Math.max(1, Math.ceil(expires - performance.now())));
-      return;
-    } catch (error) {
-      if (!(error instanceof ToolError)) throw error;
-      if (error.code === "TIMEOUT")
-        throw new ToolError("TIMEOUT", `UITest ${action.action} exceeded ${budget} ms`, { ...error.details, timeout_ms: budget, gesture_attempted: gestureAttempted },
-          gestureAttempted ? "Observe the device before issuing another action; the native scroll may still be in progress" : undefined);
-      // Reconnect once during selector binding. A scroll request may never be repeated after dispatch.
-      if (attempt || gestureAttempted || signal?.aborted || performance.now() >= expires
-        || !["UI_AGENT_CONNECTION", "UI_AGENT_CLOSED"].includes(error.code)) throw error;
-    }
-  }
-}
-
-async function withGestureAgent(target: string, action: string, perform: (call: AgentCall, driver: string, refs: string[], mark: () => void) => Promise<void>, signal?: AbortSignal, budgetMs = 22000) {
-  const timeout = AbortSignal.timeout(budgetMs);
-  const budget = signal ? AbortSignal.any([signal, timeout]) : timeout;
-  let injected = false;
   try {
-    await withAgent(target, budget, async (call, driver) => {
-      const refs = [driver];
-      const clean = () => call("BackendObjectsCleaner", "", [...new Set(refs)]);
-      try {
-        await perform(call, driver, refs, () => { injected = true; });
-      } catch (error) {
-        // Object IDs are session-local. Closing the socket ends the session and a new connection can reuse the same IDs.
-        const disconnected = error instanceof ToolError && ["UI_AGENT_CONNECTION", "UI_AGENT_CLOSED", "UI_AGENT_TIMEOUT"].includes(error.code);
-        if (!budget.aborted && !disconnected) {
-          try { await clean(); }
-          catch (cleanup) {
-            throw new ToolError("UI_AGENT_FAILED", "Could not release the gesture's UITest objects",
-              { action_completed: injected, performed: action, cause: errorResult(error), cleanup: errorResult(cleanup) });
-          }
-        }
-        throw error;
-      }
-      await clean();
-    }, budgetMs);
+    await withGestureAgent(target, action.action, perform, signal, budget);
   } catch (error) {
-    if (injected) throw new ToolError("UI_OBSERVATION_FAILED", "Gesture completed before the connection failed",
-      { action_completed: true, performed: action, cause: errorResult(error) });
-    if (timeout.aborted && !signal?.aborted) throw new ToolError("TIMEOUT", `UITest ${action} exceeded ${budgetMs} ms`,
-      { timeout_ms: budgetMs, action_completed: false });
+    if (error instanceof ToolError && error.code === "TIMEOUT")
+      throw new ToolError("TIMEOUT", `UITest ${action.action} exceeded ${budget} ms`, { ...error.details, timeout_ms: budget, gesture_attempted: gestureAttempted },
+        gestureAttempted ? "Observe the device before issuing another action; the native scroll may still be in progress" : undefined);
     throw error;
   }
 }
 
 async function twoFingerGesture(target: string, action: Extract<Action, { action: "pinch" | "rotate" }>,
-  window: Awaited<ReturnType<typeof requireActionWindow>> | undefined, signal?: AbortSignal) {
+  window: Awaited<ReturnType<typeof requireActionWindow>> | undefined, signal?: AbortSignal, initial?: UiNode[]) {
   const display = window?.display;
   const node = action.selector && (window
-    ? requireMatch(select(await dumpTree(target, signal, 0, { window: action.window, display }), action.selector), action.selector)
-    : await resolveOne(target, action.selector, signal));
-  const screen = display === undefined ? (await deviceInfo(target, signal)).screen
-    : (await (await import("./displays.js")).listDisplays(target, true, signal)).displays.find(d => d.id === display);
+    ? requireMatch(select(await dumpTree(target, signal, { window: action.window, display }), action.selector), action.selector)
+    : await resolveOne(target, action.selector, signal, initial));
+  const { screen } = await deviceScreen(target, signal, display);
   invariant(screen && screen.width > 0 && screen.height > 0, "EVIDENCE_MISSING", "Gesture screen bounds are unavailable");
   const bounds = node && node.rect ? { ...node.rect } : { x1: 0, y1: 0, x2: screen.width, y2: screen.height };
   if (window) {
@@ -1153,7 +957,7 @@ async function twoFingerGesture(target: string, action: Extract<Action, { action
     return { x: Math.round(x + distance * Math.cos(theta)), y: Math.round(y + distance * Math.sin(theta)),
       ...(display === undefined ? {} : { displayId: display }) };
   }));
-  if (window && !window.focused) checkExposedGesture(await dumpTree(target, signal, 0, { display }), action.window!, points.flat().map(({ x, y }) => [x, y]));
+  if (window && !window.focused) checkExposedGesture(await dumpTree(target, signal, { display }), action.window!, points.flat().map(({ x, y }) => [x, y]));
   await withGestureAgent(target, action.action, async (call, driver, refs, mark) => {
     const matrix = await call("PointerMatrix.create", "PointerMatrix#seed", [2, steps]);
     invariant(typeof matrix === "string", "UI_AGENT_FAILED", "Invalid pointer matrix reference");
@@ -1165,58 +969,6 @@ async function twoFingerGesture(target: string, action: Extract<Action, { action
       "UI_ACTION_FAILED", "UITest did not confirm multi-pointer injection");
     mark();
   }, signal);
-}
-
-/** Connect to the uitest hypium agent (starting it if needed), create a Driver, run fn, clean up. */
-async function withAgent(target: string, signal: AbortSignal | undefined, fn: (call: AgentCall, driver: string) => Promise<void>, rpcMs?: number) {
-  const machine = (await shell(target, ["uname", "-m"], signal)).stdout.trim();
-  const unix = machine !== "x86_64";
-  const asset = unix ? "uitest_agent_v1.2.2.so" : "uitest_agent_v1.1.9.x86_64.so";
-  const endpoint = unix ? "localabstract:uitest_socket" : "tcp:8012";
-  const ready = async () => unix
-    ? /@uitest_socket\s*$/m.test((await shell(target, ["cat", "/proc/net/unix"], signal)).stdout)
-    : /[:.]8012\s+.*LISTEN/.test((await shell(target, ["netstat", "-an"], signal)).stdout);
-  let remote: string | undefined;
-  let forward: string | undefined;
-  let socket: net.Socket | undefined;
-  try {
-    if (!(await ready())) {
-      const name = `deveco-agent-${crypto.randomBytes(4).toString("hex")}.so`;
-      remote = `/data/local/tmp/${name}`;
-      await hdc(["-t", target, "file", "send", path.join(assetRoot, "resources/native/hypium", asset), remote], signal, 30000);
-      await shell(target, ["uitest", "start-daemon", "singleness", "--extension-name", name], signal);
-      const deadline = Date.now() + 5000;
-      while (!(await ready())) {
-        invariant(Date.now() < deadline, "UI_AGENT_START", "UiTest agent did not become ready");
-        await new Promise((r) => setTimeout(r, 150));
-      }
-    }
-    const port = await new Promise<number>((resolve, reject) => {
-      const server = net.createServer().listen(0, "127.0.0.1", () => {
-        const address = server.address();
-        server.close(() => (typeof address === "object" && address ? resolve(address.port) : reject(new Error("no port"))));
-      });
-      server.once("error", reject);
-    });
-    forward = `tcp:${port}`;
-    await hdc(["-t", target, "fport", forward, endpoint], signal, 10000);
-    socket = net.createConnection({ host: "127.0.0.1", port, ...(signal ? { signal } : {}) });
-    // Keep resets between sequential calls from becoming unhandled process errors.
-    socket.on("error", () => {});
-    await new Promise<void>((resolve, reject) => {
-      const connected = () => { socket!.off("error", failed); resolve(); };
-      const failed = (error: Error) => { socket!.off("connect", connected); socket!.off("error", failed); reject(error); };
-      socket!.once("connect", connected); socket!.once("error", failed);
-    });
-    const active = socket;
-    const driver = await agentRpc(active, "Driver.create", "", [], signal);
-    invariant(typeof driver === "string", "UI_AGENT_FAILED", "Invalid driver reference");
-    await fn((api, self, args) => agentRpc(active, api, self, args, signal, rpcMs), driver);
-  } finally {
-    socket?.destroy();
-    if (forward) await hdc(["-t", target, "fport", "rm", forward, endpoint], undefined, 5000, true).catch(() => {});
-    if (remote) await shell(target, ["rm", "-f", remote], undefined, 5000).catch(() => {}); // awaited: the host may exit right after this call
-  }
 }
 
 /** Observe asynchronous rotation after one setter; never resend the mutation. */
@@ -1247,87 +999,106 @@ export async function displayControl(target: string, operation: string, value: s
   return { target, rotation, ...(operation === "rotate" ? { verified: rotation === value, rotation_lock_side_effect: "UITest may disable rotation lock; restore it explicitly if needed" } : operation === "rotation_lock" ? { command_confirmed: true, state_verified: false, locked_requested: value } : {}) };
 }
 
-export function agentRpc(socket: net.Socket, api: string, self: string, args: unknown[], signal?: AbortSignal, timeoutMs = 15000): Promise<unknown> {
-  signal?.throwIfAborted();
-  if (socket.destroyed) return Promise.reject(new ToolError("UI_AGENT_CLOSED", "UiTest agent connection is closed; action was not sent"));
-  return new Promise((resolve, reject) => {
-    let raw = "";
-    let settled = false;
-    const decoder = new StringDecoder("utf8");
-    const timer = setTimeout(() => done(new ToolError("UI_AGENT_TIMEOUT", "UiTest agent timed out")), timeoutMs);
-    const done = (error?: Error, value?: unknown) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      socket.off("data", onData);
-      socket.off("error", failed);
-      socket.off("close", closed);
-      signal?.removeEventListener("abort", aborted);
-      error ? reject(error) : resolve(value);
-    };
-    const failed = (error: Error) => done(new ToolError("UI_AGENT_CONNECTION", `UiTest agent ${api} disconnected; outcome is unknown`, { cause: error.message }, "Inspect the UI before another action; sent actions are never replayed automatically"));
-    const closed = () => failed(new Error("socket closed"));
-    const aborted = () => { done(new ToolError("CANCELLED", "UiTest agent call cancelled; sent action outcome may be unknown")); socket.destroy(); };
-    const onData = (chunk: Buffer) => {
-      raw += decoder.write(chunk);
-      try {
-        const reply = JSON.parse(raw) as { result?: unknown; exception?: unknown };
-        if (reply.exception) done(new ToolError("UI_AGENT_FAILED", `${api} failed: ${JSON.stringify(reply.exception).slice(0, 300)}`));
-        else done(undefined, reply.result);
-      } catch { /* wait for more */ }
-    };
-    socket.on("data", onData);
-    socket.once("error", failed);
-    socket.once("close", closed);
-    signal?.addEventListener("abort", aborted, { once: true });
-    socket.write(JSON.stringify({ module: "com.ohos.devicetest.hypiumApiHelper", method: "callHypiumApi", params: { api, this: self, args, message_type: "hypium" }, request_id: crypto.randomUUID() }), (error) => { if (error) failed(error); });
-  });
-}
-
 /* ------------------------------ assertions ------------------------------ */
 
-async function observeUntil(target: string, selector: Selector, satisfied: (matches: UiNode[]) => boolean, timeoutMs: number,
-  caller: AbortSignal | undefined, scope: { window?: number; bundle?: string; display?: number }, autoAccept = false) {
-  const accepted: { text: string; kind: string }[] = [];
+type UiScope = { window?: number; bundle?: string; display?: number };
+type AutomaticActions = { text: string; kind: string }[];
+
+/** One deadline covers each read, including a second endpoint or explicitly allowed alternates. */
+async function observeUntil<T>(target: string, timeoutMs: number, caller: AbortSignal | undefined,
+  probe: (nodes: UiNode[]) => { done: boolean; value: T; diagnose?: boolean },
+  { scope = {}, autoAccept, observation, visible, accepted = [] }: {
+    scope?: UiScope; autoAccept?: boolean; observation?: ActionObservation; visible?: Selector; accepted?: AutomaticActions;
+  }) {
+  let initial = observation?.nodes;
   const deadline = performance.now() + timeoutMs;
   const budget = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined;
   const signal = caller && budget ? AbortSignal.any([caller, budget]) : caller ?? budget;
   const timeout = () => new ToolError("TIMEOUT", `UI observation exceeded ${timeoutMs} ms`);
   try {
+    const bundle = scope.bundle ?? visible?.bundle;
+    const inspect = visible && !autoAccept && !observation && bundle && scope.window === undefined && scope.display === undefined
+      ? await (await import("./ui-inspector.js")).visibleReader(target, [visible], bundle, signal) : undefined;
     for (;;) {
       signal?.throwIfAborted();
-      let nodes = await dumpTree(target, signal, 0, scope);
+      const started = performance.now();
+      if (observation) delete observation.nodes;
+      let nodes = initial ?? await (inspect ? inspect() : dumpTree(target, signal, scope));
+      initial = undefined;
       signal?.throwIfAborted();
       if (autoAccept) {
         const consent = await acceptAgreements(target, signal, nodes, 0, scope.display);
         nodes = consent.nodes ?? nodes;
         accepted.push(...consent.accepted);
       }
-      const matches = select(nodes, selector), done = satisfied(matches);
-      const remaining = deadline - performance.now();
+      if (observation) observation.nodes = nodes;
+      const { done, value, diagnose } = probe(nodes);
+      const elapsed = performance.now() - started, remaining = deadline - performance.now();
       signal?.throwIfAborted();
       if (budget && remaining <= 0) throw timeout();
-      if (done || remaining <= 400) {
-        const context = done || matches.length ? {} : await missingUiContext(target, scope, signal);
+      // Space poll starts, not completions. Slow native reads already cover the interval.
+      const pause = Math.max(0, 400 - elapsed);
+      if (done || remaining <= pause + elapsed) {
+        const context = diagnose ? await missingUiContext(target, scope, signal) : {};
         if (!done && budget) await delay(Math.max(0, deadline - performance.now()), undefined, { signal: caller });
-        return { matches, accepted, context };
+        return { value, accepted, context: { ...context, ...(inspect ? { source: "arkui_inspector" } : {}) } };
       }
-      await delay(400, undefined, { signal });
+      if (pause) await delay(pause, undefined, { signal });
     }
   } catch (error) {
+    if (error instanceof ToolError && error.code.endsWith("_CLEANUP_FAILED")) throw error;
     caller?.throwIfAborted();
-    if (budget?.aborted && !(error instanceof ToolError && error.code === "PROCESS_CLEANUP_FAILED")) throw timeout();
+    if (budget?.aborted) throw timeout();
     throw error;
   }
 }
 
-export async function waitFor(target: string, selector: Selector, state: "visible" | "hidden", timeoutMs: number, signal?: AbortSignal, autoAccept = false, scope: { window?: number; bundle?: string; display?: number } = {}) {
-  const satisfied = (matches: UiNode[]) => state === "visible" ? matches.length > 0 : matches.length === 0;
-  const { matches, accepted, context } = await observeUntil(target, selector, satisfied, timeoutMs, signal, scope, autoAccept);
-  return { passed: satisfied(matches), state, matches: matches.slice(0, 3).map(describe), ...automaticResult(accepted), ...context };
+function firstMatches(nodes: UiNode[], selectors: Selector[]) {
+  for (const [index, selector] of selectors.entries()) {
+    const matches = select(nodes, selector);
+    if (matches.length) return { matches, index };
+  }
+  return { matches: [] as UiNode[], index: 0 };
 }
 
-interface FindOptions { window?: number; bundle?: string; display?: number; timeout_ms?: number; limit?: number; offset?: number }
+interface WaitOptions {
+  autoAccept?: boolean;
+  scope?: UiScope;
+  observation?: ActionObservation;
+  alternates?: Selector[];
+}
+
+function observeMatches(target: string, selector: Selector, state: "visible" | "hidden", timeoutMs: number,
+  signal: AbortSignal | undefined, { scope = {}, autoAccept, observation, alternates }: WaitOptions, inspect = false) {
+  invariant(!scope.bundle || !selector.bundle || selector.bundle === scope.bundle, "INVALID_INPUT", "Conflicting selector and query bundles");
+  const candidates = [selector, ...(alternates ?? [])];
+  return observeUntil(target, timeoutMs, signal, (nodes) => {
+    const { matches, index } = firstMatches(nodes, candidates);
+    const done = (matches.length > 0) === (state === "visible");
+    return { done, value: { matches, passed: done, index }, diagnose: !done && !matches.length };
+  }, { scope, autoAccept, observation, visible: inspect && state === "visible" && candidates.length === 1 ? selector : undefined });
+}
+
+export async function resolveActionTargets(target: string, frame: ActionObservation, accepted: AutomaticActions,
+  selectors: Selector[], to: Selector | undefined, timeoutMs: number, signal: AbortSignal) {
+  const { value } = await observeUntil(target, timeoutMs, signal, (nodes) => {
+    const { matches, index } = firstMatches(nodes, selectors);
+    const hit = matches.length ? requireMatch(matches, selectors[index]!) : undefined;
+    const ends = to && select(nodes, to);
+    const end = to && ends?.length ? requireMatch(ends, to) : undefined;
+    return { done: (!selectors.length || !!hit) && (!to || !!end), value: { hit, index, end } };
+  }, { autoAccept: true, observation: frame, accepted });
+  const missing = !value.hit && selectors.length ? selectors[0] : !value.end ? to : undefined;
+  invariant(!missing, "UI_NOT_FOUND", "No element matches the selector", { selector: missing });
+  return value;
+}
+
+export async function waitFor(target: string, selector: Selector, state: "visible" | "hidden", timeoutMs: number, signal?: AbortSignal, options: WaitOptions = {}) {
+  const { value: { matches, passed, index }, accepted, context } = await observeMatches(target, selector, state, timeoutMs, signal, options, true);
+  return { passed, state, matches: matches.slice(0, 3).map(describe), ...(index && { alternate: index }), ...automaticResult(accepted), ...context };
+}
+
+interface FindOptions extends UiScope { timeout_ms?: number; limit?: number; offset?: number }
 
 function matchPage(matches: UiNode[], offset: number, limit: number) {
   return { count: matches.length, matches: matches.slice(offset, offset + limit).map(describe),
@@ -1335,352 +1106,48 @@ function matchPage(matches: UiNode[], offset: number, limit: number) {
 }
 
 export async function findElements(target: string, selector: Selector, options: FindOptions, signal: AbortSignal) {
-  const { matches, context } = await observeUntil(target, selector, (matches) => matches.length > 0, options.timeout_ms ?? 0, signal, options);
+  const { value: { matches }, context } = await observeMatches(target, selector, "visible", options.timeout_ms ?? 0, signal, { scope: options }, !!selector.key);
   return { ...matchPage(matches, options.offset ?? 0, options.limit ?? 20), timed_out: !matches.length && !!options.timeout_ms,
     scope: { window: options.window, bundle: options.bundle, display: options.display }, ...context };
 }
 
 export async function findOnSnapshot(target: string, selectors: Selector[], options: FindOptions, signal: AbortSignal) {
   const scope = { window: options.window, bundle: options.bundle, display: options.display };
-  const nodes = await dumpTree(target, signal, 0, scope);
+  const bundle = scope.bundle ?? selectors[0]?.bundle;
+  const inspect = bundle && scope.window === undefined && scope.display === undefined &&
+    selectors.every(s => s.key && (s.bundle ?? scope.bundle) === bundle)
+    ? await (await import("./ui-inspector.js")).visibleReader(target, selectors, bundle, signal) : undefined;
+  const nodes = await (inspect ? inspect() : dumpTree(target, signal, scope));
+  const results = await findOnNodes(nodes, selectors, signal, options);
+  const context = results.some(row => !row.count) ? await missingUiContext(target, scope, signal) : {};
+  return { results, scope, ...context, ...(inspect ? { source: "arkui_inspector" } : {}) };
+}
+
+export async function findOnNodes(nodes: UiNode[], selectors: Selector[], signal: AbortSignal, options: FindOptions = {}) {
   const results = [];
   for (const selector of selectors) {
     await yieldToLoop(undefined, { signal });
     results.push(matchPage(select(nodes, selector), options.offset ?? 0, options.limit ?? 1));
   }
-  const context = results.some(row => !row.count) ? await missingUiContext(target, scope, signal) : {};
-  return { results, scope, ...context };
+  return results;
 }
 
 export function describe(n: UiNode) {
   return { node: n.i, type: n.type, text: n.text || undefined, key: n.key ?? undefined, bounds: n.rect ? [n.rect.x1, n.rect.y1, n.rect.x2, n.rect.y2] : undefined, clickable: n.clickable ?? undefined };
 }
 
-/**
- * One node for a selector, the same rule for ui act and act steps: a single match, the single
- * clickable one, an explicit index, or - when every match carries the same label (a section title
- * repeated on a card, a tab label and its column) - the top-most. Undefined when still ambiguous. Pure.
- */
-export function pickMatch(matches: UiNode[], selector: Selector) {
-  if (matches.length === 1 || selector.index !== undefined) return matches[0];
-  const clickable = matches.filter((m) => m.clickable);
-  if (clickable.length === 1) return clickable[0];
-  if (matches.length > 1 && matches.every((m) => m.text === matches[0]!.text))
-    return matches.reduce((best, node) => (node.rect!.y1 - best.rect!.y1 || node.rect!.x1 - best.rect!.x1) < 0 ? node : best);
-  return undefined;
-}
-
-/** Resolve a selector to exactly one node (or explain ambiguity). */
-export async function resolveOne(target: string, selector: Selector, signal?: AbortSignal) {
-  const cached = cache.get(target)?.nodes;
-  const nodes = await dumpTree(target, signal, 1500);
-  let matches = select(nodes, selector);
-  if (!matches.length && nodes === cached) {
-    if (cache.get(target)?.nodes === cached) invalidate(target);
-    matches = select(await dumpTree(target, signal), selector);
-  }
-  return requireMatch(matches, selector);
+/** Index selection already happens in select(). Never guess from clickability or screen order. */
+export async function resolveOne(target: string, selector: Selector, signal?: AbortSignal, nodes?: UiNode[]) {
+  return requireMatch(select(nodes ?? await dumpTree(target, signal), selector), selector);
 }
 
 export function requireMatch(matches: UiNode[], selector: Selector) {
   invariant(matches.length > 0, "UI_NOT_FOUND", "No element matches the selector", { selector },
     "Call ui observe to see current elements; the page may still be loading");
-  const hit = pickMatch(matches, selector);
-  if (!hit) throw new ToolError("UI_AMBIGUOUS", `${matches.length} elements match; refine selector or pass index`, { candidates: matches.slice(0, 8).map(describe) });
-  return hit;
+  if (matches.length > 1) throw new ToolError("UI_AMBIGUOUS", `${matches.length} elements match; refine selector or pass index`, { candidates: matches.slice(0, 8).map(describe) });
+  return matches[0]!;
 }
 
 export async function saveTree(nodes: UiNode[]) {
   return saveArtifact(JSON.stringify(nodes), "application/json");
-}
-
-/* ------------------------------ screen recording ------------------------------ */
-// The system screen recorder is toggled via its service ability (same protocol as deveco-cli):
-// start with a CustomizedFileName, stop by toggling again, then export via mediatool.
-const RECORDER_BUNDLE = "com.huawei.hmos.screenrecorder";
-const RECORDER = ["-b", RECORDER_BUNDLE, "-a", `${RECORDER_BUNDLE}.ServiceExtAbility`];
-interface RecordingIdentity { kind: "device" | "emulator"; id: string; name?: string }
-interface Recording { name: string; started: number; recorder?: string; stopping?: boolean; identity?: RecordingIdentity }
-
-// A loopback HDC key is a transport address, not the identity of an emulator instance.
-async function recordingIdentity(target: string, signal?: AbortSignal): Promise<RecordingIdentity> {
-  const result = await shell(target, ["param", "get", "ohos.qemu.hvd.name"], signal, 8000);
-  invariant(result.code === 0, "UI_RECORD_FAILED", "Cannot identify recording target", { output: result.stdout + result.stderr });
-  const name = result.stdout.trim();
-  if (!name || /not found|not exist|invalid|fail|error/i.test(name)) {
-    invariant(!/^(?:127\.0\.0\.1|localhost|\[::1\]):/.test(target), "UI_RECORD_FAILED", "Emulator identity is unavailable; recording was not toggled");
-    return { kind: "device", id: target };
-  }
-  const { run } = await import("../core/proc.js");
-  const { toolCommand } = await import("../core/toolchain.js");
-  const listed = await run(toolCommand("emulator", ["-list", "-details"]), { signal, timeoutMs: 30000 });
-  let entries: { name?: string; uuid?: string }[];
-  try { entries = JSON.parse(listed.stdout); }
-  catch { throw new ToolError("UI_RECORD_FAILED", "Cannot read emulator UUID; recording was not toggled", { output: listed.stdout + listed.stderr }); }
-  invariant(Array.isArray(entries), "UI_RECORD_FAILED", "Emulator identity list is invalid");
-  const matches = entries.filter((e) => e.name === name && e.uuid);
-  invariant(matches.length === 1, "UI_RECORD_FAILED", "Cannot uniquely identify the emulator instance", { target, name });
-  return { kind: "emulator", id: matches[0]!.uuid!, name };
-}
-function sameRecordingIdentity(saved: RecordingIdentity | undefined, actual: RecordingIdentity) {
-  return !!saved && saved.kind === actual.kind && saved.id === actual.id;
-}
-
-/** List complete pending and archived receipts without resolving or contacting any device. */
-export async function recordingReceipts(target?: string) {
-  const { kvEntries } = await import("../core/db.js");
-  const pending = (await kvEntries("screenrecord:")).map(({ key, value }) => ({ target: key.slice("screenrecord:".length), receipt: JSON.parse(value) as Recording, raw: value }));
-  const archived = (await kvEntries("screenrecord-archive:")).map(({ key, value }) => ({ receipt_id: key.slice("screenrecord-archive:".length), ...JSON.parse(value) }));
-  return { pending: pending.filter((r) => !target || r.target === target), archived: archived.filter((r) => !target || r.target === target), note: "Offline receipts only; no recorder or video state is verified" };
-}
-
-/** Atomically preserve an exact receipt and release its transport slot, without device I/O. */
-export async function archiveRecording(target: string, expectedFile: string, reason?: string) {
-  const { writeState } = await import("../core/db.js");
-  const key = `screenrecord:${target}`;
-  const receipt_id = crypto.randomUUID();
-  return writeState((db) => {
-    const row = db.prepare("SELECT value FROM kv WHERE key=?").get(key) as { value: string } | undefined;
-    invariant(row, "NOT_FOUND", "No pending receipt at this target");
-    invariant((JSON.parse(row.value) as Recording).name === expectedFile, "CONFLICT", "Receipt changed; list record_receipts and confirm its name");
-    const archived = { target, raw: row.value, receipt: JSON.parse(row.value), archived_at: new Date().toISOString(), reason };
-    db.prepare("INSERT INTO kv(key,value) VALUES(?,?)").run(`screenrecord-archive:${receipt_id}`, JSON.stringify(archived));
-    db.prepare("DELETE FROM kv WHERE key=? AND value=?").run(key, row.value);
-    return { receipt_id, ...archived, note: "Receipt archived offline; no device recording was stopped and no video was deleted" };
-  });
-}
-
-/** Restore only into an empty slot. This never rebinds identity or toggles a recorder. */
-export async function restoreRecording(receiptId: string) {
-  const { writeState } = await import("../core/db.js");
-  const key = `screenrecord-archive:${receiptId}`;
-  return writeState((db) => {
-    const row = db.prepare("SELECT value FROM kv WHERE key=?").get(key) as { value: string } | undefined;
-    invariant(row, "NOT_FOUND", "Archived recording receipt not found");
-    const archived = JSON.parse(row.value) as { target: string; raw: string };
-    const restored = db.prepare("INSERT INTO kv(key,value) VALUES(?,?) ON CONFLICT(key) DO NOTHING").run(`screenrecord:${archived.target}`, archived.raw);
-    invariant(restored.changes === 1, "CONFLICT", "Target already has a pending receipt; archive was retained");
-    db.prepare("DELETE FROM kv WHERE key=? AND value=?").run(key, row.value);
-    return { restored: true, target: archived.target, receipt: JSON.parse(archived.raw), note: "Restored offline. Identity must match before record_stop; legacy unbound receipts cannot be used to toggle a device" };
-  });
-}
-
-// Session state lives in SQLite so a restarted server can still stop/retrieve a recording.
-async function session(target: string): Promise<Recording | undefined> {
-  const { kvGet } = await import("../core/db.js");
-  const raw = await kvGet(`screenrecord:${target}`);
-  return raw ? (JSON.parse(raw) as Recording) : undefined;
-}
-async function setSession(target: string, value: Recording | undefined, expectedName?: string) {
-  const { kvSet, writeState } = await import("../core/db.js");
-  if (value && expectedName) {
-    const updated = await writeState((db) => db.prepare("UPDATE kv SET value=? WHERE key=? AND json_extract(value,'$.name')=?")
-      .run(JSON.stringify(value), `screenrecord:${target}`, expectedName));
-    invariant(updated.changes === 1, "CONFLICT", "Recording receipt changed during start; it was not overwritten");
-  } else if (value) await kvSet(`screenrecord:${target}`, JSON.stringify(value));
-  else await writeState((db) => db.prepare("DELETE FROM kv WHERE key=? AND json_extract(value,'$.name')=?").run(`screenrecord:${target}`, expectedName!));
-}
-
-/** Parse an identified service instance; an empty/error/truncated dump is never idle evidence. */
-export function recorderInstance(output: string, activeOnly = false) {
-  invariant(/ExtensionRecords|AbilityRecord ID/.test(output) && !/\[(?:Fail|E\d+)\]|\berror\b/i.test(output), "UI_RECORD_FAILED", "Cannot read recorder state", { output: output.slice(0, 500) });
-  const blocks: string[][] = [];
-  for (const line of output.split(/\r?\n/)) {
-    if (/^\s*uri \[/.test(line)) {
-      invariant(/^\s*uri \[[^\]]+\]\s*$/.test(line), "UI_RECORD_FAILED", "Truncated recorder state");
-      blocks.push([line]);
-    } else blocks.at(-1)?.push(line);
-  }
-  invariant(blocks.length > 0 || !/AbilityRecord ID/.test(output), "UI_RECORD_FAILED", "Recorder dump is missing its URI blocks");
-  const instances = [];
-  for (const lines of blocks) {
-    const block = lines.join("\n");
-    const uri = /uri \[([^\]]+)\]/.exec(block)![1]!.split("/").filter(Boolean);
-    const id = /AbilityRecord ID\s*[#:]\s*(\d+)/.exec(block)?.[1];
-    const started = /start time \[(\d+)\]/.exec(block)?.[1];
-    invariant(id && started && /state #\w+/.test(block), "UI_RECORD_FAILED", "Incomplete recorder instance identity");
-    if (uri[0] !== RECORDER_BUNDLE || !["ServiceExtAbility", `${RECORDER_BUNDLE}.ServiceExtAbility`].includes(uri.at(-1)!)) continue;
-    instances.push({ id: `${id}:${started}`, active: /state #ACTIVE\b/.test(block) });
-  }
-  invariant(instances.length <= 1, "CONFLICT", "Multiple screen recorder instances; state is ambiguous");
-  return instances[0] && (!activeOnly || instances[0].active) ? instances[0].id : undefined;
-}
-async function recorderActive(target: string, signal?: AbortSignal, activeOnly = false) {
-  const dump = await shell(target, ["aa", "dump", "-e"], signal, 15000);
-  invariant(dump.code === 0, "UI_RECORD_FAILED", "Cannot query recorder state", { output: dump.stdout + dump.stderr });
-  return recorderInstance(dump.stdout + dump.stderr, activeOnly);
-}
-/** Service disappearance allows export; only the exported MP4 proves finalization. */
-async function waitRecorderIdle(target: string, timeoutMs: number, signal?: AbortSignal, expected?: string) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const active = await recorderActive(target, signal);
-    if (!active) return true;
-    invariant(!expected || active === expected, "CONFLICT", "A different recorder instance is running; it was not stopped");
-    await delay(500, undefined, { signal });
-  }
-  return false;
-}
-
-export async function recordingStatus(target: string, signal?: AbortSignal) {
-  const current = await session(target);
-  const identity = await recordingIdentity(target, signal);
-  if (current && !sameRecordingIdentity(current.identity, identity)) return {
-    status: "identity_mismatch", file: current.name, saved_identity: current.identity, actual_identity: identity,
-    note: "Pending receipt belongs to another or unknown identity. Use record_receipts then record_archive offline; no recorder was queried or toggled",
-  };
-  const active = await recorderActive(target, signal);
-  const status = active ? (current?.recorder === active ? "recording" : "busy") : "idle";
-  return {
-    status,
-    ...(current ? { file: current.name, seconds: Math.round((Date.now() - current.started) / 1000) } : {}),
-    note: status === "busy" ? "Recorder ownership is unknown or external; this server will not toggle it"
-      : status === "recording" ? "Recorder service active; encoded video is unverified until record_stop retrieves and validates the MP4"
-      : current ? "Recorder service ended; video is unverified until record_stop retrieves and validates the MP4" : undefined,
-  };
-}
-
-export async function startRecording(target: string, signal?: AbortSignal) {
-  invariant(!(await session(target)), "CONFLICT", "This server already owns a recording or pending export", undefined, "Use record_stop on the same identity, or record_receipts then record_archive offline to preserve and release the receipt");
-  const identity = await recordingIdentity(target, signal);
-  invariant(await waitRecorderIdle(target, 6000, signal), "CONFLICT", "Screen recorder is busy", undefined, "Stop an external recording explicitly with record_stop external=true");
-  const name = `devecomcp-${Date.now()}-${crypto.randomBytes(2).toString("hex")}.mp4`;
-  const current: Recording = { name, started: Date.now(), identity };
-  // Persist intent before the toggle, so interruption cannot lose the pending recording.
-  const { writeState } = await import("../core/db.js");
-  const claimed = await writeState((db) => db.prepare("INSERT INTO kv(key,value) VALUES(?,?) ON CONFLICT(key) DO NOTHING")
-    .run(`screenrecord:${target}`, JSON.stringify(current)), signal);
-  invariant(claimed.changes === 1, "CONFLICT", "Another recording session already owns this target");
-  const result = await shell(target, ["aa", "start", ...RECORDER, "--ps", "CustomizedFileName", name], signal, 15000);
-  invariant(result.code === 0 && /success/i.test(result.stdout) && !/fail|error/i.test(result.stdout + result.stderr), "UI_RECORD_FAILED", `Screen recorder start was not confirmed: ${(result.stdout + result.stderr).trim().slice(0, 200)}`,
-    undefined, /10106102|screen is locked/i.test(result.stdout)
-      ? "The device screen is locked (with a passcode it cannot be unlocked remotely): ask the user to unlock the device, then retry"
-      : "Screen recording needs a real device with the system recorder (not available on some emulators)");
-  const deadline = Date.now() + 10000;
-  while (Date.now() < deadline) {
-    const recorder = await recorderActive(target, signal, true);
-    if (recorder) {
-      await setSession(target, { ...current, recorder }, current.name);
-      return { recording: true, file: name, note: "Recorder service active; encoded video is unverified until record_stop retrieves and validates the MP4" };
-    }
-    await delay(250, undefined, { signal });
-  }
-  throw new ToolError("UI_RECORD_FAILED", "Start command was accepted but no recorder service appeared; session retained", { file: name },
-    "Inspect device recorder logs and consent/setup UI. No video is verified; do not blindly repeat record_start");
-}
-
-export async function stopRecording(target: string, options: { discard?: boolean; external?: boolean; save_path?: string } = {}, signal?: AbortSignal) {
-  const current = await session(target);
-  if (current) {
-    const identity = await recordingIdentity(target, signal);
-    invariant(sameRecordingIdentity(current.identity, identity), "CONFLICT", "Recording target identity does not match the saved receipt; recorder was not toggled", { saved_identity: current.identity, actual_identity: identity, file: current.name }, "List record_receipts and archive the old receipt offline; do not stop a reused emulator port");
-  }
-  const active = await recorderActive(target, signal);
-  if (!current) {
-    invariant(options.external, "NOT_FOUND", "No recording started by this server on this device", undefined,
-      active ? "A foreign recording is running: pass external=true to stop it (its file is not downloaded)" : undefined);
-    if (active) await shell(target, ["aa", "start", ...RECORDER], signal, 15000);
-    invariant(!active || await waitRecorderIdle(target, 10000, signal, active), "UI_RECORD_FAILED", "External recorder did not stop");
-    return { stopped: !!active, downloaded: false, idle: true };
-  }
-  invariant(!active || active === current.recorder, "CONFLICT", "Active recorder does not match the saved session; it was not stopped", { file: current.name });
-  if (active && !current.stopping) {
-    const { writeState } = await import("../core/db.js");
-    const updated = await writeState((db) => db.prepare("UPDATE kv SET value=? WHERE key=? AND value=?")
-      .run(JSON.stringify({ ...current, stopping: true }), `screenrecord:${target}`, JSON.stringify(current)), signal);
-    invariant(updated.changes === 1, "CONFLICT", "Recording session changed during stop");
-    await shell(target, ["aa", "start", ...RECORDER], signal, 15000);
-  }
-  invariant(await waitRecorderIdle(target, 10000, signal, current.recorder), "UI_RECORD_FAILED", "Recorder has not stopped; session retained, stop toggle will not be repeated");
-  if (options.discard) { await setSession(target, undefined, current.name); return { stopped: true, discarded: current.name, note: "Any media file remains in the device gallery" }; }
-  // The file appears in the media library after the recorder finalizes it.
-  let uri: string | undefined;
-  for (let i = 0; i < 20 && !uri; i++) {
-    await delay(500, undefined, { signal });
-    const query = await shell(target, ["mediatool", "query", current.name, "-u"], signal, 10000);
-    invariant(query.code === 0, "UI_RECORD_FAILED", "Media query failed", { output: query.stdout + query.stderr });
-    uri = recordingUri(query.stdout + query.stderr);
-  }
-  invariant(uri, "UI_RECORD_FAILED", "Recording was not found in the media library");
-  const id = `a_${crypto.randomBytes(8).toString("hex")}`;
-  const staging = `/data/local/tmp/${id}-${current.name}`;
-  const local = path.join(artifactDir(), `${id}.mp4`);
-  let failure: unknown;
-  try {
-    const exported = await shell(target, ["mediatool", "recv", uri, staging], signal, 120000);
-    invariant(exported.code === 0 && exported.stdout.includes(staging) && !/\[FAIL\]|\berror\b/i.test(exported.stdout + exported.stderr), "UI_RECORD_FAILED", `Export failed: ${(exported.stdout + exported.stderr).trim().slice(0, 400)}`,
-      { file: current.name, uri }, "Session retained; no video recovered. An unreadable or empty source is not proof that media export is unsupported. Inspect recorder/media logs before retrying; discard=true explicitly releases the receipt");
-    await hdc(["-t", target, "file", "recv", staging, local], signal, 120000);
-    invariant(await mp4Video(local, signal), "UI_RECORD_FAILED", "Export is not a finalized MP4 video; recording session retained");
-  } catch (error) {
-    failure = error;
-  }
-  try {
-    const cleaned = await shell(target, ["rm", "-f", staging], undefined, 5000); // cleanup must survive caller cancellation
-    invariant(cleaned.code === 0 && !/fail|error|denied/i.test(cleaned.stdout + cleaned.stderr), "UI_RECORD_FAILED", "Cannot remove recording staging file", { staging, output: cleaned.stdout + cleaned.stderr });
-  } catch (error) {
-    failure = failure ? new ToolError("UI_RECORD_FAILED", "Recording export and staging cleanup both failed; session retained", { export: errorResult(failure), cleanup: errorResult(error), staging }) : error;
-  }
-  if (failure) { fs.rmSync(local, { force: true }); throw failure; }
-  const copy = options.save_path ? await saveCopy(local, options.save_path) : undefined;
-  const artifact = await commitArtifact(id, local, "video/mp4");
-  await setSession(target, undefined, current.name);
-  return { saved: copy ?? local, bytes: artifact.bytes, seconds: Math.round((Date.now() - current.started) / 1000), artifact_id: artifact.artifact_id };
-}
-
-/** A filename must resolve to exactly one media entry; never select the first ambiguous URI. */
-export function recordingUri(output: string) {
-  const count = /find\s+(\d+)\s+result/i.exec(output)?.[1];
-  invariant(count !== undefined && !/\[FAIL\]|\berror\b/i.test(output), "UI_RECORD_FAILED", "Cannot parse media lookup", { output: output.slice(0, 500) });
-  const uris = [...output.matchAll(/"(file:\/\/[^"]+)"/g)].map((m) => m[1]!);
-  invariant(Number(count) <= 1 && uris.length <= 1, "CONFLICT", "Recording filename matches multiple media entries");
-  invariant(Number(count) === uris.length, "UI_RECORD_FAILED", "Incomplete media lookup");
-  return uris[0];
-}
-
-/** Container sanity check; codec playback is verified separately on the target environment. */
-export async function mp4Video(file: string, signal?: AbortSignal) {
-  const handle = await fs.promises.open(file, "r");
-  try {
-    const header = Buffer.allocUnsafe(16), metadata = Buffer.allocUnsafe(65536);
-    const { size: length } = await handle.stat();
-    let format = false, samples = false, video = false;
-    const read = async (buf: Buffer, size: number, offset: number) => {
-      let total = 0;
-      while (total < size) {
-        signal?.throwIfAborted();
-        const { bytesRead } = await handle.read(buf, total, size - total, offset + total);
-        if (!bytesRead) return false;
-        total += bytesRead;
-      }
-      return true;
-    };
-    for (let offset = 0; offset < length;) {
-      if (length - offset < 8 || !await read(header, Math.min(16, length - offset), offset)) return false;
-      let size = header.readUInt32BE(0), headerBytes = 8;
-      if (size === 1) {
-        if (length - offset < 16) return false;
-        const extended = header.readBigUInt64BE(8);
-        if (extended > BigInt(Number.MAX_SAFE_INTEGER)) return false;
-        size = Number(extended); headerBytes = 16;
-      }
-      if (size === 0) size = length - offset;
-      if (size < headerBytes || size > length - offset) return false;
-      const end = offset + size, type = header.toString("ascii", 4, 8);
-      if (type === "ftyp") format = true;
-      if (type === "mdat" && size > headerBytes) samples = true;
-      if (type === "moov" && !video) {
-        for (let pos = offset + headerBytes; end - pos >= 4;) {
-          const n = Math.min(metadata.length, end - pos);
-          if (!await read(metadata, n, pos)) return false;
-          if (metadata.subarray(0, n).includes("vide")) { video = true; break; }
-          if (pos + n === end) break;
-          pos += n - 3; // A video handler marker may straddle chunks.
-        }
-      }
-      offset = end;
-    }
-    signal?.throwIfAborted();
-    return format && samples && video && (await handle.stat()).size === length;
-  } finally { await handle.close(); }
 }

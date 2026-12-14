@@ -1,7 +1,7 @@
 import { database, writeState } from "./db.js";
 import { transactionValue, tryTransaction, waitForSqlite } from "./sqlite.js";
 import { sha256 } from "./files.js";
-import { withResourceSnapshot } from "./operations.js";
+import { withResourceSnapshot } from "./coordination.js";
 
 const DAY = 86400000;
 let due = 0;

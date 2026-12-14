@@ -155,31 +155,32 @@ export function exportSkills(host: string | undefined, scope: "user" | "project"
 
 const market = "https://matrix.openharmony.cn/api";
 
-async function marketJson<T>(url: string, body?: unknown): Promise<T> {
+async function marketJson<T>(url: string, signal: AbortSignal, body?: unknown): Promise<T> {
   const response = await fetch(url, {
     method: body ? "POST" : "GET",
     headers: body ? { "Content-Type": "application/json" } : undefined,
     body: body ? JSON.stringify(body) : undefined,
-    signal: AbortSignal.timeout(20000),
+    signal: AbortSignal.any([signal, AbortSignal.timeout(20000)]),
   });
   invariant(response.ok, "HTTP_ERROR", `Skill market returned HTTP ${response.status}`);
   const data = (await response.json()) as { code: string; message?: string; data: T };
+  signal.throwIfAborted();
   invariant(data.code === "20000", "HTTP_ERROR", `Skill market error ${data.code}: ${data.message ?? ""}`);
   return data.data;
 }
 
 /** HarmonyOS skills live under the "HMOS" tag (the upstream CLI excludes its own "DevEco" tag). */
-async function hmosTags() {
-  const data = await marketJson<{ skill: { id: string; name: string }[] }>(`${market}/model_base/model/tags?serviceType=skill`);
+async function hmosTags(signal: AbortSignal) {
+  const data = await marketJson<{ skill: { id: string; name: string }[] }>(`${market}/model_base/model/tags?serviceType=skill`, signal);
   const tags = data.skill.filter((t) => t.name === "HMOS").map((t) => t.id);
   invariant(tags.length, "NOT_FOUND", "Skill market has no HMOS tag");
   return tags;
 }
 
-export async function marketSearch(keyword: string, limit = 20) {
-  const tags = await hmosTags();
+export async function marketSearch(keyword: string, signal: AbortSignal, limit = 20) {
+  const tags = await hmosTags(signal);
   const list = await marketJson<{ list: { id: string; name: string; enName: string; description: string; download: number; tags?: { name: string }[]; owner?: { name?: string } }[] }>(
-    `${market}/registry/skill/skills`, { pageNum: 1, pageSize: Math.min(limit, 50), keyword, tagIds: tags });
+    `${market}/registry/skill/skills`, signal, { pageNum: 1, pageSize: Math.min(limit, 50), keyword, tagIds: tags });
   const skills = list.list.filter((s) => !s.tags?.some((t) => t.name === "DevEco"));
   return {
     total: skills.length,
@@ -189,15 +190,17 @@ export async function marketSearch(keyword: string, limit = 20) {
 }
 
 /** Install a market skill (zip verified by sha256 checksum) into a host skill directory. */
-export async function marketInstall(name: string, host: string | undefined, scope: "user" | "project", project?: string, dir?: string) {
+export async function marketInstall(name: string, host: string | undefined, scope: "user" | "project", signal: AbortSignal, project?: string, dir?: string) {
   invariant(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(name), "INVALID_INPUT", "Invalid skill name");
   const root = skillsDir(host, scope, project, dir);
   const target = path.join(root, name), previous = fs.lstatSync(target, { throwIfNoEntry: false });
   invariant(!previous || previous.isDirectory() && !previous.isSymbolicLink(), "CONFLICT", "Skill destination must be a regular directory", { target });
-  const checksum = await marketJson<{ sha256: string; size: number }>(`${market}/registry/skill/${name}/checksum`);
-  const response = await fetch(`${market}/registry/skill/${name}/install?format=zip`, { signal: AbortSignal.timeout(60000) });
+  const original = previous && skillDigest(target);
+  const checksum = await marketJson<{ sha256: string; size: number }>(`${market}/registry/skill/${name}/checksum`, signal);
+  const response = await fetch(`${market}/registry/skill/${name}/install?format=zip`, { signal: AbortSignal.any([signal, AbortSignal.timeout(60000)]) });
   invariant(response.ok, "HTTP_ERROR", `Download failed (HTTP ${response.status})`);
   const bytes = Buffer.from(await response.arrayBuffer());
+  signal.throwIfAborted();
   invariant(createHash("sha256").update(bytes).digest("hex").toLowerCase() === checksum.sha256.toLowerCase(), "INTEGRITY_FAILED", "Skill archive checksum mismatch");
   fs.mkdirSync(root, { recursive: true });
   protectBundledSkill(target);
@@ -207,7 +210,8 @@ export async function marketInstall(name: string, host: string | undefined, scop
   try {
     fs.writeFileSync(zip, bytes);
     const { extractZip } = await import("../core/unzip.js");
-    await extractZip(zip, content);
+    await extractZip(zip, content, signal);
+    signal.throwIfAborted();
     const skill = (base: string) => fs.lstatSync(path.join(base, "SKILL.md"), { throwIfNoEntry: false })?.isFile();
     let source = content;
     if (!skill(source)) {
@@ -217,7 +221,8 @@ export async function marketInstall(name: string, host: string | undefined, scop
     }
     fs.writeFileSync(path.join(source, skillReceipt), JSON.stringify({ name, sha256: skillDigest(source) }), { flag: "wx", mode: 0o600 });
     const current = fs.lstatSync(target, { throwIfNoEntry: false });
-    invariant(current?.ino === previous?.ino && current?.dev === previous?.dev && !current?.isSymbolicLink(), "CONFLICT", "Skill destination changed during download", { target });
+    invariant(current?.ino === previous?.ino && current?.dev === previous?.dev && (!current || current.isDirectory() && skillDigest(target) === original),
+      "CONFLICT", "Skill destination changed during download", { target });
     if (previous) fs.renameSync(target, backup);
     try { fs.renameSync(source, target); }
     catch (error) {
