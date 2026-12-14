@@ -38,8 +38,17 @@ export function analyzerReport(raw: string, bundle: string, scope: "ux" | "power
   invariant(result.success && result.data.bundleName === bundle, "EVIDENCE_MISSING", "AppAnalyzer report is invalid or belongs to a different bundle");
   const { uxIssues, powerIssues, taskId, reportVersion } = result.data;
   invariant((scope === "power" || uxIssues) && (scope === "ux" || powerIssues), "EVIDENCE_MISSING", "AppAnalyzer report is missing the requested issue arrays", { scope });
-  const issueCount = (scope !== "power" ? uxIssues!.length : 0) + (scope !== "ux" ? powerIssues!.length : 0);
-  return { verdict: issueCount ? "failed" as const : "passed" as const, task_id: taskId, report_version: reportVersion,
+  const outcomes = { failed: 0, passed: 0, unexecuted: 0, unknown: 0 };
+  for (const issue of [...(scope === "power" ? [] : uxIssues!), ...(scope === "ux" ? [] : powerIssues!)]) {
+    switch (String(issue.result).trim().toLowerCase()) {
+      case "fail": case "failed": outcomes.failed++; break;
+      case "pass": case "passed": outcomes.passed++; break;
+      case "unexecuted": case "skipped": outcomes.unexecuted++; break;
+      default: outcomes.unknown++;
+    }
+  }
+  const verdict = outcomes.failed ? "failed" as const : outcomes.unexecuted || outcomes.unknown ? "inconclusive" as const : "passed" as const;
+  return { verdict, outcomes, task_id: taskId, report_version: reportVersion,
     ux_issues: uxIssues?.length, power_issues: powerIssues?.length };
 }
 

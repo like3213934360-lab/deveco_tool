@@ -8,11 +8,11 @@ import { invariant, ToolError } from "../core/errors.js";
 import { fileSha256, isFile } from "../core/files.js";
 import { run } from "../core/proc.js";
 import { toolchain, type Toolchain } from "../core/toolchain.js";
-import { captureLaunch, captureTools } from "./profiler-device.js";
+import { captureLaunch, captureTools, cpuCycles } from "./profiler-device.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { forceStop, installedBundle, pidOf } from "./device.js";
 import { memoryAnalyzerRuntime } from "./memory-profiler.js";
-import { inspectProject, mainAbility } from "./project.js";
+import { inspectProject, deviceAbility } from "./project.js";
 import { locate, sourceProject, type SourceProject } from "./sourcemap.js";
 
 const BRIDGE_TIMEOUT_MS = 600_000;
@@ -29,6 +29,7 @@ export interface ProfileOptions {
   bundle?: string;
   ability?: string;
   module?: string;
+  cpu?: boolean;
   seconds?: number;
   limit?: number;
 }
@@ -675,11 +676,9 @@ async function resolveAppIdentity(target: string, options: ProfileOptions, signa
   if (options.project) {
     const project = inspectProject(options.project, options.product);
     bundle ??= project.bundleName;
-    if (!ability) {
-      const main = mainAbility(project);
-      ability = main.ability;
-      mod ??= main.module;
-    }
+    const main = await deviceAbility(project, target, signal, mod, ability);
+    ability = main.ability;
+    mod = main.module;
   }
   invariant(bundle, "INVALID_INPUT", "Pass bundle or project with a declared bundleName");
   const { applicationInfo, hapModuleInfos } = await installedBundle(target, bundle, signal);
@@ -700,12 +699,22 @@ export async function profileColdStart(target: string, options: ProfileOptions, 
   const runtime = profilerRuntime(undefined, !!options.project);
   invariant(runtime, "CAPABILITY_UNAVAILABLE", "No profiler runtime found", undefined, "Install Studio with trace_streamer or set profiler_clt to a CLT 26.1+ profiler installation");
 
+  const start = performance.now();
+  invariant(options.cpu === undefined || runtime.engine === "trace_streamer", "CAPABILITY_UNAVAILABLE", "Explicit CPU selection requires the trace_streamer recorder. The profiler CLI owns its launch template.");
   const { bundle, ability, module: mod, debuggable } = await resolveAppIdentity(target, options, signal);
   const seconds = Math.min(30, Math.max(2, options.seconds ?? 6));
   const limit = options.limit ?? 10;
   // Choose the recorder and CPU sampler before stopping the app.
   const tools = runtime.engine === "trace_streamer" ? await captureTools(target, ["hiprofiler_cmd", "hitrace", "hiperf"], signal) : undefined;
   invariant(!tools || tools.has("hiprofiler_cmd") || tools.has("hitrace"), "CAPABILITY_UNAVAILABLE", "No supported device launch recorder");
+  invariant(options.cpu !== true || debuggable && tools?.has("hiperf"), "CAPABILITY_UNAVAILABLE",
+    "CPU sampling requires a debuggable installation and hiperf", { debuggable, stopped: false });
+  if (tools && options.cpu === false) tools.delete("hiperf");
+  if (tools?.has("hiperf") && debuggable) {
+    const probe = await cpuCycles(target, signal);
+    invariant(probe === "listed", "CAPABILITY_UNAVAILABLE", "Cannot confirm hw-cpu-cycles support before launch",
+      { cpu_cycles: probe, stopped: false }, "Choose cpu=false for a launch trace without CPU samples, or use a device with hardware counters.");
+  }
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "deveco-prof-"));
 
   try {
@@ -715,6 +724,7 @@ export async function profileColdStart(target: string, options: ProfileOptions, 
       await delay(250, undefined, { signal });
     }
     const context = { kind: "launch", target, bundle, ability, module: mod, seconds };
+    const ready = performance.now();
     if (runtime.engine === "profiler_cli") {
       const outDir = path.join(tempDir, "launch-data");
       fs.mkdirSync(outDir, { recursive: true });
@@ -724,19 +734,23 @@ export async function profileColdStart(target: string, options: ProfileOptions, 
         .filter(entry => entry.isFile() && /\.insight$/i.test(entry.name)).map(entry => path.join(entry.parentPath, entry.name));
       invariant(traces.length === 1 && fs.statSync(traces[0]!).size > 0, "PROFILER_FAILED",
         "Expected one non-empty launch .insight recording", { count: traces.length });
+      const recorded = performance.now();
       const payload = await runProfilerCliAnalysis(runtime, traces[0]!, { ...options, bundle, ability, limit }, tempDir, signal);
-      const report = { ...payload, ...context };
+      const report = { ...payload, ...context, timings_ms: { prepare: Math.round(ready - start), capture: Math.round(recorded - ready),
+        analysis: Math.round(performance.now() - recorded), total: Math.round(performance.now() - start) } };
       return await saveReport(report, jobId);
     }
 
     const capture = await captureLaunch(target, { ...context, debuggable, tools: tools!, tempDir }, signal);
+    const analyzing = performance.now();
     const traceDb = path.join(tempDir, "trace.db");
     await runTraceStreamer(runtime, capture.localTrace, traceDb, signal);
     const metrics = extractLaunchMetrics(traceDb, { bundle, ability, pid: capture.pid, project: options.project, product: options.product, limit });
     const hotspots = capture.cpuReport === undefined ? undefined : parseHiperfReport(capture.cpuReport, limit);
     invariant(!hotspots || hotspots.length, "EVIDENCE_MISSING", "hiperf report contains no usable samples");
     return await saveReport({ ...metrics, ...context, ...(hotspots ? { cpu_hotspots: hotspots } : {}),
-      cpu_sampling: hotspots ? "captured" : debuggable ? "unavailable" : "skipped_non_debug" }, jobId);
+      timings_ms: { prepare: Math.round(ready - start), ...capture.timings_ms, analysis: Math.round(performance.now() - analyzing), total: Math.round(performance.now() - start) },
+      cpu_sampling: hotspots ? "captured" : options.cpu === false ? "disabled" : debuggable ? "unavailable" : "skipped_non_debug" }, jobId);
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }

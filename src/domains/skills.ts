@@ -141,14 +141,22 @@ export function compareSkills(host: string | undefined, scope: "user" | "project
 export function exportSkills(host: string | undefined, scope: "user" | "project", project?: string, names?: string[], dir?: string) {
   // Project scope uses the shared .agents/skills directory, read by Codex, Claude Code, Cursor, Qoder,
   // OpenCode and DevEco Code, so one copy serves every tool.
-  const target = skillsDir(host, scope, project, dir);
-  const exported: string[] = [];
-  for (const skill of listSkills()) {
-    if (names && !names.includes(skill.name)) continue;
-    fs.cpSync(path.join(skillsRoot(), skill.name), path.join(target, skill.name), { recursive: true, force: true });
-    exported.push(skill.name);
+  const { directory, differences } = compareSkills(host, scope, project, names, dir);
+  const conflicts = differences.filter(d => d.state !== "missing" && d.state !== "identical");
+  invariant(!conflicts.length, "CONFLICT", "Skill export would overwrite local files or links", { directory, conflicts },
+    "Compare the files or export to a new directory and merge your changes. init force applies only to MCP registration.");
+  const exported: string[] = [], unchanged: string[] = [];
+  for (const { name, state } of differences) {
+    if (state === "identical") { unchanged.push(name); continue; }
+    const target = path.join(directory, name);
+    fs.mkdirSync(directory, { recursive: true });
+    protectBundledSkill(target);
+    // Claim the name exclusively, even if another host writes after the comparison.
+    fs.mkdirSync(target);
+    fs.cpSync(path.join(skillsRoot(), name), target, { recursive: true, force: false, errorOnExist: true });
+    exported.push(name);
   }
-  return { host, directory: target, exported };
+  return { host, directory, exported, unchanged };
 }
 
 /* ------------------------- OpenHarmony skill market ------------------------- */

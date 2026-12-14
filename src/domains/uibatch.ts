@@ -2,7 +2,7 @@ import { waitForIdle, withAgentSession, type BatchStatus } from "./ui-agent.js";
 import { setTimeout as delay } from "node:timers/promises";
 import type { BatchStep } from "./ui-input.js";
 import { errorResult, ToolError } from "../core/errors.js";
-import { chordCodes, singleKey, automaticActions, automaticResult, acceptAgreements, act, center, describe, dumpTree, findOnNodes, invalidate, nativeScrollBudget, scrollTarget, requireMatch, resolveActionTargets, select, treeSignature, waitFor, type Action, type ActionObservation, type AutomaticResult, type Selector, type UiNode } from "./ui.js";
+import { chordCodes, singleKey, automaticActions, automaticResult, acceptAgreements, act, center, describe, dumpTree, findOnNodes, invalidate, scrollBudget, validateScrollTarget, requireMatch, resolveActionTargets, select, treeSignature, waitFor, type Action, type ActionObservation, type AutomaticResult, type Selector, type UiNode } from "./ui.js";
 
 /* ------------------------------ screen diff ------------------------------ */
 
@@ -31,7 +31,7 @@ function labels(nodes: UiNode[], bundle?: string, onScreen = false) {
   const out = new Map<string, UiNode>();
   const screen = onScreen ? screenOf(nodes) : undefined;
   for (const n of nodes) {
-    if (!n.rect || n.visible === false || n.rect.x2 <= n.rect.x1 || n.rect.y2 <= n.rect.y1) continue;
+    if (!n.rect || n.covered_by?.extent === "full" || n.visible === false || n.rect.x2 <= n.rect.x1 || n.rect.y2 <= n.rect.y1) continue;
     if (bundle && n.bundle !== bundle) continue;
     if (!n.text && !n.key) continue;
     if (screen) {
@@ -51,7 +51,7 @@ function pages(nodes: UiNode[], bundle?: string) {
   const out = new Set<string>();
   for (const n of nodes) {
     if (bundle && n.bundle !== bundle) continue;
-    if (!n.rect || n.visible === false || n.rect.x2 <= n.rect.x1 || n.rect.y2 <= n.rect.y1) continue;
+    if (!n.rect || n.covered_by?.extent === "full" || n.visible === false || n.rect.x2 <= n.rect.x1 || n.rect.y2 <= n.rect.y1) continue;
     if (PAGE.test(n.type) || (n.key && PAGE_KEY.test(n.key))) out.add(`${n.type}|${n.key ?? ""}|${n.text}`);
   }
   return out;
@@ -127,7 +127,7 @@ export function uiActionJob(input: { action?: string; op?: string; duration_ms?:
   if (input.action !== "act") return undefined;
   const requested = input.wait !== undefined || input.request_key !== undefined;
   if (input.op === "long_click" && input.duration_ms !== undefined && (input.duration_ms > SYNC_HOLD_MS || requested)) return "ui_long_press";
-  if (nativeScrollBudget(input.op) !== undefined && ((input.timeout_ms ?? 0) > 38000 || requested)) return "ui_scroll";
+  if (scrollBudget(input.op) !== undefined && ((input.timeout_ms ?? 0) > 38000 || requested)) return "ui_scroll";
   return undefined;
 }
 
@@ -169,7 +169,7 @@ export function stepAction(s: BatchStep, point?: { x: number; y: number }, end?:
     case "scroll_start": case "scroll_end": case "scroll_find":
       need(s.selector, "a scrollable container selector");
       need(s.timeout_ms === undefined || Number.isInteger(s.timeout_ms) && s.timeout_ms >= 1 && s.timeout_ms <= 3600000, "timeout_ms in 1–3600000 for the UITest operation");
-      if (s.op === "scroll_find") { need(s.to, "a to matcher"); scrollTarget(s.to!); }
+      if (s.op === "scroll_find") { need(s.to, "a to matcher"); validateScrollTarget(s.to!); }
       return { action: s.op, selector: s.selector!, to: s.to, direction: s.direction, speed: s.speed, scrollOffset: s.scroll_offset, timeoutMs: s.timeout_ms };
     case "key":
       need((s.key === undefined) !== (s.keys === undefined), "exactly one of key or keys");
@@ -210,8 +210,8 @@ export async function buildAction(input: BatchStep & { window?: number; display?
     : input.bundle ? observedAppWindow(initial, input.bundle, start, finish) : initial;
   if (start || finish) {
     nodes ??= await dumpTree(target, signal, { window: input.window, display: input.display, bundle: input.bundle });
-    if (start) node = requireMatch(select(nodes, start), start);
-    if (finish) end = requireMatch(select(nodes, finish), finish);
+    if (start) node = requireMatch(select(nodes, start, true), start);
+    if (finish) end = requireMatch(select(nodes, finish, true), finish);
   }
   const action = stepAction(input, node && center(node), end && center(end));
   if (input.window !== undefined) { action.window = input.window; action.display = input.display; }
@@ -220,7 +220,7 @@ export async function buildAction(input: BatchStep & { window?: number; display?
 
 export function validateBatchSteps(steps: BatchStep[]) {
   for (const step of steps) {
-    if (step.timeout_ms !== undefined && nativeScrollBudget(step.op) === undefined && step.timeout_ms < 100)
+    if (step.timeout_ms !== undefined && scrollBudget(step.op) === undefined && step.timeout_ms < 100)
       throw new ToolError("INVALID_INPUT", "Wait deadlines require at least 100 ms");
     if (step.op === "wait") {
       const fields = step.selector ? ["op", "selector", "timeout_ms"] : step.idle_ms !== undefined ? ["op", "idle_ms", "timeout_ms"] : ["op", "ms"];
@@ -236,7 +236,7 @@ export function validateBatchSteps(steps: BatchStep[]) {
     if (step.keys) chordCodes(step.keys);
     if (step.selector && (step.x !== undefined || step.y !== undefined) || step.to && (step.x2 !== undefined || step.y2 !== undefined))
       throw new ToolError("INVALID_INPUT", "Choose coordinates or a selector for each endpoint");
-    if (step.selector && !needsPoint.has(step.op) && !["pinch", "rotate", "scroll"].includes(step.op) && nativeScrollBudget(step.op) === undefined)
+    if (step.selector && !needsPoint.has(step.op) && !["pinch", "rotate", "scroll"].includes(step.op) && scrollBudget(step.op) === undefined)
       throw new ToolError("INVALID_INPUT", `${step.op} does not use a selector`);
     const point = { x: 0, y: 0 };
     stepAction(step, step.selector ? point : undefined, step.to ? point : undefined);
@@ -261,7 +261,8 @@ async function inspectFrame(target: string, step: number, nodes: UiNode[], captu
 
 interface BatchResult extends AutomaticResult, BatchStatus {
   frames?: Awaited<ReturnType<typeof inspectFrame>>[];
-  steps: { i: number; op: string; ok: boolean; target?: string; ms: number; error?: string }[];
+  effect_verified?: boolean;
+  steps: { i: number; op: string; ok: boolean; motion?: unknown; target?: string; ms: number; error?: string }[];
   visible?: string[];
   after?: ReturnType<typeof screenDiff>;
   assert?: unknown;
@@ -274,11 +275,11 @@ interface BatchResult extends AutomaticResult, BatchStatus {
  * appears. Each new tree is evidence of the current UI, not proof of business correctness.
  * Stops at the first failing step or observation.
  */
-export async function runBatch(target: string, steps: BatchStep[], options: { checkpoints?: number[]; screenshots?: Capture; selectors?: Selector[]; assert?: { visible?: Selector; hidden?: Selector; timeout_ms?: number }; bundle?: string; budgetMs?: number }, signal: AbortSignal): Promise<BatchResult> {
+export async function runBatch(target: string, steps: BatchStep[], options: { manualSetup?: boolean; checkpoints?: number[]; screenshots?: Capture; selectors?: Selector[]; assert?: { visible?: Selector; hidden?: Selector; timeout_ms?: number }; bundle?: string; budgetMs?: number }, signal: AbortSignal): Promise<BatchResult> {
   validateBatchSteps(steps);
   if (steps.some((step) => (step.duration_ms ?? 0) > SYNC_HOLD_MS))
     throw new ToolError("INVALID_INPUT", "Use a single ui act for a long press exceeding 30000 ms");
-  if (steps.some((step) => nativeScrollBudget(step.op) !== undefined && (step.timeout_ms ?? 0) > 38000))
+  if (steps.some((step) => scrollBudget(step.op) !== undefined && (step.timeout_ms ?? 0) > 38000))
     throw new ToolError("INVALID_INPUT", "Use a single ui act for scroll deadlines exceeding 38000 ms");
   return withAgentSession<BatchResult>(target, async () => {
     const results: BatchResult["steps"] = [];
@@ -290,10 +291,10 @@ export async function runBatch(target: string, steps: BatchStep[], options: { ch
     const callDeadline = Date.now() + (options.budgetMs ?? 52000);
     const left = () => callDeadline - Date.now();
     const nodes = await dumpTree(target, signal);
-    const consent = await acceptAgreements(target, signal, nodes);
+    const consent = options.manualSetup ? { nodes, accepted: [] } : await acceptAgreements(target, signal, nodes);
     accepted.push(...consent.accepted);
     const first = consent.nodes ?? nodes;
-    const frame: ActionObservation = { nodes: first };
+    const frame: ActionObservation = { nodes: first, manualSetup: options.manualSetup };
     const wait = async (selector: Selector, state: "visible" | "hidden", timeout: number) => {
       const verdict = await waitFor(target, selector, state, timeout, signal, { autoAccept: true, observation: frame });
       accepted.push(...automaticActions(verdict));
@@ -315,7 +316,7 @@ export async function runBatch(target: string, steps: BatchStep[], options: { ch
       const s = steps[i]!;
       const started = Date.now();
       let action: Action | undefined;
-      const scroll = nativeScrollBudget(s.op);
+      const scroll = scrollBudget(s.op);
       const fixedWait = s.op === "wait" && !s.selector && s.idle_ms === undefined ? s.ms ?? 500 : 0;
       const budget = s.duration_ms !== undefined ? s.duration_ms + 7000 : scroll !== undefined ? (s.timeout_ms ?? scroll) + 4000
         : ["pinch", "rotate"].includes(s.op) ? 26000 : 1500 + (s.idle_ms ?? fixedWait);
@@ -355,10 +356,12 @@ export async function runBatch(target: string, steps: BatchStep[], options: { ch
         action = stepAction(s, hit && center(hit), end && center(end));
         const next = steps[i + 1];
         const untilVisible = !next ? options.assert?.visible : next.op === "wait" ? next.selector : undefined;
+        frame.captureAfter = !next || !!next.selector || !!next.to || !!options.checkpoints?.includes(i);
         const performed = await act(target, action, signal, false, frame, untilVisible);
         accepted.push(...automaticActions(performed));
         executed.push({ action, selector: s.selector, timeoutMs: s.timeout_ms });
-        results.push({ i, op: s.op, ok: true, ...(hit ? { target: label(hit) } : {}), ms: Date.now() - started });
+        results.push({ i, op: s.op, ok: true, ...(hit ? { target: label(hit) } : {}),
+          ...(performed.motion && { motion: performed.motion }), ms: Date.now() - started });
         if (options.checkpoints && i < steps.length - 1) await checkpoint(i);
       } catch (error) {
         const e = error as ToolError;
@@ -404,7 +407,7 @@ export async function runBatch(target: string, steps: BatchStep[], options: { ch
       const last = frame.nodes ??= await dumpTree(target, signal);
       if (options.checkpoints) await checkpoint(steps.length - 1, assertion?.passed === false);
       return {
-        passed: !assertion || assertion.passed, steps: results, executed, ...agreements(), after: screenDiff(first, last, 10, options.bundle),
+        passed: !assertion || assertion.passed, effect_verified: assertion?.passed === true, steps: results, executed, ...agreements(), after: screenDiff(first, last, 10, options.bundle),
         ...(assertion ? { assert: assertion } : {}),
         ...(options.selectors ? { results: await findOnNodes(last, options.selectors, signal) } : {}),
       };

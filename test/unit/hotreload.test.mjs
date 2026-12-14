@@ -99,9 +99,11 @@ async function baseline({ extraSource = false, signed = false } = {}) {
     fs.writeFileSync(m.packageBuildReceipt(dir), JSON.stringify({ package: name, inputs: identity, sha256 }));
     return { path: file, sha256, signed, module: path.parse(name).name };
   });
+  const symbol = path.join(project.modules[0].root, "build/default/intermediates/loader_out/default/ets/symbolMap.map");
+  fs.mkdirSync(path.dirname(symbol), {recursive:true}); fs.writeFileSync(symbol, "deployed symbols");
   await m.recordBaseline(project, "entry", project.bundleName, "owned", signal, packages, { installed: "1:2", launch: { module: "entry", ability: "EntryAbility" } });
   const state = path.join(project.modules[0].root, "build/default/intermediates/deveco-mcp-hot.json");
-  return { project, source, packages, state, read: () => JSON.parse(fs.readFileSync(state, "utf8")) };
+  return { project, symbol, source, packages, state, read: () => JSON.parse(fs.readFileSync(state, "utf8")) };
 }
 
 test("reset restores immutable original HAP/HSP bytes, verifies patch zero and never rebuilds current edits", async () => {
@@ -369,6 +371,25 @@ test("automatic deployment distinguishes a missing baseline from unverified cach
     fs.writeFileSync(file, raw);
     assert.throws(() => m.readState(file), { code: "BASELINE_INVALID" });
     assert.equal(fs.readFileSync(file, "utf8"), raw);
+  }
+});
+
+test("preview can remove a compiler map without losing the deployed baseline or overwriting another build", async () => {
+  for (const mode of ["missing", "other", "corrupt"]) {
+    const b = await baseline(); fs.writeFileSync(b.source, "change"); patchOutput(b);
+    if (mode === "other") fs.writeFileSync(b.symbol, "other symbols");
+    else fs.unlinkSync(b.symbol);
+    if (mode === "corrupt") fs.writeFileSync(path.join(path.dirname(b.state), b.read().restore.directory, b.read().symbolMap + ".map"), "damaged");
+    const apply = () => m.applyHotReload(b.project, "entry", signal, () => {});
+    if (mode === "missing") {
+      assert.deepEqual((await apply()).restored_maps, ["entry"]);
+      assert.equal(fs.readFileSync(b.symbol, "utf8"), "deployed symbols");
+    } else {
+      await assert.rejects(apply(), {code:"BASELINE_INCOMPATIBLE"});
+      assert.equal(fixture.calls.length, 0);
+      if (mode === "other") assert.equal(fs.readFileSync(b.symbol, "utf8"), "other symbols");
+      else assert.equal(fs.existsSync(b.symbol), false);
+    }
   }
 });
 

@@ -6,12 +6,12 @@ import { errorResult, invariant, ToolError } from "../core/errors.js";
 import { run } from "../core/proc.js";
 import { toolCommand, sdkInfo } from "../core/toolchain.js";
 import { fileSha256, walk } from "../core/files.js";
-import { BuildOutputParser, inspectProject } from "./project.js";
+import { BuildOutputParser, checkInstrumentPackages, inspectProject, syncProject } from "./project.js";
 import { openHdcTarget } from "../core/hdc-target.js";
 
 export interface ProjectTestInput {
-  project: string; product?: string; kind: "local" | "instrument"; modules?: string[]; scope?: string[];
-  coverage?: boolean; target?: string; timeout_ms?: number; allow_data_reset?: boolean; expected_tests?: number;
+  project: string; product?: string; kind: "local" | "instrument" | "instrument_check"; modules?: string[]; scope?: string[];
+  coverage?: boolean; sync?: boolean; target?: string; timeout_ms?: number; allow_data_reset?: boolean; expected_tests?: number;
 }
 interface TestCase { suite: string; name: string; outcome: "passed" | "failed" | "error" | "ignored"; detail: string }
 
@@ -59,6 +59,9 @@ export async function sdkCoverageFailure(logFile: string): Promise<string | unde
 /** Execute SDK tasks without treating BUILD SUCCESSFUL or exit zero as a test pass. */
 export async function runProjectTests(input: ProjectTestInput, signal: AbortSignal, jobId?: string) {
   const project = inspectProject(input.project, input.product);
+  invariant(["local", "instrument", "instrument_check"].includes(input.kind), "INVALID_INPUT", "Unknown SDK test kind");
+  if (input.kind === "instrument_check") invariant(!input.target && !input.scope && input.coverage === undefined && input.expected_tests === undefined && !input.allow_data_reset,
+    "INVALID_INPUT", "instrument_check only builds and verifies packages locally. Omit device and execution options.");
   invariant(project.product === "default", "CAPABILITY_UNAVAILABLE", "SDK test tasks support only the default product");
   invariant(input.kind !== "local" || process.platform !== "linux", "CAPABILITY_UNAVAILABLE", "The installed SDK Local Test previewer is not supported on Linux");
   const kind = input.kind === "local" ? "test" : "ohosTest";
@@ -83,15 +86,37 @@ export async function runProjectTests(input: ProjectTestInput, signal: AbortSign
     invariant(input.scope.every((s) => /^[A-Za-z]\w*(?:#\w+)?$/.test(s)), "INVALID_INPUT", "scope entries must be suite or suite#method");
     args.push("-p", `scope=${input.scope.join(",")}`);
   }
-  const started = Date.now();
+  const started = Date.now(), timeout = input.timeout_ms ?? 600000;
+  let preflight;
+  if (input.kind !== "local" || input.sync) {
+    const deadline = AbortSignal.timeout(timeout);
+    try {
+      const preflightSignal = AbortSignal.any([signal, deadline]);
+      if (input.sync) await syncProject(project, preflightSignal, true, jobId);
+      if (input.kind !== "local") preflight = await checkInstrumentPackages(project, modules, preflightSignal, jobId);
+    } catch (error) {
+      signal.throwIfAborted();
+      const cause = errorResult(error);
+      const diagnostics = cause.details?.diagnostics;
+      const unresolved = Array.isArray(diagnostics) && diagnostics.some(d => /Failed to resolve OhmUrl|Cannot find module/i.test(d?.message));
+      throw new ToolError(deadline.aborted ? "TIMEOUT" : cause.code, cause.message,
+        { ...cause.details, preflight: true, data_reset: false, ...(unresolved && !input.sync && { next: { tool:"project", action:"sync", project:project.root } }) },
+        unresolved && !input.sync ? "Check the import and dependency manifests. Run project.sync or set sync=true on project.test to install project dependencies." : cause.hint);
+    }
+    if (input.kind === "instrument_check") return { kind: input.kind, verdict: "inconclusive", tests_run: false,
+      preflight, synced: !!input.sync, data_reset: false, elapsed_ms: Date.now() - started };
+  }
   const parser = new BuildOutputParser(project.root, 10);
   let compileFailed = false;
   const { execution, routing, logFile, log_artifact } = await withCommandLog(async log => {
     let route: Awaited<ReturnType<typeof openHdcTarget>> | undefined;
     try {
+      signal.throwIfAborted();
+      const remaining = timeout - (Date.now() - started);
+      invariant(remaining > 0, "TIMEOUT", "Test budget exhausted before SDK execution", { data_reset: false });
       if (target) route = await openHdcTarget(target);
       const execution = await run(toolCommand("hvigor", args, project.root, route ? { OHOS_HDC_SERVER_PORT: String(route.port) } : undefined),
-        { signal, timeoutMs: input.timeout_ms ?? 600000, logFile: log.file, allowFailure: true, onLine: (line) => {
+        { signal, timeoutMs: remaining, logFile: log.file, allowFailure: true, onLine: (line) => {
           parser.line(line);
           if (/\bCOMPILE RESULT:\s*FAIL\b/.test(line)) compileFailed = true;
         } });
@@ -102,7 +127,7 @@ export async function runProjectTests(input: ProjectTestInput, signal: AbortSign
       throw new ToolError(cause.code, cause.message, { ...cause.details, target, routing: route?.routing }, cause.hint, cause.retryable);
     } finally { await route?.close(); }
   }, jobId);
-  const context = { target, routing, log_artifact };
+  const context = { target, routing, preflight, log_artifact };
   const build = parser.finish();
   const compileTask = build.failed_tasks?.some((task) => /@(?:Compile\w*|UnitTestArkTS)$/.test(task));
   if (compileFailed || execution.code !== 0 && compileTask) {
@@ -154,6 +179,6 @@ export async function runProjectTests(input: ProjectTestInput, signal: AbortSign
   const verdict = execution.code !== 0 || counts.failed || counts.errors ? "failed"
     : !scopeMatches || counts.total === 0 || counts.ignored || (input.expected_tests !== undefined && counts.total !== input.expected_tests) ? "inconclusive" : "passed";
   return { verdict, kind: input.kind, scope_matches: scopeMatches, counts, discovered, expected_tests: input.expected_tests, results, sdk: sdkInfo(), target,
-    routing,
+    routing, preflight, synced: !!input.sync, total_elapsed_ms: Date.now() - started,
     coverage_build: input.coverage !== false ? "serial" : undefined, data_reset: input.kind === "instrument", elapsed_ms: execution.elapsedMs, exit_code: execution.code, log_artifact };
 }

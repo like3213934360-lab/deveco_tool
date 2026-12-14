@@ -15,7 +15,7 @@ export const allTools: ToolDef[] = [
 // Materialized for both profiles by the builder from this generation's exact validator registry.
 export function toolList(profile: "focused" | "full") {
   return allTools.map(tool => ({
-    name: tool.name, title: tool.title, description: tool.description, inputSchema: publicSchema(tool, profile),
+    name: tool.name, title: tool.title, description: profile === "focused" ? tool.focused ?? tool.description : tool.description, inputSchema: publicSchema(tool, profile),
     annotations: { readOnlyHint: tool.readOnly ?? false, openWorldHint: tool.openWorld ?? true },
   }));
 }

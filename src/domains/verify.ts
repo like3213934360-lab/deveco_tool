@@ -8,7 +8,7 @@ import { sha256 } from "../core/files.js";
 import { sdkInfo } from "../core/toolchain.js";
 import { buildInfo } from "../core/config.js";
 import { aggregate, exportEvidence, sourceIdentity, type CheckResult, type Verdict } from "./evidence.js";
-import { baselineName, qualityBaseline, diagnosticKeys, type Measurement } from "./quality.js";
+import { baselineName, combineMeasurements, qualityBaseline, diagnosticKeys, type Measurement } from "./quality.js";
 import { inspectProject, externalModuleRoots } from "./project.js";
 import { analyzeApp, analyzerOptions } from "./appanalyzer.js";
 import { readRoutes, verifyTemporaryRoute } from "./temporary-route.js";
@@ -84,7 +84,7 @@ async function localSelection(input: VerifyRequest, signal: AbortSignal) {
   // Keep compatible pages together. A 12-page boundary in another module must not split this build.
   for (const group of Map.groupBy(variants, v => v.module).values()) {
     for (let i = 0; i < group.length; i += variantLimit) {
-      checks.push({ id: "preview-" + checks.length, type: "preview", options: { variants: group.slice(i, i + variantLimit) } });
+      checks.push({ id: "preview-" + checks.length, type: "preview", options: { isolate: true, variants: group.slice(i, i + variantLimit) } });
     }
   }
   invariant(checks.length <= checkLimit, "INVALID_INPUT", "Local verification exceeds the check limit. Narrow the selection",
@@ -208,9 +208,15 @@ type PreviewLocation = {
 /** Retain the original frame evidence and index only SDK-reported source locations. */
 function previewSummary(check: Check, input: VerifyInput, result: Render) {
   const expected = scenarios({ ...check.options, project: input.project, product: input.product });
+  const failures = "failures" in result ? result.failures ?? [] : [];
+  const failed = new Set(failures.map(f => f.id));
+  invariant(failed.size === failures.length && expected.length === result.variants.length + failed.size &&
+    expected.every(item => failed.has(item.id) !== result.variants.some(v => v.id === item.id)),
+    "EVIDENCE_MISSING", "Preview results must account for each requested variant once");
   const locations = new Map<string, PreviewLocation>();
   let index = 0;
   for (const item of expected) {
+    if (failed.has(item.id)) continue;
     const build = result.builds.find(b => b.variants.includes(item.id));
     invariant(build, "EVIDENCE_MISSING", "Missing preview build", { variant: item.id });
     for (let step = 0; step <= item.steps.length; step++) {
@@ -232,6 +238,7 @@ function previewSummary(check: Check, input: VerifyInput, result: Render) {
   }
   invariant(index === result.frames.length, "EVIDENCE_MISSING", "Unexpected preview frame count");
   return { check: check.id, scope: "measured_geometry", frames: index, builds: result.build_count, variants: result.variants,
+    failures: failures.map(({ id, page, error }) => ({ id, page, code: error.code })),
     screenshots: result.frames.flatMap(f => f.artifact_id ? [f.artifact_id] : []), locations: [...locations.values()] };
 }
 
@@ -242,6 +249,7 @@ function reportOptions(c: Check) {
 export function judge(type: string, result: any): Verdict {
   if (["test", "command", "appanalyzer", "deeplink"].includes(type)) return result.verdict;
   if (type === "preview") {
+    if (result.complete === false || result.failures?.length) return "failed";
     const frames: Render["frames"] = result.frames;
     if (!frames?.length) return "inconclusive";
     if (frames.some(f => f.layout.geometry_count > 0)) return "failed";
@@ -266,7 +274,7 @@ export function judge(type: string, result: any): Verdict {
   if (type === "perf") return result.source !== "composer" || result.verdict === "inconclusive" || result.sampling?.status !== "overlapping" || result.excluded_intervals?.length || result.activity_verified !== true ? "inconclusive" : "passed";
   if (type === "profile") return result.verdict === "captured" ? "passed" : "inconclusive";
   if (type === "crash") return result.reports?.length ? "failed" : "passed";
-  if (type === "layout" && result.density_source === "assumed") return "inconclusive";
+  if (type === "layout" && (result.density_source === "assumed" || result.bar_check?.status === "unavailable")) return "inconclusive";
   return result.passed === true ? "passed" : "failed";
 }
 function measurements(type: string, result: any, elapsed: number): Measurement {
@@ -333,11 +341,11 @@ export async function runVerification(input: VerifyInput, signal: AbortSignal, j
     if (!blocked && plan.prepare) await appendCommand("prepare", plan.prepare, signal);
     const checks = results.some((r) => r.verdict !== "passed") ? [] : selected;
     for (const c of checks) {
-      if (local && results.some(r => r.verdict === "failed" || r.verdict === "blocked")) break;
       const started = Date.now();
       if (signal.aborted) { results.push({ id: c.id, type: c.type, required: c.required, verdict: "not_run", elapsed_ms: 0, detail: "Cancelled" }); continue; }
+      const samples: unknown[] = [];
       try {
-        const samples: any[] = [], metrics: Measurement[] = [], verdicts: Verdict[] = [];
+        const metrics: Measurement[] = [], verdicts: Verdict[] = [];
         for (let i = 0; i < c.repeats; i++) {
           const at = Date.now();
           const bindInstallation = deployed && checkNeedsDevice(c) && installationEvidence.has(c.type);
@@ -351,8 +359,9 @@ export async function runVerification(input: VerifyInput, signal: AbortSignal, j
             result = await analyzeApp({ root: project.root, bundleName: project.bundleName }, input.target, c.options, signal, jobId);
           } else if (c.type === "deeplink") {
             invariant(input.target, "INVALID_INPUT", "Temporary routes require a selected device");
+            const { module } = readRoutes(c.options);
             const deploy = async (remember: (id: string) => void) => {
-              const args = { action: "build_run", project: project.root, product: project.product, target: input.target, debug_line: true, run_mode: "full", wait: 0 };
+              const args = { action: "build_run", project: project.root, product: project.product, target: input.target, ...(module ? { module, modules: [module] } : {}), debug_line: true, run_mode: "full", wait: 0 };
               await dispatch("run", args, signal, remember);
             };
             result = await verifyTemporaryRoute(project, input.target, c.options, deploy, signal);
@@ -384,9 +393,8 @@ export async function runVerification(input: VerifyInput, signal: AbortSignal, j
           }
           samples.push(result); verdicts.push(judge(c.type, result)); metrics.push(measurements(c.type, result, Date.now() - at));
         }
-        const measured = metrics[0]!;
-        for (const key of Object.keys(measured.metrics)) measured.metrics[key]!.value = metrics.map((m) => m.metrics[key]!.value).sort((a, b) => a - b)[Math.floor(metrics.length / 2)]!;
-        const missing = Object.keys(c.max).filter((k) => !measured.metrics[k]);
+        const { measurement: measured, partial } = combineMeasurements(metrics);
+        const missing = [...new Set([...Object.keys(c.max).filter((k) => !measured.metrics[k]), ...partial])];
         const exceeded = Object.entries(c.max).filter(([k, max]) => measured.metrics[k] && measured.metrics[k]!.value > max);
         if (missing.length) verdicts.push("inconclusive");
         if (exceeded.length) verdicts.push("failed");
@@ -399,7 +407,8 @@ export async function runVerification(input: VerifyInput, signal: AbortSignal, j
         results.push({ id: c.id, type: c.type, required: c.required, verdict: aggregate(verdicts.map((verdict) => ({ required: true, verdict }))), elapsed_ms: Date.now() - started, detail: { samples, measurement: measured, baseline, exceeded, missing_metrics: missing } });
       } catch (e) {
         const error = errorResult(e), blocked = ["environment", "input"].includes(error.category) || /BASELINE_|RESOURCE_BUSY|EVIDENCE_|TEST_REPORT_/.test(error.code);
-        results.push({ id: c.id, type: c.type, required: c.required, verdict: blocked ? "blocked" : "failed", elapsed_ms: Date.now() - started, detail: error });
+        results.push({ id: c.id, type: c.type, required: c.required, verdict: blocked ? "blocked" : "failed", elapsed_ms: Date.now() - started,
+          detail: { ...error, samples, requested_samples: c.repeats, completed_samples: samples.length } });
       }
     }
   } finally {
@@ -408,6 +417,7 @@ export async function runVerification(input: VerifyInput, signal: AbortSignal, j
   }
   for (const c of plan.checks) if (!results.some((r) => r.id === c.id)) results.push({ id: c.id, type: c.type, required: (!input.changed_only || selected.includes(c)) && c.required, verdict: "not_run", elapsed_ms: 0, detail: "Not selected or preparation blocked" });
   const measured = previews.reduce((n, p) => n + p.variants.length, 0);
+  const render_failed = previews.reduce((n, p) => n + p.failures.length, 0);
   if (local && (!local.planned || local.unmeasured.length || measured !== local.planned)) {
     results.push({ id: "preview-coverage", type: "selection", required: true, verdict: "inconclusive", elapsed_ms: 0,
       detail: { reason: local.planned ? "Incomplete local preview coverage" : "No registered page matched", ...local, measured } });
@@ -424,7 +434,7 @@ export async function runVerification(input: VerifyInput, signal: AbortSignal, j
   }
   results.push({ id: "source-integrity", type: "integrity", required: true, verdict: identity.sha256 === after.sha256 ? "passed" : "failed", elapsed_ms: 0, detail: { before: identity.sha256, after: after.sha256, changed_files } });
   const definition = { ...plan, checks: plan.checks.map(c => ({ ...c, options: reportOptions(c) })) };
-  const summary = { ...(local && { coverage: { ...local, measured, remaining: local.planned - measured } }), ...(loaded.impact.length && { impact: loaded.impact }), ...(previews.length && { previews }) };
+  const summary = { ...(local && { coverage: { ...local, measured, render_failed, not_measured: local.planned - measured - render_failed, remaining: local.planned - measured } }), ...(loaded.impact.length && { impact: loaded.impact }), ...(previews.length && { previews }) };
   const report = { schema: 1, verdict: aggregate(results), scope: local ? changed ? "local-changes" : "local" : input.changed_only ? "changed-only" : "full-plan", changed, ...summary, base: input.base, project: project.root, bundle: project.bundleName, sdk, device, build: buildInfo, plan: { file: loaded.file, sha256: loaded.sha256, definition }, source: identity, audit: await (await import("../core/operations.js")).currentAudit(), results, created_at: new Date().toISOString() };
   const exported = input.output ? await exportEvidence(input.output, report) : undefined;
   return { verdict: report.verdict, scope: report.scope, ...summary, checks: results.map(({ detail: _d, ...r }) => r), evidence: exported, report_artifact: (await saveArtifact(JSON.stringify(report), "application/json", jobId)).artifact_id };

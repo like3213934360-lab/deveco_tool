@@ -39,6 +39,10 @@ test('baselines: measured SDK/device evidence with explicit record and compare',
     const report = JSON.parse(fs.readFileSync(path.join(result.evidence.directory, 'report.json'), 'utf8'));
     const perf = report.results.find((r) => r.id === 'perf');
     assert.ok(['passed', 'failed', 'inconclusive'].includes(perf.verdict));
+    assert.equal(perf.detail.samples.length, 3, JSON.stringify({
+      code: perf.detail.code, reason: perf.detail.message, completed: perf.detail.completed_samples,
+      requested: perf.detail.requested_samples, diagnostic: perf.detail.details?.diagnostic_artifact,
+    }));
     assert.ok(perf.detail.samples.every((s) => s.diagnostic_artifact));
     receipt('performance-verdict.json', { verdict: perf.verdict, samples: perf.detail.samples.map((s) => ({ source: s.source, verdict: s.verdict, excluded: s.excluded_intervals?.length })) });
   });

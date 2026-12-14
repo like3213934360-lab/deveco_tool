@@ -1,5 +1,5 @@
 import path from "node:path";
-import { parse, type DefaultTreeAdapterTypes as Tree } from "parse5";
+import { parse, serialize, type DefaultTreeAdapterTypes as Tree } from "parse5";
 import { chromium, type Browser, type BrowserContext, type Page } from "playwright-core";
 import { invariant, ToolError } from "../core/errors.js";
 import { sha256 } from "../core/files.js";
@@ -9,22 +9,29 @@ const origin = "https://design.invalid";
 const entry = origin + "/source/";
 const maxBytes = 24 * 1024 * 1024;
 type Viewport = { width: number; height: number };
+type WindowFrame = { width_px: number; height_px: number; top_px: number; bottom_px: number; fullscreen?: boolean };
 type Resource = { bytes: Buffer; contentType: string; mediaName?: string };
 type TextFragment = { node: number; text: string; x: number; y: number; width: number; height: number };
 type TextLine = { fragments: TextFragment[]; separator: string; y: number };
 type Frame = { file: string; scroll_top: number; sha256: string };
 
 // Reject active documents before opening a browser. Real CSS parsing and cascade belong to Chromium.
-export function checkStaticHtml(source: string) {
+export function checkStaticHtml(source: string, screen?: string, list = false): {
+  source: string; selection?: { screen: string; source_elements: number; isolated_sha256: string };
+  catalog?: { elements: number; total: number; screens: { tag: string; id?: string; data: Record<string, string> }[] };
+} {
   invariant(source.trim(), "INVALID_INPUT", "Design HTML is empty");
   const document = parse(source);
-  let count = 0;
+  const elements: Tree.Element[] = [];
+  const attr = (el: Tree.Element, name: string) => el.attrs.find(a => a.name === name)?.value;
   function visit(node: Tree.ParentNode, depth: number) {
     invariant(depth < 64, "INVALID_INPUT", "Design markup is nested too deeply");
     for (const element of node.childNodes) {
       if (!("tagName" in element)) continue;
       const tag = element.tagName.toLowerCase();
-      invariant(++count <= 3000, "INVALID_INPUT", "Design exceeds 3000 elements");
+      elements.push(element);
+      invariant(elements.length <= (screen || list ? 12000 : 3000), "INVALID_INPUT",
+        screen || list ? "Source exceeds 12000 elements" : "Design exceeds 3000 elements. Inspect section=screens, then select source.screen");
       invariant(!["script", "iframe", "frame", "frameset", "base", "object", "embed", "canvas", "video", "audio", "template", "noscript"].includes(tag) &&
         !element.attrs.some(a => a.name.startsWith("on") || a.name === "http-equiv"),
         "CAPABILITY_UNAVAILABLE", "HTML capture requires a static document", { tag });
@@ -34,6 +41,57 @@ export function checkStaticHtml(source: string) {
     }
   }
   visit(document, 0);
+  const candidates = () => elements.filter(el => attr(el, "id") || el.attrs.some(a => a.name.startsWith("data-")));
+  if (list) {
+    const items = candidates();
+    return { source, catalog: { elements: elements.length, total: items.length,
+      screens: items.slice(0, 200).map(el => ({ tag: el.tagName, id: attr(el, "id")?.slice(0, 120),
+        data: Object.fromEntries(el.attrs.filter(a => a.name.startsWith("data-")).slice(0, 4).map(a => [a.name, a.value.slice(0, 100)])) })) } };
+  }
+  if (!screen) return { source };
+
+  // A small descendant-selector subset, evaluated before Chromium receives a byte.
+  const path = screen.trim().split(/\s+/);
+  invariant(path.length <= 12, "INVALID_INPUT", "Use at most 12 descendant selectors");
+  const predicates = path.map(part => {
+    const token = /^([.#])([\w\p{L}-]+)$/u.exec(part);
+    if (token) return (el: Tree.Element) => token[1] === "#" ? attr(el, "id") === token[2]
+      : !!attr(el, "class")?.split(/\s+/).includes(token[2]!);
+    const data = /^\[(data-[\w-]+)=([\w.\p{L}-]+)\]$/u.exec(part);
+    invariant(data, "INVALID_INPUT", "Use space-separated #id, .class or [data-key=value] selectors");
+    return (el: Tree.Element) => attr(el, data[1]!) === data[2];
+  });
+  const matches = elements.filter(el => {
+    if (!predicates.at(-1)!(el)) return false;
+    let i = predicates.length - 2;
+    for (let parent = el.parentNode; i >= 0 && parent && "tagName" in parent; parent = parent.parentNode)
+      if (predicates[i]!(parent)) i--;
+    return i < 0;
+  });
+  invariant(matches.length === 1, matches.length ? "CONFLICT" : "NOT_FOUND", "Select exactly one design screen", { screen, matches: matches.length });
+  const style = (el: Tree.Element, value: string) => {
+    const inline = el.attrs.find(a => a.name === "style");
+    if (inline) inline.value += ";" + value;
+    else el.attrs.push({ name: "style", value });
+  };
+  const root = matches[0]!;
+  let child = root;
+  while (child.parentNode && "tagName" in child.parentNode && child.parentNode.tagName !== "body") {
+    const parent = child.parentNode;
+    parent.childNodes = [child];
+    // Keep inherited custom properties and ancestor selectors, remove the mock device frame.
+    style(parent, "display:contents!important");
+    child = parent;
+  }
+  const body = child.parentNode;
+  invariant(body && "tagName" in body && body.tagName === "body" && root.namespaceURI === body.namespaceURI,
+    "INVALID_INPUT", "The selected screen must be an HTML element inside body");
+  body.childNodes = [child];
+  style(body, "width:100vw!important;height:100vh!important;margin:0!important");
+  const isolated = serialize(document);
+  // Validate the exact bytes to be rendered, including the original 3000-element ceiling.
+  checkStaticHtml(isolated);
+  return { source: isolated, selection: { screen, source_elements: elements.length, isolated_sha256: sha256(isolated) } };
 }
 
 // A line can contain several styled runs. Only constrain wraps when every displayed character is accounted for.
@@ -66,15 +124,47 @@ function softWrappedLines(expected: string, boxes: TextFragment[]) {
 
 type SystemBars = { status?: string; gesture?: string };
 
+// Executed inside Chromium for both the original document and the extra window.
+// Always validate dedicated rows against the current responsive layout before hiding them.
+async function prepareDocument({ bars, omit }: { bars?: SystemBars; omit: boolean }) {
+  const elements = [document.documentElement, ...document.querySelectorAll("body, body *")];
+  if (elements.length > 3000) throw new Error("Rendered design exceeds 3000 elements");
+  for (const img of document.images) img.loading = "eager";
+  await Promise.all([...document.images].map(img => img.decode()));
+  await document.fonts.ready;
+  for (const animation of document.getAnimations()) { animation.pause(); animation.currentTime = 0; }
+  const systemUi: { index: number; kind: "status" | "gesture"; height: number }[] = [];
+  if (!bars) return systemUi;
+  const indices = new Map(elements.map((element, index) => [element, index]));
+  for (const kind of ["status", "gesture"] as const) {
+    const id = bars?.[kind];
+    if (!id) continue;
+    const matches = elements.filter(el => id.startsWith(".") ? el.classList.contains(id.slice(1)) : el.id === id);
+    const el = matches[0];
+    if (!el || matches.length !== 1 || el === document.body || el === document.documentElement)
+      throw new Error("System bar must identify one dedicated element: " + id);
+    const r = el.getBoundingClientRect();
+    const interactive = 'button, a[href], input, textarea, select, [role=button], [role=switch], [tabindex], [contenteditable=true]';
+    if (el.matches(interactive) || el.querySelector(interactive) || [...el.querySelectorAll("*"), el].some(n =>
+      [...n.childNodes].some(c => c.nodeType === Node.TEXT_NODE && c.textContent?.trim() && !/^(?:\d{1,2}:\d{2}|[2-6]G|(?:\d{1,2}|100)%)$/.test(c.textContent.trim()))))
+      throw new Error("System bar contains content or controls: " + id);
+    if (r.width <= 0 || r.height <= 0 || Math.abs(kind === "status" ? r.top : r.bottom - innerHeight) > 1 ||
+        r.left < -1 || r.right > innerWidth + 1 || systemUi.some(b => b.index === indices.get(el)))
+      throw new Error("System bar must be visible at its designated viewport edge: " + id);
+    systemUi.push({ index: indices.get(el)!, kind, height: r.height });
+  }
+  if (omit) for (const row of systemUi) {
+    const el = elements[row.index];
+    if (!(el instanceof HTMLElement || el instanceof SVGElement)) throw new Error("Unsupported system element");
+    el.style.setProperty("display", "none", "important");
+  }
+  return systemUi;
+}
+
 async function readLayout(page: Page, systemBars?: SystemBars) {
-  const layout = await page.evaluateHandle(async (bars) => {
+  const systemUi = await page.evaluate(prepareDocument, { bars: systemBars, omit: false });
+  const layout = await page.evaluateHandle(() => {
     const elements = [document.documentElement, ...document.querySelectorAll("body, body *")];
-    if (elements.length > 3000) throw new Error("Rendered design exceeds 3000 elements");
-    for (const img of document.images) img.loading = "eager";
-    await Promise.all([...document.images].map(img => img.decode()));
-    await document.fonts.ready;
-    // Animations must have the same position for facts and every reference frame.
-    for (const animation of document.getAnimations()) { animation.pause(); animation.currentTime = 0; }
     const properties = ("display visibility opacity position z-index box-sizing width height min-width max-width min-height max-height " +
       "margin margin-top margin-right margin-bottom margin-left padding padding-top padding-right padding-bottom padding-left " +
       "border border-top border-right border-bottom border-left border-radius background-color background-image background-size background-position background-repeat " +
@@ -151,7 +241,11 @@ async function readLayout(page: Page, systemBars?: SystemBars) {
         id: el.id || undefined, visibleText: el instanceof HTMLElement && runs.length && !mixed ? el.innerText : undefined,
         text: direct.map(node => node.textContent).join(""), textRuns: mixed ? runs : undefined, inlineText: inline,
         rect: box(rect), style: styles(style),
-        attributes: Object.fromEntries(["class", "role", "aria-label", "aria-checked", "aria-selected", "alt", "placeholder", "type", "value", "max", "checked"]
+        clipped_x: ["clip", "hidden"].includes(style.overflowX) && el.clientWidth > 0 && el.scrollWidth > el.clientWidth + 1
+          ? el.scrollWidth - el.clientWidth : undefined,
+        clipped_y: ["clip", "hidden"].includes(style.overflowY) && el.clientHeight > 0 && el.scrollHeight > el.clientHeight + 1
+          ? { height: el.clientHeight, delta: el.scrollHeight - el.clientHeight } : undefined,
+        attributes: Object.fromEntries(["class", "role", "aria-label", "aria-checked", "aria-selected", "aria-valuemin", "aria-valuemax", "aria-valuenow", "aria-orientation", "alt", "placeholder", "type", "value", "min", "max", "step", "checked"]
           .filter(name => el.hasAttribute(name)).map(name => [name, el.getAttribute(name)])),
         lines: runs.flatMap(run => run.lines),
         image: el instanceof HTMLImageElement ? el.currentSrc : undefined,
@@ -178,33 +272,15 @@ async function readLayout(page: Page, systemBars?: SystemBars) {
       const delta = el.scrollHeight - el.clientHeight;
       return delta > 1 && el.clientHeight > 0 ? [{ index, height: el.clientHeight, delta }] : [];
     }).sort((a, b) => b.delta - a.delta);
-    const systemUi: { index: number; kind: "status" | "gesture"; height: number }[] = [];
-    for (const kind of ["status", "gesture"] as const) {
-      const id = bars?.[kind];
-      if (!id) continue;
-      const matches = elements.filter(el => el.id === id);
-      const el = matches[0];
-      if (!el || matches.length !== 1 || el === document.body || el === document.documentElement)
-        throw new Error("System bar must identify one dedicated element: " + id);
-      const r = el.getBoundingClientRect();
-      const interactive = 'button, a[href], input, textarea, select, [role=button], [role=switch], [tabindex], [contenteditable=true]';
-      if (el.matches(interactive) || el.querySelector(interactive) || [...el.querySelectorAll("*"), el].some(n =>
-        [...n.childNodes].some(c => c.nodeType === Node.TEXT_NODE && c.textContent?.trim() && !/^\d{1,2}:\d{2}$/.test(c.textContent.trim()))))
-        throw new Error("System bar contains content or controls: " + id);
-      if (r.width <= 0 || r.height <= 0 || Math.abs(kind === "status" ? r.top : r.bottom - innerHeight) > 1 ||
-          r.left < -1 || r.right > innerWidth + 1 || systemUi.some(b => b.index === indices.get(el)))
-        throw new Error("System bar must be visible at its designated viewport edge: " + id);
-      systemUi.push({ index: indices.get(el)!, kind, height: r.height });
-    }
-    return { nodes, vectors, scrollers, systemUi, scheme: matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light",
+    return { nodes, vectors, scrollers, scheme: matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light",
       horizontal_overflow: Math.max(0, document.documentElement.scrollWidth - innerWidth) };
-  }, systemBars);
+  });
   // Transfer the layout as one JSON string. Playwright otherwise wraps each CSS property and
   // text coordinate in its cross-process value format; the capture already uses plain JSON.
   let measured: Awaited<ReturnType<typeof layout.jsonValue>>;
   try { measured = JSON.parse(await layout.evaluate(value => JSON.stringify(value))); }
   finally { await layout.dispose(); }
-  return measured;
+  return { ...measured, systemUi };
 }
 
 async function measure(page: Page, systemBars?: SystemBars) {
@@ -281,7 +357,7 @@ async function measure(page: Page, systemBars?: SystemBars) {
 export type MeasuredElement = Awaited<ReturnType<typeof measure>>["nodes"][number];
 
 export type BrowserLifetime = "standalone" | "session";
-const browsers = pool<Browser>(1, () => 3000);
+const browsers = pool<Browser>(1, () => 3000, "design_browser");
 
 export async function withDesignContext<T>(viewport: Viewport, scale: number, signal: AbortSignal, lifetime: BrowserLifetime,
   work: (context: BrowserContext) => Promise<T>) {
@@ -321,10 +397,54 @@ export async function withDesignContext<T>(viewport: Viewport, scale: number, si
   try { return await run(browser); } finally { await browser.close(); }
 }
 
+/** Render another copy in the measured content area without touching the source or candidate. */
+async function renderWindowFrame(context: BrowserContext, spec: WindowFrame, scale: number, scheme: "light" | "dark",
+  bars?: SystemBars) {
+  const { width_px: width, height_px: height, top_px: top, bottom_px: bottom } = spec;
+  const page = await context.newPage();
+  try {
+    await page.setViewportSize({ width: Math.ceil(width / scale), height: Math.ceil(height / scale) });
+    await page.emulateMedia({ colorScheme: scheme });
+    // The source is a routed, CSP-restricted document, so relative CSS and images use the same frozen inputs.
+    await page.setContent(`<style>:root{color-scheme:${scheme};background:Canvas}body{margin:0}
+      iframe{position:absolute;border:0;left:0;top:${top / scale}px;width:${width / scale}px;height:${(height - top - bottom) / scale}px}</style>
+      <iframe src="${entry}"></iframe>`);
+    const frame = page.mainFrame().childFrames()[0];
+    invariant(frame?.url() === entry, "EVIDENCE_MISSING", "Reference window did not load the source document");
+    try { await frame.evaluate(prepareDocument, { bars, omit: true }); }
+    catch (error) {
+      throw new ToolError("EVIDENCE_MISSING", "Cannot render the selected window or verify its system bars", { cause: String(error) });
+    }
+    // A fullscreen window also paints the system bands. Take the CSS canvas
+    // color from this independent HTML rendering, never from a device capture.
+    const canvas = spec.fullscreen ? await frame.evaluate(() => {
+      const root = getComputedStyle(document.documentElement).backgroundColor;
+      const color = root === "rgba(0, 0, 0, 0)" ? getComputedStyle(document.body).backgroundColor : root;
+      return color === "rgba(0, 0, 0, 0)" ? "white" : color;
+    }) : "Canvas";
+    if (spec.fullscreen) await page.evaluate(color => { document.documentElement.style.backgroundColor = color; }, canvas);
+    // Flush the embedded page's layout after the viewport and font changes before CDP captures the surface.
+    await frame.locator("body").boundingBox();
+    const cdp = await context.newCDPSession(page);
+    // A native browser window can be shorter than the emulated viewport. A clip alone
+    // can return the requested PNG dimensions with the last rows painted as blank canvas.
+    const image = await cdp.send("Page.captureScreenshot", { format: "png", fromSurface: true, captureBeyondViewport: true,
+      clip: { x: 0, y: 0, width: width / scale, height: height / scale, scale } });
+    const data = Buffer.from(image.data, "base64");
+    invariant(data.readUInt32BE(16) === width && data.readUInt32BE(20) === height, "EVIDENCE_MISSING",
+      "Reference frame does not match the selected physical window");
+    return { data, canvas };
+  } finally { await page.close(); }
+}
+
 export async function captureHtml(source: string, sourceHash: string, viewport: Viewport, scale: number, signal: AbortSignal,
   resource: (file: string, kind: string) => Resource, media: (id: string, bytes: Buffer, ext: string) => string,
-  systemBars?: SystemBars, lifetime: BrowserLifetime = "standalone") {
-  checkStaticHtml(source);
+  systemBars?: SystemBars, lifetime: BrowserLifetime = "standalone", screen?: string, scroll?: string, windowFrame?: WindowFrame) {
+  if (windowFrame) invariant(windowFrame.width_px * windowFrame.height_px <= 4_000_000 &&
+    windowFrame.top_px + windowFrame.bottom_px < windowFrame.height_px, "INVALID_INPUT",
+    "Window reference requires a positive content area and at most four million pixels");
+  const selected = checkStaticHtml(source, screen);
+  source = selected.source;
   const width = Math.round(viewport.width * scale), height = Math.round(viewport.height * scale);
   invariant(width * height <= 4_000_000, "INVALID_INPUT", "Reference viewport exceeds four million pixels");
   const files = new Map<string, Buffer>();
@@ -414,6 +534,19 @@ export async function captureHtml(source: string, sourceHash: string, viewport: 
           }
         }
       }
+      // An explicit native adaptation never changes the DOM, its screenshots or browser scroll coverage.
+      let nativeScroll;
+      if (scroll) {
+        const matches = nodes.filter(n => scroll.startsWith("#") ? n.id === scroll.slice(1)
+          : n.attributes.class?.split(/\s+/).includes(scroll.slice(1)));
+        const selected = matches[0];
+        invariant(matches.length === 1 && selected?.clipped_y && selected.rect.height > 0 &&
+          !["body", "html", "textarea", "input", "select"].includes(selected.tag) &&
+          !selected.inlineText && nodes.some(n => n.parent === selected.index && n.rect.height > 0) &&
+          !systemUi.some(item => item.index === selected.index), "INVALID_INPUT",
+          "scroll must select one vertically clipped content container with visible children", { scheme, scroll, matches: matches.length });
+        nativeScroll = { index: selected.index, ...selected.clipped_y };
+      }
       const frames: Frame[] = [], scroller = scrollers[0];
       const count = scroller ? 1 + Math.ceil(scroller.delta / scroller.height) : 1;
       invariant(count <= 32, "INVALID_INPUT", "Design exceeds 32 reference frames per theme");
@@ -458,12 +591,22 @@ export async function captureHtml(source: string, sourceHash: string, viewport: 
         overview = scheme + "-overview.png";
         save(overview, Buffer.from(data, "base64"));
       }
+      let window_reference;
+      if (windowFrame) {
+        signal.throwIfAborted();
+        const { data, canvas } = await renderWindowFrame(context, windowFrame, scale, scheme, systemBars);
+        if (failure) throw failure;
+        const file = scheme + "-window.png";
+        save(file, data);
+        window_reference = { ...windowFrame, file, scale, canvas, sha256: sha256(data), excluded_system_bars: systemUi.map(b => b.kind) };
+      }
       const facts = scheme + "-layout.json";
-      save(facts, Buffer.from(JSON.stringify({ source_sha256: sourceHash, viewport, scale, scheme, nodes, systemUi,
-        resource_sha256: resourceHashes, overview, scrollers, captured_scroller: scroller?.index ?? null, horizontal_overflow, frames })));
-      themes.push({ scheme, facts, overview, nodes: nodes.length, frames, horizontal_overflow, additional_scrollers: Math.max(0, scrollers.length - 1) });
+      save(facts, Buffer.from(JSON.stringify({ source_sha256: sourceHash, selection: selected.selection, viewport, scale, scheme, nodes, systemUi,
+        resource_sha256: resourceHashes, overview, window_reference, scrollers, nativeScroll, captured_scroller: scroller?.index ?? null, horizontal_overflow, frames })));
+      themes.push({ scheme, facts, overview, window_reference, nodes: nodes.length, frames, horizontal_overflow, native_scroll: nativeScroll,
+        clipped_boxes: nodes.filter(n => n.clipped_x || n.clipped_y).length, additional_scrollers: Math.max(0, scrollers.length - 1) });
       await page.close();
     }
-    return { themes, files, browser: context.browser()!.version(), resources: { ...resourceHashes } };
+    return { themes, files, selection: selected.selection, browser: context.browser()!.version(), resources: { ...resourceHashes } };
   });
 }

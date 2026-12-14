@@ -47,6 +47,56 @@ test("native flow files load, list and preserve selectors and step metadata", as
   assert.deepEqual(again, loginFlow);
 });
 
+test("health check and list pagination agree even on invalid and out of order files", async () => {
+  const project = fs.mkdtempSync(path.join(out, "pages-"));
+  for (const id of ["zz", "a2", "a-1", "a_1"]) await flows.writeFlow(project, { ...loginFlow, id });
+  fs.writeFileSync(path.join(project, ".arkpilot/flows/incomplete.json"), "{");
+  const signal = new AbortController().signal;
+  const ids = [], errors = [];
+  let offset = 0;
+  do {
+    const page = await flows.checkFlows(project, { limit: 2, offset }, signal);
+    const list = flows.matchFlows(project, undefined, 2, undefined, offset);
+    assert.deepEqual(page.flows.map(f => f.id), list.flows.map(f => f.id));
+    assert.equal(page.next_offset, list.next_offset);
+    assert.equal(page.total, 5);
+    ids.push(...page.flows.map(f => f.id));
+    errors.push(...page.flows.filter(f => !f.valid).map(f => f.id));
+    offset = page.next_offset;
+  } while (offset !== undefined);
+  assert.deepEqual(ids, ["a-1", "a2", "a_1", "incomplete", "zz"]);
+  assert.deepEqual(errors, ["incomplete"]);
+  await assert.rejects(flows.checkFlows(project, { id: "a2", offset: 1 }, signal), { code: "INVALID_INPUT" });
+});
+
+test("health checks parse v2 exact selectors without rewriting files or disclosing input values", async () => {
+  const project = fs.mkdtempSync(path.join(out, "health-"));
+  const dir=path.join(project, ".arkpilot/flows");
+  fs.mkdirSync(dir,{recursive:true});
+  const file=path.join(dir,"login-flow.json");
+  const flow=structuredClone(loginFlow);
+  flow.requires=[{hidden:{text:"Offline",exact:false}}];
+  flow.steps[0].selector={text:"Login",exact:true};
+  flow.steps[0].expect={visible:{text:"Next",exact:true}};
+  flow.steps[1].selector={xpath:"(//TextInput)[last()]"};
+  const raw=JSON.stringify(flow);
+  fs.writeFileSync(file,raw);
+  const check=()=>flows.checkFlows(project,{id:flow.id,variables:{user:"private-value"}},new AbortController().signal);
+  const result=await check();
+  assert.equal(result.invalid,0);
+  assert.deepEqual(result.flows[0].missing,["password"]);
+  assert.equal(result.flows[0].converted_exact,3);
+  assert.equal(flows.readFlow(project,flow.id).requires[0].hidden.text_match,"contains");
+  assert.equal(result.flows[0].warnings[0].code,"POSITIONAL_SELECTOR");
+  assert.doesNotMatch(JSON.stringify(result),/private-value/);
+  assert.deepEqual(flows.readFlow(project,flow.id).steps[0].selector,{text:"Login",text_match:"exact"});
+  assert.equal(fs.readFileSync(file,"utf8"),raw);
+  for(const selector of [{text:"x",exact:true,text_match:"contains"},{exact:true},{text:"x",exact:"true"},{regex:{text:"["}}]){
+    flow.steps[0].selector=selector;fs.writeFileSync(file,JSON.stringify(flow));
+    assert.equal((await check()).invalid,1);
+  }
+});
+
 test("invalid flows cannot silently press Back, wipe text, or scroll down", async () => {
   const project = path.join(out, "invalid-inputs");
   const file = path.join(project, ".arkpilot/flows/invalid-inputs.json");

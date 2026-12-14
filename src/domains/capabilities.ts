@@ -35,6 +35,9 @@ export async function capabilities(projectPath: string | undefined, targets: str
     const ready = !!components?.hvigor && sources && project?.product === "default" && (kind === "local" ? process.platform !== "linux" : target ? targets.includes(target) : targets.length === 1);
     add(`project.test:${kind}`, ready ? "ready_for_attempt" : "blocked", kind === "local" ? "SDK default product and test sources; macOS/Windows previewer" : "SDK default product, ohosTest sources, selected device via a job-scoped HDC channel; erases app data", kind === "instrument" ? "Use a dedicated app, explicit allow_data_reset=true and target; other devices may remain connected" : "Supply src/test on a supported SDK host");
   }
+  add("project.test:instrument_check", components?.hvigor && project?.product === "default" && project.modules.some(m => fs.existsSync(path.join(m.root, "src/ohosTest"))) ? "ready_for_attempt" : "blocked",
+    "Build and verify both signed packages offline. No device installation or test execution.");
+  add("device.capabilities", (target ? targets.includes(target) : targets.length === 1) ? "ready_for_attempt" : "blocked", "Probe selected device binaries, CPU events and display measurements without gestures.");
   add("device.selection", (target ? targets.includes(target) : targets.length === 1) ? "ready_for_attempt" : "blocked", `${targets.length} targets connected`, "Pass exact target when multiple devices are connected");
   for (const action of ["device.app", "device.file", "device.clipboard", "device.font", "device.screen", "device.system", "device.databases", "device.fixture", "device.scenario:permissions", "device.scenario:clear_data", "device.trace", "ui.perf"]) add(action, "unprobed", "Availability depends on selected device, debug package, privileges and returned evidence; never inferred from device presence");
   add("project.preview", components?.previewer && components.hvigor && project ? "ready_for_attempt" : "blocked",
@@ -58,4 +61,34 @@ export async function capabilities(projectPath: string | undefined, targets: str
   add("scenario.http_mock", "unprobed", "Project-owned prepare/check/cleanup commands may expose test endpoints; no system proxy is installed", "Use reviewed verify commands with allow_commands=true");
   for (const action of ["form.standalone_host", "distributed.device_farm", "release.agc"]) add(action, "unsupported", "No implementation in this release");
   return { matrix, sdk: components ? sdkInfo() : undefined, analysis_runtimes: { appanalyzer: appanalyzer ?? null, profiler: profiler ?? null, memory_analyzer: memoryAnalyzer, deveco_testing: testing ?? null }, coordination: { directory: coordinationDirectory(), resources: await resourceStatus(), scope: "same host, participating server processes; older MCP versions and external tools do not honor these locks", stale_owner: "Inspect side effects, then job release_resource; no automatic stealing" } };
+}
+
+/** Probe only the selected target. Do not start a recording, clear history or send input. */
+export async function deviceCapabilities(target: string, signal: AbortSignal) {
+  const { captureTools, cpuCycles } = await import("./profiler-device.js");
+  const { deviceSummary, shell } = await import("./device.js");
+  const { parseComposerFps } = await import("./perf.js");
+  const names = ["uitest", "hidumper", "SP_daemon", "hiperf", "hiprofiler_cmd", "hitrace", "sqlite3", "hilog", "uinput", "mediatool", "testhelper", "netcopilot", "power-shell"];
+  const started = performance.now();
+  const [device, tools] = await Promise.all([deviceSummary(target, signal), captureTools(target, names, signal)]);
+  const probe = async (name: string, command: string[], parse: (text: string) => number | undefined) => {
+    if (!tools.has(name)) return { status: "missing" };
+    const result = await shell(target, command, signal, 10000);
+    signal.throwIfAborted();
+    if (result.code !== 0 || result.truncated || result.stderr.trim()) return { status: "probe_failed", exit_code: result.code };
+    const value = parse(result.stdout);
+    return value === undefined ? { status: "no_measurement" } : { status: "observed", value };
+  };
+  const [cpu, refresh, frames] = await Promise.all([
+    tools.has("hiperf") ? cpuCycles(target, signal) : "missing",
+    probe("SP_daemon", ["SP_daemon", "-N", "1", "-f"], text => Number(/\brefreshrate=(\d+)\b/.exec(text)?.[1]) || undefined),
+    probe("hidumper", ["hidumper -s RenderService -a 'composer fps'"], text => parseComposerFps(text)?.length),
+  ]);
+  const profiler = (await import("./profiler.js")).profilerRuntime();
+  const memory = (await import("./memory-profiler.js")).memoryAnalyzerRuntime();
+  return { ...device, elapsed_ms: Math.round(performance.now() - started),
+    binaries: Object.fromEntries(names.map(name => [name, tools.has(name)])),
+    cpu_cycles: cpu, refresh_hz: refresh, composer_timestamps: frames,
+    host: { profiler: profiler?.engine ?? null, memory_analyzer: !!memory },
+    scope: "Presence and read probes only. No app, recording, write access, or gesture verified." };
 }

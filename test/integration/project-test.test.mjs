@@ -17,7 +17,7 @@ const m = await importFixture(bundle, {stdin: { contents: 'export * from "./src/
   b.onResolve({filter: /(?:proc|toolchain|hdc-target|project|device)\.js$/}, a => a.importer.replaceAll('\\','/').endsWith('/domains/project-test.ts') ? {path: path.basename(a.path, '.js'), namespace: 'boundary'} : undefined);
   b.onLoad({filter: /.*/, namespace: 'boundary'}, a => ({resolveDir: path.resolve('.'), contents: {
     toolchain: `export function toolCommand(_tool,args){return {args}} export function sdkInfo(){return {version:'fixture'}}`,
-    project: `export {BuildOutputParser} from ${JSON.stringify(path.resolve('src/domains/project.ts'))}; export function inspectProject(){return {root:globalThis.__sdkReports.root,product:'default',modules:[{name:'entry',root:globalThis.__sdkReports.root}]}}`,
+    project: `export {BuildOutputParser} from ${JSON.stringify(path.resolve('src/domains/project.ts'))}; export async function syncProject(){globalThis.__sdkReports.synced=true} export async function checkInstrumentPackages(){const f=globalThis.__sdkReports;if(f.preflightFailure)throw new Error("build failed");return {verified:true,packages:[]}} export function inspectProject(){return {root:globalThis.__sdkReports.root,product:'default',modules:[{name:'entry',root:globalThis.__sdkReports.root}]}}`,
     device: `export async function resolveTarget(target){return target}`,
     'hdc-target': `export async function openHdcTarget(target){return {port:1,routing:{target,commands:1},assertHealthy(){},async close(){globalThis.__sdkReports.closed=true}}}`,
     proc: `import fs from 'node:fs'; import path from 'node:path';
@@ -46,6 +46,22 @@ async function run(mode, coverage=true) {
   f.mode=mode; f.closed=false;
   return m.runProjectTests({project:work,kind:'instrument',target:'explicit-fixture',allow_data_reset:true,coverage,expected_tests:1},new AbortController().signal);
 }
+test('instrument preflight failure never opens the device channel or runs onDeviceTest', async () => {
+  f.preflightFailure=true; f.args=undefined;
+  try {
+    await assert.rejects(run("unsigned"),e=>e.details?.preflight===true&&e.details.data_reset===false);
+    assert.equal(f.closed,false); assert.equal(f.args,undefined);
+  } finally {delete f.preflightFailure;}
+  const dry=await m.runProjectTests({project:work,kind:"instrument_check"},new AbortController().signal);
+  assert.equal(dry.tests_run,false); assert.equal(dry.preflight.verified,true); assert.equal(f.args,undefined);
+  assert.equal(dry.verdict,"inconclusive");
+  assert.equal(dry.synced,false); assert.ok(!f.synced);
+  try {
+    const withSync=await m.runProjectTests({project:work,kind:"instrument_check",sync:true},new AbortController().signal);
+    assert.equal(withSync.synced,true); assert.equal(f.synced,true); assert.equal(withSync.tests_run,false);
+    assert.equal(f.closed,false); assert.equal(f.args,undefined);
+  } finally {delete f.synced;}
+});
 test('coverage serializes shared SDK writer tasks and retains test verdicts independently', async () => {
   const result=await run('valid'); assert.equal(result.verdict,'passed');
   assert.ok(f.args.includes('--no-parallel')); assert.equal(result.coverage_build,'serial'); assert.equal(f.closed,true);

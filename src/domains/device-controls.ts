@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { invariant, ToolError } from "../core/errors.js";
+import { errorResult, invariant, ToolError } from "../core/errors.js";
 import { shell, installedBundle, deviceScreen, forceStop, uninstall, wantArgs, sendFile } from "./device.js";
 import { systemScenario } from "./scenario.js";
 import { displayControl, dumpTree, listWindows, invalidate } from "./ui.js";
@@ -190,6 +190,16 @@ async function readViewMode(target: string, signal: AbortSignal) {
   return { target, value: current, source: "AbilityManagerService system configuration", display: 0 };
 }
 
+async function powerState(target: string, signal: AbortSignal) {
+  const output = await checkedCommand(target, ["hidumper", "-s", "PowerManagerService", "-a", "-s"], signal);
+  const states = [...output.matchAll(/^\s*Current State:\s*(\w+)/gm)];
+  invariant(states.length === 1, "DEVICE_OUTPUT_INVALID", "Power manager did not expose a unique screen state", { output: output.slice(0, 1000) });
+  const timeouts = [...output.matchAll(/^[ \t]*ScreenOffTime:\s*Timeout=(-?\d+)ms(?:\s+OverrideTimeout=(-?\d+)ms)?[ \t]*\r?$/gm)];
+  const observed = timeouts.length === 1 && timeouts[0];
+  return { state: states[0]![1]!, ...(observed && { screen_timeout_ms: Number(observed[1]),
+    override_timeout_ms: observed[2] === undefined ? null : Number(observed[2]) }) };
+}
+
 export async function screenControl(target: string, operation: string, value: number | boolean | string | undefined, signal: AbortSignal) {
   if (operation === "size") return { target, screen: (await deviceScreen(target, signal)).screen };
   if (["rotation", "rotate", "rotation_lock"].includes(operation)) return displayControl(target, operation, value, signal);
@@ -210,14 +220,22 @@ export async function screenControl(target: string, operation: string, value: nu
     await checkedCommand(target, ["hidumper", "-s", "PowerManagerService", "-a", "-f"], signal);
     await checkedCommand(target, ["power-shell", "timeout", "-r"], signal);
     if (value !== "restore") await checkedCommand(target, value === -1 ? ["hidumper", "-s", "PowerManagerService", "-a", "-t"] : ["power-shell", "timeout", "-o", String(value)], signal);
-    return { target, value, command_confirmed: true, state_verified: false, restore: { tool: "device", action: "screen", operation, value: "restore", target } };
+    const restore = { tool: "device", action: "screen", operation, value: "restore", target };
+    let observed;
+    try { observed = await powerState(target, signal); }
+    catch (error) {
+      signal.throwIfAborted();
+      throw new ToolError("EFFECT_UNCERTAIN", "Sleep timeout was sent but the power state could not be read", { command_confirmed: true, restore, cause: errorResult(error) });
+    }
+    const requested = value === "restore" ? null : value;
+    return { target, value, command_confirmed: true, state_verified: false, restore, ...observed,
+      timeout_verified: value === -1 || observed.override_timeout_ms === undefined ? null : observed.override_timeout_ms === requested,
+      scope: "Timeout configuration only. DIM does not confirm sleep." };
   }
   invariant(["wake", "sleep", "status"].includes(operation), "INVALID_INPUT", "Unknown screen operation");
   if (operation !== "status") await checkedCommand(target, ["power-shell", operation === "wake" ? "wakeup" : "suspend"], signal);
-  const output = await checkedCommand(target, ["hidumper", "-s", "PowerManagerService", "-a", "-s"], signal);
-  const state = /Current State:\s*(\w+)/.exec(output)?.[1];
-  invariant(state, "DEVICE_OUTPUT_INVALID", "Power manager did not expose screen state", { output: output.slice(0, 1000) });
-  return { target, state, ...(operation !== "status" ? { verified: operation === "wake" ? state === "AWAKE" : ["SLEEP", "INACTIVE"].includes(state) } : {}) };
+  const current = await powerState(target, signal);
+  return { target, ...current, ...(operation !== "status" ? { verified: operation === "wake" ? current.state === "AWAKE" : ["SLEEP", "INACTIVE"].includes(current.state) } : {}) };
 }
 
 export async function systemControl(target: string, operation: string, value: string | undefined, signal: AbortSignal) {
@@ -233,7 +251,14 @@ export async function systemControl(target: string, operation: string, value: st
       return match[1]!;
     };
     const before = await read();
-    if (value !== undefined) await checkedCommand(target, ["testhelper", `set-${operation}`, shellValue(value)], signal);
+    if (value !== undefined) {
+      try { await checkedCommand(target, ["testhelper", `set-${operation}`, shellValue(value)], signal); }
+      catch (error) {
+        if (operation !== "timezone" || !(error instanceof ToolError) || !/Invalid timezone value/i.test(String(error.details?.output))) throw error;
+        throw new ToolError("INVALID_INPUT", "The device rejected this time zone identifier", { ...error.details, previous: before, requested: value },
+          "Use a region/city ID supported by testhelper, such as Asia/Shanghai. Abbreviations and UTC may be rejected.");
+      }
+    }
     const after = value === undefined ? before : await read();
     return { target, value: after, previous: before, ...(value !== undefined ? { command_confirmed: true, state_verified: operation === "timezone" && after === value } : {}) };
   }

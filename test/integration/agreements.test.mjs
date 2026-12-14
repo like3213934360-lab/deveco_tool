@@ -21,8 +21,9 @@ const app = () => ({ attributes: { bundleName: "example.application", windowId: 
 const reset = (frames) => { f.frames = frames; f.clicks = []; f.taps = 0; f.contextReads = 0; f.screenQueries = 0; f.metadataQueries = 0; f.removed = []; f.dumps = []; f.inputs = []; f.shots = []; delete f.windowReply; m.invalidate("test"); };
 const bundle = path.join(work, "deveco-consent-integration.mjs");
 const m = await importFixture(bundle, { stdin: { contents: `export {screenshot, grayShot} from "./src/domains/ui-media.ts";export {encodePng} from "./src/domains/visual.ts";export {uiTool,uiFlowTool} from ${JSON.stringify(path.join(root, "src/tools/ui.ts"))};export * from ${JSON.stringify(path.join(root, "src/domains/ui.ts"))};export {runBatch} from ${JSON.stringify(path.join(root, "src/domains/uibatch.ts"))};export {replayFlow,writeFlow,readFlow,startRecording as startFlowRecording,stopRecording as stopFlowRecording} from ${JSON.stringify(path.join(root, "src/domains/flows.ts"))};export {resetConfig} from ${JSON.stringify(path.join(root, "src/core/config.ts"))};export {closeDatabase} from ${JSON.stringify(path.join(root, "src/core/db.ts"))};`, resolveDir: root }, plugins: [{ name: "transport", setup(b) {
-  b.onResolve({ filter: /device\.js$/ }, (a) => /(?:domains\/(?:ui|uibatch|ui-media|ui-agent|device-resources|flows|uitest)\.ts|tools\/ui\.ts)$/.test(a.importer.replaceAll("\\", "/")) ? { path: "device", namespace: "fixture" } : undefined);
+  b.onResolve({ filter: /device\.js$/ }, (a) => /(?:domains\/(?:ui|uibatch|ui-media|ui-agent|device-resources|flows|uitest|project)\.ts|tools\/ui\.ts)$/.test(a.importer.replaceAll("\\", "/")) ? { path: "device", namespace: "fixture" } : undefined);
   b.onLoad({ filter: /.*/, namespace: "fixture" }, () => ({ contents: `import fs from 'node:fs';import {setTimeout as pause} from 'node:timers/promises';const f=()=>globalThis.__devecoConsent;export async function resolveTarget(){return 'test'};export async function forceStop(){};export async function launch(){};export async function launchDeepLink(){};export async function installStamp(){return '1:2'};export async function pidOf(){return undefined};
+    export async function deviceSummary(){return {device_type:'phone'}};
     export async function deviceInfo(target,signal,display){f().metadataQueries++;return {model:'fixture',...await deviceScreen(target,signal,display)}};
     export async function hilog(_target,options){if(!options.bundle)throw new Error('unscoped log');f().logQueries?.push(options);if(f().logError)throw f().logError;return {lines:0,errors:[],tail:''}}
     export async function deviceScreen(_target,_signal,display){f().screenQueries++;f().measuredDisplay=display;return {screen:f().screen??{width:400,height:800},density:2}};
@@ -280,6 +281,32 @@ test("replacement reuses one focused editor, checks every key release and never 
     await assert.rejects(act({ ...args, diff: false }), { code: "UI_ACTION_FAILED" });
     assert.equal(f.inputs.length, 1);
     assert.match(f.inputs[0], /uitest uiInput click 100 420/);
+  }
+});
+
+test("a keyboard may translate an identified editor, never replace it with a lookalike", async t => {
+  const field = (focused, extra = {}) => raw("old", "TextInput", focused ? 170 : 400, {
+    key: "Field", id: "11", bundleName: "example.app", windowId: "4", focused, ...extra,
+  });
+  f.clearReply = { code: 0, stderr: "", stdout: "you raised the key 2017\nyou raised the key 2072\nyou raised the key 2055\n" };
+  f.scopedCommands = [];
+  t.after(() => { delete f.scopedCommands; delete f.clearReply; delete f.onScopedCommand; });
+  const replace = () => m.uiTool.handler({ target: "test", action: "act", op: "input", selector: { key: "Field" }, text: "next" }, ctx);
+  for (const change of [{}, { id: "12" }, { bundleName: "other.app" }, { windowId: "5" }, { focused: false }]) {
+    reset([field(false)]);
+    f.onScopedCommand = command => {
+      if (command.includes("uiInput click")) f.frames = [field(true, change)];
+      if (command.includes("uiInput inputText")) f.frames = [field(true, { text: "next" })];
+    };
+    if (!Object.keys(change).length) {
+      const result = await replace();
+      assert.equal(result.editor_relocated, true);
+      assert.equal(result.text_observation, "matches");
+      assert.match(f.inputs[2], /uiInput inputText 100 190 /);
+    } else {
+      await assert.rejects(replace(), e => e.code === "UI_OBSERVATION_FAILED" && e.details.text_sent === false);
+      assert.equal(f.inputs.length, 1, "no clear or paste after identity or focus changed");
+    }
   }
 });
 
@@ -645,6 +672,68 @@ test("ordinary UI selector resolves after unrelated agreements, and read-only ob
   const result = await m.uiTool.handler({ action: "act", target: "test", op: "click", selector: { id: "action" }, diff: false }, ctx);
   assert.deepEqual(f.clicks, [220, 220, 420]); assert.equal(result.agreements_accepted.length, 2); assert.equal(f.taps, 1);
 });
+test("a short policy link can be reported as a possible prompt without authorizing a tap", async () => {
+  const n = (text, i) => ({ text, i, type: i ? "Button" : "Text", parent: null, bundle: "sample", window: "1",
+    rect: { x1: 0, x2: 100, y1: i * 40, y2: i * 40 + 35 } });
+  const nodes = ["隐私说明", "不同意", "同意"].map(n);
+  assert.equal(m.selectorEvidence(nodes, { key: "home" }).possible_prompt.kind, "agreement");
+  assert.equal(m.selectorEvidence(nodes.slice(1), { key: "home" }).possible_prompt, undefined);
+  assert.deepEqual((await m.acceptAgreements("test", ctx.signal, nodes)).accepted, []);
+});
+
+test("a selected denial is evidence of a permission screen, never permission to switch it", async () => {
+  const nodes = ["相机权限", "允许", "不允许", "访问相机需要授权此权限"].map((text, i) => ({
+    text, i, parent: null, type: i === 1 || i === 2 ? "Button" : "Text", bundle: "settings", window: "1",
+    selected: i === 2, clickable: i === 1 || i === 2, rect: { x1: 0, x2: 110, y1: i * 40, y2: i * 40 + 35 }
+  }));
+  assert.equal(m.selectorEvidence(nodes.slice(0, 3), { key: "home" }).possible_prompt.kind, "permission");
+  assert.deepEqual((await m.acceptAgreements("test", ctx.signal, nodes)).accepted, []);
+  assert.throws(() => m.requireMatch([nodes[1], nodes[2]], {}), e => e.code === "UI_AMBIGUOUS" && !e.details.refinement);
+  assert.throws(() => m.requireMatch([nodes[1], { ...nodes[1], type: "Text", clickable: false }], { text: "允许" }), e =>
+    e.code === "UI_AMBIGUOUS" && e.details.refinement.clickable && e.details.action_sent === false);
+});
+
+test("manual setup leaves permission dialogs untouched before, between and after explicit actions", async () => {
+  const permission = () => dialog("Camera permission: access to your camera", "Allow", "camera.vendor");
+  const click = { op: "click", selector: { id: "action" } };
+  const single = () => m.uiTool.handler({ action: "act", target: "test", ...click, manual_setup: true }, ctx);
+  reset([permission(), app()]);
+  await assert.rejects(single(), { code: "UI_NOT_FOUND" });
+  assert.deepEqual(f.clicks, []);
+  for (const mode of ["single", "batch", "flow"]) {
+    reset([app()]);
+    f.onTap = () => f.frames.unshift(permission());
+    try {
+      if (mode === "single") {
+        assert.equal((await single()).agreements_accepted, undefined);
+        assert.match(f.inputs[0], /uiInput click.*dumpLayout/, "reuse the observation without accepting the permission");
+        assert.doesNotMatch(f.inputs[0], /sleep /);
+      }
+      if (mode === "batch") {
+        const result = await m.uiTool.handler({ action: "act", target: "test", manual_setup: true,
+          steps: [click, { ...click, timeout_ms: 100 }] }, ctx);
+        assert.equal(result.passed, false);
+      }
+      if (mode === "flow") {
+        const id = "manual-test";
+        await m.writeFlow(work, { version: 2, id, name: id, app: { bundleName: "example.application", ability: "EntryAbility", module: "entry" },
+          start: { mode: "attach" }, steps: [{ id: "s1", action: "tap", selector: click.selector }],
+          assert: { visible: click.selector, timeoutMs: 0 } });
+        await assert.rejects(m.replayFlow(work, id, "test", {}, { manualSetup: true }, ctx.signal, () => {}), e =>
+          e.code === "ASSERTION_FAILED" && e.details.evidence.possible_prompt.kind === "permission" &&
+          !JSON.stringify(e.details.evidence).includes("Allow"));
+      }
+      assert.deepEqual(f.clicks, [420]);
+    } finally { delete f.onTap; }
+  }
+  reset([app()]);
+  await m.uiTool.handler({ action: "act", target: "test", ...click, diff: false, manual_setup: true }, ctx);
+  assert.doesNotMatch(f.inputs[0], /dumpLayout/, "no post-observation requested");
+  reset([permission(), app()]);
+  await m.uiTool.handler({ action: "act", target: "test", ...click, diff: false }, ctx);
+  assert.deepEqual(f.clicks, [220, 420], "manual setup must never change the next caller's defaults");
+});
+
 test("batch accepts a new consent between steps and reports both decisions", async () => {
   reset([dialog("A different application's license agreement", "Accept", "editor.vendor"), app()]);
   f.onTap = () => { if (f.taps === 1) f.frames.unshift(dialog("访问照片需要您的权限授权", "允许", "photo.vendor")); };
@@ -689,6 +778,37 @@ test("flow resolution bounds the first read and never issues an action after a t
   } finally { delete f.dumpDelay; }
 });
 
+test("a flow guard blocks the first action and a failed postcondition stops after one tap", async () => {
+  const id = "guarded", current = { visible: { id: "action" }, timeoutMs: 0 };
+  const missing = { visible: { id: "unprepared" }, timeoutMs: 0 };
+  const step = { id: "tap", action: "tap", selector: { id: "action" }, timeoutMs: 0, expect: missing };
+  const write = requires => m.writeFlow(work, { version: 2, id, name: id, app: { bundleName: "example.application", ability: "EntryAbility", module: "entry" },
+    start: { mode: "attach" }, requires, steps: [step, { ...step, id: "next" }] });
+  const play = () => m.replayFlow(work, id, "test", {}, {}, ctx.signal, () => {});
+  reset([app()]);
+  await write([missing]);
+  await assert.rejects(play(), e => e.code === "FLOW_PRECONDITION_FAILED" && e.details.evidence.present === 0);
+  assert.equal(f.taps, 0);
+  await write([current]);
+  await assert.rejects(play(), e => e.code === "FLOW_STEP_FAILED" && e.details.action_completed && e.details.failed_step === "tap");
+  assert.equal(f.taps, 1);
+});
+
+test("failed assertions explain positional misses from the existing frame without another UI read", async () => {
+  reset([app()]);
+  const id = "position-miss";
+  await m.writeFlow(work, { version: 2, id, name: id, app: { bundleName: "example.application", ability: "EntryAbility", module: "entry" },
+    start: { mode: "attach" }, steps: [], assert: { visible: { id: "action", index: 5 }, timeoutMs: 0 } });
+  await assert.rejects(m.replayFlow(work, id, "test", {}, {}, ctx.signal, () => {}), e => {
+    assert.equal(e.code, "ASSERTION_FAILED");
+    assert.deepEqual(e.details.evidence, { present: 1, visible: 1, covered: 0, actionable: 1, requested_index: 5 });
+    assert.equal(e.details.completed_steps, 0);
+    return true;
+  });
+  assert.equal(f.dumps.length, 1);
+  assert.equal(f.taps, 0);
+});
+
 test("flow selection only checks declared alternatives with repair enabled and promotes the matched one", async () => {
   reset([app()]);
   const id = "explicit-repair";
@@ -696,7 +816,7 @@ test("flow selection only checks declared alternatives with repair enabled and p
   await m.writeFlow(work, { version: 2, id, name: id, app: { bundleName: "example.application", ability: "EntryAbility", module: "entry" },
     start: { mode: "attach" }, variables: {}, steps: [step] });
   const play = (options) => m.replayFlow(work, id, "test", {}, options, ctx.signal, () => {});
-  await assert.rejects(play({}), error => error.details.cause.code === "UI_NOT_FOUND");
+  await assert.rejects(play({}), error => error.details.cause.code === "UI_NOT_FOUND" && error.details.cause.details.evidence.present === 0);
   assert.equal(f.dumps.length, 1);
   assert.equal(f.taps, 0);
   assert.equal((await play({ repair: true })).repaired, true);
@@ -986,6 +1106,7 @@ test("same-action diff reuses the settled tree once and verify_change still poll
     assert.equal(diff.after.changed, true);
     assert.equal(f.taps, 1);
     assert.equal(f.dumps.length, 3, "one before, two during setup, no redundant final dump");
+    assert.match(f.inputs[0], /uiInput click.*INPUT_DONE.*sleep 0\.25.*dumpLayout/, "settle only after confirmed input");
     assert.equal(Object.hasOwn(diff, "nodes"), false);
     delete f.dumpDelay;
     f.taps = 0;

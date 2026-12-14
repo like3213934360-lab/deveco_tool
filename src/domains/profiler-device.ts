@@ -12,7 +12,7 @@ const HITRACE_CATS = ["ability", "app", "ace", "ark", "graphic", "window", "ffrt
 
 /** One read-only probe. Absence is a valid answer, incomplete transport output is not. */
 export async function captureTools(target: string, tools: string[], signal: AbortSignal) {
-  invariant(tools.length && tools.every(name => /^\w+$/.test(name)), "INVALID_INPUT", "Invalid capture tool name");
+  invariant(tools.length && tools.every(name => /^[a-zA-Z_][\w-]*$/.test(name)), "INVALID_INPUT", "Invalid capture tool name");
   const command = "for tool in " + tools.join(" ") + '; do command -v "$tool" >/dev/null; echo "$tool $?"; done';
   const result = await shell(target, [command], signal, 5000);
   signal.throwIfAborted();
@@ -21,6 +21,17 @@ export async function captureTools(target: string, tools: string[], signal: Abor
     && tools.every((name, i) => lines[i] === name + " 0" || lines[i] === name + " 1"),
     "DEVICE_OUTPUT_INVALID", "Incomplete device profiler capability probe", { output: (result.stdout + result.stderr).slice(-300) });
   return new Set(tools.filter((_, i) => lines[i]!.endsWith(" 0")));
+}
+
+/** A binary on PATH is not evidence that the kernel exposes the default event. */
+export async function cpuCycles(target: string, signal: AbortSignal) {
+  const result = await shell(target, ["hiperf", "list", "hw"], signal, 5000);
+  signal.throwIfAborted();
+  const text = result.stdout + "\n" + result.stderr;
+  if (result.truncated || result.code !== 0) return "probe_failed";
+  if (/^\s*event not support hw-cpu-cycles\s*$/im.test(text)) return "unsupported";
+  if (/^Supported events for hardware:/im.test(text) && /^\s*hw-cpu-cycles\s*$/m.test(text)) return "listed";
+  return "unrecognized";
 }
 
 export function recordingArgs(config: string, output: string, duration: number) {
@@ -77,6 +88,7 @@ interface Launch {
 }
 
 export async function captureLaunch(target: string, options: Launch, caller: AbortSignal) {
+  const started = performance.now();
   const { bundle, ability, seconds, tempDir, tools } = options;
   const useHp = tools.has("hiprofiler_cmd"), sampleCpu = options.debuggable && tools.has("hiperf");
   const prefix = "/data/local/tmp/deveco-prof-" + crypto.randomBytes(8).toString("hex");
@@ -140,12 +152,15 @@ export async function captureLaunch(target: string, options: Launch, caller: Abo
       traceActive = false;
     }
     await Promise.all(recordings);
+    const recorded = performance.now();
     const localTrace = path.join(tempDir, useHp ? "launch.htrace" : "launch.ftrace");
     await recvFile(target, trace, localTrace, signal);
+    const received = performance.now();
     const cpuReport = sampleCpu
       ? await checkedCapture(target, ["hiperf", "report", "-i", perf, "--sort", "dso,func", "--limit-percent", "0.5"], signal, 20000)
       : undefined;
-    return { localTrace, cpuReport, pid };
+    return { localTrace, cpuReport, pid, timings_ms: { capture: Math.round(recorded - started),
+      transfer: Math.round(received - recorded), cpu_report: Math.round(performance.now() - received) } };
   } catch (error) {
     failure = cancel.signal.reason ?? error;
     throw failure;

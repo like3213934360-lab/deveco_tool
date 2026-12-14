@@ -1,5 +1,5 @@
 import { invariant } from "../core/errors.js";
-import { checkLayout, isScrollContainer, type LayoutIssue, type LayoutNode } from "./layout.js";
+import { checkLayout, isScrollContainer, placeholder, type LayoutIssue, type LayoutNode } from "./layout.js";
 import type { Viewport } from "./preview-input.js";
 
 type Fields = Record<string, unknown>;
@@ -127,6 +127,10 @@ export function checkPreviewLayout(tree: unknown, viewport: Viewport, synchroniz
         flag({ rule: "collapsed", element: type + " " + key, bounds: [rect.x1, rect.y1, rect.x2, rect.y2] });
       }
       nodes.push({ i, type, parent, key, visible: !(empty && (scroll || text)), text, rect, clickable: button });
+      if (rect && !empty && text) {
+        const problem = placeholder(attrs.content as string);
+        if (problem) flag({ rule: "placeholder", element: type + " " + key, bounds: [rect.x1, rect.y1, rect.x2, rect.y2], detail: problem });
+      }
       if (!rect || scroll || empty || !(text || button)) continue;
       // An explicit size larger than the box at a screen edge can also be intentional flex shrinking.
       const { x1, y1, x2, y2 } = rect;

@@ -30,7 +30,7 @@ interface Breakpoint extends Json {
 }
 interface Request {
   op: DebugOp; session_id?: string; file?: string; line?: number; column?: number; query?: string; symbol?: string; text?: string; frame?: number; thread?: number; limit?: number;
-  wait?: number; hit_count?: string; disabled?: boolean;
+  wait?: number; seconds?: number; hit_count?: string; disabled?: boolean;
   all?: boolean; break_kind?: "breakpoint" | "logpoint" | "all";
   bundle?: string; pid?: number; module?: string; output_path?: string; log_level?: LogLevel; log_expression?: string;
 }
@@ -140,6 +140,22 @@ export function debugTarget(id: string) {
   const session = open.get(id);
   invariant(session, "NOT_FOUND", "ArkTS debug session is unavailable in this MCP process", { session_id: id });
   return session.target;
+}
+
+export async function profileUi<T>(id: string, target: string, run: () => Promise<T>, signal: AbortSignal) {
+  invariant(debugTarget(id) === target, "CONFLICT", "The ArkTS session belongs to a different device. No input sent.", { action_sent: false });
+  return poolById.use(id, undefined, async session => {
+    const { appControl } = await import("./device-controls.js");
+    const { listWindows } = await import("./ui.js");
+    const [front, windows] = await Promise.all([appControl(target, { operation: "foreground" }, signal), listWindows(target, true, signal)]);
+    // The window manager can shorten a window name. Its PID must match the actual VM, even within one app.
+    const focus = windows.filter(w => w.display === 0 && w.visible && w.focused);
+    invariant("applications" in front && front.applications?.length && front.applications.every(a => a.bundle === session.bundle) &&
+      focus.length === 1 && focus[0]!.pid === session.status().pid && !windows.some(w => w.visible && w.type === 2110),
+      "CONFLICT", "Expected the debugged process alone in the foreground on the default display. No input sent.",
+      { expected: session.bundle, action_sent: false });
+    return session.profile(run, 10, signal);
+  });
 }
 
 class Debugger {
@@ -448,9 +464,22 @@ class Debugger {
       ...(this.eventLog && { event_log: this.eventLog.status() }) };
   }
 
+  async profile<T>(run: () => Promise<T>, limit: number, signal: AbortSignal) {
+    await this.breakpointWork;
+    invariant(!this.instance && this.status().state === "running", "CONFLICT", "CPU profiling requires a running main thread");
+    const { profileOperation } = await import("./ark-profile.js");
+    return profileOperation((method, control) => this.call(method, {}, control), this.pid, run, limit, signal);
+  }
+
   async inspect(input: Request, signal: AbortSignal): Promise<Json | undefined> {
     await this.breakpointWork;
     signal.throwIfAborted();
+    if (input.op === "cpu_profile") {
+      invariant(!input.thread, "INVALID_INPUT", "CPU profiling supports the main thread only");
+      const captured = await this.profile(() => delay((input.seconds ?? 2) * 1000, undefined, { signal }), input.limit ?? 10, signal);
+      if ("cpu_error" in captured) throw new ToolError("PROFILER_FAILED", "ArkTS sample could not be verified", captured.cpu_error);
+      return { ...this.status(), cpu_profile: captured.cpu_profile };
+    }
     if (input.op === "threads") {
       await this.connectBroker(signal);
       return { threads: [{ thread: 0, name: "main", state: this.status().state }, ...[...this.workers.values()].map((worker) => ({
@@ -768,5 +797,5 @@ export async function arkDebug(input: Request, target: string | undefined, proje
     const { event_log } = session.status();
     return { stopped: true, session_id: id, ...(event_log && { event_log }) };
   }
-  return poolById.use(id, async () => { throw new ToolError("NOT_FOUND", "Ark debugger session closed"); }, (session) => session.inspect(input, signal));
+  return poolById.use(id, undefined, (session) => session.inspect(input, signal));
 }

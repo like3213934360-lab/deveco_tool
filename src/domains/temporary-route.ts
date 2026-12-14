@@ -10,14 +10,14 @@ import { jobStatus } from "../core/jobs.js";
 import { install, installedBundle, installStamp, launch, launchDeepLink } from "./device.js";
 import { checkedCommand, parseForeground } from "./device-controls.js";
 import { installedPatchVersion } from "./hotreload.js";
-import { mainAbility, type Project } from "./project.js";
+import { deviceAbility, type Project } from "./project.js";
 import { selectorSchema } from "./selectors.js";
 import { invalidate, waitFor } from "./ui.js";
 import { validateSelector } from "./ui-query.js";
 import { validateDeepLink } from "./uitest.js";
 
 const routeOptions = z.object({
-  baseline_job: z.string().min(1),
+  baseline_job: z.string().min(1), module: z.string().min(1).optional(),
   edits: z.array(z.object({ file: z.string().min(1), before_sha256: z.string().regex(/^[\da-f]{64}$/), content: z.string().min(1).max(256_000) }).strict()).min(1).max(8),
   cases: z.array(z.object({ uri: z.string().min(1).max(4096), visible: selectorSchema.optional(), hidden: selectorSchema.optional(), timeout_ms: z.number().int().min(100).max(30000).optional() }).strict()
     .refine((entry) => !!entry.visible !== !!entry.hidden, "Pass one visible or hidden selector")).min(1).max(10),
@@ -49,7 +49,7 @@ async function installedIdentity(target: string, bundle: string, signal: AbortSi
 export async function verifyTemporaryRoute(project: Project, target: string, options: unknown, deploy: (remember: (id: string) => void) => Promise<void>, signal: AbortSignal) {
   const routes = readRoutes(options), bundle = project.bundleName;
   invariant(bundle && /^[\w.]+$/.test(bundle), "INVALID_INPUT", "Temporary routes require an app bundle");
-  const root = fs.realpathSync(project.root), main = mainAbility(project);
+  const root = fs.realpathSync(project.root), main = await deviceAbility(project, target, signal, routes.module);
   invariant(main.ability, "INVALID_INPUT", "The project has no launchable ability");
   const edits = routes.edits.map((edit, i) => {
     const file = inside(root, edit.file);
@@ -76,6 +76,7 @@ export async function verifyTemporaryRoute(project: Project, target: string, opt
     && baseline.outputs?.target?.target === target && receipt?.stamp === stamp,
   "CONFLICT", "Baseline job does not identify the current project installation", undefined, "Deploy with run build_run debug_line=true run_mode=full and use its job ID");
   const identity = await installedIdentity(target, bundle, signal);
+  invariant(identity.modules.includes(main.module), "CONFLICT", "The selected entry is not installed", { module: main.module, installed_modules: identity.modules });
   const packages = z.array(z.object({ path: z.string(), module: z.string(), sha256: z.string().regex(/^[a-f0-9]{64}$/) })).min(1).safeParse(receipt.package_files);
   invariant(packages.success && JSON.stringify(packages.data.map((pkg) => pkg.module).sort()) === JSON.stringify(identity.modules),
     "EVIDENCE_MISSING", "Baseline job does not cover the installed module set", { installed_modules: identity.modules });

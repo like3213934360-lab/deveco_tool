@@ -24,6 +24,7 @@ export const previewFields = {
     id: z.string().regex(/^[\w.-]{1,32}$/), product: z.string().min(1).optional(),
     module: z.string().min(1).optional(), ...scenario,
   }).strict()).min(1).max(variantLimit).optional(),
+  isolate: z.boolean().optional().describe("Continue independent page variants after renderer errors. Inspect failures and complete."),
   screenshots: z.enum(["final_and_issues", "all"]).optional(),
   images: z.enum(["last", "overview", "originals"]).optional(),
   session: z.enum(["open", "continue", "refresh", "close"]).optional(),
@@ -57,6 +58,8 @@ export function scenarios(input: PreviewInput) {
 }
 
 export function validatePreview(input: PreviewInput) {
+  invariant(!input.isolate || input.variants && !input.component && !input.session,
+    "INVALID_INPUT", "Isolation requires independent page variants without a session");
   const reuse = input.session !== undefined && input.session !== "open";
   invariant(reuse === !!input.session_id, "INVALID_INPUT", "Only continue, refresh and close require session_id");
   if (reuse) {

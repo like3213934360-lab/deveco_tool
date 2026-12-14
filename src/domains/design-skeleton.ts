@@ -1,3 +1,4 @@
+import { invariant } from "../core/errors.js";
 import type { MeasuredElement } from "./design-browser.js";
 
 type ElementFact = MeasuredElement & { sourceIndex?: number };
@@ -7,6 +8,7 @@ type Facts = {
   nodes: MeasuredElement[];
   systemUi: { index: number; kind: "status" | "gesture"; height: number }[];
   scrollers: { index: number; height: number; delta: number }[];
+  nativeScroll?: { index: number; height: number; delta: number };
 };
 
 const sides = ["top", "right", "bottom", "left"] as const;
@@ -29,7 +31,8 @@ export function designSkeleton(name: string, themes: { scheme: string; facts: st
   const review: { scheme: string; node: number; id?: string; reason: string }[] = [];
   const builders: string[] = [];
   const backgrounds: Record<string, string> = {};
-  let usesTracking = false, usesInsets = fullscreen;
+  let usesTracking = false, adaptiveHeight = 0;
+  const usesInsets = fullscreen;
   function fontWeight(css: string, span = false) {
     const weight = Math.max(100, Math.min(900, Math.round(Number(css))));
     if (weight % 100 && api >= (span ? 24 : 12)) return `.fontWeight(${weight}, { enableVariableFontWeight: true })`;
@@ -39,8 +42,12 @@ export function designSkeleton(name: string, themes: { scheme: string; facts: st
     const measured: Facts = JSON.parse(files.get(facts)!.toString());
     const { width, height } = measured.viewport;
     const status = measured.systemUi.find(b => b.kind === "status");
-    usesInsets ||= !!status;
+    let emittedAdaptation = false;
     const scrollers = new Map(measured.scrollers.map(item => [item.index, item]));
+    if (measured.nativeScroll) {
+      scrollers.set(measured.nativeScroll.index, measured.nativeScroll);
+      adaptiveHeight = height;
+    }
     const children = new Map<number, MeasuredElement[]>();
     for (const node of measured.nodes) {
       if (node.parent == null || node.style.display === "none" || measured.systemUi.some(b => b.index === node.index)) continue;
@@ -86,7 +93,14 @@ export function designSkeleton(name: string, themes: { scheme: string; facts: st
       const padding = sides.map(side => px(s["padding-" + side]));
       const borders = sides.map(side => s["border-" + side]?.match(/^([\d.]+)px (\w+) (.+)$/));
       const borderWidth = borders.map(b => Number(b?.[1] ?? 0));
-      const mods = [`.width(${round(r.width)}).height(${round(r.height)})`];
+      const adapt = measured.nativeScroll?.index === el.index;
+      if (el.clipped_x) mark(el, "Horizontally clipped content: " + el.clipped_x + " CSS px.");
+      if (el.clipped_y) mark(el, (adapt ? "Native vertical Scroll requested. Original reference remains clipped by " :
+        "Vertically clipped content. Review before opting into source.scroll. Hidden distance ") + el.clipped_y.delta + " CSS px.");
+      const reserve = round(Math.max(0, height - r.height));
+      const offset = !status ? "0" : fullscreen ? `Math.min(${round(status.height)}, this.safeTop)` : round(status.height);
+      const blockHeight = adapt ? `Math.max(1, Math.min(${round(r.height)}, this.contentHeight - ${reserve} + ${offset}))` : round(r.height);
+      const mods = [`.width(${round(r.width)}).height(${blockHeight})`];
       if (el.id) mods.push(".id(" + quote(el.id) + ")");
       const label = el.attributes["aria-label"] || el.attributes.alt;
       if (label) mods.push(".accessibilityText(" + quote(label) + ")");
@@ -111,6 +125,21 @@ export function designSkeleton(name: string, themes: { scheme: string; facts: st
       const finish = (expr: string) => pad + expr + mods.join("") + placement;
       const attrs = el.attributes;
       const checked = attrs["aria-checked"] === "true" || (attrs["aria-checked"] == null && attrs.checked != null);
+      if ((el.tag === "input" && attrs.type === "range") || attrs.role === "slider") {
+        const min = Number(attrs["aria-valuemin"] ?? attrs.min ?? 0), max = Number(attrs["aria-valuemax"] ?? attrs.max ?? 100);
+        const value = Number(attrs["aria-valuenow"] ?? attrs.value ?? (min + max) / 2), step = Number(attrs.step ?? 1);
+        if ([min, max, value, step].every(Number.isFinite) && max > min && step > 0 && step <= max - min && value >= min && value <= max &&
+          attrs["aria-orientation"] !== "vertical" && r.width > r.height) {
+          mark(el, "Slider initial range only. Bind onChange to application state.");
+          return finish(`Slider({ min: ${min}, max: ${max}, value: ${value}, step: ${step} })`);
+        }
+        mark(el, "Unsupported range or orientation. Review before adding slider behavior.");
+      }
+      if (el.tag === "div" && r.width > r.height * 3 && kids.some(k => k.rect.width >= r.width * 0.8 && k.rect.height <= r.height / 3)
+        && kids.some(k => k.rect.width >= 6 && Math.abs(k.rect.width - k.rect.height) < 1 && k.rect.width <= r.height * 2))
+        mark(el, "Possible drawn slider. Static shapes have no range or interaction. Supply input type=range or role=slider with ARIA values.");
+      if (r.y <= 1 && r.width >= width * 0.9 && r.height <= 60 && kids.some(k => /^\d{1,2}:\d{2}$/.test(k.text.trim())))
+        mark(el, "Possible status bar. Identify a dedicated non-interactive band in system_bars before excluding it.");
       if (attrs.role === "switch" || (el.tag === "input" && attrs.type === "checkbox")) {
         const type = attrs.role === "switch" ? "Switch" : "Checkbox";
         let toggle = `Toggle({ type: ToggleType.${type}, isOn: ${checked} })`;
@@ -235,6 +264,7 @@ export function designSkeleton(name: string, themes: { scheme: string; facts: st
       const containerEnd = pad + "  ".repeat(inset) + "}" + align;
       const content = container + " {\n" + lines.join("\n") + "\n" + containerEnd;
       if (scroller) {
+        if (adapt) emittedAdaptation = true;
         const h = scroller.height + scroller.delta;
         return finish("Scroll() {\n" + pad + "  " + content + `.width('100%').height(${h})` + applyPadding +
           "\n" + pad + "}.scrollBar(BarState.Off).align(Alignment.TopStart)");
@@ -251,11 +281,13 @@ export function designSkeleton(name: string, themes: { scheme: string; facts: st
     const scrollId = docScroll && doc.id ? ".id(" + quote(doc.id) + ")" : "";
     const position = `.position({ x: ${round(body.rect.x)}, y: ${round(body.rect.y)} })`;
     const content = emit(body, docScroll ? 4 : 3, position);
+    invariant(!measured.nativeScroll || emittedAdaptation, "CAPABILITY_UNAVAILABLE", "Selected scroll box was not emitted");
     const frame = docScroll ? "    Scroll() {\n      Stack({ alignContent: Alignment.TopStart }) {\n" + content +
       "\n      }.width(" + width + ").height(" + (docScroll.height + docScroll.delta) + ")\n    }.scrollBar(BarState.Off)" + scrollId :
       "    Stack({ alignContent: Alignment.TopStart }) {\n" + content + "\n    }";
     // The browser canvas includes the declared system row. The native content starts inside the safe area.
-    const origin = status ? `.offset({ y: -Math.min(${round(status.height)}, this.safeTop) })` : "";
+    const origin = !status ? "" : fullscreen ? `.offset({ y: -Math.min(${round(status.height)}, this.safeTop) })` :
+      `.offset({ y: -${round(status.height)} })`;
     builders.push(`  @Builder\n  ${scheme}Layout() {\n${frame}.width(${width}).height(${height})${origin}\n  }`);
   }
   const tracking = usesTracking ? `
@@ -278,10 +310,11 @@ export function designSkeleton(name: string, themes: { scheme: string; facts: st
   @Env(SystemProperties.WINDOW_AVOID_AREA) avoid: window.UIEnvWindowAvoidAreaInfoVP;
   @Computed get safeTop(): number { return Math.max(this.avoid.statusBar.topRect.height, this.avoid.cutout.topRect.height); }
 ` : "";
+  const adjust = adaptiveHeight ? ".onAreaChange((_, area) => { this.contentHeight = Number(area.height); })" : "";
   const layout = "if (this.dark) { this.darkLayout() } else { this.lightLayout() }";
   const safeLayout = fullscreen ? `Stack({ alignContent: Alignment.TopStart }) {
         ${layout}
-      }.width('100%').height('100%').clip(true)` : layout;
+      }.width('100%').height('100%').clip(true)${adjust}` : layout;
   const edges = fullscreen ? `
       .padding({ top: this.safeTop, bottom: Math.max(this.avoid.navigationIndicator.bottomRect.height, this.avoid.cutout.bottomRect.height),
         left: Math.max(this.avoid.statusBar.leftRect.width, this.avoid.cutout.leftRect.width, this.avoid.navigationIndicator.leftRect.width),
@@ -292,13 +325,14 @@ export function designSkeleton(name: string, themes: { scheme: string; facts: st
 @Entry
 @Component${api >= 23 ? "V2" : ""}
 struct ${name} {
-  @${api >= 23 ? "Local" : "State"} dark: boolean = false;
+  @${api >= 23 ? "Local" : "State"} dark: boolean = false;${adaptiveHeight ? "\n  @" + (api >= 23 ? "Local" : "State") + " contentHeight: number = " + adaptiveHeight + ";" : ""}
   private listener: number = -1;
 ${insets}
 
   aboutToAppear(): void {
-    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
-    this.dark = context.config.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    if (!context) return;
+    this.dark = context.config?.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
     this.listener = context.getApplicationContext().on('environment', {
       onConfigurationUpdated: config => {
         if (config.colorMode !== undefined) this.dark = config.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
@@ -308,8 +342,10 @@ ${insets}
   }
 
   aboutToDisappear(): void {
-    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
-    context.getApplicationContext().off('environment', this.listener);
+    if (this.listener < 0) return;
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    context?.getApplicationContext().off('environment', this.listener);
+    this.listener = -1;
   }
 ${tracking}
 ${builders.join("\n\n")}
@@ -318,7 +354,7 @@ ${builders.join("\n\n")}
     Stack({ alignContent: Alignment.TopStart }) {
       ${safeLayout}
     }.width('100%').height('100%')
-      .backgroundColor(this.dark ? ${quote(backgrounds.dark!)} : ${quote(backgrounds.light!)})${edges}
+      .backgroundColor(this.dark ? ${quote(backgrounds.dark!)} : ${quote(backgrounds.light!)})${fullscreen ? "" : adjust}${edges}
   }
 }
 `;

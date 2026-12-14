@@ -24,6 +24,8 @@ test("concurrent callers share creation and a busy pool has a hard resource boun
   try {
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(resources.length, 1, "one language-server process per key");
+    assert.equal(pool.snapshot().active, 1);
+    assert.equal(await pool.releaseIdle(), 0);
     await assert.rejects(pool.use("other", create, async () => {}), { code: "RESOURCE_BUSY" });
     assert.equal(resources.length, 1);
   } finally { release(); await Promise.allSettled(uses); await pool.closeAll(); }
@@ -37,6 +39,9 @@ test("failed creation cannot evict a replacement, and idle eviction closes befor
     await pool.use("one", async () => ({ async close() { await new Promise((r) => setTimeout(r, 20)); events.push("closed"); } }), async () => {});
     await pool.use("two", async () => { events.push("created"); return { close() {} }; }, async () => {});
     assert.deepEqual(events, ["closed", "created"]);
+    assert.ok(pool.snapshot().idle_remaining_ms[0] > 0);
+    assert.equal(await pool.releaseIdle(), 1);
+    assert.equal(pool.snapshot().idle, 0);
   } finally { await pool.closeAll(); }
 });
 

@@ -27,8 +27,11 @@ test("device soak retains memory, process, descriptor and temporary-file budgets
   }
   assert.equal((await ui({ action: "find", selector: { key: "TapBox" } })).matches[0].text, "taps:100");
   for (const action of ["observe", "tree", "find", "screenshot", "layout", "perf"]) {
-    const data = await ui({ action, ...(action === "find" ? { selector: { key: "TapBox" } } : {}), ...(action === "perf" ? { bundle } : {}) });
-    sizes[action] = [JSON.stringify(data).length];
+    // A missing device counter still fails its check, without hiding deployment and resource measurements.
+    await t.test(action + " returns a measurement", async () => {
+      const data = await ui({ action, ...(action === "find" ? { selector: { key: "TapBox" } } : {}), ...(action === "perf" ? { bundle } : {}) });
+      sizes[action] = [JSON.stringify(data).length];
+    });
   }
   for (let i = 0; i < 20; i++) sizes.deploy = [...(sizes.deploy ?? []), JSON.stringify(await job("run", { action: "build_run", project, target, wait: 0 })).length];
   const end = await sample(); receipt("soak.json", { start, end, sizes });

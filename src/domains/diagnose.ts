@@ -2,9 +2,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { assetRoot } from "../core/config.js";
 import { errorResult, invariant, ToolError } from "../core/errors.js";
-import { saveArtifact } from "../core/artifacts.js";
+import { lookupArtifact, saveArtifact } from "../core/artifacts.js";
 import { faultlogNames, readFaultlog } from "./device.js";
-import { locate, sourceProject, type ResolvedRef } from "./sourcemap.js";
+import { locate, sourceProject } from "./sourcemap.js";
 
 /* ------------------------------ crash parsing ------------------------------ */
 
@@ -16,6 +16,7 @@ interface CrashSignature {
   message?: string;
   code?: string;
   reason?: string;
+  failed_dependency?: { kind: "hsp"; bundle: string; module: string; stage: "lookup" | "load" };
   frames: string[];
   app_frames: string[];
   source_map_missing: boolean;
@@ -38,6 +39,10 @@ export function parseCrash(text: string, source?: string): CrashSignature {
   let message = field("Error message");
   const code = field("Error code") ?? /code[:\s]+(\d{6,9})/i.exec(message ?? "")?.[1];
   const reason = field("Reason");
+  const fatal = type === "cppcrash" ? field("LastFatalMessage") : undefined;
+  const hsp = fatal && /\bload hsp failed,\s*hsp name:\s*([\w.]{1,255})\/([\w.-]{1,128})(?=,|$)/i.exec(fatal);
+  const failed_dependency: CrashSignature["failed_dependency"] = hsp ? { kind: "hsp", bundle: hsp[1]!, module: hsp[2]!,
+    stage: /Get shared HspPath failed/i.test(fatal!) ? "lookup" : "load" } : undefined;
   if (type === "cppcrash") kind = /Signal:\s*(SIG\w+)/.exec(primary)?.[1] ?? kind;
   if (type === "appfreeze") kind = /(THREAD_BLOCK_\d+S|APP_INPUT_BLOCK|LIFECYCLE_TIMEOUT|BUSSINESS_THREAD_BLOCK_\d+S)/.exec(primary)?.[1] ?? kind;
   if (!kind) {
@@ -57,7 +62,7 @@ export function parseCrash(text: string, source?: string): CrashSignature {
     .slice(0, 40);
   const appFrames = frames.filter((f) => /entry|feature|\.ets|src\/main/.test(f) && !/\/system\/|ohos\.|@ohos|libace|libark/.test(f)).slice(0, 8);
   return {
-    source, type, bundle, kind, message, code, reason, frames: frames.slice(0, 15), app_frames: appFrames,
+    source, type, bundle, kind, message, code, reason, failed_dependency, frames: frames.slice(0, 15), app_frames: appFrames,
     source_map_missing: /Cannot get SourceMap|sourcemap.*(not|missing)/i.test(primary),
   };
 }
@@ -166,8 +171,28 @@ async function localFaultlogs(directory: string, filters: { name?: string; lates
   return reports;
 }
 
-export async function diagnoseStack(file: string, limit: number, signal: AbortSignal) {
-  const { source, text } = await readLocalFaultlog(file, signal);
+export async function diagnoseStack({ file, limit = 10, artifact_id: artifactId, project }:
+  { file?: string; limit?: number; artifact_id?: string; project?: string }, signal: AbortSignal) {
+  const stored = artifactId ? await lookupArtifact(artifactId) : undefined;
+  invariant(!stored || ["text/plain", "application/json"].includes(stored.mime), "INVALID_INPUT", "Expected a text or JSON sample artifact");
+  const { source, text } = await readLocalFaultlog(stored?.file ?? file!, signal);
+  const retain = async () => artifactId ?? (await saveArtifact(text)).artifact_id;
+  const model = project ? await projectModel(project) : undefined;
+  const positions = (raw: string) => {
+    if (!model) return {};
+    const [match] = locate(raw, model, 1);
+    if (!match || !match.snippet.some(s => s.startsWith(">")) || match.mapping_note && !match.mapped_from)
+      return { location: { status: "unresolved" } };
+    return { location: { status: match.stale ? "stale" : match.mapped_from ? "mapped" : "source",
+      file: match.file, line: match.line, column: match.column, note: match.stale ?? match.mapping_note } };
+  };
+  if (text.trimStart().startsWith("{")) {
+    const { arkProfile } = await import("./ark-profile.js");
+    const result = arkProfile(text, limit, signal);
+    const hotspots = result.hotspots.map(hit => ({ ...hit,
+      ...positions(`${hit.file}:${hit.line}${hit.column >= 0 ? ":" + hit.column : ""}`) }));
+    return { source, ...result, hotspots, report_artifact: await retain() };
+  }
   const snapshots = new Map<string, { thread: string; timestamp: string; frames: string[] }>();
   const cpu: Record<string, number> = {};
   let thread: string | undefined;
@@ -195,7 +220,8 @@ export async function diagnoseStack(file: string, limit: number, signal: AbortSi
     const frame = native?.replace(/\([0-9a-f]{16,}\)\s*$/i, "").trim() ?? (/^at\s+.+:\d+:\d+\)?$/.test(line) ? line : undefined);
     if (frame && !/^\/(?:system|vendor|prod(?:uct)?)\//.test(frame) && !/\/foundation\/arkui|libarkweb_engine\.so|\[shmm\]|\banonymous\b/.test(frame)) snapshot.frames.push(frame);
   }
-  invariant(snapshots.size, "INVALID_INPUT", "No timestamped thread snapshots found in the sample stack file");
+  invariant(snapshots.size, "INVALID_INPUT", "No timestamped thread snapshots found in the sample stack file", undefined,
+    "Use a sample stack with #ThreadInfos and Timestamp, or a completed hidebug JS CPU profile JSON. For a single crash report use diagnose.crash.");
   const groups = new Map<string, { parent: string; count: number; examples: { thread: string; timestamp: string; calls: string[] }[] }>();
   for (const { thread, timestamp, frames } of snapshots.values()) {
     const parent = frames.at(-1);
@@ -209,10 +235,10 @@ export async function diagnoseStack(file: string, limit: number, signal: AbortSi
     const value = new RegExp(`^${name}:[ \\t]+(\\d+)[ \\t]+ms\\b`, "m").exec(text)?.[1];
     return value !== undefined ? Number(value) : null;
   };
-  const artifact = await saveArtifact(text);
   return { source, snapshot_count: snapshots.size, duration_ms: metric("StaticsDuration"), cpu_time_ms: metric("CpuTime"), cpu_usage_percent: cpu,
-    hotspot_count: groups.size, hotspots: [...groups.values()].sort((a, b) => b.count - a.count || a.parent.localeCompare(b.parent)).slice(0, limit),
-    report_artifact: artifact.artifact_id };
+    hotspot_count: groups.size, hotspots: [...groups.values()].sort((a, b) => b.count - a.count || a.parent.localeCompare(b.parent))
+      .slice(0, limit).map(hit => ({ ...hit, ...positions(hit.parent) })),
+    report_artifact: await retain() };
 }
 
 export async function symbolize(file: string, buildId: string, addresses: string[], signal: AbortSignal) {
@@ -287,7 +313,7 @@ export async function diagnoseCrash(input: { target?: string; bundle?: string; l
     // The project's own frames with the code around them: the first place to look.
     const source = project ? locate(signature.frames.join("\n") || report.text.split(/^HiLog:\s*$/m)[0]!, project) : [];
     results.push({
-      ...signature,
+      ...signature, faultlog: report.source,
       ...(source.length ? { source } : {}),
       candidates: signature.type === "jscrash" || signature.kind ? matchPatterns(signature) : [],
       report_artifact: artifact.artifact_id,
@@ -318,9 +344,9 @@ export async function crashSummary(target: string, bundle: string, names: string
     const result = await diagnoseCrash({ bundle, name: names.sort((a, b) => order(b) - order(a))[0], project }, target, signal);
     const r = result.reports[0];
     if (!r) return undefined;
-    const source = (r as { source?: ResolvedRef[] }).source;
+    const source = Array.isArray(r.source) ? r.source : undefined;
     return {
-      type: r.type, kind: r.kind, message: r.message, code: r.code, app_frames: r.app_frames.slice(0, 5),
+      type: r.type, kind: r.kind, message: r.message, code: r.code, faultlog: r.faultlog, failed_dependency: r.failed_dependency, app_frames: r.app_frames.slice(0, 5),
       ...(source ? { source } : {}),
       candidates: r.candidates.slice(0, 3).map((c) => ({ conclusion: c.conclusion, fix: c.fix })),
       report_artifact: r.report_artifact,
@@ -357,7 +383,8 @@ function guidance(s: CrashSignature): string[] {
   if (s.app_frames.length) out.push(`Open the top app frame first: ${s.app_frames[0]}`);
   if (s.source_map_missing) out.push("SourceMap unavailable: build a debug package to get .ets line numbers");
   if (s.type === "appfreeze") out.push("Main thread was blocked: look for sync I/O, heavy loops or deadlocks in lifecycle/UI callbacks");
-  if (s.type === "cppcrash") out.push("Native crash: check N-API handle scopes, null pointers and thread safety in the listed frames");
+  if (s.failed_dependency) out.push(`Shared HSP ${s.failed_dependency.stage} failed for ${s.failed_dependency.bundle}/${s.failed_dependency.module}. Check the provider on this system image and the app's dependency declarations.`);
+  else if (s.type === "cppcrash") out.push("Native crash: check N-API handle scopes, null pointers and thread safety in the listed frames");
   if (s.code) out.push(`Search the error code: knowledge action=search query="${s.code}"`);
   return out;
 }

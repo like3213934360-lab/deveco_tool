@@ -215,6 +215,14 @@ export function selectRunModules(project: Project, options: { modules?: string[]
     "Pass modules=[\"<module>\"] (e.g. the phone or the watch entry)");
 }
 
+/** Resolve against the actual target before any launch, recording or restart. */
+export async function deviceAbility(project: Project, target: string, signal: AbortSignal, module?: string, ability?: string) {
+  const { deviceSummary } = await import("./device.js");
+  const deviceType = (await deviceSummary(target, signal)).device_type;
+  const { modules } = selectRunModules(project, { modules: module ? [module] : undefined, deviceType });
+  return mainAbility({ ...project, modules }, module, ability);
+}
+
 export function mainAbility(project: Project, moduleName?: string, abilityName?: string) {
   const entries = project.modules.filter(m => moduleName ? m.name === moduleName : m.type === "entry");
   invariant(entries.length === 1, "INVALID_INPUT", moduleName ? `Unknown module ${moduleName}` : "Choose one entry module", { modules: entries.map(m => m.name) });
@@ -546,6 +554,34 @@ export function compilePreview(project: Project, mod: Module, signal: AbortSigna
   return compile(project, args, signal, jobId, captureProfiles(project));
 }
 
+/** Build the same application and test targets before onDeviceTest gets access to HDC.
+ * Hvigor keeps only the last target per module, so these must be separate invocations. */
+export async function checkInstrumentPackages(project: Project, modules: Module[], signal: AbortSignal, jobId?: string) {
+  const { verifyPackage } = await import("./sign.js");
+  const packages = [];
+  for (const stage of ["application", "ohosTest"] as const) {
+    signal.throwIfAborted();
+    const selected = stage === "application" ? modules.filter(m => taskTypes.assembleHap.includes(m.type))
+      : modules.map(m => ({ ...m, target: "ohosTest" }));
+    if (!selected.length) continue;
+    const args = ["--mode", "module", "-p", `module=${selected.map(m => `${m.name}@${m.target}`).join(",")}`,
+      "-p", `product=${project.product}`, "assembleHap"];
+    for (const m of selected) removePackages(path.join(m.root, "build", project.product, "outputs", m.target), ".hap");
+    const built = await compile(project, args, signal, jobId, captureProfiles(project));
+    const artifacts = await buildOutputs(project, "assembleHap", selected);
+    for (const { name } of selected) {
+      const hap = artifacts.find(a => a.module === name);
+      const context = { stage, module: name, log_artifact: built.log_artifact };
+      invariant(hap, "BUILD_FAILED", "Missing instrument preflight package", context);
+      const signature = await verifyPackage(hap.path, signal);
+      invariant(signature.verified, "SIGN_REQUIRED", "SDK tests require a signed package before data reset",
+        { ...context, reason: signature.reason }, "Check the selected product's local signing configuration");
+      packages.push({ ...context, sha256: hap.sha256, verified: true });
+    }
+  }
+  return { packages, verified: true };
+}
+
 export async function buildProject(
   project: Project,
   options: { task?: BuildTask; modules?: string[]; mode?: string; clean?: boolean; sync?: boolean; props?: string[]; signing_config?: string; debug_line?: boolean },
@@ -693,7 +729,7 @@ export async function buildOutputs(project: Project, task: BuildTask = "assemble
   const dirs = task === "assembleApp"
     ? [path.join(project.root, "build/outputs", project.product)]
     : modules.map((m) => path.join(m.root, "build", project.product, "outputs", m.target));
-  const list: { path: string; module?: string; signed: boolean; bytes: number; sha256: string }[] = [];
+  const list: { path: string; module?: string; signed: boolean; signature: "not_applicable" | "signed_name" | "unsigned_name" | "unknown"; bytes: number; sha256: string }[] = [];
   for (const [index, dir] of dirs.entries()) {
     if (!fs.existsSync(dir)) continue;
     const found: (typeof list)[number][] = [];
@@ -702,7 +738,10 @@ export async function buildOutputs(project: Project, task: BuildTask = "assemble
       const file = path.join(dir, name);
       const stat = fs.lstatSync(file);
       invariant(stat.isFile(), "CONFLICT", "Package output must be a regular file", { file });
-      found.push({ path: file, module: task === "assembleApp" ? undefined : modules[index]?.name, signed: !name.includes("-unsigned"), bytes: stat.size, sha256: await fileSha256(file) });
+      const signature = task === "assembleHar" ? "not_applicable" : name.endsWith("-signed" + ext) ? "signed_name"
+        : name.endsWith("-unsigned" + ext) ? "unsigned_name" : "unknown";
+      found.push({ path: file, module: task === "assembleApp" ? undefined : modules[index]?.name, signed: signature === "signed_name",
+        signature, bytes: stat.size, sha256: await fileSha256(file) });
     }
     if (found.length > 1) {
       const identities = await Promise.all(found.map((item) => packagePayload(item.path)));
@@ -731,9 +770,22 @@ export function cleanArguments(project: Project, modules?: string[], executionMo
   return selected ? ["--mode", "module", "-p", `product=${project.product}`, "-p", `module=${selected.join(",")}`, "clean"]
     : executionMode ? ["--mode", executionMode, "-p", `product=${project.product}`, "clean"] : ["clean"];
 }
+function packageInventory(project: Project, modules?: string[]) {
+  const directories = project.modules.filter(m => !modules || modules.includes(m.name))
+    .map(m => path.join(m.root, "build", project.product, "outputs", m.target));
+  if (!modules) directories.push(path.join(project.root, "build/outputs", project.product));
+  return directories.flatMap(dir => !fs.existsSync(dir) ? [] : fs.readdirSync(dir, { withFileTypes: true })
+    .filter(f => f.isFile() && /\.(?:app|hap|hsp|har)$/i.test(f.name)).map(f => path.relative(project.root, path.join(dir, f.name)))).sort();
+}
+
 export async function cleanProject(project: Project, signal: AbortSignal, modules?: string[], executionMode?: "module" | "project") {
-  const result = await hvigor(project, cleanArguments(project, modules, executionMode), signal, "Clean");
-  return { cleaned: true, scope: modules ? "selected-modules" : executionMode ?? "sdk-default", modules, log_artifact: result.log_artifact };
+  const args = cleanArguments(project, modules, executionMode);
+  const before = packageInventory(project, modules);
+  const result = await hvigor(project, args, signal, "Clean");
+  const remaining = packageInventory(project, modules);
+  return { cleaned: true, scope: modules ? "selected-modules" : executionMode ?? "sdk-default", modules, log_artifact: result.log_artifact,
+    packages: { product: project.product, before: before.length, removed: before.filter(file => !remaining.includes(file)).length,
+      remaining: remaining.length, files: remaining.slice(0, 40), empty: remaining.length === 0 } };
 }
 
 /* --------------------------------- create --------------------------------- */

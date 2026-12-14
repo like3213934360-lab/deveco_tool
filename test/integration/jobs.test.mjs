@@ -40,6 +40,7 @@ const bundle = path.join(out, "harness.mjs");
 await bundleInputScan(out);
 const m = await importFixture(bundle, { entryPoints: [harness] });
 after(async () => {
+  await m.shutdownJobs();
   await m.stopCleanup();
   await m.closeCoordination();
   m.closeDatabase();
@@ -199,10 +200,18 @@ test("job detail protects secret inputs and nested receipts without changing fai
   assert.doesNotMatch(JSON.stringify(failed), /private-/);
   assert.equal((await m.startJob("t_private_detail", input, "private-detail-key")).deduplicated, true);
   await assert.rejects(m.startJob("t_private_detail", { ...input, variables: { username: "other" } }, "private-detail-key"), { code: "CONFLICT" });
-  await m.resumeJob(job_id);
+  const resumed = await m.resumeJob(job_id);
+  assert.equal(resumed.error, undefined);
+  assert.equal(resumed.status, "running");
+  assert.deepEqual(resumed.next, { tool: "job", action: "wait", job_id });
+  assert.ok(resumed.recent_events.some(e => e.startsWith("needs_input: EFFECT_UNCERTAIN")));
   const complete = await m.waitJob(job_id, 5000);
   assert.equal(complete.status, "succeeded");
   assert.equal(complete.result.apply.finished, true);
+  assert.equal(failed.timing.attempt, 1);
+  assert.equal(complete.timing.attempt, 2);
+  assert.equal(complete.timing.active_ms, failed.timing.attempt_ms + complete.timing.attempt_ms);
+  assert.ok(complete.elapsed_ms >= complete.timing.active_ms);
   assert.doesNotMatch(JSON.stringify(complete), /private-/);
 });
 
@@ -535,7 +544,12 @@ test("a job left running by a dead server reads as interrupted and resumes", asy
   assert.equal(seen.status, "interrupted");
   assert.equal(seen.next.action, "resume");
   await m.resumeJob("j_orphan");
-  assert.equal((await m.waitJob("j_orphan", 3000)).status, "succeeded");
+  const result = await m.waitJob("j_orphan", 3000);
+  assert.equal(result.status, "succeeded");
+  assert.equal(result.timing.active_ms, null, "old attempts are never estimated");
+  assert.ok(result.timing.attempt_ms >= 0 && result.timing.attempt_ms < result.elapsed_ms);
+  db.prepare("DELETE FROM jobs WHERE id=?").run("j_orphan");
+  assert.equal(db.prepare("SELECT * FROM job_timing WHERE job_id=?").get("j_orphan"), undefined);
   assert.equal(runs, 1);
   // Cancel also works on an orphan.
   db.prepare("INSERT INTO jobs(id,kind,status,input,created,updated,owner) VALUES('j_orphan2','t_orphan','queued','{}',0,0,999999)").run();
@@ -1094,12 +1108,12 @@ test('job list and wait project only state until the final status response',asyn
   try{
     await m.listJobs(1,'running');assert.equal(queries.filter(q=>/^SELECT.*FROM jobs/i.test(q)).length,1);assert.ok(!queries.some(q=>/SELECT \*/i.test(q)));
     queries.length=0;await m.waitJob(id,550);
-    const statusQueries = queries.filter(q=>q.includes(" FROM jobs WHERE id=?"));
+    const statusQueries = queries.filter(q=>/ FROM jobs\b.* WHERE (?:jobs\.)?id=\?/s.test(q));
     assert.ok(statusQueries.every(q=>!/(?:\*|\binput\b|\boutputs\b)/.test(q)), "ordinary wait/status never loads checkpoints");
-    assert.equal(queries.filter(q=>/result,error FROM jobs/.test(q)).length, 1, "only the final status reads the result");
+    assert.equal(queries.filter(q=>/result,error\b.* FROM jobs/s.test(q)).length, 1, "only the final status reads the result");
     assert.ok(queries.filter(q=>/SELECT id,kind,status/.test(q)).length>=3);
     queries.length=0;await m.jobStatus(id,true);
-    assert.equal(queries.filter(q=>/SELECT \* FROM jobs/.test(q)).length,1,"explicit detail loads the durable checkpoints");
+    assert.equal(queries.filter(q=>/SELECT (?:jobs\.)?\*.* FROM jobs/s.test(q)).length,1,"explicit detail loads the durable checkpoints");
   }finally{mock.mock.restore();db.prepare('DELETE FROM jobs WHERE id=?').run(id)}
 });
 

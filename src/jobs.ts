@@ -43,7 +43,8 @@ for (const [kind, id] of [["ui_long_press", "press"], ["ui_scroll", "scroll"]] a
 
 type FormJobInput = import("./domains/forms.js").FormInput & { form_action?: string; _form_cleanup_attempted?: boolean };
 singleStepJob<FormJobInput>("form_inventory", "inspect", async (ctx) => ctx.input.form_action === "catalog"
-  ? (await formDomain()).catalogForms(ctx.input, ctx.signal) : (await formDomain()).inventoryForms(ctx.input, ctx.signal));
+  ? (await formDomain()).catalogForms(ctx.input, ctx.signal) : ctx.input.form_action === "platform"
+  ? (await formDomain()).platformForms(ctx.input, ctx.signal) : (await formDomain()).inventoryForms(ctx.input, ctx.signal));
 defineJob<FormJobInput>({
   kind: "form_check",
   steps: [
@@ -519,17 +520,17 @@ defineJob<RunInput>({ kind: "deploy", steps: runSteps(false), summarize: runSumm
 singleStepJob<Parameters<typeof import("./domains/ark-debug.js").startArkDebug>[0]>("ark_debug_start", "start", async (ctx) =>
   (await import("./domains/ark-debug.js")).startArkDebug(ctx.input, ctx.signal, ctx.job_id), once);
 
-singleStepJob<{ project: string; target?: string; id: string; variables: Record<string, string>; repair: boolean; snapshot?: boolean }>("flow_replay", "replay", async (ctx) => {
+singleStepJob<{ project: string; target?: string; id: string; variables: Record<string, string>; manual_setup?: boolean; repair: boolean; snapshot?: boolean }>("flow_replay", "replay", async (ctx) => {
   const { resolveTarget, deviceInfo } = await import("./domains/device.js");
   const { replayFlow } = await import("./domains/flows.js");
   const target = await resolveTarget(ctx.input.target, ctx.signal);
   const info = ctx.input.snapshot ? await deviceInfo(target, ctx.signal) : undefined;
   const screen = info && { w: info.screen.width, h: info.screen.height };
-  const result = await replayFlow(ctx.input.project, ctx.input.id, target, ctx.input.variables, { repair: ctx.input.repair, snapshot: ctx.input.snapshot, screen }, ctx.signal, ctx.log);
+  const result = await replayFlow(ctx.input.project, ctx.input.id, target, ctx.input.variables, { manualSetup: ctx.input.manual_setup, repair: ctx.input.repair, snapshot: ctx.input.snapshot, screen }, ctx.signal, ctx.log);
   if (!info) return result;
   try {
     const { visualCheck } = await import("./domains/visual.js");
-    const visual = await visualCheck(target, { project: ctx.input.project, name: `flow-${ctx.input.id}` }, { model: info.model, size: screen }, ctx.signal);
+    const visual = await visualCheck(target, { project: ctx.input.project, name: `flow-${ctx.input.id}`, settle: true }, { model: info.model, size: screen }, ctx.signal);
     return { ...result, visual };
   } catch (error) {
     ctx.signal.throwIfAborted();

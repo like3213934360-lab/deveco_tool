@@ -55,6 +55,12 @@ function reset(values = {}) {
   return new AbortController().signal;
 }
 const screen = { w: 1080, h: 2400 };
+// The first composer read after clear is still before the first gesture.
+const during = (stdout, before = "0") => () => {
+  if (!f.gestures) return { stdout: before };
+  // A 60 Hz monitor has only produced the first half second at poll 2.
+  return { stdout: f.composerCalls === 2 ? stdout.split("\n").slice(0, 30).join("\n") : stdout };
+};
 test("empty FPS stays inconclusive with raw evidence and no alternate source", async () => {
   const r = await m.measureScroll("fixture", { screen, repeat: 1 }, reset());
   assert.equal(r.verdict, "inconclusive"); assert.equal(r.source, "none");
@@ -74,14 +80,14 @@ test("independent refresh and memory measurements share one initial request with
 });
 test("valid composer frames preserve frame statistics and verdict", async () => {
   const stdout = Array.from({ length: 61 }, (_, i) => String(Math.round(1e12 + i * 1e9 / 60))).join('\n');
-  const r = await m.measureScroll('fixture', { screen, repeat: 1 }, reset({ composer: { stdout } }));
+  const r = await m.measureScroll('fixture', { screen, repeat: 1 }, reset({ composer: during(stdout), gestureMs: 350 }));
   assert.equal(r.source, 'composer'); assert.equal(r.verdict, 'smooth'); assert.equal(r.avg_fps, 60);
   assert.equal(r.frame_ms.p95, 16.67); assert.equal(f.gestures, 2);
   assert.deepEqual(r.reasons, []);
 });
 test("valid frame timestamps alone do not prove scrolling occurred", async () => {
   const stdout = Array.from({ length: 61 }, (_, i) => String(Math.round(1e12 + i * 1e9 / 60))).join('\n');
-  const r = await m.measureScroll('fixture', { screen, repeat: 1 }, reset({ still: true, composer: { stdout } }));
+  const r = await m.measureScroll('fixture', { screen, repeat: 1 }, reset({ still: true, composer: during(stdout), gestureMs: 350 }));
   assert.equal(r.avg_fps, 60); assert.equal(r.activity_verified, false); assert.equal(r.verdict, 'inconclusive');
   assert.deepEqual(r.reasons.map(r=>r.code), ['activity_unverified']);
   assert.deepEqual(r.reasons[0].gesture_indexes, [0,1]);
@@ -131,7 +137,7 @@ test("caller cancellation cancels sampling and never emits a successful result",
 });
 test("composer zero records remain diagnostic, not valid frame data", async () => {
   const r = await m.measureScroll("fixture", { screen, repeat: 1 }, reset({ composer: { stdout: "0\n0\n0\n" } }));
-  assert.equal(r.verdict, "inconclusive"); assert.equal(r.diagnostics.composer.zero_records, 6);
+  assert.equal(r.verdict, "inconclusive"); assert.equal(r.diagnostics.composer.zero_records, 9);
   assert.equal(r.diagnostics.composer.reason, "all_zero_timestamps");
 });
 test("long gestures cannot outrun the bounded frame history between composer reads", async () => {
@@ -152,7 +158,8 @@ test("long gestures cannot outrun the bounded frame history between composer rea
 });
 
 test("disjoint windows stay inconclusive even when the missing interval is below the long-gap threshold", async () => {
-  const signal = reset({ composer: () => ({ stdout: Array.from({ length: 61 }, (_, i) => String(Math.round(1e12 + (f.composerCalls - 1) * 1.05e9 + i * 1e9 / 60))).join('\n') }) });
+  const signal = reset({ gestureMs: 250, composer: () => ({ stdout: !f.gestures ? "0" :
+    Array.from({ length: 25 }, (_, i) => String(Math.round(1e12 + (f.composerCalls - 2) * 0.45e9 + i * 1e9 / 60))).join('\n') }) });
   const r = await m.measureScroll('fixture', { screen, repeat: 1 }, signal);
   assert.equal(r.source, 'composer'); assert.deepEqual(r.excluded_intervals, []);
   assert.equal(r.sampling.status, 'gaps'); assert.equal(r.sampling.gaps[0].reason, 'non_overlapping_windows');
@@ -185,16 +192,27 @@ test("cancellation aborts an in-flight composer read and leaves no background po
 test("timestamps resurfacing after successful clear cannot contaminate the current measurement", async () => {
   const fresh = Array.from({length: 61}, (_, i) => String(Math.round(2e12 + i * 1e9 / 60))).join('\n');
   const old = '1000000000000\n1000016666667';
-  const result = await m.measureScroll('fixture', { screen, repeat: 1 }, reset({ baseline: { stdout: old }, composer: { stdout: old + '\n' + fresh } }));
+  const result = await m.measureScroll('fixture', { screen, repeat: 1 }, reset({ baseline: { stdout: old }, composer: during(old + '\n' + fresh, old), gestureMs: 350 }));
   assert.equal(result.verdict, 'smooth'); assert.equal(result.frames, 61);
   assert.equal(result.diagnostics.composer.boundary.stale_timestamps, 2);
   assert.deepEqual(result.excluded_intervals, []);
   assert.ok(f.artifact.captures.some(c => c.stdout === 'The fps of screen [Id:0] is:\n' + old + '\n' + fresh), 'raw history remains available');
 });
 
+test("delayed stale frames cannot inflate the gesture window, even if the same history reappears", async () => {
+  const ms = Array.from({length: 25}, (_, i) => Math.round(1e12 + i * 1e9 / 60)).join("\n");
+  const result = await m.measureScroll("fixture", { screen, repeat: 1 }, reset({ composer: { stdout: ms } }));
+  assert.equal(result.verdict, "inconclusive");
+  assert.equal(result.diagnostics.composer.boundary.gesture_window.excluded, 25);
+  assert.equal(result.diagnostics.composer.timestamps, 0);
+  const window = m.gestureFrames([[100], [100, 2e9], [2e9, 20e9, 20.5e9]], [0, 800, 5000], 20);
+  assert.deepEqual(window.samples, [[], [], [20e9, 20.5e9]]);
+  assert.equal(window.excluded, 2);
+});
+
 test("new long gaps remain inconclusive after old timestamps are removed", async () => {
   const frames = [...Array.from({length: 20}, (_, i) => 2e12 + i * 1e9 / 60), ...Array.from({length: 20}, (_, i) => 2e12 + 2e9 + i * 1e9 / 60)];
-  const result = await m.measureScroll('fixture', {screen, repeat: 1}, reset({baseline: {stdout: '1000000000000'}, composer: {stdout: frames.map(Math.round).join('\n')}}));
+  const result = await m.measureScroll('fixture', {screen, repeat: 1}, reset({baseline: {stdout: '1000000000000'}, gestureMs: 1200, composer: () => ({stdout: !f.gestures ? '0' : frames.slice(0, f.composerCalls < 4 ? 20 : 40).map(Math.round).join('\n')})}));
   assert.equal(result.verdict, 'inconclusive'); assert.equal(result.excluded_intervals.length, 1);
   assert.ok(result.reasons.some(r=>r.code==='unattributed_gaps'));
 });
@@ -202,7 +220,7 @@ test("new long gaps remain inconclusive after old timestamps are removed", async
 
 test("zero pre-run records do not prove subsequently returned timestamps are fresh", async () => {
   const stdout = Array.from({length: 61}, (_, i) => String(Math.round(2e12 + i * 1e9 / 60))).join('\n');
-  const result = await m.measureScroll('fixture', {screen, repeat: 1}, reset({baseline: {stdout: '0\n0'}, composer: {stdout}}));
+  const result = await m.measureScroll('fixture', {screen, repeat: 1}, reset({baseline: {stdout: '0\n0'}, composer: during(stdout)}));
   assert.equal(result.verdict, 'inconclusive');
   assert.equal(result.diagnostics.composer.boundary.error, 'no_pre_run_timestamps');
 });

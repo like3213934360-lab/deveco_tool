@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { invariant, ToolError } from "../core/errors.js";
+import { errorResult, invariant, ToolError } from "../core/errors.js";
 import { fileSha256, isFile, readJson5, sha256 } from "../core/files.js";
 import { component, toolchain } from "../core/toolchain.js";
 import { hotIdentity } from "./hotpath.js";
@@ -137,6 +137,7 @@ export async function previewPage(input: PreviewInput & { identity?: string }, s
   };
   await verifySource(signal);
   const file = component("previewer"), builds: Build[] = [], completed = new Map<string, Frames>();
+  const failures: { id: string; page?: string; error: ReturnType<typeof errorResult> }[] = [];
   let session_id: string | undefined, comparison: { previous_artifact_id: string; artifact_id: string; jpeg_changed: boolean } | undefined;
   for (const group of groups) {
     const started = new Set<string>();
@@ -170,8 +171,8 @@ export async function previewPage(input: PreviewInput & { identity?: string }, s
         });
         return;
       }
-      // A pair shares only read-only build files. Cancel its sibling on failure, then
-      // drain both processes before releasing the project or overwriting a build.
+      // A pair shares only read-only build files. Isolation keeps independent renderers
+      // running. Source changes, cancellation and cleanup errors always stop the batch.
       const cancel = new AbortController(), stop = AbortSignal.any([cancel.signal, signal]);
       for (let i = 0; i < group.items.length; i += 2) {
         const pair = group.items.slice(i, i + 2);
@@ -182,7 +183,8 @@ export async function previewPage(input: PreviewInput & { identity?: string }, s
             try { return await renderer.run(item.steps, saveAll, jobId, stop); }
             finally { await renderer.close(); }
           } catch (error) {
-            if (!stop.aborted) { variant = item.id; cancel.abort(error); }
+            const isolated = input.isolate && error instanceof ToolError && /^PREVIEW_(FAILED|TIMEOUT|TREE_INVALID|FRAME_INVALID)$/.test(error.code);
+            if (!stop.aborted && !isolated) { variant = item.id; cancel.abort(error); }
             throw error;
           }
         }));
@@ -190,7 +192,11 @@ export async function previewPage(input: PreviewInput & { identity?: string }, s
           if (run.status === "rejected" && run.reason instanceof ToolError && /CLEANUP_FAILED$/.test(run.reason.code)) throw run.reason;
         signal.throwIfAborted();
         if (!stop.aborted) await verify(signal);
-        for (const [j, run] of runs.entries()) if (run.status === "fulfilled") completed.set(pair[j]!.id, run.value);
+        for (const [j, run] of runs.entries()) {
+          const item = pair[j]!;
+          if (run.status === "fulfilled") completed.set(item.id, run.value);
+          else if (!stop.aborted) failures.push({ id: item.id, page: item.page, error: errorResult(run.reason) });
+        }
         stop.throwIfAborted();
       }
     };
@@ -205,7 +211,9 @@ export async function previewPage(input: PreviewInput & { identity?: string }, s
         not_run: items.filter(i => !started.has(i.id) && !completed.has(i.id)).map(i => i.id) }, error.hint);
     }
   }
-  return { ...result(input, builds, items, items.flatMap(item => completed.get(item.id)!)), input_sha256: input.identity,
+  const measured = items.filter(item => completed.has(item.id));
+  return { ...result(input, builds, measured, measured.flatMap(item => completed.get(item.id)!)), input_sha256: input.identity,
+    ...(input.isolate && { complete: failures.length === 0, verdict: failures.length ? "failed" : "rendered", failures }),
     ...(session_id && { session_id, idle_ms: sessions.idleMs, replayable: true }),
     ...(replay && { page: replay.item.page, replayed_steps: replay.item.steps.length, comparison }) };
 }

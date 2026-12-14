@@ -27,7 +27,7 @@ interface CheckerProcess {
 }
 
 // Keep the SDK type graph warm for this loader until the idle timeout.
-const checkers = pool<CheckerProcess>(1, () => Math.min(config().session_idle_minutes, 1) * 60000);
+const checkers = pool<CheckerProcess>(1, () => Math.min(config().session_idle_minutes, 1) * 60000, "arkts_checker");
 
 function startChecker(node: string, loader: string, signal: AbortSignal): Promise<CheckerProcess> {
   signal.throwIfAborted();
@@ -296,7 +296,7 @@ interface LspSession {
   nextVersion: number;
   close(): Promise<void>;
 }
-const sessions = pool<LspSession>(3, () => Math.min(config().session_idle_minutes, 3) * 60000);
+const sessions = pool<LspSession>(3, () => Math.min(config().session_idle_minutes, 3) * 60000, "language_server");
 
 /**
  * Status reads must work while the pool is still awaiting initialization and must never launch a server.
@@ -305,7 +305,7 @@ const sessions = pool<LspSession>(3, () => Math.min(config().session_idle_minute
 const active = new Map<string, LspSession>();
 function status(session: LspSession) {
   return {
-    language: session.language, product: session.product, initialized: session.initialized, indexed: session.indexed,
+    language: session.language, product: session.product, pid: session.client.child.pid, initialized: session.initialized, indexed: session.indexed,
     phase: !session.initialized ? "initializing" : session.language === "cpp" ? "file_index" : session.indexed ? "modules_loaded" : "loading_modules",
     opened: session.opened.size,
     ...(session.progress && { progress: { title: session.progress.title, percentage: session.progress.percentage } }),

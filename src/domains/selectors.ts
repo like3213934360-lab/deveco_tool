@@ -8,6 +8,7 @@ export const selectorSchema = z.object({
   regex: z.record(z.string().regex(/^(text|description|id|key|type|bundle|window|page)$/), z.string().min(1).max(512)).optional(),
   regex_flags: z.string().max(4).optional().describe("i/m/s/u; default iu"),
   text: z.string().optional().describe("Contains"),
+  state: z.enum(["present", "visible", "actionable", "covered"]).optional().describe("Default visible excludes fully covered nodes. present includes hidden tree nodes. actionable checks bounds, modal coverage and enabled state only."),
   text_match: z.enum(["contains", "exact", "prefix", "suffix"]).optional(),
   description: z.string().optional(),
   focused: z.boolean().optional(),

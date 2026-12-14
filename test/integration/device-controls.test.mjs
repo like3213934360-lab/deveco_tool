@@ -248,6 +248,21 @@ test("UI metadata queues behind a device owner and waiting requests can be cance
   assert.deepEqual(executed.sort(), ["displays", "windows"]);
 });
 
+test("preset discovery never repeats a failed network restore or selects a scenario", async () => {
+  f.calls = [];
+  let enabled = false;
+  f.respond = ([, , , command]) => {
+    if (command === "netcopilot -p") return reply(enabled ? "| ScenarioID | ScenarioName |\n 1 | preset" : "get active scenario failed, make sure netcopilot is enabled");
+    if (command === "netcopilot -e 1") { enabled = true; return reply("success"); }
+    if (command === "netcopilot -e 0") return reply("Failed to disable netcopilot");
+    assert.fail(command);
+  };
+  await assert.rejects(m.networkSimulation("lost-reply", { operation: "presets" }, signal), { code: "DEVICE_CLEANUP_FAILED" });
+  assert.equal(f.calls.filter(([, , , cmd]) => cmd === "netcopilot -e 0").length, 1);
+  const status = await m.networkSimulation("lost-reply", { operation: "status" }, signal);
+  assert.ok(status.enabled && status.managed);
+});
+
 test("failed simulation rolls back its active scenario and custom record, without suppressing the device failure", async () => {
   f.calls = [];
   let enabled = false, added = false, active = false;
@@ -263,6 +278,18 @@ test("failed simulation rolls back its active scenario and custom record, withou
     else assert.fail(args);
     return reply("success");
   };
+  assert.equal((await m.networkSimulation("owned", { operation: "list" }, signal)).catalog, "unavailable_while_disabled");
+  assert.equal(enabled, false);
+  const listed = await m.networkSimulation("owned", { operation: "presets" }, signal);
+  assert.equal(listed.restored, true);
+  assert.equal(enabled, false);
+  assert.deepEqual(listed.scenarios, [{ id: 1, name: "preset", active: false }]);
+  enabled = true; added = true;
+  const external = await m.networkSimulation("owned", { operation: "presets" }, signal);
+  assert.equal(external.temporarily_enabled, false);
+  assert.equal(external.scenarios.length, 1);
+  assert.ok(enabled && added);
+  enabled = false; added = false;
   await assert.rejects(m.networkSimulation("owned", { operation: "start", name: "Private probe", up_bandwidth: 8000, down_bandwidth: 9000, up_latency: 20, down_latency: 30, up_drop: 0, down_drop: 0.1 }, signal), { code: "DEVICE_COMMAND_FAILED" });
   assert.deepEqual(await m.networkSimulation("owned", { operation: "status" }, signal), { target: "owned", enabled: false, scenarios: [], active_id: null, managed: false });
   assert.deepEqual(f.calls.map((args) => args[3]).filter((command) => / -[cds] /.test(`${command} `)), ["netcopilot -s 1000", "netcopilot -c", "netcopilot -d 1000"]);
@@ -364,6 +391,30 @@ test("app queries reject malformed output and paginate bundle inventories", asyn
   assert.throws(() => m.parseForeground("arbitrary garbage"), { code: "DEVICE_OUTPUT_INVALID" });
   assert.throws(() => m.parseBundleInfo("app: {broken"), { code: "DEVICE_OUTPUT_INVALID" });
 });
+test("screen timeout reads back settings without mistaking dimming for sleep", async () => {
+  for (const [text, expected] of [[" Timeout=30000ms  OverrideTimeout=5000ms", true], [" Timeout=30000ms", false], [" unknown", null]]) {
+    f.calls = [];
+    f.respond = args => reply(args[3].endsWith(" -s") ? "Current State: DIM  Reason: 1\nScreenOffTime:" + text + "\n" : "success");
+    const result = await m.screenControl("target", "sleeptime", 5000, signal);
+    assert.equal(result.timeout_verified, expected);
+    assert.equal(result.state_verified, false);
+    assert.equal(result.state, "DIM");
+    assert.equal(f.calls.filter(([, , , cmd]) => cmd.includes("timeout -o")).length, 1);
+  }
+  f.respond = () => reply("Current State: AWAKE\nScreenOffTime: Timeout=30000ms");
+  assert.equal((await m.screenControl("target", "sleeptime", "restore", signal)).timeout_verified, true);
+  f.respond = () => reply("Current State: DIM\nCurrent State: AWAKE");
+  await assert.rejects(m.screenControl("target", "status", undefined, signal), { code: "DEVICE_OUTPUT_INVALID" });
+  await assert.rejects(m.screenControl("target", "sleeptime", 5000, signal), e => e.code === "EFFECT_UNCERTAIN" && e.details.restore.value === "restore");
+});
+
+test("a rejected timezone preserves the original and never tries another ID", async () => {
+  f.calls = [];
+  f.respond = args => reply(args[3] === "testhelper get-timezone" ? "Current timezone: Asia/Shanghai" : "Error: Invalid timezone value. UTC is not a valid timezone identifier.");
+  await assert.rejects(m.systemControl("target", "timezone", "UTC", signal), e => e.code === "INVALID_INPUT" && e.details.previous === "Asia/Shanghai");
+  assert.equal(f.calls.length, 2);
+});
+
 test("system time rejects invalid dates before issuing any command; no automatic mutation retry", async () => {
   f.calls = []; f.respond = () => reply("success");
   await assert.rejects(m.systemControl("target", "time", "2026-02-30 10:00:00", signal), { code: "INVALID_INPUT" });

@@ -5,12 +5,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import { setTimeout as delay } from "node:timers/promises";
+import { isRecord } from "../mcp.js";
+import { validateSelector } from "./ui-query.js";
 import { flowId, selectorSchema } from "./selectors.js";
 import { kvDelete, kvGet, kvSet } from "../core/db.js";
 import { errorResult, invariant, ToolError } from "../core/errors.js";
-import { atomicWrite } from "../core/files.js";
+import { atomicWrite, sha256 } from "../core/files.js";
 import { deviceScreen, launch } from "./device.js";
-import { automaticActions, automaticResult, act, center, describe, resolveActionTargets, singleKey, waitFor, type Action, type ActionObservation, type Selector } from "./ui.js";
+import { automaticActions, automaticResult, act, center, describe, dumpTree, select, selectorEvidence, resolveActionTargets, singleKey, waitFor, type Action, type ActionObservation, type Selector } from "./ui.js";
 
 const percent = z.number().min(0).max(100);
 const pct = z.strictObject({ xPercent: percent, yPercent: percent });
@@ -18,7 +20,10 @@ const timeoutMs = z.number().int().min(0).max(3600000).optional();
 const velocity = z.number().int().min(200).max(40000).optional();
 const directions = ["left", "right", "up", "down"] as const;
 const variableRef = /^\$\{(\w+)\}$/;
+const condition = z.strictObject({ visible: selectorSchema.optional(), hidden: selectorSchema.optional(), timeoutMs })
+  .refine(v => !!v.visible !== !!v.hidden, "Specify one visible or hidden selector");
 const stepSchema = z.strictObject({
+  expect: condition.optional(),
   id: z.string().min(1),
   fragile: z.boolean().optional(),
   scope: z.strictObject({ display_id: z.literal(0), window_type: z.literal("app") }).optional(),
@@ -44,6 +49,7 @@ const flowSchema = z.strictObject({
   app: z.strictObject({ bundleName: z.string().min(1), module: z.string().min(1), ability: z.string().min(1) }),
   start: z.strictObject({ mode: z.enum(["restart", "attach"]) }),
   variables: z.record(z.string(), z.strictObject({ required: z.boolean().default(true), secret: z.boolean().default(true) })).default({}),
+  requires: z.array(condition).min(1).max(20).optional(),
   steps: z.array(stepSchema).max(200),
   assert: z.strictObject({ visible: selectorSchema.optional(), hidden: selectorSchema.optional(), timeoutMs, alternates: z.array(selectorSchema).optional() }).optional(),
 }).superRefine((flow, ctx) => {
@@ -53,6 +59,7 @@ const flowSchema = z.strictObject({
     ctx.addIssue({ code: "custom", path: ["assert"], message: "absence cannot be repaired with another selector" });
   for (const [i, step] of flow.steps.entries()) {
     const invalid = (message: string) => ctx.addIssue({ code: "custom", path: ["steps", i], message });
+    if (step.expect && /^(wait|assert)/.test(step.action)) invalid("expect is for actions only");
     if (step.action === "key" && !step.key) invalid("key is required");
     if (step.append !== undefined && step.action !== "input") invalid("append is for input only");
     const gesture = ["swipe", "drag", "fling"].includes(step.action);
@@ -86,8 +93,7 @@ type Step = Flow["steps"][number];
 
 /** A referenced value must exist even when the declaration alone calls it optional. */
 export function requireFlowVariables(flow: Flow, values: Record<string, string> = {}) {
-  const used = new Set(flow.steps.map(step => step.value?.match(variableRef)?.[1]));
-  const missing = Object.entries(flow.variables).filter(([key, spec]) => (spec.required || used.has(key)) && !Object.hasOwn(values, key)).map(([key]) => key);
+  const missing = variableNames(flow).filter(name => !Object.hasOwn(values, name));
   const unknown = Object.keys(values).filter(key => !Object.hasOwn(flow.variables, key));
   invariant(!missing.length && !unknown.length, "INVALID_INPUT",
     `Flow ${flow.id} variables do not match its inputs`, { missing, unknown, variables: Object.keys(flow.variables) });
@@ -100,20 +106,104 @@ function flowFile(project: string, id: string) {
   invariant(flowId.test(id), "INVALID_INPUT", "Flow id must be lowercase letters, digits, - or _");
   return path.join(flowDir(project), `${id}.json`);
 }
-export function readFlow(project: string, id: string): Flow {
+function selectorSlots(flow: Flow) {
+  return [
+    ...(flow.requires ?? []).map((g, i) => ({ step: "requires." + i, selectors: [g.visible, g.hidden] })),
+    ...flow.steps.map(s => ({ step: s.id, selectors: [s.selector, s.endSelector, ...s.alternates ?? [], s.expect?.visible, s.expect?.hidden] })),
+    { step: "assert", selectors: [flow.assert?.visible, flow.assert?.hidden, ...flow.assert?.alternates ?? []] },
+  ];
+}
+
+// Compatibility is deliberately limited to v2 files and only to exact text selectors.
+// Never rewrite the user's flows during discovery, health checks or ordinary replay.
+function normalizeTextSelectors(raw: unknown) {
+  let converted = 0;
+  if (!isRecord(raw) || raw.version !== 2 || !Array.isArray(raw.steps)) return converted;
+  const guards = Array.isArray(raw.requires) ? raw.requires : [];
+  for (const slot of [...guards, ...raw.steps, ...raw.steps.filter(isRecord).map(step => step.expect), raw.assert]) {
+    if (!isRecord(slot)) continue;
+    for (const s of [slot.selector, slot.endSelector, slot.visible, slot.hidden, ...Array.isArray(slot.alternates) ? slot.alternates : []]) {
+      if (!isRecord(s) || typeof s.exact !== "boolean" || typeof s.text !== "string" || "text_match" in s) continue;
+      s.text_match = s.exact ? "exact" : "contains";
+      delete s.exact;
+      converted++;
+    }
+  }
+  return converted;
+}
+
+function loadFlow(project: string, id: string) {
   const file = flowFile(project, id);
   try {
-    const flow = flowSchema.parse(JSON.parse(fs.readFileSync(file, "utf8")));
+    const source = fs.readFileSync(file, "utf8"), raw: unknown = JSON.parse(source);
+    const converted = normalizeTextSelectors(raw);
+    const flow = flowSchema.parse(raw);
     invariant(flow.id === id, "FLOW_INVALID", "File name must match the flow id");
-    return flow;
+    for (const { selectors } of selectorSlots(flow)) for (const s of selectors) if (s) validateSelector(s);
+    return { flow, converted, sha256: sha256(source) };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new ToolError("NOT_FOUND", `Flow ${id} not found`, { file });
     // A hand-edited or truncated file: say which one and what to do, not a raw parser message.
-    const detail = error instanceof z.ZodError ? z.prettifyError(error) : (error as Error).message;
+    const detail = error instanceof z.ZodError ? z.prettifyError(error) : error instanceof SyntaxError ? "Invalid JSON" : (error as Error).message;
     throw new ToolError("FLOW_INVALID", `Flow ${id} cannot be read: ${detail.slice(0, 300)}`, { file },
       "Fix the reported JSON or field. Flow selectors use the ui schema, including text_match, id, bundle and clickable. You can also record a new flow.");
   }
 }
+export function readFlow(project: string, id: string): Flow {
+  return loadFlow(project, id).flow;
+}
+
+function variableNames(flow: Flow) {
+  const used = new Set(flow.steps.map(step => step.value?.match(variableRef)?.[1]));
+  return Object.entries(flow.variables).filter(([name, spec]) => spec.required || used.has(name)).map(([name]) => name);
+}
+
+export async function checkFlows(project: string, options: { id?: string; target?: string; limit?: number; offset?: number; variables?: Record<string, string> }, signal: AbortSignal) {
+  invariant(options.id || !options.target && !options.variables, "INVALID_INPUT", "Live checks and variable checks need a single saved flow id");
+  const dir = flowDir(project);
+  const ids = options.id ? [options.id] : fs.existsSync(dir) ? fs.readdirSync(dir, { withFileTypes: true })
+    .filter(f => f.isFile() && f.name.endsWith(".json")).map(f => f.name.slice(0, -5)).sort() : [];
+  const results = [];
+  const limit = options.limit ?? 100, offset = options.offset ?? 0;
+  invariant(!options.id || !offset, "INVALID_INPUT", "offset applies to a directory of flows, not a single id");
+  for (const id of ids.slice(offset, offset + limit)) {
+    signal.throwIfAborted();
+    let loaded;
+    try { loaded = loadFlow(project, id); }
+    catch (error) {
+      if (!(error instanceof ToolError && ["FLOW_INVALID", "INVALID_INPUT"].includes(error.code))) throw error;
+      results.push({ id, valid: false, error: errorResult(error) });
+      continue;
+    }
+    const { flow, converted } = loaded;
+    const warnings = [];
+    for (const { step, selectors } of selectorSlots(flow)) {
+      if (selectors.some(s => s?.index !== undefined || s?.xpath && /\[\s*(?:\d+\s*\]|last\s*\(|position\s*\()/.test(s.xpath)))
+        warnings.push({ step, code: "POSITIONAL_SELECTOR" });
+    }
+    for (const step of flow.steps) if (step.point || step.gesture || step.fragile) warnings.push({ step: step.id, code: "COORDINATE_OR_FRAGILE" });
+    if (!flow.assert) warnings.push({ code: "NO_FINAL_ASSERTION" });
+    const required = variableNames(flow);
+    const missing = required.filter(name => !Object.hasOwn(options.variables ?? {}, name));
+    const unknown = Object.keys(options.variables ?? {}).filter(name => !Object.hasOwn(flow.variables, name));
+    let current;
+    if (options.target) {
+      const tree = await dumpTree(options.target, signal, { bundle: flow.app.bundleName });
+      const first = flow.steps[0]?.selector;
+      const matched = first && select(tree, first);
+      current = { scope: "current screen before any restart", matches: matched?.length,
+        covered: first && select(tree, { ...first, state: "covered" }).length, evidence: first && selectorEvidence(tree, first),
+        requires: flow.requires?.map(g => (select(tree, (g.visible ?? g.hidden)!).length > 0) === !!g.visible) };
+    }
+    results.push({ id, valid: true, start: flow.start.mode, steps: flow.steps.length, required, missing, unknown,
+      converted_exact: converted, requires: flow.requires?.length ?? 0, warnings, current });
+  }
+  const next = offset + results.length;
+  return { total: ids.length, checked: results.length, offset, truncated: next < ids.length,
+    ...(next < ids.length && { next_offset: next }), invalid: results.filter(r => !r.valid).length,
+    scope: "Syntax, selectors and declared inputs. No actions, restart or file writes. Check data prerequisites separately.", flows: results };
+}
+
 export async function writeFlow(project: string, flow: Flow) {
   await atomicWrite(flowFile(project, flow.id), JSON.stringify(flowSchema.parse(flow), null, 2) + "\n");
 }
@@ -158,7 +248,7 @@ function rankFlow(flow: Flow, tokens: Set<string>, query: string) {
   return { score, fields };
 }
 
-export function matchFlows(project: string, query?: string, limit?: number, bundle?: string) {
+export function matchFlows(project: string, query?: string, limit?: number, bundle?: string, offset = 0) {
   const dir = flowDir(project);
   const flows: FlowSummary[] = [];
   const tokens = query ? terms(query) : undefined;
@@ -181,9 +271,10 @@ export function matchFlows(project: string, query?: string, limit?: number, bund
       variables: Object.keys(flow.variables), has_assert: !!(flow.assert?.visible || flow.assert?.hidden),
       start: flow.start.mode, actions: [...new Set(flow.steps.map(step => step.action))], match });
   }
-  if (tokens) flows.sort((a, b) => b.match!.score - a.match!.score || a.id.localeCompare(b.id));
-  const count = limit ?? (query ? 5 : flows.length);
-  return { flows: flows.slice(0, count), total: flows.length, truncated: count < flows.length,
+  flows.sort((a, b) => (tokens ? b.match!.score - a.match!.score : 0) || (a.id < b.id ? -1 : a.id === b.id ? 0 : 1));
+  const next = offset + (limit ?? (query ? 5 : flows.length));
+  return { flows: flows.slice(offset, next), total: flows.length, offset, truncated: next < flows.length,
+    ...(next < flows.length && { next_offset: next }),
     ...(invalid.length && { invalid_count: invalid.length, invalid_ids: invalid.slice(0, 10) }),
     ...(tokens && { scope: "static candidates only", next: "Inspect ui_flow show before replay. restart relaunches the app, attach continues in place. Actions can change device or app data." }) };
 }
@@ -366,7 +457,7 @@ export async function stopRecording(target: string, options: { project: string; 
   invariant(flow.steps.length > 0, "INVALID_INPUT", "Recording has no steps");
   const selector = (options.assert.visible ?? options.assert.hidden)!;
   const verdict = await waitFor(target, selector, options.assert.visible ? "visible" : "hidden", options.assert.timeout_ms ?? 5000, signal);
-  invariant(verdict.passed, "ASSERTION_FAILED", "Final assert failed on the current screen; the flow was not saved", { matches: verdict.matches },
+  invariant(verdict.passed, "ASSERTION_FAILED", "Final assert failed on the current screen; the flow was not saved", { matches: verdict.matches, evidence: verdict.evidence },
     "Reach the goal state first, or fix the assert selector");
   const saved = await finishFlow(current.project, flow, options.assert);
   await kvDelete(`recording:${target}`);
@@ -382,11 +473,11 @@ function promote(selector: Selector, alternates: Selector[], index: number) {
   return selected!;
 }
 
-export async function replayFlow(project: string, id: string, target: string, variables: Record<string, string>, options: { repair?: boolean; snapshot?: boolean; screen?: { w: number; h: number }; attach?: boolean }, signal: AbortSignal, log: (m: string) => void) {
-  const flow = readFlow(project, id);
+export async function replayFlow(project: string, id: string, target: string, variables: Record<string, string>, options: { manualSetup?: boolean; repair?: boolean; snapshot?: boolean; screen?: { w: number; h: number }; attach?: boolean }, signal: AbortSignal, log: (m: string) => void) {
+  const { flow, sha256: original, converted } = loadFlow(project, id);
   return withAgentSession(target, async () => {
     const accepted: { text: string; kind: string }[] = [];
-    const frame: ActionObservation = {};
+    const frame: ActionObservation = { manualSetup: options.manualSetup };
     const wait = async (selector: Selector, state: "visible" | "hidden", timeout: number, alternates?: Selector[]) => {
       const verdict = await waitFor(target, selector, state, timeout, signal,
         { autoAccept: true, observation: frame, alternates: options.repair ? alternates : undefined });
@@ -411,6 +502,12 @@ export async function replayFlow(project: string, id: string, target: string, va
       const visible = await wait({ bundle: flow.app.bundleName }, "visible", 10000);
       invariant(visible.passed, "UI_NOT_FOUND", "Flow app did not appear", { bundle: flow.app.bundleName });
     }
+    const check = async (g: z.infer<typeof condition>) => wait((g.visible ?? g.hidden)!, g.visible ? "visible" : "hidden", g.timeoutMs ?? 5000);
+    for (const [index, guard] of (flow.requires ?? []).entries()) {
+      const verdict = await check(guard);
+      invariant(verdict.passed, "FLOW_PRECONDITION_FAILED", "Flow prerequisite not satisfied before the first step",
+        { index, steps_sent: 0, matches: verdict.matches, evidence: verdict.evidence }, "Check the current screen and data prerequisites before replaying");
+    }
     let repaired = false;
     const results: { step: string; ok: boolean; detail?: unknown }[] = [];
     const point = (p: { xPercent: number; yPercent: number }) => {
@@ -420,6 +517,7 @@ export async function replayFlow(project: string, id: string, target: string, va
     for (const step of flow.steps) {
       signal.throwIfAborted();
       const timeout = step.timeoutMs ?? 10000;
+      let dispatched = false;
       try {
         if (["waitVisible", "assertVisible", "waitHidden", "assertHidden"].includes(step.action)) {
           invariant(step.selector, "FLOW_INVALID", `${step.id} needs a selector`);
@@ -428,7 +526,7 @@ export async function replayFlow(project: string, id: string, target: string, va
             step.selector = promote(step.selector, step.alternates!, verdict.alternate);
             repaired = true;
           }
-          invariant(verdict.passed, "ASSERTION_FAILED", `${step.id} ${step.action} failed`, { matches: verdict.matches });
+          invariant(verdict.passed, "ASSERTION_FAILED", `${step.id} ${step.action} failed`, { matches: verdict.matches, evidence: verdict.evidence });
           results.push({ step: step.id, ok: true });
           continue;
         }
@@ -468,21 +566,28 @@ export async function replayFlow(project: string, id: string, target: string, va
         const build = map[step.action];
         invariant(build, "FLOW_UNSUPPORTED", `${step.id}: action ${step.action} is not supported by this version`);
         const performed = await act(target, build(), signal, false, frame);
+        dispatched = true;
         accepted.push(...automaticActions(performed));
+        if (step.expect) {
+          const verdict = await check(step.expect);
+          invariant(verdict.passed, "ASSERTION_FAILED", "The action completed but its expected UI state was not observed",
+            { action_completed: true, matches: verdict.matches, evidence: verdict.evidence, step: step.id });
+        }
         log(`${step.id} ${step.action} ok`);
         results.push({ step: step.id, ok: true });
         if (!frame.nodes) await delay(300, undefined, { signal });
       } catch (error) {
         signal.throwIfAborted();
         const cause = errorResult(error);
-        const completed = cause.details?.action_completed === true;
+        const completed = dispatched || cause.details?.action_completed === true;
         results.push({ step: step.id, ok: completed, detail: cause.message });
         // Use the observation that failed selection, never issue another device read on error.
-        const observation = completed ? { observation_error: cause.details?.observation_error }
-          : frame.nodes ? { visible: frame.nodes.filter(n => n.text && n.bundle === flow.app.bundleName).slice(0, 20).map(describe) } : {};
+        const observation = completed ? { observation_error: cause.details?.observation_error ?? (cause.code === "ASSERTION_FAILED" ? undefined : cause) }
+          : frame.nodes ? { visible: frame.nodes.filter(n => n.text && !n.covered_by && n.bundle === flow.app.bundleName).slice(0, 20).map(describe) } : {};
         throw new ToolError("FLOW_STEP_FAILED", `Flow ${id} failed at ${step.id}`, {
-          results, cause, ...automaticResult(accepted), ...observation,
-        }, "Inspect with ui observe; update the flow by re-recording or pass repair=true with alternates");
+          results, cause, failed_step: step.id, action_completed: completed, ...automaticResult(accepted), ...observation,
+        }, completed ? "The action was sent. Inspect its outcome before replaying the flow."
+          : "Check selector evidence and prerequisites. Only use repair=true for declared alternates.");
       }
     }
     let assertion: unknown = null;
@@ -494,11 +599,17 @@ export async function replayFlow(project: string, id: string, target: string, va
         repaired = true;
       }
       assertion = verdict;
-      invariant(verdict.passed, "ASSERTION_FAILED", `Flow ${id} final assert failed`, { results, matches: verdict.matches });
+      invariant(verdict.passed, "ASSERTION_FAILED", `Flow ${id} final assert failed`,
+        { results, completed_steps: results.length, matches: verdict.matches, evidence: verdict.evidence },
+        "All steps completed. Inspect the expected UI and data before replaying any actions.");
     }
-    if (repaired) await writeFlow(project, flow);
+    if (repaired) {
+      invariant(sha256(fs.readFileSync(flowFile(project, id), "utf8")) === original, "CONFLICT",
+        "Flow changed during replay. Completed actions were not repeated and the edited file was preserved", { results });
+      await writeFlow(project, flow);
+    }
     const remaining = captureAfter - performance.now();
     if (remaining > 0) await delay(remaining, undefined, { signal });
-    return { flow: id, passed: true, steps: results.length, repaired, assertion, ...automaticResult(accepted) };
+    return { flow: id, passed: true, effect_verified: !!flow.assert, ...(converted && { converted_exact: converted }), steps: results.length, repaired, assertion, ...automaticResult(accepted) };
   });
 }

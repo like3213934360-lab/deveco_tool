@@ -86,17 +86,30 @@ test("recording export validates bounded file reads and rejects unfinished MP4 c
   const box = (name, content) => { const b = Buffer.alloc(8 + content.length); b.writeUInt32BE(b.length); b.write(name, 4); content.copy(b, 8); return b; };
   const pathOnDisk = path.join(work, "container.mp4");
   const media = Buffer.concat([box("ftyp", Buffer.from("isom")), box("mdat", Buffer.from("samples"))]);
-  const valid = Buffer.concat([media, box("moov", Buffer.concat([Buffer.alloc(65534), Buffer.from("vide")]))]);
+  const track = (kind, v, scale, ticks) => {
+    const metadata = Buffer.alloc(v ? 36 : 24);
+    metadata[0] = v;
+    metadata.writeUInt32BE(scale, v ? 20 : 12);
+    if (v) metadata.writeBigUInt64BE(BigInt(ticks), 24);
+    else metadata.writeUInt32BE(ticks, 16);
+    const handler = box("hdlr", Buffer.concat([Buffer.alloc(8), Buffer.from(kind)]));
+    return box("trak", box("mdia", Buffer.concat([handler, box("mdhd", metadata)])));
+  };
+  const movie = (...tracks) => Buffer.concat([media, box("moov", Buffer.concat(tracks))]);
+  const valid = movie(box("free", Buffer.alloc(65534 - 40)), track("vide", 0, 1000, 4030), track("soun", 0, 1000, 4310));
   fs.writeFileSync(pathOnDisk, valid);
-  assert.equal(await mp4Video(pathOnDisk), true, "the video marker can straddle two reads");
+  assert.equal((await mp4Video(pathOnDisk)).seconds, 4.03, "read a video handler across a 64K boundary, ignoring longer audio");
   const payload = box("free", Buffer.alloc(0));
   payload.writeUInt32BE(128 * 1024 * 1024);
   fs.appendFileSync(pathOnDisk, payload);
   fs.truncateSync(pathOnDisk, valid.length + payload.readUInt32BE());
-  assert.equal(await mp4Video(pathOnDisk), true);
-  for (const bad of [Buffer.alloc(0), Buffer.from("[FAIL]"), valid.subarray(0, -1), box("ftyp", Buffer.from("isom")), media]) {
+  assert.equal((await mp4Video(pathOnDisk)).seconds, 4.03);
+  fs.writeFileSync(pathOnDisk, movie(track("vide", 1, 90000, 450000)));
+  assert.equal((await mp4Video(pathOnDisk)).seconds, 5);
+  for (const bad of [Buffer.alloc(0), Buffer.from("[FAIL]"), valid.subarray(0, -1), box("ftyp", Buffer.from("isom")), media,
+    movie(track("vide", 0, 0, 100)), movie(track("soun", 1, 100, 200)), movie(Buffer.from("vide")), movie(track("vide", 0, 1, 0xffffffff))]) {
     fs.writeFileSync(pathOnDisk, bad);
-    assert.equal(await mp4Video(pathOnDisk), false);
+    assert.equal(await mp4Video(pathOnDisk), undefined);
   }
 });
 

@@ -306,6 +306,7 @@ test("design exports compile through reviewed ArkUI import", async (t) => {
     <img alt="未读" src="badge.png" width="24" height="24"></main>
     <section class="row"><input type="search" placeholder="Find"><input type="checkbox" checked role="switch" aria-checked="true"><button>Go</button>
     <textarea placeholder="Notes"></textarea><hr><progress value="40" max="100"></progress></section>
+    <input type="range" min="2" max="12" step="2" value="8" style="width:130px;height:24px">
     <div id="osBar" style="position:fixed;top:0;height:3px;width:100%"></div><strong id="numericWeight" style="font-weight:650">49.7</strong><div id="gapProof" style="display:flex;gap:9px;padding:2px"><i style="width:10px;height:10px"></i>Queue label<i style="width:10px;height:10px"></i></div>
     <div style="display:flex;flex-direction:column"><span id="offsetProof" style="margin-top:11px">Margin</span></div>
     <div id="price"><span style="color:var(--brand)">Total <strong style="font-size:22px;color:rgb(195,30,50)"> 98</strong></span> <em>GB</em><br><span style="text-transform:uppercase">ready</span></div>
@@ -339,6 +340,7 @@ test("design exports compile through reviewed ArkUI import", async (t) => {
   assert.ok(capture.skeleton.review.some(item => item.reason.includes("native control")));
   assert.ok(candidate.includes("Toggle({ type: ToggleType.Switch, isOn: true })"));
   assert.ok(candidate.includes('TextInput({ text: "", placeholder: "Find" })'));
+  assert.ok(candidate.includes("Slider({ min: 2, max: 12, value: 8, step: 2 })"));
   assert.match(candidate, /Scroll\(\)/);
   assert.match(candidate, /Span\("任务 "\)\s+Span\("清单"\)\.fontWeight\(700\)/);
   for (const scheme of ["light", "dark"]) {
@@ -512,6 +514,54 @@ struct HostPage {
   await assertRejected(exportArgs("DynamicPage", { ...html, file: "dynamic.html" }), "CAPABILITY_UNAVAILABLE");
   await assertRejected(exportArgs("ContentIsNotSystemUI", { ...html, system_bars: { status: "numericWeight" } }), "EVIDENCE_MISSING");
   await assertRejected(exportArgs("MissingSystemUI", { ...html, system_bars: { gesture: "absent" } }), "EVIDENCE_MISSING");
+  const clipped = { format: "html", file: "overflow.html", viewport: { width: 320, height: 480 } };
+  fs.writeFileSync(path.join(materials, clipped.file), '<div class="panel" style="height:90px;overflow:hidden"><div style="height:160px">Last line</div></div>');
+  const plain = (await job("project", exportArgs("ClippedPage", clipped))).result;
+  assert.ok(plain.skeleton.review.some(item => item.reason.includes("70 CSS px")));
+  assert.doesNotMatch(fs.readFileSync(plain.candidate_page, "utf8"), /Scroll\(\)/);
+  const adjusted = (await job("project", exportArgs("ScrollablePage", { ...clipped, scroll: ".panel" }))).result;
+  assert.deepEqual(adjusted.layout.map(t => t.native_scroll.delta), [70, 70]);
+  assert.deepEqual(adjusted.layout.map(t => t.frames[0].sha256), plain.layout.map(t => t.frames[0].sha256));
+  assert.match(fs.readFileSync(adjusted.candidate_page, "utf8"), /Scroll\(\)[\s\S]*this\.contentHeight/);
+  const window = { width_px: 840, height_px: 1872, top_px: 87, bottom_px: 30 };
+  const framed = (await job("project", exportArgs("WindowPage", { ...clipped, window }))).result;
+  for (const [i, theme] of framed.layout.entries()) {
+    assert.equal(theme.frames[0].sha256, plain.layout[i].frames[0].sha256);
+    const png = fs.readFileSync(path.join(framed.output, theme.window_reference.file));
+    assert.equal(theme.window_reference.sha256, sha(png));
+    assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [840, 1872]);
+  }
+  const band = { format: "html", file: "window-bar.html", viewport: { width: 320, height: 480 },
+    scale: 3, fullscreen: true, window, system_bars: { status: ".status" } };
+  const body = '<style>body{margin:0;background:#345678}.status{height:26px;background:red}main{height:30px;background:green}</style>';
+  fs.writeFileSync(path.join(materials, band.file), body + '<div class="status">09:24</div><main></main>');
+  fs.writeFileSync(path.join(materials, "window-content.html"), body + '<main></main>');
+  const full = (await job("project", exportArgs("FullFrame", band))).result;
+  const content = (await job("project", exportArgs("ContentFrame", { ...band, file: "window-content.html", system_bars: undefined }))).result;
+  assert.equal(full.window_mode, "fullscreen");
+  assert.equal(framed.window_mode, "host_insets");
+  for (const [i, theme] of full.layout.entries()) {
+    assert.deepEqual(theme.window_reference.excluded_system_bars, ["status"]);
+    assert.equal(theme.window_reference.canvas, "rgb(52, 86, 120)");
+    assert.equal(framed.layout[i].window_reference.canvas, "Canvas");
+    assert.notEqual(theme.frames[0].sha256, content.layout[i].frames[0].sha256);
+    assert.equal(theme.window_reference.sha256, content.layout[i].window_reference.sha256);
+  }
+  // The final content row must be painted, including below the host Chrome window.
+  const tall = { ...band, window: { ...window, height_px: 3090 }, file: "tall.html" };
+  const tallBody = body + '<div class="status"></div><main></main>';
+  fs.writeFileSync(path.join(materials, tall.file), tallBody);
+  const without = (await job("project", exportArgs("TallFrame", tall))).result;
+  fs.writeFileSync(path.join(materials, tall.file), tallBody + '<div style="position:fixed;bottom:0;height:6px;width:100%;background:blue"></div>');
+  const withFooter = (await job("project", exportArgs("TallFooter", tall))).result;
+  for (const [i, theme] of withFooter.layout.entries())
+    assert.notEqual(theme.window_reference.sha256, without.layout[i].window_reference.sha256, "Missing bottom stripe");
+  fs.writeFileSync(path.join(materials, "window-shifted.html"), body +
+    '<style>@media(max-width:300px){.status{margin-top:50px}}</style><div class="status"></div><main></main>');
+  await assertRejected(exportArgs("ShiftedBar", { ...band, file: "window-shifted.html" }), "EVIDENCE_MISSING");
+  for (const invalid of [{ ...window, bottom_px: 1872 }, { ...window, width_px: 4096 }])
+    await assertRejected(exportArgs("InvalidWindow", { ...clipped, window: invalid }), "INVALID_INPUT");
+  await assertRejected(exportArgs("NoSuchScrollBox", { ...clipped, scroll: "#absent" }), "INVALID_INPUT");
   await assertRejected(exportArgs("MissingViewport", { format: "html", file: html.file }), "INVALID_INPUT");
   fs.writeFileSync(path.join(materials, "external-css.html"), '<link rel="stylesheet" href="https://example.org/app.css"><p>Hi</p>');
   await assertRejected(exportArgs("ExternalCssPage", { ...html, file: "external-css.html" }), "CAPABILITY_UNAVAILABLE");

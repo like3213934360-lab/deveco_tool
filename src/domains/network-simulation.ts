@@ -57,7 +57,7 @@ async function stopOwned(target: string, key: string, claim: Claim, signal: Abor
 
 export async function networkSimulation(target: string, input: NetworkInput, signal: AbortSignal) {
   const { operation, scenario_id, name, up_bandwidth, down_bandwidth, up_latency, down_latency, up_drop, down_drop } = input;
-  invariant(operation === "list" || operation === "status" || operation === "start" || operation === "stop", "INVALID_INPUT", "Unknown network_sim operation");
+  invariant(operation === "list" || operation === "status" || operation === "presets" || operation === "start" || operation === "stop", "INVALID_INPUT", "Unknown network_sim operation");
   if (operation === "start") {
     const custom = [name, up_bandwidth, down_bandwidth, up_latency, down_latency, up_drop, down_drop];
     invariant(scenario_id === undefined ? custom.every((value) => value !== undefined) && name && name.length <= 64 && name.trim() === name && !/[|\r\n\0]/.test(name)
@@ -66,7 +66,10 @@ export async function networkSimulation(target: string, input: NetworkInput, sig
   const key = `netcopilot:${target}`, receipt = await kvGet(key);
   const claim = receipt ? JSON.parse(receipt) as Claim : undefined;
   const before = await state(target, signal);
-  if (operation === "list" || operation === "status") return { target, ...before, managed: !!claim };
+  if (operation === "list" || operation === "status") return { target, ...before, managed: !!claim,
+    ...(operation === "list" && !before.enabled && { catalog: "unavailable_while_disabled", hint: "presets explicitly enables and restores netcopilot to list preset IDs. It never selects a scenario." }) };
+  if (operation === "presets" && before.enabled) return { target, enabled: true, active_id: before.active_id,
+    scenarios: before.scenarios.filter(item => item.id < 1000), temporarily_enabled: false, scope: "Listed IDs only, activation not tested" };
   if (operation === "stop") {
     if (claim) return stopOwned(target, key, claim, signal);
     invariant(!before.enabled, "CONFLICT", "Netcopilot was started outside this MCP; preserve its settings");
@@ -74,10 +77,19 @@ export async function networkSimulation(target: string, input: NetworkInput, sig
   }
   invariant(!before.enabled && !claim, "CONFLICT", "An existing network simulation or recovery receipt must be resolved first", { managed: !!claim });
   const owned: Claim = { id: scenario_id };
+  let catalogCleanupStarted = false;
   const attempt = AbortSignal.any([signal, AbortSignal.timeout(28000)]);
   await kvSet(key, JSON.stringify(owned));
   try {
     await confirmed(target, ["-e", "1"], attempt);
+    if (operation === "presets") {
+      const listed = await state(target, attempt);
+      invariant(listed.enabled && listed.active_id === null, "CONFLICT", "Catalog query encountered an active or unavailable simulation", { active_id: listed.active_id });
+      const scenarios = listed.scenarios.filter(item => item.id < 1000);
+      catalogCleanupStarted = true;
+      await stopOwned(target, key, owned, AbortSignal.timeout(18000));
+      return { target, enabled: false, active_id: null, scenarios, temporarily_enabled: true, restored: true, scope: "Listed IDs only, activation not tested" };
+    }
     if (name !== undefined) {
       const current = await state(target, attempt);
       invariant(!current.scenarios.some((item) => item.name === name), "CONFLICT", "A network scenario with this name already exists");
@@ -90,11 +102,18 @@ export async function networkSimulation(target: string, input: NetworkInput, sig
       owned.id = added[0]!.id;
       await kvSet(key, JSON.stringify(owned));
     }
-    await net(target, ["-s", String(owned.id)], attempt);
+    try { await net(target, ["-s", String(owned.id)], attempt); }
+    catch (error) {
+      if (!(error instanceof ToolError) || error.code !== "DEVICE_COMMAND_FAILED") throw error;
+      throw new ToolError(error.code, "Netcopilot rejected scenario activation", { ...error.details, scenario_id: owned.id, stage: "activation" },
+        "A listed scenario may not work on this device or current network. Inspect the network connection before changing scenarios.");
+    }
     const active = await state(target, attempt);
     invariant(active.enabled && active.active_id === owned.id, "EFFECT_UNCERTAIN", "Netcopilot did not report the requested active scenario", { expected: owned.id, actual: active.active_id });
     return { target, enabled: true, active_id: owned.id, managed: true, traffic_verified: false };
   } catch (error) {
+    if (operation === "presets" && catalogCleanupStarted) throw new ToolError("DEVICE_CLEANUP_FAILED",
+      "Could not confirm network restoration after reading presets. Inspect status before explicit stop.", { cleanup: errorResult(error) });
     try { await stopOwned(target, key, owned, AbortSignal.timeout(18000)); }
     catch (cleanup) { throw new ToolError("DEVICE_CLEANUP_FAILED", "Network simulation failed and requires explicit stop", { original: errorResult(error), cleanup: errorResult(cleanup) }); }
     throw error;

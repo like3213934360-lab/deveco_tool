@@ -21,6 +21,7 @@ async function presentFrames(frames: { artifact_id?: string }[] | undefined, sig
 
 export const uiTool = tool({
   name: "ui",
+  focused: "observe: screenshot + tree. find: selector or selectors. ArkUI .id() = key. selector.state present/visible/actionable/covered. act op=click or steps with assert, checkpoints, save_flow. Inspect failed_step and after, never blindly repeat. Dispatch alone cannot prove an effect. Auto setup may accept agreements. layout: bounds. perf: scroll jank. test_start -> test_step -> review(test_id+requirement) captures image. Inspect before review with review_id+outcome+reason. test_finish. discover query=ui.action for details.",
   title: "Device UI",
   description: [
     "Batch act steps=[...]: waits for each element, stops at first failure. Check stopped_at. after=changes to app's on-screen elements, no extra observe.",
@@ -34,7 +35,7 @@ export const uiTool = tool({
   schema: z.object({
     action: z.enum(["observe", "screenshot", "tree", "inspector", "find", "act", "assert", "windows", "displays", "diagnose", "perf", "visual", "layout", "record_start", "record_stop", "record_status", "record_receipts", "record_archive", "record_restore",
       "test_start", "test_step", "review", "test_finish", "test_log", "test_export", "form"]),
-    form_action: z.enum(["inventory", "catalog", "exercise", "matrix"]).optional().describe("exercise: owned instance; matrix: form_cases"),
+    form_action: z.enum(["inventory", "platform", "catalog", "exercise", "matrix"]).optional().describe("exercise: owned instance; matrix: form_cases"),
     form_index: z.number().int().min(0).max(99).optional(),
     max_pages: z.number().int().min(1).max(30).optional(),
     form_cases: z.array(z.object({ target: z.string().min(1).optional(),
@@ -62,6 +63,7 @@ export const uiTool = tool({
     step: z.int().nonnegative().optional().describe("review: saved test step number, no device"),
     plan: z.string().max(20000).optional().describe("test_start: steps + expected results"),
     project: z.string().optional(),
+    module: z.string().min(1).optional(),
     fresh_start: z.boolean().optional().describe("test_start: restart app; requires project"),
     checklist_item: z.number().int().min(1).max(50).optional().describe("Required for multi-item plans"),
     description: z.string().max(500).optional(),
@@ -85,9 +87,11 @@ export const uiTool = tool({
     ticks: batchStepSchema.shape.ticks,
     verify_change: z.boolean().optional(),
     diff: z.boolean().optional(),
+    manual_setup: z.boolean().optional().describe("true disables automatic consent and onboarding for this act"),
+    cpu_session: z.string().min(1).optional().describe("act steps: sample the foreground main thread with a code.debug session"),
     steps: z.array(batchStepSchema).min(1).max(30).optional().describe("act: path instead of op; perf: swipe/fling/drag/scroll only"),
     assert: assertSchema.optional().describe("act steps: final check; test_step uses top-level visible/hidden, never assert"),
-    save_flow: z.object({ project: z.string(), id: z.string().regex(flowId), name: z.string().optional() }).optional()
+    save_flow: z.object({ project: z.string(), module: z.string().min(1).optional(), id: z.string().regex(flowId), name: z.string().optional() }).optional()
       .describe("act steps + assert: save ui_flow; start at launch screen"),
     x: batchStepSchema.shape.x, y: batchStepSchema.shape.y, x2: batchStepSchema.shape.x2, y2: batchStepSchema.shape.y2,
     direction: batchStepSchema.shape.direction,
@@ -117,6 +121,11 @@ export const uiTool = tool({
     source_lines: z.literal(true).optional().describe("layout via ArkUI inspector: include available debug lines"),
     strict_targets: z.boolean().optional().describe("Fail tiny targets"),
     threshold: z.number().int().min(1).max(64).optional(),
+    bar_checks: z.boolean().optional().describe("Check control centers against measured system bars"),
+    text_checks: z.boolean().optional().describe("Flag literal NaN, undefined and unresolved values"),
+    state_checks: z.array(z.strictObject({ form: z.string().min(1).optional(), state: z.string().min(1).optional(),
+      visible: selectorSchema.optional(), hidden: selectorSchema.optional() }).refine(rule => !!rule.visible !== !!rule.hidden,
+      "Supply visible or hidden")).min(1).max(32).optional().describe("Matrix assertions filtered by form or fold state"),
     forms: z.array(z.enum(["phone", "tablet", "foldable", "widefold", "triplefold"])).min(1).max(5)
       .refine(a => new Set(a).size === a.length, "Duplicate forms").optional(),
     then_flow: z.string().optional().describe("Flow without required variables; form needs attach"),
@@ -127,6 +136,7 @@ export const uiTool = tool({
     if (input.action === "test_start" && input.fresh_start && (!input.project || input.window !== undefined || input.display !== undefined))
       ctx.addIssue({ code: "custom", path: ["fresh_start"], message: "fresh_start requires project and chooses its own window and display" });
     if (input.visible && input.hidden) ctx.addIssue({ code: "custom", message: "Pass exactly one visible or hidden selector" });
+    if (input.cpu_session && input.action === "act" && !input.steps) ctx.addIssue({ code: "custom", message: "cpu_session requires steps" });
     if (input.action === "act" && !input.steps && (input.assert || input.save_flow || input.selectors)) ctx.addIssue({ code: "custom", message: "assert/save_flow/selectors require steps; use a one-step array for one action plus assertion" });
     if (input.action !== "act" && input.timeout_ms !== undefined && (input.timeout_ms < 100 || input.timeout_ms > 120000))
       ctx.addIssue({ code: "custom", path: ["timeout_ms"], message: "UI selector timeout_ms must be in 100–120000" });
@@ -134,7 +144,7 @@ export const uiTool = tool({
   params: (() => {
     const act = ["target", "op", "selector", "to", "touch", "scroll_offset", "duration_ms", "window", "display", "keys", "button", "ticks", "verify_change", "x", "y", "x2", "y2", "direction", "text", "append", "key", "speed"];
     return {
-      act: [...act, "checkpoints", "screenshots", "ref", "diff", "steps", "selectors", "assert", "save_flow", "timeout_ms", "wait", "request_key"],
+      act: [...act, "cpu_session", "manual_setup", "checkpoints", "screenshots", "ref", "diff", "steps", "selectors", "assert", "save_flow", "timeout_ms", "wait", "request_key"],
       observe: ["target", "refs", "window", "display", "depth", "interactive", "limit", "bundle", "format", "width"],
       form: ["target", "project", "product", "bundle", "form_action", "form_index", "max_pages", "form_cases", "then_flow", "wait", "request_key"],
       screenshot: ["target", "window", "display", "save_path", "format", "width"],
@@ -147,10 +157,10 @@ export const uiTool = tool({
       diagnose: ["target", "bundle", "window", "display"],
       perf: ["target", "steps", "repeat", "bundle"],
       visual: ["target", "window", "display", "project", "name", "update", "threshold", "require_baseline", "context", "reference_image", "candidate_image", "score_script", "score_layout"],
-      layout: ["source_lines", "target", "window", "display", "project", "product", "bundle", "forms", "then_flow", "keep_running", "min_target_vp", "strict_targets", "request_key", "wait"],
+      layout: ["source_lines", "target", "window", "display", "project", "product", "bundle", "forms", "module", "text_checks", "bar_checks", "state_checks", "then_flow", "keep_running", "min_target_vp", "strict_targets", "request_key", "wait"],
       record_start: ["target"], record_status: ["target"], record_stop: ["target", "discard", "external", "save_path"],
       record_receipts: ["target"], record_archive: ["target", "name", "reason"], record_restore: ["receipt_id"],
-      test_start: ["target", "screenshots", "limit", "window", "display", "plan", "project", "bundle", "fresh_start"],
+      test_start: ["target", "screenshots", "limit", "window", "display", "plan", "project", "module", "bundle", "fresh_start"],
       test_step: [...act, "capture", "limit", "test_id", "checklist_item", "description", "uri", "visible", "hidden", "timeout_ms"],
       review: ["step", "target", "window", "display", "test_id", "checklist_item", "requirement", "outcome", "reason", "review_id"],
       test_finish: ["target", "test_id"], test_log: ["target", "test_id", "grep", "max_chars"], test_export: ["target", "test_id", "directory"],
@@ -161,7 +171,7 @@ export const uiTool = tool({
     if (input.refs) invariant(["tree", "observe"].includes(input.action) && !input.all_windows && input.window === undefined && input.display === undefined,
       "INVALID_INPUT", "refs requires a tree or observe on the default screen. Use selectors for a named window or display.");
     if (input.ref !== undefined) {
-      const allowed = new Set(["action", "op", "target", "ref", "diff", "verify_change", ...(input.op === "input" ? ["text", "append"] : [])]);
+      const allowed = new Set(["action", "op", "target", "ref", "manual_setup", "diff", "verify_change", ...(input.op === "input" ? ["text", "append"] : [])]);
       invariant(input.action === "act" && ["click", "double_click", "long_click", "input", "clear_text"].includes(input.op ?? "")
         && Object.entries(input).every(([k, v]) => v === undefined || allowed.has(k)),
         "INVALID_INPUT", "Use ref alone for a single click, double_click, long_click, input or clear_text on the default screen.");
@@ -208,6 +218,7 @@ export const uiTool = tool({
     if (input.action === "act" && !input.steps) invariant(!input.assert && !input.save_flow && !input.selectors, "INVALID_INPUT", "assert/save_flow/selectors require steps; use a one-step array for one action plus assertion");
     if (input.action === "form") {
       invariant(input.form_action, "INVALID_INPUT", "form_action is required");
+      if (input.form_action === "platform") invariant(input.max_pages === undefined, "INVALID_INPUT", "platform reads FormMgr without visiting desktop pages");
       if (input.form_action === "matrix") {
         invariant(input.form_cases && !input.target && input.form_index === undefined, "INVALID_INPUT", "matrix requires form_cases; place target/form_index inside each case");
         invariant(input.project || input.form_cases.every((c) => !c.emulator), "INVALID_INPUT", "Disposable emulator cases require a project to build and deploy");
@@ -277,9 +288,9 @@ export const uiTool = tool({
       invariant(!input.source_lines, "INVALID_INPUT", "source_lines needs a single live inspector window");
       invariant(input.project, "INVALID_INPUT", "layout forms needs project");
       invariant(input.target === undefined && input.bundle === undefined && input.window === undefined && input.display === undefined, "INVALID_INPUT", "layout forms selects its own emulators and project bundle");
-      return startAndWait("layout_check", { project: input.project, product: input.product, forms: input.forms, then_flow: input.then_flow, keep_running: input.keep_running, min_target_vp: input.min_target_vp, strict_targets: input.strict_targets }, input.request_key, input.wait ?? 3000, ctx.signal);
+      return startAndWait("layout_check", { project: input.project, product: input.product, forms: input.forms, module: input.module, bar_checks: input.bar_checks, state_checks: input.state_checks, then_flow: input.then_flow, keep_running: input.keep_running, text_checks: input.text_checks, min_target_vp: input.min_target_vp, strict_targets: input.strict_targets }, input.request_key, input.wait ?? 3000, ctx.signal);
     }
-    if (input.action === "layout") invariant(input.product === undefined, "INVALID_INPUT", "product applies only to the emulator layout matrix");
+    if (input.action === "layout") invariant(input.product === undefined && input.module === undefined && !input.state_checks && !input.then_flow && input.keep_running === undefined, "INVALID_INPUT", "product, module, state_checks, then_flow and keep_running require emulator forms");
     let projectTypes: string[] | undefined;
     if (input.action === "test_start" && input.project && !input.target) {
       const { inspectProject, runnableDeviceTypes } = await import("../domains/project.js");
@@ -309,7 +320,7 @@ export const uiTool = tool({
         return ui.diagnoseScreen(target, input.bundle, scope, ctx.signal);
       case "layout": {
         if (input.source_lines) return (await import("../domains/ui-inspector.js")).inspectLayout(target, input, ctx.signal);
-        const { checkLayout, layoutViewport } = await import("../domains/layout.js");
+        const { checkLayout, layoutViewport, readBars } = await import("../domains/layout.js");
         const selected = await inputWindow();
         const display = selected?.display ?? input.display;
         if (display !== undefined) {
@@ -317,14 +328,16 @@ export const uiTool = tool({
           invariant(!selected || selected.bounds, "EVIDENCE_MISSING", "The window has no bounds");
           const [x, y, w, h] = selected?.bounds ?? [0, 0, screen.width, screen.height];
           const scopedNodes = x || y ? nodes.map(n => n.rect ? { ...n, rect: { x1: n.rect.x1 - x!, y1: n.rect.y1 - y!, x2: n.rect.x2 - x!, y2: n.rect.y2 - y! } } : n) : nodes;
-          return { window: selected?.id, display, ...checkLayout(scopedNodes, { w: w!, h: h! }, { bundle: input.bundle, density, min_target_vp: input.min_target_vp, strict_targets: input.strict_targets }) };
+          const bars = input.bar_checks ? await readBars(target, { ...scope, display }, screen, ctx.signal) : undefined;
+          return { window: selected?.id, display, ...checkLayout(scopedNodes, { w: w!, h: h! }, { bundle: input.bundle, bars, density, text_checks: input.text_checks, min_target_vp: input.min_target_vp, strict_targets: input.strict_targets }) };
         }
         const [nodes, { screen, density }, windows] = await Promise.all([ui.dumpTree(target, ctx.signal), deviceScreen(target, ctx.signal),
-          ui.listWindows(target, false, ctx.signal)]);
+          ui.listWindows(target, !!input.bar_checks, ctx.signal)]);
         ctx.signal.throwIfAborted();
         const bundle = input.bundle ?? nodes.find((n) => n.bundle && !/systemui|sceneboard|launcher/.test(n.bundle) && n.text)?.bundle ?? undefined;
         const size = layoutViewport(nodes, bundle, windows, screen);
-        return { window: `${size.w}x${size.h}`, ...(bundle ? { bundle } : {}), ...checkLayout(nodes, size, { bundle, density, min_target_vp: input.min_target_vp, strict_targets: input.strict_targets }) };
+        const bars = input.bar_checks ? await readBars(target, { display: 0, bundle }, screen, ctx.signal, windows) : undefined;
+        return { window: `${size.w}x${size.h}`, ...(bundle ? { bundle } : {}), ...checkLayout(nodes, size, { bundle, bars, density, text_checks: input.text_checks, min_target_vp: input.min_target_vp, strict_targets: input.strict_targets }) };
       }
       case "visual": {
         const { visualCheck, visualReference } = await import("../domains/visual.js");
@@ -352,13 +365,14 @@ export const uiTool = tool({
       case "record_status": return media.recordingStatus(target, ctx.signal);
       case "test_start": {
         invariant(input.plan, "INVALID_INPUT", "plan is required");
+        invariant(!input.module || input.project, "INVALID_INPUT", "module requires project");
         let bundle = input.bundle, ability: string | undefined, module: string | undefined;
         if (input.project) {
-          const { inspectProject, mainAbility } = await import("../domains/project.js");
+          const { inspectProject, deviceAbility } = await import("../domains/project.js");
           const project = inspectProject(input.project);
           if (input.fresh_start) invariant(project.bundleName && (!bundle || bundle === project.bundleName), "INVALID_INPUT", "fresh_start requires the project bundle");
           bundle ??= project.bundleName;
-          ({ ability, module } = mainAbility(project));
+          ({ ability, module } = await deviceAbility(project, target, ctx.signal, input.module));
         }
         invariant(!input.fresh_start || input.window === undefined && input.display === undefined, "INVALID_INPUT", "fresh_start chooses its own window and display");
         return (await uitest()).startTest(target, { screenshots: input.screenshots, limit: input.limit, plan: input.plan, bundle, ability, module, fresh_start: input.fresh_start,
@@ -401,13 +415,15 @@ export const uiTool = tool({
         return verdict.passed || "hint" in verdict ? verdict : { ...verdict, hint: "Not satisfied: call ui observe to inspect the screen" };
       }
       case "act": {
+        const actionStarted = performance.now();
         invariant(input.op || input.steps, "INVALID_INPUT", "Pass op or steps");
         invariant(!(input.op && input.steps), "INVALID_INPUT", "Pass either op (one action) or steps (several), not both");
         invariant(!input.save_flow || input.assert, "INVALID_INPUT", "save_flow needs an assert that proves the goal was reached");
         const batch = await import("../domains/uibatch.js");
         if (input.op) batch.validateBatchSteps([{ ...input, op: input.op, ...(input.ref !== undefined ? { x: 0, y: 0 } : {}) }]);
         const queued = batch.uiActionJob(input);
-        invariant(queued || input.wait === undefined && input.request_key === undefined, "INVALID_INPUT", "wait and request_key on act require timed long_click or native scroll");
+        invariant(!input.cpu_session || input.steps && !queued, "INVALID_INPUT", "cpu_session requires synchronous UI steps");
+        invariant(queued || input.wait === undefined && input.request_key === undefined, "INVALID_INPUT", "wait and request_key on act require timed long_click or container scroll");
         if (queued && !ctx.fromJob) {
           const { wait, request_key, ...jobInput } = input;
           return startAndWait(queued, { ...jobInput, target }, request_key, wait, ctx.signal);
@@ -420,12 +436,15 @@ export const uiTool = tool({
         if (input.steps) {
           let app;
           if (input.save_flow) {
-            const { inspectProject, mainAbility } = await import("../domains/project.js");
+            const { inspectProject, deviceAbility } = await import("../domains/project.js");
             const project = inspectProject(input.save_flow.project);
             invariant(project.bundleName, "PROJECT_INVALID", "bundleName missing");
-            app = { bundleName: project.bundleName, ...mainAbility(project) };
+            app = { bundleName: project.bundleName, ...await deviceAbility(project, target, ctx.signal, input.save_flow.module) };
           }
-          const result = await batch.runBatch(target, input.steps, { checkpoints: input.checkpoints, screenshots: input.screenshots, assert: input.assert, selectors: input.selectors, budgetMs: SYNC_WAIT_MS }, ctx.signal);
+          const run = () => batch.runBatch(target, input.steps!, { manualSetup: input.manual_setup, checkpoints: input.checkpoints, screenshots: input.screenshots, assert: input.assert, selectors: input.selectors, budgetMs: SYNC_WAIT_MS }, ctx.signal);
+          const { value: result, ...profile } = input.cpu_session
+            ? await (await import("../domains/ark-debug.js")).profileUi(input.cpu_session, target, run, ctx.signal)
+            : { value: await run() };
           const { executed, ...rest } = result;
           let recorded, saved;
           try {
@@ -437,27 +456,31 @@ export const uiTool = tool({
             }
           } catch (error) {
             ctx.signal.throwIfAborted();
-            return { ...rest, passed: false, recording_error: errorResult(error),
+            return { ...rest, ...profile, passed: false, recording_error: errorResult(error),
               hint: "Inspect the executed steps before retrying. The flow could not be recorded." };
           }
           const repeat = saved ? undefined : repeatHint(target, result.executed);
           return {
-            ...rest, ...recorded, ...await presentFrames(result.frames, ctx.signal), ...(saved ? { saved_flow: saved } : {}), ...(repeat ? { suggest: repeat } : {}),
+            ...rest, ...profile, ...recorded, ...await presentFrames(result.frames, ctx.signal), ...(saved ? { saved_flow: saved } : {}), ...(repeat ? { suggest: repeat } : {}),
+            ...("cpu_error" in profile && { passed: false, hint: "CPU capture failed. Inspect the executed steps before retrying." }),
             ...(!result.passed ? { hint: result.error?.code === "UI_OBSERVATION_FAILED" ? "Actions were sent but observation failed; inspect the UI before repeating any action"
               : result.stopped_at !== undefined ? `Time budget of one call used up: call again with steps from index ${result.stopped_at}`
               : result.failed_step !== undefined ? "Inspect the failed step and current UI before continuing. Do not repeat completed actions." : "The final assert failed: check after/visible" } : {}),
           };
         }
         const display = await inputDisplay();
-        const consent = input.ref !== undefined ? { nodes: undefined, accepted: [] as { text: string; kind: string }[] } : await ui.acceptAgreements(target, ctx.signal, undefined, 0, display);
+        const consent = input.ref !== undefined || input.manual_setup ? { nodes: undefined, accepted: [] as { text: string; kind: string }[] } : await ui.acceptAgreements(target, ctx.signal, undefined, 0, display);
         const referenced = input.ref !== undefined ? await ui.consumeRef(target, input.ref, ctx.signal) : undefined;
         const { action, resolved, nodes } = referenced
           ? { action: batch.stepAction({ ...input, op: input.op! }, ui.center(referenced.node)), resolved: ui.describe(referenced.node), nodes: referenced.nodes }
           : await batch.buildAction({ ...input, op: input.op!, display }, target, ctx.signal, consent.nodes);
         const view = { window: input.window, display };
         const before = input.diff !== false || input.verify_change ? nodes ?? await ui.dumpTree(target, ctx.signal, view) : undefined;
+        if (action.action === "scroll_start" || action.action === "scroll_end" || action.action === "scroll_find")
+          action.deadline = actionStarted + (action.timeoutMs ?? ui.scrollBudget(action.action)!);
         const acted = Date.now();
-        const observed: import("../domains/ui.js").ActionObservation = { ...view, nodes: consent.nodes };
+        const observed: import("../domains/ui.js").ActionObservation = { ...view, manualSetup: input.manual_setup, captureAfter: !!before,
+          nodes: input.manual_setup || referenced || input.window !== undefined && (action.action === "input" || action.action === "clear_text") ? nodes : consent.nodes };
         const result = await ui.act(target, action, ctx.signal, !!referenced, observed);
         let after: ReturnType<typeof batch.screenDiff> | undefined;
         if (before) {
@@ -472,7 +495,7 @@ export const uiTool = tool({
               delete observed.nodes;
               if (!nodes) {
                 nodes = await ui.dumpTree(target, ctx.signal, view);
-                if (!referenced) {
+                if (!referenced && !input.manual_setup) {
                   const post = await ui.acceptAgreements(target, ctx.signal, nodes, 0, display);
                   consent.accepted.push(...post.accepted);
                   if (post.accepted.length) nodes = view.window === undefined ? post.nodes ?? nodes : await ui.dumpTree(target, ctx.signal, view);
@@ -499,7 +522,8 @@ export const uiTool = tool({
         }
         const repeat = recorded ? undefined : repeatHint(target, executed);
         return {
-          ...result, ...ui.automaticResult(consent.accepted, result), ...(resolved ? { element: resolved } : {}), ...(recorded ?? {}), ...(repeat ? { suggest: repeat } : {}),
+          ...result, effect_verified: "scroll_match" in result && !!result.scroll_match || "text_observation" in result && result.text_observation === "matches",
+          ...ui.automaticResult(consent.accepted, result), ...(resolved ? { element: resolved } : {}), ...(recorded ?? {}), ...(repeat ? { suggest: repeat } : {}),
           ...(after && input.diff !== false ? { after } : {}),
           ...(after && input.verify_change ? { changed: after.changed, ...(!after.changed ? { hint: "Screen did not change: the target may be disabled, covered, or need a different gesture" } : {}) } : {}),
           ...(!after ? { note: "Action sent; verify with ui assert or observe" } : {}),
@@ -511,33 +535,42 @@ export const uiTool = tool({
 
 export const uiFlowTool = tool({
   name: "ui_flow",
+  focused: "list/show/check(project,id): inspect steps and variables. replay can restart the app and change data. Inspect blockers before retrying. repair=true writes promoted alternates. record -> ui act -> stop(assert or discard).",
   title: "Reuse UI navigation flows",
-  description: "list(project), then show(project,id); inspect restart/attach and steps; supply required variables (input1). replay(project,target,id,variables); run then_flow after launch. Save via ui act steps+assert+save_flow or record -> ui act -> stop(assert or discard=true). query ranks names/steps/assertions offline. <project>/.arkpilot/flows; delete(project,id). wait/request_key: replay only. repair=true promotes alternates; snapshot=true compares screens. UI consent/setup handling: inspect blockers before retrying.",
+  description: "check(project,id?) validates selectors and inputs offline. With target, checks current screen. list(project), then show(project,id); inspect restart/attach and steps; supply required variables (input1). replay(project,target,id,variables); run then_flow after launch. Save via ui act steps+assert+save_flow or record -> ui act -> stop(assert or discard=true). query ranks names/steps/assertions offline. <project>/.arkpilot/flows; delete(project,id). wait/request_key: replay only. repair=true promotes alternates; snapshot=true compares screens. UI consent/setup handling: inspect blockers before retrying.",
   schema: z.object({
-    action: z.enum(["list", "show", "record", "stop", "replay", "delete"]),
+    action: z.enum(["list", "show", "check", "record", "stop", "replay", "delete"]),
     project: fields.project,
     query: z.string().trim().min(1).max(256).optional(),
     limit: z.number().int().min(1).max(100).optional(),
+    offset: z.number().int().nonnegative().optional(),
     target: fields.target,
+    module: z.string().min(1).optional(),
     id: z.string().regex(flowId).optional().describe("Flow id: 1-64 lowercase letters/digits/-/_; alphanumeric ends"),
     name: z.string().optional(),
     variables: z.record(z.string(), z.string()).optional().describe("replay: ${var} values; saved inputs are required/secret by default"),
     assert: assertSchema.optional().describe("stop: final assert required to save"),
     discard: z.boolean().optional(),
+    manual_setup: z.boolean().optional().describe("true disables automatic consent and onboarding for this replay"),
     repair: z.boolean().optional(),
     snapshot: z.boolean().optional().describe("replay: final comparison; first saves baseline"),
     request_key: fields.requestKey,
     wait: fields.wait,
   }),
   params: {
-    list: ["project", "query", "limit"], show: ["project", "id"], delete: ["project", "id"],
-    record: ["project", "target", "id", "name"], stop: ["project", "target", "assert", "discard"],
-    replay: ["project", "target", "id", "variables", "repair", "snapshot", "request_key", "wait"],
+    check: ["project", "id", "limit", "offset", "variables", "target"],
+    list: ["project", "query", "limit", "offset"], show: ["project", "id"], delete: ["project", "id"],
+    record: ["project", "target", "id", "name", "module"], stop: ["project", "target", "assert", "discard"],
+    replay: ["project", "target", "id", "variables", "manual_setup", "repair", "snapshot", "request_key", "wait"],
   },
   async handler(input, ctx) {
     const flows = await import("../domains/flows.js");
     switch (input.action) {
-      case "list": return { ...flows.matchFlows(input.project, input.query, input.limit), drafts: await flows.listDrafts(input.project) };
+      case "check": {
+        const target = input.target && await (await import("../domains/device.js")).resolveTarget(input.target, ctx.signal);
+        return flows.checkFlows(input.project, { ...input, target }, ctx.signal);
+      }
+      case "list": return { ...flows.matchFlows(input.project, input.query, input.limit, undefined, input.offset), drafts: await flows.listDrafts(input.project) };
       case "show": invariant(input.id, "INVALID_INPUT", "id is required"); return flows.showFlow(input.project, input.id);
       case "delete": {
         invariant(input.id, "INVALID_INPUT", "id is required");
@@ -549,12 +582,12 @@ export const uiFlowTool = tool({
       }
       case "record": {
         invariant(input.id, "INVALID_INPUT", "id is required");
-        const { inspectProject, mainAbility } = await import("../domains/project.js");
+        const { inspectProject, deviceAbility } = await import("../domains/project.js");
         const { resolveTarget } = await import("../domains/device.js");
         const project = inspectProject(input.project);
         invariant(project.bundleName, "PROJECT_INVALID", "bundleName missing");
-        const main = mainAbility(project);
         const target = await resolveTarget(input.target, ctx.signal);
+        const main = await deviceAbility(project, target, ctx.signal, input.module);
         return flows.startRecording(input.project, target, input.id, input.name ?? input.id, { bundleName: project.bundleName, module: main.module, ability: main.ability });
       }
       case "stop": {
@@ -571,7 +604,7 @@ export const uiFlowTool = tool({
       case "replay":
         invariant(input.id, "INVALID_INPUT", "id is required");
         flows.requireFlowVariables(flows.readFlow(input.project, input.id), input.variables);
-        return startAndWait("flow_replay", { project: input.project, target: input.target, id: input.id, variables: input.variables ?? {}, repair: input.repair ?? false, snapshot: input.snapshot ?? false }, input.request_key, input.wait ?? 5000, ctx.signal);
+        return startAndWait("flow_replay", { project: input.project, target: input.target, id: input.id, variables: input.variables ?? {}, manual_setup: input.manual_setup, repair: input.repair ?? false, snapshot: input.snapshot ?? false }, input.request_key, input.wait ?? 5000, ctx.signal);
     }
   },
 });

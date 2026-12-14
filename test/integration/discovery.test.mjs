@@ -86,10 +86,13 @@ for (const profile of ["focused", "full"]) test(profile + " discovery exposes ev
 test("intent search distinguishes tasks and narrows nested operation enums", async t => {
   const { call } = await session(t);
   for (const [query, expected] of Object.entries({
-    "快速滑动掉帧":"ui.perf", "工程结构":"code.map", "谁调用这个函数":"code.query", "代码影响范围":"code.impact",
+    "流程体检":"ui_flow.check", "快速滑动掉帧":"ui.perf", "工程结构":"code.map", "谁调用这个函数":"code.query", "代码影响范围":"code.impact",
     "应用一次手动补丁":"run.patch", "移除手动热修复补丁":"run.reset_patch", "停止 hvigor 守护进程":"project.stop_daemon",
     "批量查找多个控件":"ui.find", "点击后检查两个控件":"ui.act",
     "真机部署":"run.build_run", "堆快照":"device.profile", "内存泄漏":"device.memory", "compare scroll performance":"device.compare_perf",
+    "查看 a_894de12580c0aa11":"job.read", "分析采样制品 a_894de12580c0aa11 的热点":"diagnose.stack",
+    "调试会话采集3秒CPU样本":"code.debug", "cpu_profile":"code.debug", "cpu_session":"ui.act", "批量点击同时采样CPU":"ui.act",
+    "离线分析 hidebug CPU 采样 JSON":"diagnose.stack", "真机采集应用冷启动 CPU 热点":"device.profile",
     "白屏闪退":"diagnose.crash", "崩溃日志":"diagnose.crash", "jscrash":"diagnose.crash", "cppcrash":"diagnose.crash",
     "栈回溯":"diagnose.crash", "原生崩溃符号化 ELF 偏移地址":"diagnose.symbolize",
     "我有一份崩溃日志，想判断是 ArkTS 出错还是原生崩溃，并根据堆栈定位源码，先了解怎么做。":"diagnose.crash",
@@ -168,6 +171,9 @@ test("retired options, reserved and misplaced keys are rejected before dispatch.
   for (let i=0;i<2;i++) await call("device", {action:"profiler",operation:"status"});
   const stats = await call("job",{action:"metrics"});
   assert.equal(stats.calls, 17);
+  assert.ok(stats.server.rss_bytes > 0 && stats.server.heap_used_bytes > 0);
+  for (const cache of Object.values(stats.worker_caches)) assert.equal(cache.active, 0);
+  assert.equal((await call("job", { action: "release_idle" })).scope, "current MCP process");
   assert.equal(stats.invalid_inputs, 15);
   assert.equal(stats.repeated_requests, 1);
   assert.ok(stats.p95_ms >= stats.p50_ms && stats.content_bytes > 0);

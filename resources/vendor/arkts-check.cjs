@@ -1033,8 +1033,7 @@ function validateRegularPropertyInit(files, projectPath, declarationFiles) {
       // name a regular property. Keys are matched against the literal's own text
       // span (not anchored to line start) so both the multi-line form and the
       // single-line `Child({ cb: () => {} })` form are covered.
-      let depth = 0;
-      let started = false;
+      let depth = 1, expectKey = true;
       const argLex = { quote: null, inBlockComment: false };
       for (let j = i; j < lines.length; j++) {
         // On the call's own line, skip past `Component(` so the component name is
@@ -1044,36 +1043,20 @@ function validateRegularPropertyInit(files, projectPath, declarationFiles) {
         // trailing comment must neither open a nested literal nor look like a key.
         const text = maskNonCode(lines[j].slice(offset), argLex);
 
-        // The call regex already consumed the literal's opening `{`, so on the
-        // call's own line we start INSIDE the object at depth 1.
-        if (j === i) { depth = 1; started = true; }
-
-        // Only keys at the literal's TOP level (depth 1) are its own properties;
-        // a nested object's keys belong to that object.
-        const keyRe = /(?:^|[{,])\s*([A-Za-z_$][\w$]*)\s*:/g;
+        // Only a comma at the argument object's depth starts another key. Typed
+        // callback parameters, tuples and nested objects keep their own delimiters.
         const topLevelKeys = new Set();
-        let km;
-        while ((km = keyRe.exec(text)) !== null) {
-          // Count braces up to the KEY IDENTIFIER, not to the match start: the
-          // regex consumes its own '{' delimiter, so measuring to km.index leaves
-          // that brace uncounted and a nested literal's keys read as depth 1.
-          // `Child({ cfg: { tag: 'x' } })` then flagged 'tag' as Child's own
-          // property.
-          const idOffset = km.index + km[0].indexOf(km[1]);
-          let d = depth;
-          for (let k = 0; k < idOffset; k++) {
-            if (text[k] === '{') d++;
-            else if (text[k] === '}') d--;
+        for (let k = 0; k < text.length && depth > 0; k++) {
+          const ch = text[k];
+          if (depth === 1 && expectKey && !/\s/.test(ch)) {
+            const key = /^([A-Za-z_$][\w$]*)\s*:/.exec(text.slice(k));
+            if (key) topLevelKeys.add(key[1]);
+            expectKey = false;
           }
-          if (d === 1) topLevelKeys.add(km[1]);
+          if ('{(['.includes(ch)) depth++;
+          else if ('})]'.includes(ch)) depth--;
+          else if (depth === 1 && ch === ',') expectKey = true;
         }
-
-        let local = depth;
-        for (const ch of text) {
-          if (ch === '{') { local++; started = true; }
-          else if (ch === '}') local--;
-        }
-        depth = local;
 
         for (const key of topLevelKeys) {
           const kind = members.get(key);
@@ -1097,7 +1080,7 @@ function validateRegularPropertyInit(files, projectPath, declarationFiles) {
           });
         }
 
-        if (started && depth <= 0) break;
+        if (depth <= 0) break;
       }
     }
   }
@@ -1531,7 +1514,7 @@ function collectNavDestinationComponents(declarationFiles) {
           if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('.')) continue;
           const comp = /^([A-Z][\w$]*)\s*[({]/.exec(trimmed);
           if (comp) {
-            if (comp[1] === 'NavDestination') wrappedPages.add(name);
+            if (/^(?:Hds)?NavDestination$/.test(comp[1])) wrappedPages.add(name);
             break;
           }
           break;
@@ -1573,7 +1556,7 @@ function validateNavDestinationRoot(files, projectPath, componentKinds, declarat
       for (let j = i + 1; j < bodyEnd && j < lines.length; j++) {
         const trimmed = lines[j].trim();
         if (!trimmed || trimmed.startsWith('//')) continue;
-        if (/\bNavDestination\s*\(/.test(trimmed)) { mentionsND = true; break; }
+        if (/\b(?:Hds)?NavDestination\s*\(/.test(trimmed)) { mentionsND = true; break; }
         // Match both `Page(...)` and `Container() {` so a container opening a
         // block is recognized as the root rather than skipped, which would let
         // one of its children be reported instead.

@@ -24,6 +24,7 @@ export const doctorTool = tool({
 
 export const projectTool = tool({
   name: "project",
+  focused: "preview: local SDK pages, variants, preview_steps, session refresh. verify: diagnostics + registered pages, inspect verdict and coverage. Narrow via files or changed_only+base. build checks edits. test kind=instrument_check verifies HAPs locally, instrument erases data. export_page inspects without output. import_page requires review_sha256 to write.",
   title: "Local preview, verification and builds",
   description: [
     "Layout → preview: local SDK ArkUI page/@Preview. Batch variants (id,page,theme,device), images=overview. preview_steps tap/resize. After edits session=refresh + session_id replays steps.",
@@ -44,9 +45,10 @@ export const projectTool = tool({
     modules: fields.modules,
     ...previewFields,
     execution_mode: z.enum(["module", "project"]).optional(),
-    kind: z.enum(["local", "instrument"]).optional(),
+    kind: z.enum(["local", "instrument", "instrument_check"]).optional().describe("instrument_check builds and verifies both HAPs without a device. instrument repeats this before reset."),
     scope: z.array(z.string()).min(1).max(100).optional().describe("test: suite[#method]; does not isolate entry imports"),
     coverage: z.boolean().optional(),
+    sync: z.boolean().optional().describe("test: explicitly sync dependencies before compiling"),
     target: fields.target,
     timeout_ms: z.number().int().min(1000).max(1800000).optional().describe("Default 600000"),
     allow_data_reset: z.boolean().optional().describe("instrument: required; SDK uninstalls app and erases its data"),
@@ -83,7 +85,7 @@ export const projectTool = tool({
     preview: ["project", "product", "modules", ...Object.keys(previewFields), "request_key", "wait"],
     export_page: ["project", "product", "plan", "output", "request_key", "wait"],
     import_page: ["project", "product", "plan", "review_sha256"],
-    test: ["project", "product", "kind", "modules", "scope", "coverage", "target", "timeout_ms", "allow_data_reset", "expected_tests", "request_key", "wait"],
+    test: ["project", "product", "kind", "modules", "scope", "coverage", "sync", "target", "timeout_ms", "allow_data_reset", "expected_tests", "request_key", "wait"],
     verify: ["project", "product", "files", "plan", "output", "target", "changed_only", "base", "baseline_mode", "allow_commands", "request_key", "wait"],
     create: ["project", "app_name", "bundle_name", "template", "sdk_version", "target_api", "compatible_api", "device_types", "merge"],
     sync: ["project", "product", "request_key", "wait"],
@@ -135,7 +137,7 @@ export const projectTool = tool({
         return importPage(project.inspectProject(input.project, input.product), input.plan, input.review_sha256, ctx.signal);
       }
       case "test":
-        invariant(input.kind, "INVALID_INPUT", "test requires kind=local|instrument");
+        invariant(input.kind, "INVALID_INPUT", "test requires kind=local|instrument_check|instrument");
         return startAndWait("project_test", input, input.request_key, input.wait, ctx.signal);
       case "verify": {
         const { prepareVerification } = await import("../domains/verify.js");
@@ -166,6 +168,7 @@ const wantSchema = z.object({
 
 export const runTool = tool({
   name: "run",
+  focused: "build_run checks edits, builds, installs and launches. deploy uses built packages. then_flow replays after launch. assert verifies final screen. hot_reload=true records baseline. patch: restart=auto. reset_patch restores packages. uninstall erases data.",
   title: "Deploy and launch",
   description: [
     "build_run: check edited files, build/install/launch/crash; no code check first. Restores signing_config.",
@@ -221,7 +224,7 @@ export const runTool = tool({
       }
       return startAndWait(input.action === "build_run" && input.skip_build ? "deploy" : input.action, input, input.request_key, input.wait ?? 3000, ctx.signal);
     }
-    const { inspectProject, mainAbility, runnableDeviceTypes } = await import("../domains/project.js");
+    const { inspectProject, deviceAbility, runnableDeviceTypes } = await import("../domains/project.js");
     const device = await import("../domains/device.js");
     const project = inspectProject(input.project, input.product);
     if (input.action === "patch" || input.action === "reset_patch") {
@@ -235,10 +238,7 @@ export const runTool = tool({
     invariant(project.bundleName, "PROJECT_INVALID", "bundleName missing in AppScope/app.json5");
     if (input.action === "stop") { await device.forceStop(target, project.bundleName, ctx.signal); return { stopped: project.bundleName }; }
     if (input.action === "uninstall") return device.uninstall(target, project.bundleName, ctx.signal);
-    const { selectRunModules } = await import("../domains/project.js");
-    const deviceType = input.module ? undefined : (await device.deviceSummary(target, ctx.signal)).device_type;
-    const selected = input.module ? project : { ...project, modules: selectRunModules(project, { deviceType }).modules };
-    const main = mainAbility(selected, input.module, input.ability);
+    const main = await deviceAbility(project, target, ctx.signal, input.module, input.ability);
     const launched = await device.launchAndCheck(target, project.bundleName, main.ability, main.module, ctx.signal, 3000, input.want);
     return device.requireLaunch(launched, target, project.bundleName, project.root, ctx.signal);
   },
@@ -246,13 +246,14 @@ export const runTool = tool({
 
 export const codeTool = tool({
   name: "code",
+  focused: "map/query/impact: modules, symbols and affected sources. check: static diagnostics. lint/api_scan/api_versions. Compiler is the final judge. lsp needs op. debug: start/attach, cpu_profile.",
   title: "Code checks & LSP",
   readOnly: false,
   openWorld: false,
   description: [
     "map: modules/paths/outline. query: symbol/resource/text. impact lists importers/tests/flows. check: static files. For affected pages use project verify.",
     "origin: source candidates/Git blame. lint, api_scan, api_versions: compiler is the final judge. action=lsp requires op: status for indexing. lsp_restart resync=true.",
-    "debug: start(project, module/ability); attach(project or bundle, pid). output_path: NDJSON. break_add: file/line.",
+    "debug: start(project, module/ability); attach(project or bundle, pid). cpu_profile: running main thread. output_path: NDJSON. break_add: file/line.",
   ].join(" "),
   schema: z.object({
     action: z.enum(["map", "query", "impact", "check", "lint", "api_scan", "api_versions", "lsp", "lsp_restart", "origin", "debug"]),
@@ -289,6 +290,7 @@ export const codeTool = tool({
     session_id: z.string().optional(),
     frame: z.number().int().min(0).max(1000).optional(),
     thread: z.number().int().min(0).max(2147483647).optional(),
+    seconds: z.number().int().min(1).max(10).optional().describe("cpu_profile: 1-10s, default 2"),
     skip_build: z.boolean().optional(),
     stop_at_entry: z.boolean().optional(),
     hit_count: z.string().min(1).max(9).optional(),
@@ -316,11 +318,12 @@ export const codeTool = tool({
     api_versions: ["project"],
     lsp: ["project", "op", "file", "files", "symbol", "line", "column", "query", "language", "limit", "direction", "product"],
     lsp_restart: ["project", "language", "resync", "product", "wait"],
-    debug: ["op", "project", "product", "target", "bundle", "pid", "module", "ability", "output_path", "session_id", "file", "line", "column", "query", "symbol", "text", "frame", "thread", "limit", "modules", "wait", "skip_build", "stop_at_entry", "hit_count", "disabled", "all", "break_kind", "log_level", "log_expression"],
+    debug: ["op", "seconds", "project", "product", "target", "bundle", "pid", "module", "ability", "output_path", "session_id", "file", "line", "column", "query", "symbol", "text", "frame", "thread", "limit", "modules", "wait", "skip_build", "stop_at_entry", "hit_count", "disabled", "all", "break_kind", "log_level", "log_expression"],
   },
   async handler(input, ctx) {
     if (input.action === "origin") { invariant(input.project, "INVALID_INPUT", "origin requires project"); return (await import("../domains/origin.js")).sourceOrigin(input.project, input, ctx.signal); }
     if (input.action === "debug") {
+      invariant(input.op === "cpu_profile" || input.seconds === undefined, "INVALID_INPUT", "seconds requires cpu_profile");
       invariant(input.all === undefined || ["break_enable", "break_disable", "break_remove"].includes(input.op ?? ""), "INVALID_INPUT", "all requires a breakpoint change");
       invariant(input.break_kind === undefined || input.op === "break_list" || input.op === "break_remove" && input.all === true,
         "INVALID_INPUT", "break_kind requires break_list or break_remove with all=true");
@@ -396,11 +399,13 @@ export const codeTool = tool({
 
 export const deviceTool = tool({
   name: "device",
+  focused: "list/info/capabilities. log: HiLog. shell read-only. sqlite: write=true to mutate. databases: RDBs. app/system: operation. profile: cold start or capture=snapshot|allocation for running app. compare_perf: artifact IDs. memory: offline CLT. Use discover for parameters.",
   title: "Devices/logs/files",
-  description: "list/info: devices. action=log: HiLog; shell: one read-only command, no pipes/redirects. file: exists/delete only. action=sqlite: write=true to mutate; databases: RDBs; fixture: owned table. scenario: testing; trace: hitrace; profile: cold-start or capture=snapshot|allocation on a running bundle; compare_perf: profile/ui perf artifact IDs; profiler: info/status/clear_cache; memory: offline CLT (trace=htrace, tshandle=ZIP, jsleak=heap snapshot). app/font/clipboard/screen/system: operation. send/recv: files. location: coordinates/GPX. network_sim: preset/limits. playback: session_id/bundle; seek s.",
+  description: "list/info: devices. capabilities: live probes. action=log: HiLog; shell: one read-only command, no pipes/redirects. file: exists/delete only. action=sqlite: write=true to mutate; databases: RDBs; fixture: owned table. scenario: testing; trace: hitrace; profile: cold-start or capture=snapshot|allocation on a running bundle; compare_perf: profile/ui perf artifact IDs; profiler: info/status/clear_cache; memory: offline CLT (trace=htrace, tshandle=ZIP, jsleak=heap snapshot). app/font/clipboard/screen/system: operation. send/recv: files. location: coordinates/GPX. network_sim: start/stop, presets briefly enables and restores. playback: session_id/bundle; seek s.",
   schema: z.object({
-    action: z.enum(["list", "info", "log", "shell", "sqlite", "send", "recv", "databases", "scenario", "fixture", "trace", "profile", "profiler", "compare_perf", "memory", "app", "file", "clipboard", "screen", "system", "font", "location", "network_sim", "playback"]),
-    operation: z.enum(["background", "clear_data", "grant", "revoke", "prepare", "inspect", "cleanup", "list", "info", "foreground", "start", "stop", "uninstall", "install", "clear_cache", "exists", "delete", "read", "write", "clear", "size", "rotation", "rotate", "rotation_lock", "sleeptime", "viewmode", "wake", "sleep", "status", "time", "timezone", "unlock", "control_center", "notification_center", "set", "enable", "disable", "play", "pause", "next", "previous", "forward", "rewind", "seek"]).optional(),
+    action: z.enum(["list", "info", "capabilities", "log", "shell", "sqlite", "send", "recv", "databases", "scenario", "fixture", "trace", "profile", "profiler", "compare_perf", "memory", "app", "file", "clipboard", "screen", "system", "font", "location", "network_sim", "playback"]),
+    operation: z.enum(["background", "clear_data", "grant", "revoke", "prepare", "inspect", "cleanup", "list", "presets", "info", "foreground", "start", "stop", "uninstall", "install", "clear_cache", "exists", "delete", "read", "write", "clear", "size", "rotation", "rotate", "rotation_lock", "sleeptime", "viewmode", "wake", "sleep", "status", "time", "timezone", "unlock", "control_center", "notification_center", "set", "enable", "disable", "play", "pause", "next", "previous", "forward", "rewind", "seek"]).optional(),
+    cpu: z.boolean().optional().describe("Cold launch: false for trace only, true requires CPU samples"),
     capture: z.enum(["snapshot", "allocation"]).optional().describe("ArkTS heap (API 24+) or nativeheap (API 26+, seconds=2..30)"),
     before: z.string().min(1).optional().describe("report_artifact or diagnostic_artifact"),
     after: z.string().min(1).optional().describe("matching second artifact ID"),
@@ -446,6 +451,7 @@ export const deviceTool = tool({
       baseline: z.string().min(1).optional().describe("jsleak: compare with earlier snapshot (HTML)"),
     }).strict().optional(),
     db: z.string().optional().describe("db path or RDB name + bundle"),
+    expected_schema: z.string().regex(/^[a-f0-9]{64}$/).optional().describe("Compare a listed db schema SHA-256"),
     module: z.string().optional().describe("owning module"),
     sql: z.string().max(20000).optional().describe("SQL or .tables/.schema"),
     write: z.boolean().optional(),
@@ -468,7 +474,7 @@ export const deviceTool = tool({
     product: fields.product,
   }),
   params: {
-    list: [], info: ["target"],
+    list: [], info: ["target"], capabilities: ["target"],
     app: ["target", "operation", "bundle", "ability", "module", "want", "allow_data_reset", "files", "replace", "user", "install_timeout", "offset", "limit", "wait", "request_key"],
     font: ["target", "operation", "local", "name"],
     location: ["target", "operation", "local", "latitude", "longitude", "altitude", "speed", "bearing", "interval"],
@@ -476,11 +482,11 @@ export const deviceTool = tool({
     playback: ["target", "operation", "session_id", "bundle", "position_seconds"],
     file: ["target", "operation", "remote"], clipboard: ["target", "operation", "text"],
     screen: ["target", "operation", "value"], system: ["target", "operation", "value"],
-    databases: ["target", "bundle", "module"], scenario: ["target", "operation", "bundle", "permission", "allow_data_reset"],
+    databases: ["target", "bundle", "module", "db", "expected_schema"], scenario: ["target", "operation", "bundle", "permission", "allow_data_reset"],
     fixture: ["target", "operation", "db", "bundle", "module", "fixture_id", "rows"], trace: ["target", "seconds", "categories"],
     memory: ["memory", "wait", "request_key"],
     compare_perf: ["before", "after"], profiler: ["operation"],
-    profile: ["capture", "target", "bundle", "ability", "module", "project", "product", "seconds", "local", "limit", "wait", "request_key"],
+    profile: ["capture", "cpu", "target", "bundle", "ability", "module", "project", "product", "seconds", "local", "limit", "wait", "request_key"],
     log: ["target", "bundle", "grep", "level", "lines", "clear", "from", "to", "follow", "cursor", "wait_ms", "project"],
     shell: ["target", "command"], sqlite: ["target", "db", "module", "sql", "write", "bundle", "lines"],
     send: ["target", "local", "remote"], recv: ["target", "local", "remote"],
@@ -543,14 +549,14 @@ export const deviceTool = tool({
     if (input.action === "profile") {
       if (input.capture) {
         invariant(input.local === undefined && input.ability === undefined && input.module === undefined && input.project === undefined &&
-          input.product === undefined && input.limit === undefined, "INVALID_INPUT", "Memory capture uses a running bundle, target and optional allocation seconds");
+          input.product === undefined && input.cpu === undefined && input.limit === undefined, "INVALID_INPUT", "Memory capture uses a running bundle, target and optional allocation seconds");
         const capture = await import("../domains/memory-capture.js");
         capture.validateCapture(input.capture, input.bundle, input.seconds);
         const target = await device.resolveTarget(input.target, ctx.signal);
         return startAndWait("device_profile", { target, capture: input.capture, bundle: input.bundle, seconds: input.seconds }, input.request_key, input.wait ?? 15000, ctx.signal);
       }
       if (input.local !== undefined) {
-        invariant(input.target === undefined && input.module === undefined && input.seconds === undefined && input.wait === undefined && input.request_key === undefined,
+        invariant(input.target === undefined && input.cpu === undefined && input.module === undefined && input.seconds === undefined && input.wait === undefined && input.request_key === undefined,
           "INVALID_INPUT", "Offline profile analysis uses local (and optional bundle/ability/project/product/limit) without live device options");
         return (await import("../domains/profiler.js")).analyzeTraceFile(input.local, { bundle: input.bundle, ability: input.ability, project: input.project, product: input.product, limit: input.limit ?? 10 }, ctx.signal);
       }
@@ -558,12 +564,13 @@ export const deviceTool = tool({
       invariant(input.seconds === undefined || (input.seconds >= 2 && input.seconds <= 30), "INVALID_INPUT", "profile seconds must be in 2..30");
       if (input.project) (await import("../domains/project.js")).inspectProject(input.project, input.product);
       const target = await device.resolveTarget(input.target, ctx.signal);
-      return startAndWait("device_profile", { target, bundle: input.bundle, ability: input.ability, module: input.module, project: input.project, product: input.product, seconds: input.seconds ?? 6, limit: input.limit ?? 10 }, input.request_key, input.wait ?? 15000, ctx.signal);
+      return startAndWait("device_profile", { target, bundle: input.bundle, ability: input.ability, module: input.module, project: input.project, product: input.product, cpu: input.cpu, seconds: input.seconds ?? 6, limit: input.limit ?? 10 }, input.request_key, input.wait ?? 15000, ctx.signal);
     }
     const logProject = input.action === "log" && input.project ? await (await import("../domains/diagnose.js")).projectModel(input.project) : undefined;
     const target = await device.resolveTarget(input.target, ctx.signal);
     switch (input.action) {
       case "info": return device.deviceInfo(target, ctx.signal);
+      case "capabilities": return (await import("../domains/capabilities.js")).deviceCapabilities(target, ctx.signal);
       case "log": {
         if (input.clear) return device.clearLog(target, ctx.signal);
         const log = await device.hilog(target, { lines: input.lines, bundle: input.bundle, grep: input.grep, level: input.level, from: input.from, to: input.to, follow: input.follow, cursor: input.cursor, wait_ms: input.wait_ms }, ctx.signal);
@@ -573,7 +580,7 @@ export const deviceTool = tool({
         return source.length ? { ...log, source } : log;
       }
       case "shell": invariant(input.command, "INVALID_INPUT", "command is required"); return device.readonlyShell(target, input.command, ctx.signal);
-      case "databases": { invariant(input.bundle, "INVALID_INPUT", "bundle required"); return (await import("../domains/scenario.js")).databases(target, input.bundle, input.module, ctx.signal); }
+      case "databases": { invariant(input.bundle, "INVALID_INPUT", "bundle required"); return (await import("../domains/scenario.js")).databases(target, input.bundle, input, ctx.signal); }
       case "scenario": {
         invariant(input.operation && ["background", "clear_data", "grant", "revoke"].includes(input.operation), "INVALID_INPUT", "scenario operation must be background|clear_data|grant|revoke");
         return (await import("../domains/scenario.js")).systemScenario(target, { ...input, operation: input.operation as "background" | "clear_data" | "grant" | "revoke" }, ctx.signal);
@@ -600,13 +607,14 @@ export const diagnoseTool = tool({
   title: "Crash & failure diagnosis",
   readOnly: true,
   openWorld: false,
-  description: "crash: fault logs; report=true for HTML. stack: hotspots. symbolize: ELF, build_id, hex pc. build: fix hints, diagnostics only (no project).",
+  description: "crash: fault logs; report=true for HTML. stack: sampled text or ArkTS CPU profile JSON. symbolize: ELF, build_id, hex pc. build: fix hints, diagnostics only (no project).",
   schema: z.object({
     action: z.enum(["crash", "stack", "symbolize", "build"]),
     target: fields.target,
     bundle: z.string().optional().describe("crash: only reports of this app"),
     log: z.string().max(4_000_000).optional().describe("Pasted report"),
-    file: z.string().min(1).optional().describe("Absolute path. symbolize: ELF binary. crash/stack: UTF-8 log up to 4 MB"),
+    file: z.string().min(1).optional().describe("Absolute path. symbolize: ELF binary. crash/stack: UTF-8 up to 4 MB"),
+    artifact_id: z.string().regex(/^a_[a-f0-9]{16}$/).optional().describe("stack: saved sample report instead of file"),
     directory: z.string().min(1).optional().describe("Fault logs; filter by name/latest"),
     hilog: z.boolean().optional().describe("Extract embedded HiLog"),
     report: z.boolean().optional(),
@@ -618,9 +626,9 @@ export const diagnoseTool = tool({
     since_minutes: z.number().int().min(1).max(10080).optional().describe("crash: only reports from the last N minutes (device clock)"),
     strict: z.boolean().optional().describe("crash: require readable inventory; empty scan is an explicit result"),
     diagnostics: z.array(z.object({ code: z.string().optional(), message: z.string() })).max(100).optional(),
-    project: z.string().trim().min(1).optional().describe("crash: project for app-frame source context"),
+    project: z.string().trim().min(1).optional().describe("crash/stack: project for source positions"),
   }),
-  params: { crash: ["target", "bundle", "log", "file", "directory", "hilog", "report", "name", "latest", "since_minutes", "project", "strict"], stack: ["file", "limit"], symbolize: ["file", "build_id", "pc"], build: ["diagnostics"] },
+  params: { crash: ["target", "bundle", "log", "file", "directory", "hilog", "report", "name", "latest", "since_minutes", "project", "strict"], stack: ["file", "artifact_id", "project", "limit"], symbolize: ["file", "build_id", "pc"], build: ["diagnostics"] },
   async handler(input, ctx) {
     const diagnose = await import("../domains/diagnose.js");
     if (input.action === "build") return { hints: diagnose.buildFailureHints(input.diagnostics ?? []) };
@@ -629,8 +637,8 @@ export const diagnoseTool = tool({
       return diagnose.symbolize(input.file, input.build_id, input.pc, ctx.signal);
     }
     if (input.action === "stack") {
-      invariant(input.file, "INVALID_INPUT", "file is required");
-      return diagnose.diagnoseStack(input.file, input.limit ?? 10, ctx.signal);
+      invariant(!!input.file !== !!input.artifact_id, "INVALID_INPUT", "Pass exactly one sample file or artifact_id");
+      return diagnose.diagnoseStack(input, ctx.signal);
     }
     let target: string | undefined;
     const local = input.directory !== undefined || input.file !== undefined || input.log !== undefined;
@@ -646,6 +654,7 @@ export const diagnoseTool = tool({
 
 export const knowledgeTool = tool({
   name: "knowledge",
+  focused: "ArkTS/ArkUI/@kit: search then read by id. Confirm exact signatures via code lsp against the project SDK. SDK + successful build win over excerpts. source=cloud sends only query and requires CodeGenie auth. catalog takes no arguments.",
   title: "Knowledge",
   readOnly: false,
   description: [

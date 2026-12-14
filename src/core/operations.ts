@@ -45,9 +45,9 @@ export async function operationResources(name: string, input: Record<string, any
   if (hot) { input.module = hot.module; input.target = hot.target; }
   const job = name.startsWith("job:") ? name.slice(4) : undefined;
   const device = job ? ["device_install", "device_profile", "testing_run", "build_run", "deploy", "flow_replay", "form_check", "form_inventory", "ui_long_press", "ui_scroll", "ark_debug_start"].includes(job) || (job === "project_test" && input.kind === "instrument") || (job === "verify" && !!input.target)
-    : (name === "run" && !hot) || (name === "code" && action === "debug" && input.op === "attach") || (name === "device" && ["app", "file", "clipboard", "screen", "system", "font", "location", "network_sim", "playback", "sqlite", "send", "recv", "scenario", "databases", "fixture", "trace"].includes(action))
+    : (name === "run" && !hot) || (name === "code" && action === "debug" && input.op === "attach") || (name === "device" && ["app", "file", "clipboard", "screen", "system", "font", "location", "network_sim", "playback", "sqlite", "send", "recv", "scenario", "databases", "fixture", "trace", "capabilities"].includes(action))
       || (name === "ui" && !(action === "review" && (input.step !== undefined || input.outcome !== undefined)) && !["test_finish", "test_export", "test_log", "record_receipts", "record_archive", "record_restore"].includes(action))
-      || (name === "ui_flow" && ["record", "stop"].includes(action));
+      || (name === "ui_flow" && (["record", "stop"].includes(action) || action === "check" && !!input.target));
   const keys: string[] = [];
   if (job === "testing_service" || job === "testing_run") keys.push("testing:services");
   if (input.project && job !== "form_matrix" && (job || (["project", "run", "code", "ui_flow", "sign"].includes(name) || name === "ui" && ["visual", "test_start", "test_export"].includes(action)))) keys.push(projectResource(input.project));

@@ -62,7 +62,7 @@ const m = await importFixture(path.join(work, "profiler.mjs"), { stdin: { resolv
       }
       if(args[0]==="rm" && f.cleanupFails)return {code:0,stdout:"",stderr:"permission denied"};
       const stdout=({
-        param:String(f.api),stat:"8",hitrace:f.traceReply,
+        param:String(f.api),stat:"8",hitrace:f.traceReply,hiperf:f.hardware,
         ls:"-rw------- 1 root root 4 2026-01-01 00:00 hidumper-jsheap-old.rawheap"+(f.heap?"\\n-rw------- 1 root root 8 2026-01-01 00:00 hidumper-jsheap-123.rawheap":""),
       })[args[0]]??"";
       if(args[0]==="hidumper")f.heap=true;
@@ -131,6 +131,22 @@ test("hitrace rejects failure messages even when the shell reports success", asy
   } finally { delete f.traceReply; }
 });
 
+test("CPU events must be positively listed and the launch template cannot silently ignore cpu", async () => {
+  const before = f.pid;
+  try {
+    for (const [result, expected] of [
+      ["Supported events for hardware:\n  hw-cpu-cycles\n", "listed"],
+      ["event not support hw-cpu-cycles\nSupported events for hardware:\n", "unsupported"],
+      ["hw-cpu-cycles", "unrecognized"],
+    ]) {
+      f.hardware = result;
+      assert.equal(await m.cpuCycles("phone", signal), expected);
+    }
+    await assert.rejects(m.profileColdStart("phone", { bundle: app, cpu: false }, signal), { code: "CAPABILITY_UNAVAILABLE" });
+    assert.equal(f.pid, before);
+  } finally { delete f.hardware; }
+});
+
 test("a single capability probe differentiates unsupported tools from invalid transport output", async () => {
   const tools = ["hiprofiler_cmd", "hitrace", "hiperf"];
   const before = f.device.length;
@@ -138,6 +154,9 @@ test("a single capability probe differentiates unsupported tools from invalid tr
   try {
     assert.deepEqual([...await m.captureTools("phone", tools, signal)], ["hitrace"]);
     assert.equal(f.device.length, before + 1);
+    f.probe = "power-shell 0";
+    assert.ok((await m.captureTools("phone", ["power-shell"], signal)).has("power-shell"));
+    for (const name of ["-invalid", "two words", "name;echo"]) await assert.rejects(m.captureTools("phone", [name], signal), { code: "INVALID_INPUT" });
     for (const reply of ["", "hiprofiler_cmd 1", "hiprofiler_cmd 2\nhitrace 0\nhiperf 0", "[Fail] disconnected"]) {
       f.probe = reply;
       await assert.rejects(m.captureTools("phone", tools, signal), { code: "DEVICE_OUTPUT_INVALID" });

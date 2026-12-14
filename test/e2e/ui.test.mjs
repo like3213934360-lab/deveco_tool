@@ -259,11 +259,24 @@ struct Index {
   assert.equal(skipEvents.events.some(({ event }) => event === "Debugger.logpoint" || event === "Debugger.breakpointError"), false, JSON.stringify(skipEvents));
   await visible("Result 42");
   await debug("break_remove", { query: skipped.breakpointId });
+  const sample = (await debug("cpu_profile", { seconds: 1 })).cpu_profile;
+  assert.equal(sample.thread_id, pid);
+  assert.ok(sample.sample_count > 0 && sample.duration_ms >= 900);
+  const batch = await call("ui", { action: "act", cpu_session: session_id, target, manual_setup: true,
+    steps: [{ op: "click", selector: { key: "DebugFixture" } }], assert: { visible: { text: "Result 42" } } });
+  assert.equal(batch.passed, true);
+  assert.equal(batch.cpu_profile.thread_id, pid);
+  const saved = await call("diagnose", { action: "stack", artifact_id: batch.cpu_profile.report_artifact });
+  assert.equal(saved.report_artifact, batch.cpu_profile.report_artifact);
+  assert.ok(saved.sample_count > 0); assert.equal(saved.sample_count, batch.cpu_profile.sample_count);
+  assert.deepEqual(saved.hotspots, batch.cpu_profile.hotspots);
   const bp = await debug("break_add", { file, line, column: 9, query: "number + 1 === probe.value * 2 - 40 && (probe.label === 'test' ? true : missing.property)" });
   assert.ok(bp.locations.length > 0, JSON.stringify(bp));
   await click();
   for (let i = 0; i < 10 && (await debug("status")).state !== "paused"; i++) await delay(100);
   assert.equal((await debug("status")).state, "paused");
+  const pausedSample = await raw("code", { action: "debug", op: "cpu_profile", session_id, seconds: 1 });
+  assert.equal(pausedSample.data.error.code, "CONFLICT");
   assert.match((await debug("stack")).frames[0].source.file, /Index\.ets$/);
   assert.equal((await debug("stack")).frames[0].source.line, line);
   assert.ok((await debug("vars")).variables.some((scope) => scope.properties.some((p) => p.name === "number")));

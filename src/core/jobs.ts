@@ -64,8 +64,13 @@ async function row(id: string): Promise<JobRow> {
 }
 async function update(id: string, fields: Partial<Omit<JobRow, "id">>) {
   const keys = Object.keys(fields);
-  await writeState((db) => db.prepare(`UPDATE jobs SET ${keys.map((k) => `${k}=?`).join(",")},updated=? WHERE id=?`)
-    .run(...keys.map((k) => (fields as Record<string, any>)[k] ?? null), Date.now(), id));
+  await writeState((db) => {
+    const now = Date.now();
+    db.prepare(`UPDATE jobs SET ${keys.map((k) => `${k}=?`).join(",")},updated=? WHERE id=?`)
+      .run(...keys.map((k) => (fields as Record<string, any>)[k] ?? null), now, id);
+    if (fields.status && fields.status !== "running" && running.has(id))
+      db.prepare("UPDATE job_timing SET finished=? WHERE job_id=? AND finished IS NULL").run(now, id);
+  });
 }
 async function event(id: string, message: string) {
   await writeState((db) => db.prepare("INSERT INTO events(job_id,at,message) VALUES(?,?,?)").run(id, Date.now(), message.slice(0, 2000)));
@@ -96,6 +101,7 @@ export async function startJob<I>(kind: string, input: I, key?: string, signal?:
       const now = Date.now();
       db.prepare("INSERT INTO jobs(id,kind,key,status,input,created,updated,owner) VALUES(?,?,?,?,?,?,?,?)")
         .run(id, kind, key ?? null, "queued", payload, now, now, process.pid);
+      db.prepare("INSERT INTO job_timing(job_id,attempt,started,prior_ms) VALUES(?,1,?,0)").run(id, now);
       return { job_id: id, deduplicated: false };
     }, signal);
     if (!result.deduplicated) execute(result.job_id, payload === snapshot ? undefined : snapshot);
@@ -132,7 +138,8 @@ function execute(id: string, temporaryInput?: string) {
       invariant(definition, "INTERNAL", `Job kind ${current.kind} is not registered`);
       const input = JSON.parse(temporaryInput ?? current.input);
       outputs = JSON.parse(current.outputs);
-      await update(id, { status: "running", owner: process.pid, error: null });
+      // A resume claims the job and clears the previous attempt's visible state atomically.
+      if (current.status === "queued") await update(id, { status: "running" });
       input._job_id = id;
       if (outputs.target?.target) input.target = outputs.target.target;
       const ctx: StepContext = { job_id: id, input, outputs, signal: controller.signal, log: (message) => {
@@ -329,10 +336,11 @@ async function settleOrphan(id: string, known?: JobState): Promise<JobState> {
 }
 
 type StatusRow = JobState & Pick<JobRow, "result" | "error">;
-async function statusRow(id: string, detail: boolean): Promise<StatusRow | JobRow> {
-  if (detail) return row(id);
-  const current = (await database()).prepare(`SELECT ${stateColumns},result,error FROM jobs WHERE id=?`).get(id) as
-    StatusRow | undefined;
+type Timing = { started: number | null; finished: number | null; prior_ms: number | null; attempt: number | null };
+async function statusRow(id: string, detail: boolean): Promise<(StatusRow | JobRow) & Timing> {
+  const columns = detail ? "jobs.*" : stateColumns + ",result,error";
+  const current = (await database()).prepare(`SELECT ${columns},started,finished,prior_ms,attempt FROM jobs
+    LEFT JOIN job_timing ON jobs.id=job_timing.job_id WHERE jobs.id=?`).get(id) as ((StatusRow | JobRow) & Timing) | undefined;
   invariant(current, "NOT_FOUND", `Job ${id} does not exist`);
   return current;
 }
@@ -344,12 +352,18 @@ export async function jobStatus(id: string, detail = false) {
     .prepare("SELECT at,message FROM events WHERE job_id=? ORDER BY id DESC LIMIT ?")
     .all(id, detail ? 50 : 5) as { at: number; message: string }[];
   const result = current.result ? JSON.parse(current.result, publicField) : undefined;
+  const live = current.status === "queued" || current.status === "running";
+  const now = Date.now(), end = live ? now : current.finished;
+  // A killed owner leaves an unknown finish time. Do not count offline recovery waits as work.
+  const attemptMs = end !== null && current.started !== null ? Math.max(0, end - current.started) : null;
   const base = {
     job_id: current.id,
     kind: current.kind,
     status: current.status,
     ...(current.step ? { step: current.step } : {}),
-    elapsed_ms: (["queued", "running"].includes(current.status) ? Date.now() : current.updated) - current.created,
+    elapsed_ms: Math.max(0, (live ? now : current.updated) - current.created),
+    timing: { attempt: current.attempt, attempt_ms: attemptMs,
+      active_ms: attemptMs !== null && current.prior_ms !== null ? current.prior_ms + attemptMs : null },
     ...(current.result ? { result } : {}),
     ...(current.error ? { error: JSON.parse(current.error, publicField) } : {}),
     recent_events: events.reverse().map((e) => e.message),
@@ -415,9 +429,13 @@ export async function resumeJob(id: string, force = false) {
   launching.add(id);
   try {
     await writeState((db) => {
-      const claimed = db.prepare("UPDATE jobs SET status='running',owner=?,updated=? WHERE id=? AND status IN ('interrupted','needs_input','failed') AND owner IS ? AND updated=?")
-        .run(process.pid, Date.now(), id, current.owner, current.updated);
+      const now = Date.now();
+      const claimed = db.prepare("UPDATE jobs SET status='running',owner=?,updated=?,error=NULL,result=NULL,step=NULL WHERE id=? AND status IN ('interrupted','needs_input','failed') AND owner IS ? AND updated=?")
+        .run(process.pid, now, id, current.owner, current.updated);
       invariant(claimed.changes === 1 && !running.has(id), "CONFLICT", "Job was claimed or changed by another request");
+      db.prepare(`INSERT INTO job_timing(job_id,started) VALUES(?,?)
+        ON CONFLICT(job_id) DO UPDATE SET attempt=attempt+1, started=excluded.started, finished=NULL,
+          prior_ms=prior_ms+max(0,finished-started)`).run(id, now);
       if (force) for (const step of definitions.get(current.kind)!.steps)
         if (step.replay !== false) db.prepare("DELETE FROM effects WHERE job_id=? AND step=? AND state='intent'").run(id, step.id);
     });

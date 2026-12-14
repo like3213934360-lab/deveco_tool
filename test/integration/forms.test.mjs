@@ -44,15 +44,16 @@ function nodes() {
 function reset(extra = {}) {
   Object.assign(f, { view: 'desktop', centerRoot: 'FormManagerView_Stack', page: 0, pages: 5, visiblePages: 1, pageStep: 1, insetGrid: undefined, preview: 0, previews: 2,
     icons: [{ key: `Container_AppIcon_Image_${bundle}EntryAbilityphone0_undefined_0`, image: `AppIcon_Image_${bundle}EntryAbilityphone0_undefined_0` }],
-    cards: [{ bundle, id: '9223372036854775800', page: 4 }], calls: [], failAdd: false, abortAdd: false, failRemove: false, failInspect: false, controller: new AbortController(), ...extra });
+    cards: [{ bundle, id: '9223372036854775800', page: 4 }], calls: [], failAdd: false, abortAdd: false, failRemove: false, failInspect: false, storedDump: '----FormMgr----', controller: new AbortController(), ...extra });
   f.tree = nodes;
+  f.readStorage = () => f.storedDump;
   f.act = async (action, signal) => {
     signal.throwIfAborted(); f.calls.push(action);
     if (action.action === 'key') f.view = 'desktop';
     else if (action.action === 'swipe') {
       const delta = action.x > action.x2 ? 1 : -1;
       if (f.view === 'desktop') f.page = Math.max(0, Math.min(Math.floor((f.pages - 1) / f.visiblePages) * f.visiblePages, f.page + delta * f.pageStep));
-      if (f.view === 'center') f.preview = Math.max(0, Math.min(f.previews - 1, f.preview + delta));
+      if (f.view === 'center' && !extra.stalled) f.preview = Math.max(0, Math.min(f.previews - 1, f.preview + delta));
     } else if (action.action === 'long_click') {
       if (f.page === 0) f.view = 'app-menu';
       else { f.view = 'form-menu'; f.removing = f.cards.find((v) => v.page === f.page)?.id; }
@@ -70,7 +71,7 @@ function reset(extra = {}) {
 const m = await importFixture(file, {stdin:{contents:`export * from './src/domains/forms.ts';export {uiTool} from './src/tools/ui.ts';export {startJob,waitJob,jobStatus,cancelJob} from './src/core/jobs.ts';export {closeDatabase} from './src/core/db.ts';export {closeCoordination} from './src/core/coordination.ts';import './src/jobs.ts';`,resolveDir:root},plugins:[{name:'host',setup(b){
   b.onResolve({filter:/device\.js$/},a=>a.importer.replaceAll('\\','/').endsWith('/core/operations.ts')?{path:'routing',namespace:'host'}:undefined);
   b.onResolve({filter:/^(?:\.\/ui\.js|\.\/device\.js|\.\/entries\.js|node:timers\/promises)$/},a=>a.importer.replaceAll('\\', '/').endsWith('/domains/forms.ts')?{path:a.path,namespace:'host'}:undefined);
-  b.onLoad({filter:/.*/,namespace:'host'},a=>({resolveDir:root,contents:a.path==='routing'?`export const resolveTarget=async(t)=>t;`:a.path==='./ui.js'?`export {select,subtree,center} from ${JSON.stringify(path.join(root,'src/domains/ui.ts'))};export const invalidate=()=>{};export const dumpTree=async()=>globalThis.__forms.tree();export const act=async(t,a,s)=>globalThis.__forms.act(a,s);`:a.path==='./device.js'?`export const hilog=async()=>{if(globalThis.__forms.failInspect)throw new Error('log unavailable');return {tail:'formId=9223372036854775801 reason=application_specific',scan:{possibly_truncated:false}}};export const shell=async()=>({stdout:'phone'});export async function bundleDump(){const data={hapModuleInfos:[{moduleName:'phone'}]};return {data,output:JSON.stringify(data)}};`:a.path==='./entries.js'?`export const entryGraph=()=>({bundle:'com.example.cards',entries:[]});`:`export const setTimeout=async(ms,v,{signal})=>{signal.throwIfAborted();};`}));
+  b.onLoad({filter:/.*/,namespace:'host'},a=>({resolveDir:root,contents:a.path==='routing'?`export const resolveTarget=async(t)=>t;`:a.path==='./ui.js'?`export {select,subtree,center} from ${JSON.stringify(path.join(root,'src/domains/ui.ts'))};export const invalidate=()=>{};export const dumpTree=async()=>globalThis.__forms.tree();export const act=async(t,a,s)=>globalThis.__forms.act(a,s);`:a.path==='./device.js'?`export const hilog=async()=>{if(globalThis.__forms.failInspect)throw new Error('log unavailable');return {tail:'formId=9223372036854775801 reason=application_specific',scan:{possibly_truncated:false}}};export const shell=async(t,args)=>({code:0,stderr:'',stdout:args[0].startsWith('hidumper')?globalThis.__forms.readStorage():'phone'});export async function bundleDump(){const data={hapModuleInfos:[{moduleName:'phone',mainElementName:'EntryAbility',abilityInfos:[{name:'FirstAbility'},{name:'SecondAbility'}]}]};return {data,output:JSON.stringify(data)}};`:a.path==='./entries.js'?`export const entryGraph=()=>({bundle:'com.example.cards',entries:[]});`:`export const setTimeout=async(ms,v,{signal})=>{signal.throwIfAborted();};`}));
 }}] });
 after(async()=>{await m.closeCoordination();await m.closeDatabase(); fs.rmSync(file,{force:true});fs.rmSync(state,{recursive:true,force:true}); delete globalThis.__forms; });
 const input = {target:'selected-emulator',bundle,max_pages:8};
@@ -118,12 +119,73 @@ test('owned cleanup waits for desktop transitions without repeating Home or remo
   assert.equal(f.calls.filter((v) => v.action === 'long_click').length, 1);
   assert.equal(f.calls.filter((v) => v.action === 'key').length, 2, 'One Home per inventory; no action retries');
 });
+test('cleanup rereads delayed or lost FormMgr evidence without a second removal', async () => {
+  const header = '----FormMgr----\n';
+  const current = header+'Total Storage-Form count is 1\nFormId #9223372036854775801\nbundleName [com.example.cards]\nmoduleName [phone]\nabilityName [FormAbility]\nformName [Example]';
+  for (const result of [header, header+'Total Storage-Form count is 0', current, 'invalid']) {
+    const signal = reset(), before = await m.inventoryForms(input, signal);
+    const attached = await m.attachForm({ ...input, form_index: 0 }, before, signal);
+    f.calls = [];
+    let reads = 0;
+    f.readStorage = () => ++reads === 1 ? current : result;
+    const cleanup = m.removeForm(input, attached, signal);
+    if (result === current || result === 'invalid') {
+      await assert.rejects(cleanup, { code: 'FORM_CLEANUP_FAILED' });
+      assert.equal(reads, 3);
+    } else {
+      assert.equal((await cleanup).removed, true);
+      assert.equal(reads, 2);
+    }
+    assert.equal(f.calls.filter(v => v.action === 'long_click').length, 1);
+    assert.deepEqual(f.cards.map(v => v.id), ['9223372036854775800']);
+  }
+});
 test('desktop readiness wait honors cancellation before any card mutation', async () => {
   const signal = reset(); let reads = 0;
   f.tree = () => { if (++reads === 2) f.controller.abort(new Error('cancelled during Home')); return []; };
   await assert.rejects(m.inventoryForms(input, signal), /cancelled during Home/);
   assert.equal(f.calls.length, 1);
   assert.equal(f.calls[0].action, 'key');
+});
+test('FormMgr distinguishes absent evidence, bad data and complete records without rounding identities', async () => {
+  const header = '------FormMgr------\n';
+  const one = 'bundleName #com.example.cards\nmoduleName [entry]\nabilityName [FormAbility]\nformName [Example]';
+  assert.equal(m.formManagerRows('', 'providers').status, 'unrecognized');
+  assert.equal(m.formManagerRows(header, 'storage').status, 'not_reported');
+  assert.equal(m.formManagerRows(header+'Total Storage-Form count is 0', 'storage').status, 'reported');
+  assert.equal(m.formManagerRows(header+one+'\nbundleName #broken', 'providers').status, 'unrecognized');
+  assert.equal(m.formManagerRows(header+one, 'providers').entries[0].name, 'Example');
+  const storage = 'Total Storage-Form count is 1\nFormId #9223372036854775801\n'+one.replace('#com.example.cards','[com.example.cards]');
+  assert.equal(m.formManagerRows(header+storage.replace('is 1','is 2'), 'storage').status, 'unrecognized');
+  const signal = reset({ storedDump:header+storage, cards:[{bundle:'other.app',id:'2',page:1}] });
+  const info = await m.platformForms(input, signal);
+  assert.equal(f.calls.length, 0);
+  assert.equal(info.storage.entries[0].instance_id, '9223372036854775801');
+  const before = await m.inventoryForms(input,signal);
+  assert.equal(before.instances.length,0);
+  assert.deepEqual(before.coverage.stored_not_observed,['9223372036854775801']);
+  await assert.rejects(m.attachForm({...input,form_index:0},before,signal),{code:'EVIDENCE_MISSING'});
+  assert.equal(f.cards.length, 2, 'stored identifiers must never be removed as a new card');
+});
+test('desktop refuses longer bundle prefixes and a stalled middle preview cannot be a complete catalog', async () => {
+  const signal = reset({ icons: [{key:'Container_AppIcon_Image_'+bundle+'.extraEntryAbilityphone0_undefined_0'}] });
+  await assert.rejects(m.catalogForms(input,signal),e=>e.code==='NOT_FOUND' && e.details.action_sent_to_icon===false);
+  assert.ok(!f.calls.some(a=>a.action==='long_click'));
+  assert.equal((await m.catalogForms(input,reset({preview:2,previews:3,stalled:true}))).complete,false);
+});
+test('a large catalog retains selected bounds and an explicit preview avoids a round trip', async () => {
+  const signal = reset({preview:2,previews:18});
+  const defaultScan = await m.catalogForms({target:input.target,bundle},signal);
+  assert.equal(defaultScan.complete,true);
+  assert.equal(defaultScan.previews.length,18);
+  const before = await m.inventoryForms(input,signal);
+  await assert.rejects(m.attachForm({...input,form_index:16,max_pages:2},before,signal),{code:"EVIDENCE_MISSING"});
+  assert.equal(f.cards.length,1);
+  const selected = await m.attachForm({...input,form_index:16,max_pages:5},before,signal);
+  assert.equal(selected.selected_index,16);
+  await m.removeForm(input,selected,signal);
+  await assert.rejects(m.attachForm({...input,form_index:1,max_pages:5},before,signal), {code:'EVIDENCE_MISSING'});
+  assert.equal(f.cards.length,1);
 });
 test('catalog rewinds a default preview in the middle and cannot call a bounded partial scan complete', async () => {
   const catalog = await m.catalogForms(input, reset({ preview: 2, previews: 4 }));

@@ -5,34 +5,51 @@ import type { UiNode } from "./ui.js";
 const legal = /协议|隐私|条款|(?:阅读|用户|服务).{0,12}声明|privacy|terms(?: of (?:use|service))?|licen[cs]e|agreement/i;
 const permission = /权限|授权|(?:访问|使用|获取|拍摄|录制|读取).{0,20}(?:相机|摄像头|麦克风|位置|照片|视频|音频|联系人|通讯录|文件)|permission|(?:access (?:to )?|use |read )(?:your |the )?(?:camera|microphone|location|photos|contacts|files)|take pictures|record (?:video|audio)/i;
 const allow = /^(?:允许|始终允许|仅在使用(?:期间|中)(?:允许)?|使用(?:时|期间)允许|仅本次允许|仅此一次|授权|确认授权|allow|allow once|allow all|while using (?:the )?app|allow only while using (?:the )?app)$/i;
+const denyAccess = /^(?:不允许|禁止|拒绝|不再允许|deny|don['’]t allow|do not allow)$/i;
 const positive = /^(?:我(?:已阅读(?:并)?)?)?(?:同意|接受)(?:全部|协议|条款|并继续(?:使用)?|并使用|并开始|并进入|并启用|并授权)?$|^(?:i )?(?:agree|accept)(?: (?:all|and continue|& continue|the terms|the agreement))?$|^(?:已阅读并同意|我已阅读并同意|i have read and agree)/i;
 const negative = /不同意|拒绝|不接受|取消|暂不|以后|disagree|decline|reject|cancel|later|not now/i;
 const consequential = /购买|支付|订阅|扣款|转账|删除|清空|purchase|pay(?:ment)?|subscribe|transfer|delete|erase/i;
 
-function control(nodes: UiNode[], node: UiNode): UiNode | undefined {
-  const byIndex = new Map(nodes.map((n) => [n.i, n]));
-  let current: UiNode | undefined = node;
-  for (let depth = 0; current && depth < 5; depth++, current = current.parent === null ? undefined : byIndex.get(current.parent)) {
-    if (/Input|TextArea|Search/i.test(current.type)) return undefined;
-    if (/Button|Checkbox|CheckBox|Toggle|Switch/i.test(current.type) || current.clickable === true) return current;
-  }
-  return undefined;
+function controlLookup(nodes: UiNode[]) {
+  let byIndex: Map<number, UiNode> | undefined;
+  return (node: UiNode) => {
+    let current: UiNode | undefined = node;
+    for (let depth = 0; current && depth < 5; depth++) {
+      if (/Input|TextArea|Search/i.test(current.type)) return;
+      if (/Button|Checkbox|CheckBox|Toggle|Switch/i.test(current.type) || current.clickable === true) return current;
+      if (current.parent === null) return;
+      byIndex ??= new Map(nodes.map(n => [n.i, n]));
+      current = byIndex.get(current.parent);
+    }
+  };
 }
 
-const visibleNodes = (nodes: UiNode[]) => nodes.filter((n) => n.visible !== false && n.rect && n.rect.x2 > n.rect.x1 && n.rect.y2 > n.rect.y1);
+const visibleNodes = (nodes: UiNode[]) => nodes.filter((n) => !n.covered_by && n.visible !== false && n.rect && n.rect.x2 > n.rect.x1 && n.rect.y2 > n.rect.y1);
+
+// Some permission settings expose the choice label separately from the selected
+// row or radio control. Keep a denial even when the label has no state of its own.
+function selectedDenial(nodes: UiNode[]) {
+  const denials = nodes.filter(n => denyAccess.test(n.text.trim()));
+  if (!denials.length) return false;
+  return nodes.some(n => (n.checked || n.selected) && denials.some(label =>
+    n.i === label.i || n.i === label.parent || n.parent === label.i ||
+    label.parent !== null && label.parent === n.parent && /Radio|CheckBox|Switch|Toggle/i.test(n.type)));
+}
 
 /** Consent meaning + legal context in the same window; no application name or fixed ids. */
 export function agreementAction(nodes: UiNode[], visible = visibleNodes(nodes)) {
+  const control = controlLookup(nodes);
   const candidates = visible.filter((n) => (positive.test(n.text.trim()) || allow.test(n.text.trim())) && !negative.test(n.text) && !consequential.test(n.text));
   const continuations = visible.filter((n) => /^(?:继续|开始使用|进入应用|continue|next|get started)$/i.test(n.text.trim()));
-  candidates.push(...continuations.filter((n) => visible.some((c) => c.window === n.window && c.bundle === n.bundle && control(nodes, c)?.checked === true && positive.test(c.text.trim()) && legal.test(c.text))));
+  candidates.push(...continuations.filter((n) => visible.some((c) => c.window === n.window && c.bundle === n.bundle && control(c)?.checked === true && positive.test(c.text.trim()) && legal.test(c.text))));
   candidates.sort((a, b) => Number(b.focused === true) - Number(a.focused === true));
   for (const candidate of candidates) {
     const sameWindow = visible.filter((n) => n.window === candidate.window && n.bundle === candidate.bundle);
     const context = allow.test(candidate.text.trim()) ? permission : legal;
-    if (!sameWindow.some((n) => n.i !== candidate.i && context.test(n.text) && n.text.length >= 8) && !(typeof control(nodes, candidate)?.checked === "boolean" && legal.test(candidate.text))) continue;
-    const button = control(nodes, candidate);
-    if (!button || button.visible === false || !button.rect) continue;
+    if (context === permission && selectedDenial(sameWindow)) continue;
+    if (!sameWindow.some((n) => n.i !== candidate.i && context.test(n.text) && n.text.length >= 8) && !(typeof control(candidate)?.checked === "boolean" && legal.test(candidate.text))) continue;
+    const button = control(candidate);
+    if (!button || button.covered_by || button.visible === false || !button.rect) continue;
     const checkbox = /Checkbox|CheckBox|Toggle|Switch/i.test(button.type);
     if (checkbox && button.checked === true) continue;
     if (button.enabled === false) continue;
@@ -64,6 +81,7 @@ const sensitiveSetup = /登录|登入|注册|密码|验证码|付款|银行卡|�
 
 /** Setup semantics + controls in one window. Preserve defaults; never invent a preference. */
 export function onboardingAction(nodes: UiNode[], visible = visibleNodes(nodes)) {
+  const control = controlLookup(nodes);
   for (const title of visible.filter((n) => n.text.length <= 100 && !/Input|TextArea|Search/i.test(n.type) && (onboarding.test(n.text.trim()) || setupChoice.test(n.text.trim())))) {
     const window = visible.filter((n) => n.window === title.window && n.bundle === title.bundle);
     if (window.some((n) => consequential.test(n.text) || sensitiveSetup.test(n.text) || legal.test(n.text) || permission.test(n.text) || /Input|TextArea|Search/i.test(n.type))) continue;
@@ -73,7 +91,7 @@ export function onboardingAction(nodes: UiNode[], visible = visibleNodes(nodes))
     if (choices.some((n) => /Radio|Select$/i.test(n.type)) && !selected.length) continue;
     if (setupChoice.test(title.text.trim()) && !selected.length) continue;
     const buttons = window.filter((n) => advance.test(n.text.trim()) || skip.test(n.text.trim()))
-      .map((n) => ({ label: n.text, node: control(nodes, n) }))
+      .map((n) => ({ label: n.text, node: control(n) }))
       .filter((v) => v.node?.rect && v.node.visible !== false && v.node.enabled !== false);
     const unique = [...new Map(buttons.map((v) => [v.node!.i, v])).values()];
     // Prefer an explicit skip for an informational tour; never skip a choice page.
@@ -86,10 +104,38 @@ export function onboardingAction(nodes: UiNode[], visible = visibleNodes(nodes))
   return undefined;
 }
 
+/** A candidate in the current observation, never a claim that it caused a failure. */
+export function setupCandidate(nodes: UiNode[]) {
+  const visible = visibleNodes(nodes);
+  const candidate = agreementAction(nodes, visible) ?? onboardingAction(nodes, visible);
+  if (!candidate) {
+    // A short policy link and opposing choices can explain a blocked first run.
+    // This looser signal is for inspection only. Never use it to authorize a tap.
+    for (const title of visible.filter(n => permission.test(n.text) && n.text.trim().length <= 100)) {
+      const peers = visible.filter(n => n.bundle === title.bundle && n.window === title.window);
+      if (peers.some(n => allow.test(n.text.trim())) && peers.some(n => denyAccess.test(n.text.trim())))
+        return { kind: "permission", node: title.i, window: title.window };
+    }
+    const choices = visible.filter(n => positive.test(n.text.trim()));
+    if (!choices.length) return;
+    const control = controlLookup(nodes);
+    for (const choice of choices) {
+      const button = control(choice);
+      if (!button) continue;
+      const peers = visible.filter(n => n.bundle === choice.bundle && n.window === choice.window);
+      if (peers.some(n => legal.test(n.text)) && peers.some(n => negative.test(n.text) && control(n)))
+        return { kind: "agreement", node: button.i, window: button.window };
+    }
+    return;
+  }
+  const kind = candidate.kind === "onboarding" ? "onboarding" : allow.test(candidate.text.trim()) ? "permission" : "agreement";
+  return { kind, node: candidate.node.i, window: candidate.node.window };
+}
+
 /** Bounded automatic handling. A sent click is never retried against an unchanged page. */
-export async function resolveAgreements(initial: UiNode[], io: { read: () => Promise<UiNode[]>; click: (node: UiNode) => Promise<void>; settleMs?: number; agreements?: boolean; onboarding?: boolean }, signal?: AbortSignal) {
+export async function resolveAgreements(initial: UiNode[], io: { read: (delayMs?: number) => Promise<UiNode[]>; click: (node: UiNode) => Promise<void>; settleMs?: number; ready?: (nodes: UiNode[]) => boolean; agreements?: boolean; onboarding?: boolean }, signal?: AbortSignal) {
   let nodes = initial;
-  let previous = "", transitionDeadline = 0;
+  let previous = "", transitionDeadline = 0, pendingReads = 0;
   const accepted: AutomaticAction[] = [], sent = new Set<string>();
   const deadline = Date.now() + Math.min(io.settleMs ?? 0, 1500);
   const decide = () => {
@@ -102,8 +148,12 @@ export async function resolveAgreements(initial: UiNode[], io: { read: () => Pro
     signal?.throwIfAborted();
     const decision = decide();
     if (!decision) {
-      if (Date.now() >= deadline) return { nodes, accepted };
-      nodes = await io.read();
+      // Initial IME setup can arrive after the normal settle window. Reobserve only
+      // while no editor has focus, within the same duplicate-click guard.
+      const remaining = deadline - Date.now();
+      if (remaining <= 0 && (!io.ready || io.ready(nodes) || pendingReads++ >= 2)) return { nodes, accepted };
+      // Keep the original observation window without sleeping past it on slower links.
+      nodes = await io.read(remaining > 0 ? Math.min(500, remaining) : 500);
       continue;
     }
     const page = nodes.filter((n) => n.window === decision.node.window && n.bundle === decision.node.bundle && n.visible !== false && (n.text || n.checked !== null || n.selected !== null))

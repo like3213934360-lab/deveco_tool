@@ -11,6 +11,7 @@ async function waitResult(id: string, ms: number, signal: AbortSignal) {
   const status = await (await import("../core/jobs.js")).waitJob(id, ms, signal);
   if (status.kind !== "preview" || status.status !== "succeeded" || status.result?.closed === true) return status;
   const frames: { artifact_id?: string }[] = status.result?.frames ?? [];
+  if (!frames.length && status.result?.complete === false && status.result.failures?.length) return status;
   const ids = frames.flatMap(f => f.artifact_id ? [f.artifact_id] : []);
   try {
     invariant(frames.at(-1)?.artifact_id, "EVIDENCE_MISSING", "Missing final preview image reference");
@@ -43,10 +44,11 @@ export async function startAndWait(kind: string, input: unknown, key: string | u
 
 export const jobTool = tool({
   name: "job",
+  focused: "wait(job_id) while running, never resubmit. Inspect needs_input and uncertain effects before resume. read: artifact_id or artifact_ids, line/limit, grep, images=changes. Local exports expire after 24h. metrics: time/bytes/RSS. release_idle: close idle workers. release_resource only for a confirmed dead owner.",
   title: "Jobs",
-  description: `read: reuse saved artifacts offline. artifact_ids for one overview (≤12), images=changes for [before,after] of equal size. Single artifact_id + crop or line/limit, grep. Artifacts and tracked local exports expire after 24h. wait: 20000 ms (max ${MAX_WAIT_MS}), repeat while running. status/list/cancel. resume failed/interrupted/needs_input only after inspection (force=true retries uncertain steps). metrics: RPC time/bytes, HDC, captures/images. resources: reservations. release_resource(resource,owner_pid): confirmed dead owner only, reconcile effects first.`,
+  description: `read: reuse saved artifacts offline. artifact_ids for one overview (≤12), images=changes for [before,after] of equal size. Single artifact_id + crop or line/limit, grep. Artifacts and tracked local exports expire after 24h. wait: 20000 ms (max ${MAX_WAIT_MS}), repeat while running. status/list/cancel. resume failed/interrupted/needs_input only after inspection (force=true retries uncertain steps). metrics: RPC time/bytes, HDC, captures/images, RSS and workers. release_idle: close idle workers only. resources: reservations. release_resource(resource,owner_pid): confirmed dead owner only, reconcile effects first.`,
   schema: z.object({
-    action: z.enum(["wait", "status", "list", "cancel", "resume", "read", "resources", "release_resource", "metrics"]),
+    action: z.enum(["wait", "status", "list", "cancel", "resume", "read", "resources", "release_resource", "metrics", "release_idle"]),
     resource: z.string().optional(),
     owner_pid: z.number().int().positive().optional(),
     job_id: z.string().optional(),
@@ -64,12 +66,17 @@ export const jobTool = tool({
     grep: z.string().optional().describe("read: regex filter, e.g. 'error|ERROR'"),
   }),
   params: {
-    metrics: [], resources: [], release_resource: ["resource", "owner_pid"],
+    metrics: [], release_idle: [], resources: [], release_resource: ["resource", "owner_pid"],
     wait: ["job_id", "wait"], status: ["job_id", "detail"], list: ["limit", "status"], cancel: ["job_id"],
     resume: ["job_id", "force"], read: ["artifact_id", "artifact_ids", "crop", "images", "line", "offset", "limit", "grep"],
   },
   async handler(input, { signal }) {
-    if (input.action === "metrics") return (await import("../core/metrics.js")).statistics();
+    if (input.action === "metrics") {
+      const { rss, heapUsed } = process.memoryUsage();
+      return { ...(await import("../core/metrics.js")).statistics(), server: { pid: process.pid, rss_bytes: rss, heap_used_bytes: heapUsed },
+        worker_caches: (await import("../core/sessions.js")).cacheStatus() };
+    }
+    if (input.action === "release_idle") return (await import("../core/sessions.js")).releaseIdle();
     if (input.action === "resources") return (await import("../core/coordination.js")).resourceStatus();
     if (input.action === "release_resource") {
       invariant(input.resource && input.owner_pid, "INVALID_INPUT", "Exact resource and owner_pid required after reconciling side effects");

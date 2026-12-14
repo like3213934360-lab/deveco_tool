@@ -3,6 +3,7 @@
 // Modified to validate a flat, paginatable tree and leave device debug settings untouched.
 import { invariant, ToolError } from "../core/errors.js";
 import { shell } from "./device.js";
+import { markCovers } from "./ui-visibility.js";
 import { listWindows, parseWindows, type Selector, type UiNode, type WindowInfo } from "./ui.js";
 
 export type Source = { file: string; line: number; column: number; packageName: string };
@@ -179,17 +180,18 @@ export async function inspectWindow(target: string, options: InspectorOptions, s
 }
 
 /** Use geometry and debug lines from a single, ownership-checked inspector dump. */
-export async function inspectLayout(target: string, options: InspectorOptions & { min_target_vp?: number; strict_targets?: boolean }, signal: AbortSignal) {
+export async function inspectLayout(target: string, options: InspectorOptions & { min_target_vp?: number; strict_targets?: boolean; text_checks?: boolean; bar_checks?: boolean }, signal: AbortSignal) {
   const identify = (windows: WindowInfo[]) => inspectorWindow(windows, options);
-  const win = identify(await listWindows(target, true, signal));
+  const windows = await listWindows(target, true, signal);
+  const win = identify(windows);
   invariant(win.bounds && win.bounds[0] === 0 && win.bounds[1] === 0 && win.bounds[2]! > 0 && win.bounds[3]! > 0,
     "EVIDENCE_MISSING", "Source layout requires an origin-aligned window with measured bounds");
   const tree = parseInspector(await inspectedTree(target, win, identify, signal));
   invariant(!tree.warning && tree.bundle && (!options.bundle || tree.bundle === options.bundle),
     "EVIDENCE_MISSING", "Incomplete inspector attributes or unexpected application");
-  const { checkLayout } = await import("./layout.js");
+  const { checkLayout, barEvidence } = await import("./layout.js");
   const { deviceScreen } = await import("./device.js");
-  const { density } = await deviceScreen(target, signal, win.display);
+  const { screen, density } = await deviceScreen(target, signal, win.display);
   const hidden = new Set<number>();
   let unmeasured = 0;
   const nodes = tree.nodes.map(n => {
@@ -201,7 +203,9 @@ export async function inspectLayout(target: string, options: InspectorOptions & 
     return { i: n.index, type: n.type, parent: n.parent, key: n.id ?? null, clickable: n.clickable === true,
       visible: n.visible === true && !hidden.has(n.index), text: typeof n.text === "string" ? n.text : "", source: n.debugLine, rect };
   });
-  const report = checkLayout(nodes, { w: win.bounds[2]!, h: win.bounds[3]! }, { density, strict_targets: options.strict_targets, min_target_vp: options.min_target_vp });
+  markCovers(nodes);
+  const bars = options.bar_checks ? barEvidence(windows, screen, { display: win.display, window: win.id }, nodes, "inspector") : undefined;
+  const report = checkLayout(nodes, { w: win.bounds[2]!, h: win.bounds[3]! }, { bars, density, text_checks: options.text_checks, strict_targets: options.strict_targets, min_target_vp: options.min_target_vp });
   return { window: win.id, display: win.display, bundle: tree.bundle, reader: "inspector", unmeasured,
     has_debug_line: nodes.some(n => n.source), ...report, passed: report.passed && !unmeasured };
 }
@@ -248,6 +252,6 @@ export async function visibleReader(target: string, selectors: Selector[], bundl
         visible: n.visible === true && (n.parent === null || nodes[n.parent]?.visible !== false),
         enabled: null, checked: null, selected: null, focused: null, page: null, bundle, window: String(win.id) });
     }
-    return nodes;
+    return markCovers(nodes);
   };
 }

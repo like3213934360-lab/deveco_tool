@@ -1,8 +1,21 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { execFileSync } from "node:child_process";
 import path from "node:path";
 import { chromium } from "playwright-core";
 import { sha } from "./acceptance.mjs";
+
+// Audit every pixel including the system bands. Independent Chrome processes can
+// rasterize a few SVG edge pixels differently even with the same HTML and fonts.
+export function differentPixels(reference, staged) {
+  const compare = `from PIL import Image, ImageChops
+import sys
+a,b = (Image.open(p).convert("RGB") for p in sys.argv[1:])
+if a.size != b.size: raise ValueError("Different reference dimensions")
+r,g,b = ImageChops.difference(a,b).split()
+print(sum(ImageChops.lighter(ImageChops.lighter(r,g),b).histogram()[1:]))`;
+  return Number(execFileSync("python3", ["-c", compare, reference, staged], { encoding: "utf8" }).trim());
+}
 
 // Window manager bounds are [x, y, width, height] in physical pixels.
 export function screenInsets(screen, windows) {
@@ -39,10 +52,15 @@ export async function renderWindowReferences(html, screen, insets, directory) {
       const root = await frame.locator("#layoutRoot").boundingBox();
       assert.ok(root, "Expected the fixture root in the window reference");
       const rootBounds = [root.x, root.y, root.x + root.width, root.y + root.height].map(value => Math.round(value * vpr));
-      const cdp = await context.newCDPSession(page);
-      const capture = await cdp.send("Page.captureScreenshot", { format: "png", fromSurface: true,
-        clip: { x: 0, y: 0, width: width / vpr, height: height / vpr, scale: vpr } });
-      const data = Buffer.from(capture.data, "base64");
+      // Use Playwright's viewport capture where no fractional CSS edge needs clipping.
+      let data;
+      if (Number.isInteger(width / vpr) && Number.isInteger(height / vpr)) data = await page.screenshot({ type: "png" });
+      else {
+        const cdp = await context.newCDPSession(page);
+        const capture = await cdp.send("Page.captureScreenshot", { format: "png", fromSurface: true, captureBeyondViewport: true,
+          clip: { x: 0, y: 0, width: width / vpr, height: height / vpr, scale: vpr } });
+        data = Buffer.from(capture.data, "base64");
+      }
       assert.equal(data.readUInt32BE(16), width);
       assert.equal(data.readUInt32BE(20), height);
       const file = path.join(directory, scheme + "-window-reference.png");

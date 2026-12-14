@@ -10,6 +10,7 @@ const root = path.resolve(import.meta.dirname, "../..");
 const work = temporaryDirectory("device"), bundle = path.join(work, "device.mjs");
 const fixture = globalThis.__devecoDevice = { calls: [], result: { code: 0, signal: null, stdout: '[{"ok":1}]', stderr: "" } };
 const m = await importFixture(bundle, { stdin: { contents: `export { recvFile, sendFile, clearLog, sqlite, appDatabasePath, pidOf, launchAndCheck, selectLogLines, hilog } from './src/domains/device.ts';
+  export { databases } from './src/domains/scenario.ts';
   export { grepMatcher } from './src/core/grep.ts';`, resolveDir: root }, plugins: [{ name: "device-process", setup(b) {
     b.onResolve({ filter: /(?:proc|toolchain|ui|ui-media|repeat)\.js$/ }, (a) => a.importer.replaceAll("\\", "/").endsWith("/domains/device.ts") ? { path: path.basename(a.path, ".js").replace("ui-media", "ui"), namespace: "fixture" } : undefined);
     b.onLoad({ filter: /.*/, namespace: "fixture" }, (a) => ({ contents: {
@@ -20,6 +21,42 @@ const m = await importFixture(bundle, { stdin: { contents: `export { recvFile, s
       repeat: `export function noteLaunch(){}`,
     }[a.path] }));
   } }] });
+
+test("database discovery distinguishes files, sidecars and directories, and compares schema without reading values", async () => {
+  const run = input => m.databases("fixture-device", "com.example.demo", input, new AbortController().signal);
+  let definition = "CREATE TABLE notes(title TEXT DEFAULT 'sensitive-default')";
+  fixture.respond = ({ args }) => {
+    const query = args.at(-1);
+    if (query.includes("sqlite3")) {
+      assert.match(query, /-readonly .*FROM sqlite_master ORDER BY/);
+      if (definition === "missing") return { ...fixture.result, stdout: "" };
+      if (definition === "empty") return { ...fixture.result, stdout: '[{"pos":0,"objects":0}]' };
+      if (!definition) return { ...fixture.result, code: 1, stdout: "Error: file is not a database (26)" };
+      return { ...fixture.result, stdout: JSON.stringify([{ pos: 0, objects: 1 }, { pos: 1, type: "table", name: "notes", tbl_name: "notes", sql: definition }]) };
+    }
+    assert.ok(args.includes("-1F") || query.includes("-1F"));
+    return { ...fixture.result, stdout: query.endsWith("/rdb") ? "notes.db\nlock/\nkey/\nlink@\nnotes.db-wal\nnotes.db-compare\n" : "phone/\nwatch/\nfile\n" };
+  };
+  try {
+    assert.deepEqual((await run({})).databases.map(d => d.module), ["phone", "watch"]);
+    await assert.rejects(run({ db: "notes.db" }), { code: "CONFLICT" });
+    await assert.rejects(run({ db: "/tmp/notes.db" }), { code: "NOT_FOUND" });
+    await assert.rejects(run({ expected_schema: "a".repeat(64) }), { code: "INVALID_INPUT" });
+    const request = { module: "phone", db: "notes.db" };
+    const { schema } = await run(request);
+    assert.doesNotMatch(JSON.stringify(schema), /sensitive-default/);
+    const compare = { ...request, expected_schema: schema.sha256 };
+    assert.equal((await run(compare)).schema.matches, true);
+    definition = "CREATE TABLE notes(title TEXT, changed INTEGER)";
+    assert.equal((await run(compare)).schema.matches, false);
+    definition = "empty";
+    assert.deepEqual((await run(request)).schema.objects, []);
+    definition = "missing";
+    await assert.rejects(run(request), { code:"EVIDENCE_MISSING" });
+    definition = "";
+    await assert.rejects(run(request), e => e.code === "SQLITE_FAILED" && e.details.reason === "encrypted_or_invalid");
+  } finally { delete fixture.respond; }
+});
 
 test("log grep rejects malformed and pathological expressions without blocking later reads", async () => {
   const before = fixture.calls.length;

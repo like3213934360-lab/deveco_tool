@@ -127,7 +127,8 @@ struct Page${i} {
   const failed = (await run({ files: [edited] })).result;
   assert.equal(failed.verdict, 'failed');
   assert.equal(failed.coverage.remaining, 1);
-  assert.equal(failed.checks.find(c => c.type === 'preview').verdict, 'not_run');
+  assert.equal(failed.checks.find(c => c.type === 'diagnostics').verdict, 'failed');
+  assert.equal(failed.checks.find(c => c.type === 'preview').verdict, 'failed');
 });
 
 test('verification runs real Code Linter and API scanner into one report', async (t) => {

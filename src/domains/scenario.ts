@@ -9,26 +9,49 @@ import { cleanupDevice } from "./device-resources.js";
 import { shell, installedBundle, sqlite, recvFile, installStamp, appDatabasePath, forceStop } from "./device.js";
 
 const identifier = (value: string, label: string) => invariant(/^[A-Za-z][\w.-]*$/.test(value), "INVALID_INPUT", `Invalid ${label}`);
-export async function databases(target: string, bundle: string, module: string | undefined, signal: AbortSignal) {
+export async function databases(target: string, bundle: string, input: { module?: string; db?: string; expected_schema?: string }, signal: AbortSignal) {
+  const { module, db, expected_schema } = input;
   identifier(bundle, "bundle"); if (module) identifier(module, "module");
+  invariant(!expected_schema || db, "INVALID_INPUT", "expected_schema requires db");
   const root = `/data/app/el2/100/database/${bundle}`;
   const list = async (directory: string) => {
-    const result = await shell(target, ["ls", "-1", directory], signal);
+    const result = await shell(target, ["ls", "-1F", directory], signal);
     const text = result.stdout + result.stderr;
-    invariant(result.code === 0 && !/Permission denied|No such file|not found/i.test(text), "CAPABILITY_UNAVAILABLE", "Cannot enumerate this app database directory", { directory, output: text.slice(0, 1000) }, "Use an installed debuggable app with an initialized database; only user 100 is currently supported");
+    invariant(result.code === 0 && !result.truncated && !result.stderr.trim() && !/Permission denied|No such file|not found/i.test(text), "CAPABILITY_UNAVAILABLE", "Cannot enumerate this app database directory", { directory, output: text.slice(0, 1000) }, "Use an installed debuggable app with an initialized database; only user 100 is currently supported");
     return result.stdout.split(/\r?\n/).filter(Boolean);
   };
-  const modules = module ? [module] : await list(root), files = [];
+  const modules = module ? [module] : (await list(root)).filter(name => name.endsWith("/")).map(name => name.slice(0, -1));
+  const files = [];
   for (const owner of modules) {
     identifier(owner, "module");
     for (const name of await list(`${root}/${owner}/rdb`)) {
-      if (/-(wal|shm|journal|dwr|compare)$/.test(name)) continue;
-      invariant(/^[\w.-]+$/.test(name), "EVIDENCE_MISSING", "Unexpected database filename", { name });
+      // -F distinguishes key/lock directories, links, sockets and other non-regular entries.
+      if (/[\/@|=*]$|-(wal|shm|journal|dwr|compare)$/.test(name)) continue;
+      invariant(/^[\w.-]+$/.test(name) && name !== "." && name !== "..", "EVIDENCE_MISSING", "Unexpected database filename", { name });
       files.push({ path: `${root}/${owner}/rdb/${name}`, module: owner, name });
     }
   }
-  return { target, bundle, scope: "el2/user100", databases: files };
-
+  const result = { target, bundle, scope: "el2/user100", databases: files };
+  if (!db) return result;
+  const matches = files.filter(file => file.name === db || file.path === db);
+  invariant(matches.length, "NOT_FOUND", "Database was not listed for the requested app", { databases: files });
+  invariant(matches.length === 1, "CONFLICT", "Database name is ambiguous. Specify module or the full path", { matches });
+  const file = matches[0]!;
+  // One read transaction includes a count even for a genuinely empty catalog.
+  const query = await sqlite(target, file.path,
+    "SELECT 0 AS pos,count(*) AS objects,NULL AS type,NULL AS name,NULL AS tbl_name,NULL AS sql FROM sqlite_master " +
+    "UNION ALL SELECT 1,NULL,type,name,tbl_name,sql FROM sqlite_master ORDER BY pos,type,name,tbl_name LIMIT 1002", { limit: 1002 }, signal);
+  const [header, ...rows]: Record<string, unknown>[] = "rows" in query ? query.rows : [];
+  invariant(rows.length <= 1000, "EVIDENCE_MISSING", "Schema exceeds 1000 objects. No partial digest returned");
+  invariant(header?.pos === 0 && header.objects === rows.length && rows.every(r => r.pos === 1), "EVIDENCE_MISSING",
+    "Missing or inconsistent schema count. No digest returned");
+  const definitions = rows.map(({ type, name, tbl_name, sql }) => {
+    invariant([type, name, tbl_name].every(value => typeof value === "string") && (sql === null || typeof sql === "string"), "EVIDENCE_MISSING", "Malformed schema row");
+    return { type, name, table: tbl_name, sql };
+  });
+  const digest = sha256(JSON.stringify(definitions));
+  return { ...result, schema: { path: file.path, sha256: digest, objects: definitions.map(({ type, name, table }) => ({ type, name, table })),
+    ...(expected_schema ? { matches: expected_schema === digest } : {}) } };
 }
 
 /** Owned fixtures touch only a newly created table. Existing application rows are never restored blindly. */

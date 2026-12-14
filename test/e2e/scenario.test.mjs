@@ -24,7 +24,11 @@ test('scenario: explicit dedicated application on the selected device', async (t
   await t.test('database-discovery-owned-fixture-conflict-cleanup', async () => {
     const databases = await call('device', { action: 'databases', target, bundle }); receipt('databases.json', databases);
     const db = databases.databases.find((d) => d.name === 'audit.db'); assert.ok(db);
+    const request = { action: 'databases', target, bundle, db: db.path };
+    const { schema } = await call('device', request);
+    const compare = () => call('device', { ...request, expected_schema: schema.sha256 });
     const fixture = await call('device', { action: 'fixture', operation: 'prepare', target, bundle, db: db.path, rows: [{ kind: 'dirty' }] });
+    assert.equal((await compare()).schema.matches, false);
     assert.equal((await call('device', { action: 'fixture', operation: 'inspect', target, fixture_id: fixture.fixture_id })).matches, true);
     await call('device', { action: 'sqlite', target, db: db.path, write: true, sql: `UPDATE ${fixture.table} SET value='changed'` });
     const conflict = await raw('device', { action: 'fixture', operation: 'cleanup', target, fixture_id: fixture.fixture_id });
@@ -32,6 +36,7 @@ test('scenario: explicit dedicated application on the selected device', async (t
     // Revert only the mutation this test just made; an application writer is never overwritten.
     await call('device', { action: 'sqlite', target, db: db.path, write: true, sql: `UPDATE ${fixture.table} SET value='{"kind":"dirty"}'` });
     assert.equal((await call('device', { action: 'fixture', operation: 'cleanup', target, fixture_id: fixture.fixture_id })).cleaned, true);
+    assert.equal((await compare()).schema.matches, true);
     const tables = await call('device', { action: 'sqlite', target, db: db.path, sql: 'SELECT name FROM sqlite_master' }); assert.ok(!tables.rows.some((r) => r.name === fixture.table));
   });
   await t.test('permission-and-clear-data', async () => {

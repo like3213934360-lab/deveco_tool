@@ -14,6 +14,15 @@ export function required(name) {
   assert.ok(process.env[name], `${name} must be explicitly selected; see test/README.md`);
   return process.env[name];
 }
+export async function withRestoration(message, action, ...restore) {
+  const errors = [];
+  for (const step of [action, ...restore]) {
+    try { await step(); } catch (error) { errors.push(error); }
+  }
+  if (errors.length === 1) throw errors[0];
+  if (errors.length) throw new AggregateError(errors, message);
+}
+
 export function hashes(root) {
   return Object.fromEntries(fs.readdirSync(root, { recursive: true }).filter((f) => fs.statSync(path.join(root, f)).isFile())
     .sort().map((f) => [f, sha(fs.readFileSync(path.join(root, f)))]));

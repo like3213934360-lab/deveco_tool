@@ -9,6 +9,26 @@ export const baselineName = /^[\w.-]{1,80}$/;
 interface Metric { value: number; direction: "lower" | "higher" }
 export interface Measurement { metrics: Record<string, Metric>; diagnostics?: string[] }
 
+/** Only aggregate metrics collected with the same direction in every sample. */
+export function combineMeasurements(samples: Measurement[]) {
+  const keys = new Set(samples.flatMap(sample => Object.keys(sample.metrics)));
+  const partial: string[] = [];
+  const metrics: Measurement["metrics"] = Object.create(null);
+  for (const key of keys) {
+    const values = samples.flatMap(sample => Object.hasOwn(sample.metrics, key) ? [sample.metrics[key]!] : []);
+    const direction = values[0]!.direction;
+    if (values.length !== samples.length || values.some(v => v.direction !== direction || !Number.isFinite(v.value))) {
+      partial.push(key);
+      continue;
+    }
+    // Keep the baseline's median-v1 convention for even repeat counts.
+    metrics[key] = { direction, value: values.map(v => v.value).sort((a, b) => a - b)[Math.floor(values.length / 2)]! };
+  }
+  const measurement: Measurement = { metrics };
+  if (samples.some(s => s.diagnostics)) measurement.diagnostics = [...new Set(samples.flatMap(s => s.diagnostics ?? []))];
+  return { measurement, partial };
+}
+
 /** Stable diagnostic identities exclude line movement but preserve code, file and message. */
 export function diagnosticKeys(issues: { file?: string; code?: string | number; message: string; severity?: string }[]) {
   return [...new Set(issues.map((i) => JSON.stringify([i.file?.replaceAll("\\", "/"), i.code, i.severity, i.message.replace(/\s+/g, " ")])))] .sort();
@@ -17,7 +37,8 @@ export function diagnosticKeys(issues: { file?: string; code?: string | number; 
 /** Match environment and measurement method exactly before comparing values. */
 function compareMeasurement(previous: Measurement, current: Measurement, tolerancePercent: number) {
   const regression: { metric: string; before: number; after: number; allowed_percent: number }[] = [];
-  invariant(Object.keys(previous.metrics).sort().join() === Object.keys(current.metrics).sort().join(), "BASELINE_INCOMPATIBLE", "Measured metrics differ from baseline");
+  invariant(Object.keys(previous.metrics).length === Object.keys(current.metrics).length &&
+    Object.keys(current.metrics).every(key => Object.hasOwn(previous.metrics, key)), "BASELINE_INCOMPATIBLE", "Measured metrics differ from baseline");
   for (const [name, metric] of Object.entries(current.metrics)) {
     const old = previous.metrics[name]!;
     invariant(Number.isFinite(metric.value) && Number.isFinite(old.value) && metric.direction === old.direction, "BASELINE_INCOMPATIBLE", "Invalid metric or comparison direction");

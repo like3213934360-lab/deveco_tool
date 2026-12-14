@@ -196,7 +196,9 @@ test("feature module patches and auto runs preserve the installed HAP for source
 
   const auto = () => run({ ...selection, run_mode: "auto" });
   const first = (await auto()).result;
-  assert.equal(first.path, "full"); assert.equal(first.baseline, undefined);
+  assert.equal(first.path, "full");
+  assert.equal(first.baseline?.recorded, false);
+  assert.equal(first.installed.package_files.length, 2);
   const second = (await auto()).result;
   assert.equal(second.path, "full"); assert.equal(second.baseline?.recorded, true);
   const packageBytes = second.installed.package_files.map(({ path: file, sha256 }) => [file, sha256]);

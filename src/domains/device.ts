@@ -394,10 +394,12 @@ export async function requireLaunch(result: Awaited<ReturnType<typeof launchAndC
   project: string, signal: AbortSignal, details: Record<string, unknown> = {}) {
   if (result.started) return result;
   const crash = result.crashed ? await (await import("./diagnose.js")).crashSummary(target, bundle, result.new_crash_logs, project, signal) : undefined;
-  const source = crash && "source" in crash ? crash.source?.[0] : undefined;
+  const report = crash && !("diagnosis_error" in crash) ? crash : undefined;
+  const source = report?.source?.[0], dependency = report?.failed_dependency;
   throw new ToolError("LAUNCH_FAILED", result.crashed ? "App crashed on startup" : "App process is not running after launch",
     { ...details, ...result, ...(crash ? { crash } : {}) },
-    source ? "Fix " + source.file + ":" + source.line + " (see crash.source), then build_run again"
+    dependency ? `Shared HSP ${dependency.stage} failed for ${dependency.bundle}/${dependency.module}. Check provider availability on this target and the application's module dependencies.`
+      : source?.file && source.line ? "Inspect " + source.file + ":" + source.line + " (see crash.source), then build_run again"
       : result.crashed ? "Run diagnose action=crash to see the crash report" : result.hint);
 }
 
@@ -712,7 +714,7 @@ export function readonlySqlAllowed(sql: string) {
 /** App RDB stores of debuggable apps: /data/app/el2/<user>/database/<bundle>/<module>/rdb/<name>. */
 export function appDatabasePath(bundle: string, name: string, module?: string) {
   invariant(module, "INVALID_INPUT", "A relative db name needs the owning module; no default is assumed", undefined, "Pass module from module.json5 (e.g. entry or default), or use an absolute db path");
-  invariant(/^[\w.]+$/.test(bundle) && /^[\w.-]+$/.test(name) && /^[\w-]+$/.test(module), "INVALID_INPUT", "Invalid bundle, module or database name");
+  invariant(/^[\w.]+$/.test(bundle) && /^[\w.-]+$/.test(name) && name !== "." && name !== ".." && /^[\w-]+$/.test(module), "INVALID_INPUT", "Invalid bundle, module or database name");
   return `/data/app/el2/100/database/${bundle}/${module}/rdb/${name}`;
 }
 
@@ -726,6 +728,9 @@ export async function sqlite(target: string, db: string, sql: string, options: {
   const dot = /^\s*\./.test(sql);
   const result = await shell(target, [`sqlite3 ${dot ? "" : "-json "}${options.write ? "" : "-readonly "}'${db}' ${quoted}`], signal, 30000);
   const text = (result.stdout + result.stderr).trim();
+  if (/^(?:Error|Parse error|Runtime error).*file is not a database/i.test(text))
+    throw new ToolError("SQLITE_FAILED", "SQLite cannot read this file as a database", { db, reason: "encrypted_or_invalid" },
+      "Verify the store path and format. For encrypted stores use an app-owned test or export. This error alone does not establish encryption.");
   invariant(result.code === 0 && !result.truncated && !result.stderr.trim() && !/^(Error|Parse error|Runtime error)/m.test(text),
     "SQLITE_FAILED", text.slice(0, 500) || "SQLite command did not complete", { db, exit_code: result.code, truncated: result.truncated }, /unable to open/i.test(text) ? "Verify the exact bundle, owning module and db name, and that the debuggable app has created the database. App databases live under /data/app/el2/100/database/<bundle>/<module>/rdb/<name>" : undefined);
   if (dot || !text) return { output: text.slice(0, 20000) };

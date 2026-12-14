@@ -17,7 +17,12 @@ const options = z.object({
   page: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,79}$/),
   replace_sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   source: z.discriminatedUnion("format", [
-    z.object({ format: z.literal("html"), file: local, viewport: z.object({
+    z.object({ format: z.literal("html"), file: local, screen: z.string().trim().min(1).max(512).optional(),
+      window: z.strictObject({
+        width_px: z.number().int().positive().max(8192), height_px: z.number().int().positive().max(8192),
+        top_px: z.number().int().nonnegative(), bottom_px: z.number().int().nonnegative(),
+      }).optional(),
+      scroll: z.string().regex(/^[.#][\w-]{1,120}$/).optional(), viewport: z.object({
       width: z.number().int().min(1).max(4096), height: z.number().int().min(1).max(4096),
     }).strict(), scale: pixelRatio.default(1), fullscreen: z.boolean().optional(),
       system_bars: z.object({ status: z.string().min(1).optional(), gesture: z.string().min(1).optional() }).strict().optional() }).strict(),
@@ -27,7 +32,7 @@ const options = z.object({
   reference: local.optional(),
   reference_scale: pixelRatio.optional(),
   component_reference: local.optional(),
-  section: z.enum(["all", "input", "assets", "layout", "risks"]).optional(),
+  section: z.enum(["all", "input", "assets", "layout", "risks", "screens"]).optional(),
 }).strict();
 
 function relative(root: string, file: string) {
@@ -112,6 +117,11 @@ export async function exportDesign(project: Project, plan: string, output: strin
   }
   const input = spec.source;
   const filename = relative(base, input.file), source = read(filename, 512_000), data = text(source, input.file);
+  if (spec.section === "screens") {
+    invariant(input.format === "html" && !input.screen && output === undefined, "INVALID_INPUT", "screens inspects a full HTML source without an output directory");
+    const { catalog } = (await import("./design-browser.js")).checkStaticHtml(data, undefined, true);
+    return { inspected: true, section: "screens", report: catalog };
+  }
   let capture: Awaited<ReturnType<typeof captureHtml>> | undefined;
   let page: string | undefined;
   let skeleton: ReturnType<typeof import("./design-skeleton.js").designSkeleton> | undefined;
@@ -142,12 +152,13 @@ export async function exportDesign(project: Project, plan: string, output: strin
         "CAPABILITY_UNAVAILABLE", "Use local CSS stylesheets and WOFF/WOFF2 fonts", { file: id });
       return { bytes: read(file, kind === "stylesheet" ? 512_000 : bytesPerImage),
         contentType: kind === "stylesheet" ? "text/css;charset=utf-8" : "font/" + ext.slice(1) };
-    }, recordImage, input.system_bars, browserLifetime);
+    }, recordImage, input.system_bars, browserLifetime, input.screen, input.scroll,
+      input.window && { ...input.window, fullscreen: !!input.fullscreen });
     invariant([...localAssets.keys()].every(id => used.has(id)), "INVALID_INPUT", "Asset map includes an unused entry");
     if (output !== undefined) {
       const { designSkeleton } = await import("./design-skeleton.js");
       const api = Math.min(apiOf(project.compileSdk ?? project.compatibleSdk) ?? 0, apiOf(project.compatibleSdk) ?? 0);
-      invariant(api >= 23 || !(input.fullscreen || input.system_bars), "CAPABILITY_UNAVAILABLE",
+      invariant(api >= 23 || !input.fullscreen, "CAPABILITY_UNAVAILABLE",
         "V2 window avoid areas require compile and compatible API 23 or later");
       skeleton = designSkeleton(spec.page, capture.themes, capture.files, api, !!input.fullscreen);
     }
@@ -165,7 +176,7 @@ export async function exportDesign(project: Project, plan: string, output: strin
     page: { name: spec.page, source: pageFile, replace_sha256: spec.replace_sha256 }, media: files.map(({ name, source }) => ({ name, source })) };
   const inspection = { format: input.format, producer: capture ? "chromium" : "provided",
     source_sha256: sha256(source), ...(page !== undefined && { sha256: sha256(page) }), media: files,
-    ...(capture && { browser: capture.browser, resources: capture.resources }),
+    ...(capture && { browser: capture.browser, resources: capture.resources, selection: capture.selection }),
     ...(skeleton && { skeleton: { viewport: input.format === "html" ? input.viewport : undefined, review: skeleton.review },
       ...(input.format === "html" && input.fullscreen && { window_setup: {
         lifecycle: "UIAbility.onWindowStageCreate", before_load_content: [
@@ -174,14 +185,15 @@ export async function exportDesign(project: Project, plan: string, output: strin
           "await mainWindow.setWindowSystemBarProperties({ statusBarColor: '#00000000', navigationBarColor: '#00000000' });"
         ], note: "Integrate before the existing loadContent, retaining its route, window setup and error handling."
       } }),
-      next: "Apply window_setup in the host Ability when requested. Use the measured node IDs, geometry and first-frame references to review both native layouts. Check system bars and required interactions in the target project, export arkts_plan, review import_page, then build and run on the device. For each theme score the original first reference and the raw full-screen capture with ui visual and the pinned DevEco Code scorer (default pass: 80/100). Keep first-generation and revised scores separate." }),
+      window_mode: input.format === "html" && input.fullscreen ? "fullscreen" : "host_insets",
+      next: "Check the host Ability's window mode. For an edge-to-edge host, request fullscreen and apply window_setup. After launch use ui layout with bar_checks. Use the measured node IDs, geometry and first-frame references to review both native layouts. Check system bars and required interactions in the target project, export arkts_plan, review import_page, then build and run on the device. For each theme score the original first reference and the raw full-screen capture with ui visual and the pinned DevEco Code scorer (default pass: 80/100). Keep first-generation and revised scores separate." }),
     image_ids: Object.fromEntries(imageIds), layout: capture?.themes ?? null, risks: reference || capture ? [] : ["NO_REFERENCE_SCREENSHOT"],
     semantic_reviewed: false, ...(reference && { reference_sha256: sha256(reference), reference_scale: spec.reference_scale ?? 1 }),
     ...(componentReference && { component_reference_sha256: sha256(componentReference) }) };
   if (output === undefined) {
     if (!spec.section || spec.section === "all") return { inspected: true, ...inspection };
     const sections = {
-      input: { format: input.format, source_sha256: inspection.source_sha256 },
+      input: { format: input.format, source_sha256: inspection.source_sha256, selection: capture?.selection },
       assets: { media: files, image_ids: inspection.image_ids, reference_sha256: inspection.reference_sha256, component_reference_sha256: inspection.component_reference_sha256 },
       layout: inspection.layout, risks: inspection.risks,
     };

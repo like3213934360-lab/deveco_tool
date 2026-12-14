@@ -268,9 +268,11 @@ test("flows", async (t) => {
     const replay = await job("ui_flow", { action: "replay", project, target, id: run, snapshot: true, wait: 0 });
     assert.equal(replay.result.passed, true); await visible("Welcome");
     assert.equal(replay.result.visual.baseline, "created");
+    assert.ok(replay.result.visual.stability.samples >= 2 && replay.result.visual.stability.samples <= 4);
     assert.equal(fs.realpathSync(replay.result.visual.file), visual);
     const again = await job("ui_flow", { action: "replay", project, target, id: run, snapshot: true, wait: 0 });
     assert.equal(again.result.passed, true); assert.equal(again.result.visual.same, true);
+    assert.ok(again.result.visual.stability.samples >= 2 && again.result.visual.stability.samples <= 4);
   });
   await t.test("run.deploy-then_flow", async () => {
     const d = await job("run", { action: "deploy", project, target, then_flow: run, wait: 0 });

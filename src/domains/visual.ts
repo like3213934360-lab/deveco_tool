@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
+import { setTimeout as delay } from "node:timers/promises";
 import { invariant, ToolError } from "../core/errors.js";
 import { artifactDir, commitArtifact, saveArtifact } from "../core/artifacts.js";
 import { atomicWrite, fileSnapshot, sha256 } from "../core/files.js";
@@ -124,6 +125,22 @@ function visualFrame(target: string, size: { w: number; h: number } | undefined,
   return grayShot(target, WIDTH, size ? Math.round(size.h * WIDTH / size.w) : 800, signal, display);
 }
 
+/** Reject moving content before a flow can establish or compare a baseline. Never replay input. */
+export async function settledFrame(capture: () => Promise<Gray>, signal?: AbortSignal) {
+  const start = performance.now();
+  let prior = await capture();
+  for (let samples = 2; samples <= 4; samples++) {
+    await delay(250, undefined, { signal });
+    const current = await capture();
+    const diff = compareGray(prior, current);
+    if (!diff.changed_ratio && !diff.global_shift)
+      return { current, stability: { samples, elapsed_ms: Math.round(performance.now() - start) } };
+    prior = current;
+  }
+  throw new ToolError("VISUAL_UNSTABLE", "No consecutive matching frames after replay. The visual baseline was left untouched.",
+    { samples: 4 }, "Collect a screenshot after the page settles. Do not repeat completed actions.");
+}
+
 export function baselinePath(project: string, name: string, model: string) {
   invariant(baselineName.test(name), "INVALID_INPUT", "baseline name: letters, digits, . _ - (max 80)");
   return path.join(path.resolve(project), ".arkpilot", "baselines", `${name}@${model.replace(/[^\w.-]+/g, "_")}.png`);
@@ -169,10 +186,14 @@ export async function visualFiles(reference: string, candidate: string, options:
   const trusted = [
     "e77c9b9ba5dbedfaf0b721dc093a9efd619e90e0fe12c8c810419581a449eddd", // DevEco Code HTML full
     "70862380c9b6e94404144046d78064cb98d12d86f51c9bb7978102c66f6143d4", // DevEco CLI offline scorer
+    "218b77d96f07bfa951f7c98e8a96ebe5cce914b9fd06fb44b8cffb6bef0d0c1c", // DevEco CLI 80f77313 page scorer
   ];
   const digest = script && sha256(script.bytes);
   invariant(script && digest && trusted.includes(digest), "CAPABILITY_UNAVAILABLE", "Supply a pinned DevEco UI scorer", { accepted_sha256: trusted });
-  const normalizedHeight = Math.round(current.bytes.readUInt32BE(20) * expected.bytes.readUInt32BE(16) / current.bytes.readUInt32BE(16));
+  const refSize = { width: expected.bytes.readUInt32BE(16), height: expected.bytes.readUInt32BE(20) };
+  const deviceSize = { width: current.bytes.readUInt32BE(16), height: current.bytes.readUInt32BE(20) };
+  const normalizedHeight = Math.round(deviceSize.height * refSize.width / deviceSize.width);
+  const aspectMismatch = Math.abs(normalizedHeight - refSize.height) > 1;
   invariant(normalizedHeight * expected.bytes.readUInt32BE(16) <= 4000000, "INVALID_INPUT", "Resized candidate exceeds four million pixels");
   const bands: string[] = [];
   if (options.score_layout !== undefined) {
@@ -208,7 +229,14 @@ export async function visualFiles(reference: string, candidate: string, options:
     invariant(result, "EVIDENCE_MISSING", "Scorer did not create score.json");
     const data = JSON.parse(result.bytes.toString("utf8")), score = data.aggregate?.final_baseline_score;
     invariant(data.pair_count === 1 && Number.isFinite(score) && score >= 0 && score <= 100, "EVIDENCE_MISSING", "Scorer did not return one image-pair score");
-    return { method: "deveco-ui-score", scorer_sha256: digest, reference_sha256: sha256(expected.bytes), candidate_sha256: sha256(current.bytes),
+    const pair = data.pairs?.[0];
+    if (pair?.reference_sha256 !== undefined || pair?.candidate_sha256 !== undefined) {
+      invariant(pair.reference_sha256 === sha256(expected.bytes) && pair.candidate_sha256 === sha256(current.bytes),
+        "EVIDENCE_MISSING", "Score belongs to different image bytes");
+    }
+    return { method: "deveco-ui-score", assessment_status: data.assessment_status, scorer_sha256: digest, reference_sha256: sha256(expected.bytes), candidate_sha256: sha256(current.bytes),
+      reference_size: refSize, candidate_size: deviceSize, aspect_mismatch: aspectMismatch,
+      ...(aspectMismatch && { geometry_note: "The frames have different aspect ratios. Keep this score and compare a separate same-window reference for a partial design." }),
       score, metrics: data.aggregate, ignored_top_px: data.ignored_top_status_px, ignored_bottom_px: data.ignored_bottom_system_px };
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 }
@@ -223,7 +251,7 @@ export async function visualReference(target: string, file: string, size: { w: n
  * Compare the screen with a stored baseline (or store it). mode: "compare" (default; stores the baseline
  * when none exists yet), "update" (overwrite the baseline with the current screen).
  */
-export async function visualCheck(target: string, input: { project: string; name: string; update?: boolean; require_baseline?: boolean; threshold?: number; context?: string }, device: { model: string; size?: { w: number; h: number }; os?: string; api?: number; display?: number }, signal?: AbortSignal) {
+export async function visualCheck(target: string, input: { project: string; name: string; update?: boolean; require_baseline?: boolean; threshold?: number; context?: string; settle?: boolean }, device: { model: string; size?: { w: number; h: number }; os?: string; api?: number; display?: number }, signal?: AbortSignal) {
   const file = baselinePath(input.project, input.name, device.display ? `${device.model}-display-${device.display}` : device.model);
   invariant(!input.require_baseline || fs.existsSync(file), "BASELINE_MISSING", `Missing visual baseline ${file}`);
   const { inspectProject } = await import("./project.js");
@@ -234,11 +262,12 @@ export async function visualCheck(target: string, input: { project: string; name
     invariant(fs.existsSync(metadata), "BASELINE_INCOMPATIBLE", "Visual baseline lacks environment metadata; record and review a new baseline");
     invariant(JSON.parse(fs.readFileSync(metadata, "utf8")).identity === identity && JSON.parse(fs.readFileSync(metadata, "utf8")).image_sha256 === sha256(fs.readFileSync(file)), "BASELINE_INCOMPATIBLE", "Visual baseline device/SDK/method/scenario differs", { file });
   }
-  const current = await visualFrame(target, device.size, signal, device.display);
+  const capture = () => visualFrame(target, device.size, signal, device.display);
+  const { current, ...evidence } = input.settle ? await settledFrame(capture, signal) : { current: await capture() };
   if (input.update || !fs.existsSync(file)) {
     await atomicWrite(file, encodePng(current.width, current.height, current.gray));
     await atomicWrite(metadata, JSON.stringify({ schema: 1, identity, context, image_sha256: sha256(fs.readFileSync(file)) }, null, 2));
-    return { baseline: input.update ? "updated" : "created", file, baseline_artifact: (await saveArtifact(fs.readFileSync(file), "image/png")).artifact_id, context, note: "Later calls with this name compare the screen against it" };
+    return { ...evidence, baseline: input.update ? "updated" : "created", file, baseline_artifact: (await saveArtifact(fs.readFileSync(file), "image/png")).artifact_id, context, note: "Later calls with this name compare the screen against it" };
   }
   const base = pngGray(fs.readFileSync(file));
   invariant(base, "VISUAL_BASELINE_INVALID", `Cannot read baseline ${file}`, undefined, "Recreate it with update=true");
@@ -255,7 +284,7 @@ export async function visualCheck(target: string, input: { project: string; name
   if (result.changed_ratio > 0.5 || result.global_shift) currentArtifact = captured;
   const scale = device.size ? device.size.w / current.width : 1;
   return {
-    same, changed_ratio: result.changed_ratio,
+    ...evidence, same, changed_ratio: result.changed_ratio,
     baseline_artifact: (await saveArtifact(fs.readFileSync(file), "image/png")).artifact_id,
     captured_artifact: captured,
     context,

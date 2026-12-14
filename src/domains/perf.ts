@@ -99,6 +99,26 @@ export function composerCoverage(series: number[][]) {
   return { status: gaps.length ? "gaps" : windows.length < 2 ? "insufficient" : "overlapping", windows, gaps };
 }
 
+/** Each returned frame already existed at read completion. Even without synchronized clocks,
+ * earlier timestamps separated by more than the whole elapsed window predate the first gesture.
+ * Preserve ambiguous long gaps and the unfiltered dumps; never infer idle time from a gap. */
+export function gestureFrames(series: number[][], received: number[], start: number) {
+  const tolerance = 250; // Allow for scheduling and timestamp granularity.
+  const lower = series.reduce((floor, frames, index) => {
+    const end = received[index]!;
+    if (!frames.length) return floor;
+    const newest = frames.reduce((a, b) => Math.max(a, b));
+    return Math.max(floor, end <= start ? newest : newest - (end - start + tolerance) * 1e6);
+  }, 0);
+  const excluded = new Set<number>();
+  const samples = series.map(frames => frames.filter(frame => {
+    if (frame > lower) return true;
+    excluded.add(frame);
+    return false;
+  }));
+  return { samples, lower_ns: lower, excluded: excluded.size, tolerance_ms: tolerance };
+}
+
 /** Classify command evidence, without guessing why the screen did or did not animate. */
 function perfCommandFailure(result: Capture) {
   if (result.error) return result.error.code === "TIMEOUT" ? "timeout" : "command_error";
@@ -121,7 +141,8 @@ interface PerfOptions {
 
 /** A single per-frame source covers the gesture run. Per-second averages cannot establish jank. */
 export async function measureScroll(target: string, options: PerfOptions, signal: AbortSignal) {
-  const started = Date.now();
+  const startedAt = new Date(), started = performance.now();
+  const elapsed = () => Math.round(performance.now() - started);
   const { w, h } = options.screen;
   invariant(!options.bundle || /^[\w.]+$/.test(options.bundle), "INVALID_INPUT", "Invalid bundle name");
   const x = Math.round(w / 2), top = Math.round(h * 0.3), bottom = Math.round(h * 0.75);
@@ -136,12 +157,12 @@ export async function measureScroll(target: string, options: PerfOptions, signal
   const running = AbortSignal.any([signal, controller.signal]);
   const evidence = (detail: Record<string, unknown>) => saveArtifact(JSON.stringify({
     kind: "scroll", engine: "composer", target, bundle: options.bundle, screen: options.screen,
-    started_at: new Date(started).toISOString(), gestures, activity, captures, ...detail,
+    started_at: startedAt.toISOString(), gestures, activity, captures, ...detail,
   }, null, 2), "application/json");
 
   async function capture<T>(stage: string, command: string[], read: (text: string) => T | undefined, timeout = 15000) {
     running.throwIfAborted();
-    const started_ms = Date.now() - started;
+    const started_ms = elapsed();
     let result: Capture;
     try {
       const r = await shell(target, command, running, timeout);
@@ -151,7 +172,7 @@ export async function measureScroll(target: string, options: PerfOptions, signal
       result = { command, error: errorResult(error) };
     }
     running.throwIfAborted();
-    captures.push({ ...result, started_ms, finished_ms: Date.now() - started });
+    captures.push({ ...result, started_ms, finished_ms: elapsed() });
     const failure = perfCommandFailure(result);
     const data = failure ? undefined : read(result.stdout!);
     if (data === undefined) {
@@ -163,7 +184,7 @@ export async function measureScroll(target: string, options: PerfOptions, signal
 
   const memoryArgs = options.bundle ? ["-PKG", options.bundle, "-r"] : [];
   const composer = ["hidumper -s RenderService -a 'composer fps'"];
-  const series: number[][] = [];
+  const series: number[][] = [], received: number[] = [];
   const stale = new Set<number>();
   let watermark = 0, zeroRecords = 0;
   const sample = async () => {
@@ -176,12 +197,19 @@ export async function measureScroll(target: string, options: PerfOptions, signal
       else stale.add(frame);
     }
     series.push(fresh);
+    received.push(elapsed());
   };
-  let collecting = true;
+  const finished = new AbortController();
   const poll = async () => {
-    while (collecting) {
-      await delay(1000, undefined, { signal: running });
-      if (collecting) await sample();
+    const timer = AbortSignal.any([running, finished.signal]);
+    while (!finished.signal.aborted) {
+      try { await delay(series.length === 1 ? 500 : 1000, undefined, { signal: timer }); }
+      catch (error) {
+        running.throwIfAborted();
+        if (finished.signal.aborted) return;
+        throw error;
+      }
+      if (!finished.signal.aborted) await sample();
     }
   };
   const perform = async () => {
@@ -193,15 +221,15 @@ export async function measureScroll(target: string, options: PerfOptions, signal
       // Resolve setup once per gesture. A previous gesture's final frame is never a new baseline.
       if (!scoped) observed.nodes = setup?.nodes ?? await dumpTree(target, running);
       const before = observed.nodes && treeSignature(observed.nodes);
-      const at = Date.now(), result = await act(target, g, running, false, observed);
+      const at = elapsed(), result = await act(target, g, running, false, observed);
       const changed = !scoped && treeSignature(observed.nodes ?? await dumpTree(target, running)) !== before;
       const status = automaticActions(setup?.accepted, result).length ? "setup_changed"
         : scoped ? result.motion?.status ?? "unobserved" : changed ? "changed" : "unchanged";
-      activity.push({ index: activity.length, started_ms: at - started, finished_ms: Date.now() - started,
+      activity.push({ index: activity.length, started_ms: at, finished_ms: elapsed(),
         status, scope: scoped ? "selected-subtree" : "screen" });
     }
     await delay(600, undefined, { signal: running });
-    collecting = false;
+    finished.abort();
   };
 
   let hz: number, memory;
@@ -235,16 +263,19 @@ export async function measureScroll(target: string, options: PerfOptions, signal
     signal.throwIfAborted();
     if (!(error instanceof ToolError) || error.code !== "PERF_CAPTURE_FAILED") throw error;
     const artifact = await evidence({ failure: error.details });
+    const noRefresh = error.details?.stage === "display metrics" && /refreshrate=\s*(?:\r?\n|$)/.test(captures.at(-1)?.stdout ?? "");
     throw new ToolError(error.code, error.message, { ...error.details, completed_gestures: activity.length,
-      diagnostic_artifact: artifact.artifact_id }, "Inspect the recorded commands and screen state before repeating gestures");
+      ...(noRefresh ? { refresh_hz: "no_measurement" } : {}), diagnostic_artifact: artifact.artifact_id },
+      noRefresh ? "SP_daemon returned no display refresh rate. No gestures sent. Check device.capabilities on this target." : "Inspect the recorded commands and screen state before repeating gestures");
   }
 
   signal.throwIfAborted();
-  const frames = mergeFrames(...series);
+  const { samples, ...boundary } = gestureFrames(series, received, activity[0]?.started_ms ?? 0);
+  const frames = mergeFrames(...samples);
   const stats = frameStats(frames, hz);
-  const sampling = { interval_ms: 1000, ...composerCoverage(series) };
+  const sampling = { first_interval_ms: 500, interval_ms: 1000, ...composerCoverage(samples) };
   const diagnostics = {
-    composer: { boundary: { watermark_ns: watermark, stale_timestamps: stale.size, error: watermark ? undefined : "no_pre_run_timestamps" },
+    composer: { boundary: { watermark_ns: watermark, stale_timestamps: stale.size, gesture_window: boundary, error: watermark ? undefined : "no_pre_run_timestamps" },
       polls: series.length, timestamps: frames.length, zero_records: zeroRecords,
       reason: stats ? undefined : frames.length ? "insufficient_frame_intervals" : zeroRecords ? "all_zero_timestamps" : "no_frame_timestamps" },
   };
@@ -255,9 +286,11 @@ export async function measureScroll(target: string, options: PerfOptions, signal
   if (sampling.status !== "overlapping") reasons.push({ code: "sampling_incomplete", message: `Frame sampling is ${sampling.status}; see sampling.windows and sampling.gaps` });
   if (stats?.excluded_intervals.length) reasons.push({ code: "unattributed_gaps", message: `${stats.excluded_intervals.length} long frame intervals may be idle, stalls or missing data; see excluded_intervals` });
   if (!stats) reasons.push({ code: "frame_data_insufficient", message: "Insufficient valid per-frame intervals for a smoothness verdict; see diagnostics" });
-  const artifact = await evidence({ reasons, diagnostics, sampling, stats });
+  const timings_ms = { prepare: activity[0]?.started_ms, gestures: activity.length ? activity.at(-1)!.finished_ms - activity[0]!.started_ms : 0,
+    settle_and_collect: elapsed() - (activity.at(-1)?.finished_ms ?? 0) };
+  const artifact = await evidence({ reasons, diagnostics, sampling, stats, timings_ms });
   return { source: stats ? "composer" : "none", verdict: stats && !reasons.length ? perfVerdict(stats) : "inconclusive", ...stats,
-    gestures: gestures.length, elapsed_ms: Date.now() - started, activity, activity_verified: activityVerified,
+    gestures: gestures.length, elapsed_ms: elapsed(), timings_ms, activity, activity_verified: activityVerified,
     reasons, diagnostics, sampling, diagnostic_artifact: artifact.artifact_id, memory,
     ...(!stats ? { note: "Insufficient frame intervals. Check the gesture target and diagnostic_artifact." } : {}) };
 }

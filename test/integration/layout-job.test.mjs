@@ -21,7 +21,7 @@ const m = await importFixture(bundle, { stdin: { contents: `export { uiTool } fr
     b.onLoad({ filter: /.*/, namespace: "fixture" }, (a) => ({ contents: {
       jobs: `export async function startJob(kind,input){globalThis.__devecoLayoutFixture.job={kind,input}; return {job_id:'owned',deduplicated:false}};export async function waitJob(){return {status:'running',job_id:'owned'}};`,
       routing: `export async function resolveTarget(){const e=new Error('Several devices connected');e.code='DEVICE_AMBIGUOUS';throw e};`,
-      flows: `export { requireFlowVariables } from "./src/domains/flows.ts"; export function readFlow(){return {app:{bundleName:"com.test.layout"},steps:[],variables:{},assert:{visible:{text:"app"}}}}; export async function replayFlow(){
+      flows: `export { requireFlowVariables } from "./src/domains/flows.ts"; export function readFlow(){return {app:{bundleName:"com.test.layout",module:"entry",ability:"EntryAbility"},steps:[],variables:{},assert:{visible:{text:"app"}}}}; export async function replayFlow(){
         const state = globalThis.__devecoLayoutFixture;
         if (state.successfulReplays !== undefined) { state.successfulReplays++; return {passed:true} }
         return {passed:false,steps:1,error:{code:"ASSERT_FAILED"}}
@@ -90,7 +90,8 @@ after(() => { fs.rmSync(bundle, { force: true }); fs.rmSync(work, { recursive: t
 
 test("forms routing bypasses unrelated target ambiguity while ordinary UI preserves it", async () => {
   const ctx = { signal: new AbortController().signal };
-  const r = await m.uiTool.handler({ action: "layout", project: "/p", forms: ["foldable"] }, ctx);
+  const r = await m.uiTool.handler({ action: "layout", project: "/p", forms: ["foldable"], bar_checks: true }, ctx);
+  assert.equal(fixture.job.input.bar_checks, true);
   assert.equal(r.job_id, "owned"); assert.equal(fixture.job.kind, "layout_check");
   await assert.rejects(m.uiTool.handler({ action: "tree" }, ctx), (e) => e.code === "DEVICE_AMBIGUOUS");
 });

@@ -23,7 +23,7 @@ type Result = {
 
 type ScanReply = { id: number; value?: unknown; error?: string };
 type Pending = { resolve(value: unknown): void; reject(error: unknown): void };
-const poolByWorker = pool<ReturnType<typeof startScanWorker>>(1, () => 15000);
+const poolByWorker = pool<ReturnType<typeof startScanWorker>>(1, () => 15000, "input_scanner");
 
 function startScanWorker() {
   const entry = buildInfo.generation ? path.join(packageRoot, "dist", buildInfo.generation, "input-scan-worker.js") : new URL("./input-scan-worker.js", import.meta.url);

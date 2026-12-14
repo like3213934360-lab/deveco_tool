@@ -39,6 +39,11 @@ test('AppAnalyzer success requires a report for the requested bundle and every r
   const metadata = { reportVersion: '1.0', taskId: 'test-task', bundleName: 'com.example.test' };
   const parse = (report, scope) => m.analyzerReport(JSON.stringify({ ...metadata, ...report }), 'com.example.test', scope);
   assert.equal(parse({ uxIssues: [] }, 'ux').verdict, 'passed');
+  assert.equal(parse({ uxIssues: [{result:'PASS'}], powerIssues:[{result:'fail'}] }, 'ux').verdict, 'passed');
+  const partial = parse({ uxIssues: [{ result:'unexecuted' }], powerIssues: [{result:'pass'}, {}] }, 'both');
+  assert.equal(partial.verdict, 'inconclusive');
+  assert.deepEqual(partial.outcomes, { failed:0, passed:1, unexecuted:1, unknown:1 });
+  assert.equal(parse({uxIssues:[{result:'skipped'},{result:'fail'}]}, 'ux').verdict, 'failed');
   assert.equal(parse({ uxIssues: [], powerIssues: [{ result: 'fail' }] }, 'both').verdict, 'failed');
   for (const invalid of [{ uxIssues: [] }, { uxIssues: [], powerIssues: ['bad type'] }, { bundleName: 'other', uxIssues: [], powerIssues: [] }]) {
     assert.throws(() => parse(invalid, 'both'), { code: 'EVIDENCE_MISSING' });

@@ -23,9 +23,10 @@ fs.writeFileSync(entry, [
   `export { BuildOutputParser } from ${src("domains/project.ts")};`,
   `export { noteLaunch, noteTaps, repeatSuggestion } from ${src("domains/repeat.ts")};`,
   `export { decideHot, buildSnapshot } from ${src("domains/hotpath.ts")};`,
-  `export { encodePng, compareGray, annotate, baselinePath } from ${src("domains/visual.ts")};`,
+  `export { encodePng, compareGray, settledFrame, annotate, baselinePath } from ${src("domains/visual.ts")};`,
   `export { pngGray } from ${src("domains/ui-media.ts")};`,
-  `export { checkLayout } from ${src("domains/layout.ts")};`,
+  `export { profileOperation } from ${src("domains/ark-profile.ts")};`,
+  `export { barEvidence, checkLayout } from ${src("domains/layout.ts")};`,
   `export { checkPreviewLayout, previewTap } from ${src("domains/preview-layout.ts")};`,
   `export { designSkeleton } from ${src("domains/design-skeleton.ts")};`,
   `export { parseComposerFps, mergeFrames, frameStats, perfVerdict, parsePss, composerCoverage } from ${src("domains/perf.ts")};`,
@@ -462,6 +463,51 @@ test("frame order and duplicate timestamps cannot create or remove evidence of o
   }
 });
 
+test("profiler cleanup runs independently after cancellation and preserves completed input on capture failure", async () => {
+  const calls = [], cancel = new AbortController();
+  const rpc = async (method, signal) => { calls.push(method); signal.throwIfAborted(); return {}; };
+  await assert.rejects(m.profileOperation(rpc, 77, async () => {
+    cancel.abort();
+    cancel.signal.throwIfAborted();
+  }, 5, cancel.signal), { name: "AbortError" });
+  assert.deepEqual(calls, ["Profiler.enable", "Profiler.start", "Profiler.stop", "Profiler.disable"]);
+  for (const failure of ["Profiler.start", "Profiler.stop", "Profiler.disable", "empty profile"]) {
+    let sent = 0;
+    calls.length = 0;
+    const result = m.profileOperation(async (method, signal) => {
+      await rpc(method, signal);
+      if (method === failure) throw new Error("VM rejected " + method);
+      return {};
+    }, 77, async () => ({ taps: ++sent }), 5, new AbortController().signal);
+    if (failure === "Profiler.start") {
+      await assert.rejects(result, /VM rejected/);
+      assert.equal(sent, 0);
+      assert.deepEqual(calls, ["Profiler.enable", "Profiler.start", "Profiler.disable"]);
+    } else {
+      const measured = await result;
+      assert.equal(measured.cpu_error.code, failure === "empty profile" ? "EVIDENCE_MISSING" : "DEVICE_CLEANUP_FAILED");
+      assert.equal(measured.value.taps, 1); assert.equal(sent, 1);
+      assert.equal(calls.at(-1), "Profiler.disable");
+    }
+  }
+});
+
+test("flow snapshots wait for matching frames without accepting continuous motion or global dimming", async () => {
+  const page = { width: 48, height: 60, gray: new Uint8Array(48 * 60).fill(255) };
+  const dim = { ...page, gray: page.gray.map(() => 100) };
+  const scroll = { ...page, gray: page.gray.slice() };
+  scroll.gray.fill(25, 600, 780);
+  const frames = [scroll, page, page];
+  const result = await m.settledFrame(async () => frames.shift());
+  assert.equal(result.stability.samples, 3);
+  assert.equal(result.current, page);
+  let reads = 0;
+  await assert.rejects(m.settledFrame(async () => ++reads % 2 ? page : dim), e => e.code === "VISUAL_UNSTABLE");
+  assert.equal(reads, 4);
+  const stop = new AbortController();
+  await assert.rejects(m.settledFrame(async () => { stop.abort(); return page; }, stop.signal), { name: "AbortError" });
+});
+
 test("visual: PNG round trip, unchanged screen = same, a moved card = one boxed region; bars ignored", () => {
   const W = 120, H = 240;
   const screen = (card = { x: 20, y: 60 }, clock = 0) => {
@@ -503,6 +549,34 @@ test("visual: PNG round trip, unchanged screen = same, a moved card = one boxed 
   assert.throws(() => m.baselinePath("/p", "../x", "m"), /baseline name/);
 });
 
+test("bar checks isolate the chosen visible application and actual edge windows", () => {
+  const scope = { display: 1, bundle: "com.app" }, screen = { width: 360, height: 800 };
+  const win = { visible: true, display: 1, id: 2, type: 1, focused: true, bounds: [0, 0, 360, 800] };
+  const strip = { ...win, focused: false, type: 2108, id: 3, bounds: [0, 0, 360, 40] };
+  const windows = [win, strip, { ...strip, type: 2111, id: 4, bounds: [0, 780, 360, 20] },
+    { ...strip, id: 5, type: 2111, bounds: win.bounds }, { ...strip, id: 6, display: 0 }, { ...strip, id: 7, visible: false }];
+  const node = (i, y) => ({ i, parent: null, type: "Text", text: "internal", visible: true, bundle: "com.app", window: "2",
+    rect: { x1: 0, y1: y, x2: 160, y2: y + 18 }, source: { file: "Main.ets", line: i } });
+  const page = [node(1, 56)], items = [...page, node(2, 5), node(3, 780), { ...node(4, 5), window: "9" },
+    { ...node(5, 5), bundle: "other" }, { ...node(6, 0), covered_by: { node: 7, type: "Dialog", extent: "full" } },
+    { ...node(8, 60), type: "Scroll", text: "", rect: { x1: 0, x2: 360, y1: 60, y2: 780 } },
+    { ...node(9, 5), parent: 8 }, { ...node(10, 780), parent: 8 }];
+  const bars = m.barEvidence(windows, screen, scope, items, "unmerged");
+  const report = m.checkLayout(page, { w: 360, h: 800 }, { bars });
+  assert.equal(report.passed, false);
+  assert.equal(report.counts.system_bar, 2);
+  assert.deepEqual(report.bar_check.bands.map(b => b.id), [3,4]);
+  assert.equal(report.bar_check.checked, 3);
+  assert.deepEqual(report.issues.map(i => i.source.line), [2,3]);
+  assert.doesNotMatch(JSON.stringify(report), /internal/);
+  const safe = m.barEvidence(windows, screen, { display: 1, window: 2 }, page, "inspector");
+  assert.equal(m.checkLayout(page, { w: 360, h: 800 }, { bars: safe }).passed, true);
+  const absent = m.barEvidence([win], screen, scope, page, "unmerged");
+  const unknown = m.checkLayout(page, { w: 360, h: 800 }, { bars: absent });
+  assert.equal(unknown.passed, false);
+  assert.equal(unknown.bar_check.status, "unavailable");
+});
+
 test("layout rules: off-screen, overlapping targets, clipped/collapsed text; scrollers and tab bars are not bugs", () => {
   let id = 0;
   const n = (type, rect, extra = {}) => ({ i: id++, parent: extra.parent ?? null, depth: 1, id: null, type, key: extra.key ?? "", text: extra.text ?? "",
@@ -512,6 +586,12 @@ test("layout rules: off-screen, overlapping targets, clipped/collapsed text; scr
   const root = n("Column", [0, 0, 1000, 2000]);
   const ok = [root, n("Button", [100, 100, 400, 260], { parent: root.i, text: "确定", clickable: true })];
   assert.deepEqual(m.checkLayout(ok, screen, { density: 3 }), { passed: true, checked: 1, checked_unit: "nodes", density_source: "device", counts: {}, issues: [] });
+  const invalid = ["金额 NaN 元", "-Infinity", "undefined", "[object Object]", "${label}", "$string:key", "Nancy", "nullification"].map(
+    text => n("Text", [0, 0, 100, 30], { text }));
+  assert.equal(m.checkLayout(invalid, screen).passed, true);
+  const detected = m.checkLayout(invalid, screen, { text_checks: true });
+  assert.equal(detected.counts.placeholder, 6); assert.equal(detected.passed, false);
+  assert.doesNotMatch(JSON.stringify(detected.issues), /金额/);
   // A system dialog in front (no app element): no verdict instead of a false pass.
   const covered = m.checkLayout([n("Text", [0, 0, 100, 50], { text: "允许通知？", bundle: "com.ohos.notificationdialog" })], screen, { bundle: "com.app" });
   assert.equal(covered.passed, false);

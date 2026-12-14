@@ -26,6 +26,7 @@ interface ModuleBaseline {
   resources: Record<string, string>;
   harRoots: string[];
   patchedFiles?: string[];
+  symbolMap?: string;
 }
 
 interface Baseline extends ModuleBaseline {
@@ -52,6 +53,31 @@ function statePath(project: Project, module: string) {
 function baselineArchive(file: string, directory: string) {
   invariant(/^deveco-mcp-baseline-[a-f0-9]{16}$/.test(directory), "CONFLICT", "Invalid baseline archive directory");
   return path.join(path.dirname(file), directory);
+}
+
+function symbolMapPath(project: Project, mod: Module) {
+  return inside(path.dirname(statePath(project, mod.name)), path.join("loader_out", mod.target, "ets", "symbolMap.map"));
+}
+
+// SDK preview and full builds share loader_out. Restore only a missing map from this
+// installation's archive. A different map belongs to another build and must survive.
+async function ensureSymbolMap(project: Project, mod: Module, archive: string, digest: string) {
+  const file = symbolMapPath(project, mod), saved = path.join(archive, digest + ".map");
+  const mismatch = (what: string) => new ToolError("BASELINE_INCOMPATIBLE", what, { module: mod.name },
+    "Build and deploy a fresh hot-reload baseline before applying this change");
+  if (!/^[a-f0-9]{64}$/.test(digest)) throw mismatch("Invalid baseline symbol map digest");
+  const current = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!current) {
+    if (!fs.lstatSync(saved, { throwIfNoEntry: false })?.isFile() || await fileSha256(saved) !== digest)
+      throw mismatch("The archived compiler symbol map is missing or changed");
+    const parent = path.dirname(file);
+    if (!fs.statSync(parent, { throwIfNoEntry: false })?.isDirectory() ||
+      fs.realpathSync(parent) !== path.resolve(fs.realpathSync(mod.root), path.relative(mod.root, parent)))
+      throw mismatch("Missing or redirected compiler output directory");
+    fs.copyFileSync(saved, file, fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE);
+  }
+  if (!fs.lstatSync(file).isFile() || await fileSha256(file) !== digest) throw mismatch("Compiler symbol map differs from the deployed baseline");
+  return !current;
 }
 
 /** Modules that have a hot-reload baseline (installed with build_run hot_reload=true). */
@@ -288,6 +314,16 @@ export async function recordBaseline(project: Project, selection: string | strin
       const { result, diagnostics } = await devHqf(project, modules, signal, options.debugLine);
       invariant(result.code === 0, "BUILD_FAILED", "Hot reload baseline compile failed", { ...diagnostics, tail: clip(result.stderr || result.stdout, 1500) });
     } finally { clearBuildConfig(project); }
+    for (const [index, mod] of modules.entries()) {
+      const file = symbolMapPath(project, mod);
+      const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+      if (!stat) continue;
+      invariant(stat.isFile() && stat.size, "BASELINE_INCOMPATIBLE", "Expected a nonempty compiler symbol map", { module: mod.name });
+      const digest = await fileSha256(file), archived = path.join(archive, digest + ".map");
+      if (!fs.existsSync(archived)) fs.copyFileSync(file, archived, fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE);
+      invariant(await fileSha256(archived) === digest, "CONFLICT", "Compiler symbol map changed during baseline capture");
+      states[index]!.symbolMap = digest;
+    }
     invariant(saved.every((p) => fs.existsSync(path.join(archive, p.file))), "CONFLICT", "Baseline packages were removed during compilation");
     invariant(hotIdentity(await scanHotProject(project, signal)) === identity, "BASELINE_INCOMPATIBLE", "Build inputs changed while recording the hot-reload baseline");
     const current = await patchBase(target, bundle, signal);
@@ -444,7 +480,7 @@ export async function applyHotReload(project: Project, module: string, signal: A
   const explicit = options.files && [...new Set(options.files.map((f) => path.resolve(project.root, f)))];
   const accepted = new Set<string>();
   const anchor: ModuleBaseline = { module: baseline.module, moduleTarget: baseline.moduleTarget, signed: baseline.signed, files: baseline.files, resources: baseline.resources,
-    harRoots: baseline.harRoots, patchedFiles: baseline.patchedFiles };
+    harRoots: baseline.harRoots, patchedFiles: baseline.patchedFiles, symbolMap: baseline.symbolMap };
   const plans = [];
   for (const state of [anchor, ...(others ?? [])]) plans.push(await planPatch(project, state, explicit, accepted, signal));
   for (const f of explicit ?? []) invariant(accepted.has(f), "INVALID_INPUT", "File is outside the patchable sources/resources of the baseline", { file: path.relative(project.root, f) });
@@ -472,6 +508,12 @@ export async function applyHotReload(project: Project, module: string, signal: A
   }
   const launchTarget = options.restart && !live ? mainAbility(project, baseline.launch.module, options.ability ?? baseline.launch.ability) : undefined;
   log(`Compiling ${requested.length} file(s) for ${active.length} module(s)`);
+  const restored_maps: string[] = [];
+  for (const { m, next } of active) {
+    signal.throwIfAborted();
+    if (next.symbolMap && await ensureSymbolMap(project, m, baselineArchive(file, restore.directory), next.symbolMap))
+      restored_maps.push(m.name);
+  }
   const prepared: ReturnType<typeof preparePatch>[] = [];
   const { result, diagnostics } = await (async () => {
     for (const plan of active) prepared.push(preparePatch(project, plan));
@@ -571,7 +613,7 @@ export async function applyHotReload(project: Project, module: string, signal: A
   invariant(!live || after === pid, "EFFECT_UNCERTAIN", "Live patch installed but the application process changed",
     { applied: true, patch_version: patchVersion, previous_pid: pid, pid: after });
   return {
-    applied: true, files: requested.map((f) => path.relative(project.root, f)), added: plans.reduce((sum, p) => sum + p.added, 0),
+    applied: true, ...(restored_maps.length && { restored_maps }), files: requested.map((f) => path.relative(project.root, f)), added: plans.reduce((sum, p) => sum + p.added, 0),
     ...(others?.length ? { patches: patches.map(({ module, hash }) => ({ module, sha256: hash })) } : {}),
     resource_files: active.reduce((sum, p) => sum + p.patchResources.length, 0), patch_version: patchVersion,
     ...(patches.length === 1 ? { patch_sha256: patches[0]!.hash } : {}),

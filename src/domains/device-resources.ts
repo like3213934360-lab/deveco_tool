@@ -8,7 +8,8 @@ import net from "node:net";
 import { errorResult, invariant, ToolError } from "../core/errors.js";
 import { hdc, shell } from "./device.js";
 
-type Layout = { kind: "LAYOUT"; input?: { command: string; confirmed: boolean } };
+export type LayoutInput = { command: string; confirmed: boolean; settle?: boolean };
+type Layout = { kind: "LAYOUT"; input?: LayoutInput };
 type Shot = { kind: "SHOT"; local: string; receipt: string };
 type Capture = { remote: string; create: string };
 const inlineLimit = 2560 * 1024; // Includes headroom for base64 in HDC's 4 MiB buffer.
@@ -19,8 +20,9 @@ function captureCommand(spec: Capture & (Shot | Layout)) {
   invariant(/^\/data\/local\/tmp\/deveco-[\w.-]+$/.test(remote), "INVALID_INPUT", "Invalid capture path");
   const input = spec.kind === "LAYOUT" ? spec.input : undefined;
   return [
-    `(command -v base64${kind === "LAYOUT" ? " && command -v gzip" : ""}) >/dev/null && set -o pipefail || { echo CAPTURE_UNAVAILABLE; exit 1; }`,
+    `(command -v base64${kind === "LAYOUT" ? " && command -v gzip" : ""}${input?.settle ? " && command -v sleep" : ""}) >/dev/null && set -o pipefail || { echo CAPTURE_UNAVAILABLE; exit 1; }`,
     ...(input ? [`reply=$(${input.command} 2>&1) && [ "$reply" = "No Error" ] || { echo INPUT_REJECTED; echo "$reply"; exit 1; }; echo INPUT_DONE`] : []),
+    ...(input?.settle ? ["sleep 0.25 || exit 1"] : []),
     "p=" + remote,
     'trap \'rm -f "$p"\' EXIT',
     create + " || exit 1",

@@ -9,8 +9,10 @@ import { serveAgent } from "../support/hypium.mjs";
 import { importFixture } from "../support/bundle.mjs";
 const root = path.resolve(import.meta.dirname, "../.."), work = temporaryDirectory("deveco-lifecycle-");
 process.env.DEVECO_STATE_DIR = work;
-const box = (type, text) => { const b = Buffer.alloc(8 + text.length); b.writeUInt32BE(b.length); b.write(type, 4); b.write(text, 8); return b; };
-const fixture = globalThis.__devecoLifecycle = { active: false, recorder: 1, toggles: 0, mode: "ok", removed: [], cli: [], running: true, stopping: false, polls: 0, video: Buffer.concat([box("ftyp", "isom"), box("mdat", "samples"), box("moov", "vide")]) };
+const box = (type, text) => { const b = Buffer.alloc(8 + text.length); b.writeUInt32BE(b.length); b.write(type, 4); Buffer.from(text).copy(b, 8); return b; };
+const mediaHeader = Buffer.alloc(24); mediaHeader.writeUInt32BE(1000, 12); mediaHeader.writeUInt32BE(2150, 16);
+const movie = box("moov", box("trak", box("mdia", Buffer.concat([box("mdhd", mediaHeader), box("hdlr", Buffer.concat([Buffer.alloc(8), Buffer.from("vide")]))]))));
+const fixture = globalThis.__devecoLifecycle = { active: false, recorder: 1, toggles: 0, mode: "ok", removed: [], cli: [], running: true, stopping: false, polls: 0, video: Buffer.concat([box("ftyp", "isom"), box("mdat", "samples"), movie]) };
 const bundle = path.join(work, "deveco-lifecycle.mjs");
 const m = await importFixture(bundle, { stdin: { contents: `
   export {withAgent,withAgentSession,withGestureAgent,waitForIdle} from "./src/domains/ui-agent.ts";
@@ -29,6 +31,7 @@ const m = await importFixture(bundle, { stdin: { contents: `
         if(args[0]==='rm'){f().removed.push({path:args.at(-1),aborted:signal?.aborted});if(f().cleanupFail)return {stdout:'Permission denied',stderr:'',code:1};return {stdout:'',stderr:'',code:0}};
         signal?.throwIfAborted();if(args[0]==='param')return {stdout:f().emulatorName??'',stderr:'',code:0};if(args[0]==='aa'&&args[1]==='dump')return {stdout:f().dump??('ExtensionRecords:\\n'+(f().active?'uri [/com.huawei.hmos.screenrecorder/entry/ServiceExtAbility]\\nAbilityRecord ID #'+f().recorder+' state #ACTIVE start time [123]':'')),stderr:'',code:0};
         if(args[0]==='aa'){f().toggles++;if(!f().noStart)f().active=!f().active;if(f().toggleCancel){f().controller.abort();signal.throwIfAborted()};return {stdout:'start ability success',stderr:'',code:0}};
+        if(args[0]==='hilog'&&args[1]==='-T'&&args[2]==='[ScreenRecorder]')return {stdout:f().recorderLog??'',stderr:'',code:0};
         if(args[0]==='mediatool'&&args[1]==='query')return {stdout:'find 1 result\\n"file://media/fixture"',stderr:'',code:0};
         if(args[0]==='mediatool'&&args[1]==='recv'){if(f().mode==='source')return {stdout:'[FAIL] open source media file failed',stderr:'',code:0};if(f().mode==='cancel'){f().controller.abort();signal.throwIfAborted()};return {stdout:args.at(-1),stderr:'',code:0}};throw new Error('unexpected shell '+args)};`,
     }[a.path] }));
@@ -45,11 +48,24 @@ test("stop waits through closing states before reporting completion", async () =
 });
 test("failed media export retains its session, prevents overwrite and cleans owned staging", async () => {
   const started = await m.startRecording("fixture"); fixture.mode = "source";
-  await assert.rejects(m.stopRecording("fixture"), (e) => e.code === "UI_RECORD_FAILED" && /open source media file failed/.test(e.message));
+  const request = "123.456 10 11 I A077AF/com.huawei.hmos.screenrecorder/[ScreenRecorder]: tag: ExtAbilityProxy onRequest with fileName: ";
+  const failed = "124.012 10 11 E A077AF/com.huawei.hmos.screenrecorder/[ScreenRecorder]: tag: AvScreenCaptureRecorder startRecording, error code: 5400103, message: StartRecording AVRecorder Prepare failed.";
+  const current = request + started.file;
+  for (const log of [failed, current + ".other\n" + failed, [current, request + "other.mp4", failed].join("\n"),
+    current + "\n" + failed.replace("10 11", "12 11"), current + "\n" + failed.replace("124.012", "174.012")])
+    assert.equal(m.recorderFailure(log, started.file), undefined);
+  fixture.recorderLog = current + "\n" + failed;
+  try {
+    await assert.rejects(m.stopRecording("fixture"), (e) => {
+      assert.equal(e.code, "UI_RECORD_FAILED"); assert.match(e.message, /open source media file failed/);
+      assert.deepEqual(e.details.recorder, { status: "matched", phase: "prepare", platform_code: "5400103", source: "ScreenRecorder" });
+      return true;
+    });
+  } finally { delete fixture.recorderLog; }
   assert.equal((await m.recordingStatus("fixture")).file, started.file);
   await assert.rejects(m.startRecording("fixture"), (e) => e.code === "CONFLICT");
   assert.ok(fixture.removed.some((r) => r.path.endsWith(started.file)));
-  fixture.mode = "ok"; const saved = await m.stopRecording("fixture"); assert.equal(saved.bytes, fixture.video.length); assert.equal((await m.recordingStatus("fixture")).file, undefined);
+  fixture.mode = "ok"; const saved = await m.stopRecording("fixture"); assert.equal(saved.bytes, fixture.video.length); assert.equal(saved.seconds, 2.15); assert.equal((await m.recordingStatus("fixture")).file, undefined);
 });
 test("cancelled media export retains the receipt and cleanup uses an independent signal", async () => {
   const started = await m.startRecording("fixture"); fixture.mode = "cancel"; fixture.controller = new AbortController();
@@ -90,7 +106,7 @@ test("cancellation after a delivered stop never toggles the recorder back on", a
   const before = fixture.toggles;
   fixture.toggleCancel = false; fixture.mode = "ok";
   const saved = await m.stopRecording("fixture");
-  assert.equal(saved.bytes, fixture.video.length); assert.equal(fixture.toggles, before); assert.equal(fixture.active, false);
+  assert.equal(saved.bytes, fixture.video.length); assert.equal(saved.seconds, 2.15); assert.equal(fixture.toggles, before); assert.equal(fixture.active, false);
 });
 
 test("a valid video without an HDC completion receipt retains its session for explicit recovery", async () => {

@@ -42,7 +42,7 @@ function schemaOf(tool: ToolDef): Schema {
 // Both profiles expose the same keys, nested shapes and enums. Full constraints are always
 // available through discover and enforced by the action's validator, independent of the profile.
 const bounds = new Set(["minimum", "maximum", "minLength", "maxLength", "minItems", "maxItems"]);
-const explain = new Set(["allow_data_reset", "allow_commands", "review_sha256", "uninstall_first", "fix", "write",
+const explain = new Set(["manual_setup", "cpu_session", "allow_data_reset", "allow_commands", "review_sha256", "uninstall_first", "fix", "write",
   "clear", "update", "auto_accept_license", "force", "from", "to", "scope", "timeout_ms", "request_key"]);
 function concise(value: unknown, field: string): unknown {
   if (Array.isArray(value)) return value.map(v => concise(v, field));

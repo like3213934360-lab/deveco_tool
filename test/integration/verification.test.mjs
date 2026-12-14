@@ -94,6 +94,13 @@ test('source origin excludes ignored cache copies before limiting results and re
     assert.equal(result.runtime_identity_verified, false);
     if (git) {
       assert.equal(result.locations.find((v) => v.file === 'Main.ets').tracked, true);
+      assert.match(result.locations.find(v => v.file === 'Main.ets').commit,/^[a-f0-9]{40,64}$/);
+      const child = path.join(directory,'.cache','copy');
+      fs.mkdirSync(path.join(child,'build'),{recursive:true});
+      for(const file of ['Main.ets','build/Copied.ets']) fs.writeFileSync(path.join(child,file), 'Text("View").id( "btn.1" )');
+      const nested = await call('code',{action:'origin',project:child,key:'btn.1'});
+      assert.deepEqual(nested.locations.map(item=>[item.file,item.tracked,item.commit]),[['Main.ets',null,null]]);
+      assert.equal((await call('code',{action:'origin',project:child,key:'btnX1'})).total,0);
       assert.equal(result.locations.find((v) => v.file === 'New source.ets').tracked, false);
     }
     const explicit = await call('code', { action: 'origin', project: directory, file: '.cache/0.ets', line: 1 });
@@ -232,6 +239,28 @@ test('recording and absent or incompatible baselines remain distinct from pass',
 test('missing requested metric cannot become a pass or a measured regression', async () => {
   const { report } = await verify({ schema: 1, checks: [{ ...check('measurement', 'passed'), max: { missing: 10 } }] });
   assert.equal(report.verdict, 'inconclusive'); assert.deepEqual(report.results[0].detail.missing_metrics, ['missing']);
+});
+
+test('partial measurements do not produce a baseline or lose earlier samples on error', async () => {
+  const repeat = (id, second) => {
+    const marker = JSON.stringify(path.join(work, id + '.marker'));
+    const script = `const fs = require('node:fs'); if(fs.existsSync(${marker})) { ${second} } else {
+      fs.writeFileSync(${marker},'1'); console.log(JSON.stringify({verdict:'passed',metrics:{bytes:18, time:27}})) }`;
+    return { id, type: 'command', command: cmd(script), repeats: 2, baseline: id };
+  };
+  const { report } = await verify({ schema: 1, checks: [
+    repeat('partial', 'console.log(JSON.stringify({verdict:"passed",metrics:{bytes:23}}))'),
+    repeat('interrupted', 'console.log("invalid")'),
+  ] }, { baseline_mode: 'record' });
+  const [partial, interrupted] = report.results;
+  assert.equal(partial.verdict, 'inconclusive');
+  assert.equal(partial.detail.baseline, undefined);
+  assert.deepEqual(partial.detail.missing_metrics, ['time']);
+  assert.deepEqual(Object.keys(partial.detail.measurement.metrics), ['bytes']);
+  assert.equal(interrupted.verdict, 'failed');
+  assert.equal(interrupted.detail.code, 'COMMAND_FAILED');
+  assert.deepEqual([interrupted.detail.completed_samples, interrupted.detail.requested_samples], [1, 2]);
+  assert.equal(interrupted.detail.samples[0].metrics.time, 27);
 });
 
 test('headless CLI exits zero only for a complete passing verdict', () => {

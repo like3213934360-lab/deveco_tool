@@ -4,7 +4,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { test } from "node:test";
 import { app, sha } from "../support/acceptance.mjs";
-import { renderWindowReferences, screenInsets } from "../support/design-window.mjs";
+import { differentPixels, renderWindowReferences, screenInsets } from "../support/design-window.mjs";
 
 const referenceMode = process.env.E2E_DESIGN_REFERENCE ?? "source";
 assert.ok(["source", "window"].includes(referenceMode), "E2E_DESIGN_REFERENCE must be source or window");
@@ -45,7 +45,8 @@ for (const { name, width, height } of fixtures) test(name + " " + candidate + " 
   const routes = path.join(project, "entry/src/main/resources/base/profile/main_pages.json"), oldRoutes = fs.readFileSync(routes);
   const plan = path.join(directory, "design.json");
   fs.writeFileSync(plan, JSON.stringify({ module: "entry", page: "Index", replace_sha256: sha(original),
-    source: { format: "html", file: "layout.html", viewport, scale: screen.vpr } }));
+    source: { format: "html", file: "layout.html", viewport, scale: screen.vpr,
+      ...(insets && { window: { width_px: screen.width, height_px: screen.height, top_px: insets.top, bottom_px: insets.bottom } }) } }));
   const exportStart = performance.now();
   const capture = (await job("project", { action: "export_page", project, plan, output: path.join(directory, "capture"), wait: 0 })).result;
   const exportMs = Math.round(performance.now() - exportStart);
@@ -177,12 +178,30 @@ for (const { name, width, height } of fixtures) test(name + " " + candidate + " 
         t.diagnostic(`${label}: upstream first-frame score ${result.score}/100 (system bands ${result.ignored_top_px}/${result.ignored_bottom_px} px)`);
         if (windowRefs) {
           const reference = windowRefs[theme.scheme];
+          const staged = path.join(capture.output, theme.window_reference.file);
+          assert.equal(sha(fs.readFileSync(staged)), theme.window_reference.sha256);
           const windowResult = await call("ui", { action: "visual", reference_image: reference.file, candidate_image: shot, score_script: script });
           assert.equal(windowResult.reference_sha256, reference.sha256);
           assert.equal(windowResult.candidate_sha256, result.candidate_sha256);
+          assert.equal(windowResult.aspect_mismatch, false);
+          assert.deepEqual(windowResult.reference_size, windowResult.candidate_size);
           assert.deepEqual([windowResult.ignored_top_px, windowResult.ignored_bottom_px], [result.ignored_top_px, result.ignored_bottom_px]);
           t.diagnostic(`${label}: upstream window-reference score ${windowResult.score}/100`);
           if (windowResult.score < 80) issues.push("upstream window-reference score " + windowResult.score + " < 80");
+          if (theme.window_reference.sha256 !== reference.sha256) {
+            const pixels = differentPixels(reference.file, staged);
+            t.diagnostic(`${label}: independent browser and exported reference differ at ${pixels} full-frame pixels`);
+            assert.ok(pixels * 10000 <= screen.width * screen.height, "More than 0.01% of the full reference frame changed");
+            const parity = await call("ui", { action: "visual", reference_image: reference.file, candidate_image: staged, score_script: script });
+            assert.equal(parity.reference_sha256, reference.sha256);
+            assert.equal(parity.candidate_sha256, theme.window_reference.sha256);
+            assert.equal(parity.score, 100, "The two reference renderings must score 100/100");
+            const exported = await call("ui", { action: "visual", reference_image: staged, candidate_image: shot, score_script: script });
+            assert.equal(exported.reference_sha256, theme.window_reference.sha256);
+            assert.equal(exported.candidate_sha256, result.candidate_sha256);
+            t.diagnostic(`${label}: upstream exported-reference score ${exported.score}/100`);
+            if (exported.score < 80) issues.push("upstream exported-reference score " + exported.score + " < 80");
+          }
         } else if (result.score < 80) issues.push("upstream first-frame score " + result.score + " < 80");
       }
       if (issues.length) problems.push(label + ": " + issues.join(", "));

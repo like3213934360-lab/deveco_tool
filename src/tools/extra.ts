@@ -5,6 +5,7 @@ import { startAndWait } from "./jobs.js";
 
 export const signTool = tool({
   name: "sign",
+  focused: "verify: file. Local sign: file, out and project signingConfigs or explicit material. auto uses cloud credentials and quota, registers debug devices and writes config. Existing config needs force. Interrupted cloud mutations require reconciliation. TEAM_AMBIGUOUS: ask the user. Inspect discover before AGC writes.",
   title: "App signing",
   description: [
     "auto: debug (default) registers connected devices; release skips them, writes <product>_release, keeps product default. Needs developer auth and free cert quota. Existing config needs force=true; old material retained. Interrupted cloud mutations require reconciliation.",

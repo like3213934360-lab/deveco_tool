@@ -13,6 +13,7 @@ interface Entry<T extends Closable> {
   value: Promise<T>;
   timer?: NodeJS.Timeout;
   active: number;
+  idleUntil?: number;
 }
 
 export class SessionPool<T extends Closable> {
@@ -36,13 +37,16 @@ export class SessionPool<T extends Closable> {
       entry.value.catch(() => { if (this.entries.get(key) === created) this.entries.delete(key); });
     }
     clearTimeout(entry.timer);
+    entry.idleUntil = undefined;
     entry.active++;
     try {
       return await fn(await entry.value);
     } finally {
       entry.active--;
       if (entry.active === 0 && this.entries.get(key) === entry) {
-        entry.timer = setTimeout(() => void this.close(key).catch(reportCleanup), this.idleMs());
+        const ttl = this.idleMs();
+        entry.idleUntil = Date.now() + ttl;
+        entry.timer = setTimeout(() => void this.close(key).catch(reportCleanup), ttl);
         entry.timer.unref();
       }
     }
@@ -74,6 +78,18 @@ export class SessionPool<T extends Closable> {
     if (entry && (await entry.value.catch(() => undefined)) === value && this.entries.get(key) === entry) await this.close(key).catch(reportCleanup);
   }
 
+  snapshot() {
+    const active = [...this.entries.values()].filter(e => e.active).length;
+    return { limit: this.limit, active, idle: this.entries.size - active, closing: this.retiring.size,
+      idle_remaining_ms: [...this.entries.values()].flatMap(e => e.idleUntil ? [Math.max(0, e.idleUntil - Date.now())] : []).sort((a, b) => a - b) };
+  }
+
+  async releaseIdle() {
+    const eligible = [...this.entries].filter(([, entry]) => !entry.active);
+    await finishClosing(eligible.map(([key]) => this.close(key)));
+    return eligible.length;
+  }
+
   async closeAll() {
     await finishClosing([...this.retiring.values(), ...this.keys().map(key => this.close(key))]);
   }
@@ -100,9 +116,23 @@ function reportCleanup(error: unknown) {
 }
 
 const pools = new Set<SessionPool<any>>();
-export function pool<T extends Closable>(limit?: number, idleMs?: () => number) {
+type Cache = "arkts_checker" | "language_server" | "design_browser" | "input_scanner";
+const caches = new Map<Cache, SessionPool<Closable>>();
+export function cacheStatus() {
+  return Object.fromEntries([...caches].map(([name, pool]) => [name, pool.snapshot()]));
+}
+
+/** Only disposable worker caches opt in. A paused debugger or a live preview belongs to its caller. */
+export async function releaseIdle() {
+  const released: Partial<Record<Cache, number>> = {};
+  await finishClosing([...caches].map(async ([name, pool]) => { released[name] = await pool.releaseIdle(); }));
+  return { scope: "current MCP process", released, remaining: cacheStatus() };
+}
+
+export function pool<T extends Closable>(limit?: number, idleMs?: () => number, cache?: Cache) {
   const created = new SessionPool<T>(limit, idleMs);
   pools.add(created);
+  if (cache) caches.set(cache, created);
   return created;
 }
 export async function closeAllSessions() {

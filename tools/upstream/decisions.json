@@ -7,7 +7,7 @@
     "  '<tool> [param] [param=value] ...'  checked against the live tools/list schema. Dotted paths name nested fields. A nested field=value must advertise that enum value or constant.",
     "  'cli:<text>'  src/cli.ts must contain the text;  'prompt:<name>' / 'skill:<name>'  must be served by the MCP server"
   ],
-  "upstream_rev": {"deveco-code":"2f0922f2add4b7b7930b6b2ca512f356a12fb283","deveco-cli":"4dc6efcadb915829d4cf11d22171b4eb8bd37cba"},
+  "upstream_rev": {"deveco-code":"11700bebb1ae0be9760e5bd7522a785c18f9c024","deveco-cli":"80f773133ebfda268832a14913268f6d1cb96aba"},
   "items": {
     "cli:cmd:device connect": {"status":"skip","reason":"Wireless HDC connection management stays with the host. MCP uses already connected targets."},
     "cli:cmd:device connect:arg:address": {"status":"skip","reason":"Wireless HDC connection management stays with the host. MCP uses already connected targets."},
@@ -120,7 +120,6 @@
     "cli:cmd:profiler mem-analyzer trace:opt:--top-n": {"status":"full","to":"device action=memory memory.kind=trace memory.top_n","reason":"memory.top_n specifies the number of ranked results."},
     "cli:cmd:profiler mem-analyzer trace:opt:--parse-only": {"status":"full","to":"device action=memory memory.kind=trace memory.parse_only","reason":"memory.parse_only requests parsed JSON."},
     "cli:cmd:profiler mem-analyzer trace:opt:--format": {"status":"full","to":"device action=memory memory.kind=trace memory.format=html memory.format=json","reason":"memory.format selects structured JSON or the native HTML report."},
-    "cli:cmd:profiler mem-analyzer trace:opt:--output": {"status":"skip","reason":"The CLI accepts a destination file or directory. MCP retains the native report as an artifact for the caller to export."},
     "cli:cmd:profiler mem-analyzer trace:opt:--leaklist": {"status":"full","to":"device action=memory memory.kind=trace memory.leaklist","reason":"memory.leaklist supplies the analysis definition file."},
     "cli:cmd:profiler mem-analyzer trace:opt:--so-dir": {"status":"full","to":"device action=memory memory.kind=trace memory.so_dir","reason":"memory.so_dir specifies the directory for native symbols."},
     "cli:cmd:profiler mem-analyzer trace:opt:--auto-open": {"status":"host","reason":"Opening the exported report in a browser is a host action."},
@@ -133,7 +132,6 @@
     "cli:cmd:profiler mem-analyzer tshandle:opt:--top-n": {"status":"full","to":"device action=memory memory.kind=tshandle memory.top_n","reason":"memory.top_n specifies the number of ranked results."},
     "cli:cmd:profiler mem-analyzer tshandle:opt:--parse-only": {"status":"full","to":"device action=memory memory.kind=tshandle memory.parse_only","reason":"memory.parse_only requests parsed JSON."},
     "cli:cmd:profiler mem-analyzer tshandle:opt:--format": {"status":"full","to":"device action=memory memory.kind=tshandle memory.format=html memory.format=json","reason":"memory.format selects structured JSON or the native HTML report."},
-    "cli:cmd:profiler mem-analyzer tshandle:opt:--output": {"status":"skip","reason":"The CLI accepts a destination file or directory. MCP retains the native report as an artifact for the caller to export."},
     "cli:cmd:profiler mem-analyzer tshandle:opt:--so-dir": {"status":"full","to":"device action=memory memory.kind=tshandle memory.so_dir","reason":"memory.so_dir specifies the directory for native symbols."},
     "cli:cmd:profiler mem-analyzer tshandle:opt:--sourcemap": {"status":"full","to":"device action=memory memory.kind=tshandle memory.sourcemap","reason":"memory.sourcemap supplies ArkTS source maps."},
     "cli:cmd:profiler mem-analyzer tshandle:opt:--namecache": {"status":"full","to":"device action=memory memory.kind=tshandle memory.namecache","reason":"memory.namecache supplies ArkTS name mappings."},
@@ -147,7 +145,6 @@
     "cli:cmd:profiler mem-analyzer jsleak:opt:--mode": {"status":"full","to":"device action=memory memory.kind=jsleak memory.mode=all memory.mode=property-tag memory.mode=top-chain","reason":"memory.mode selects all, property-tag, or top-chain analysis."},
     "cli:cmd:profiler mem-analyzer jsleak:opt:--top-n": {"status":"full","to":"device action=memory memory.kind=jsleak memory.top_n","reason":"memory.top_n specifies the number of ranked results."},
     "cli:cmd:profiler mem-analyzer jsleak:opt:--format": {"status":"full","to":"device action=memory memory.kind=jsleak memory.format=html memory.format=json","reason":"memory.format selects structured JSON or the native HTML report."},
-    "cli:cmd:profiler mem-analyzer jsleak:opt:--output": {"status":"skip","reason":"The CLI accepts a destination file or directory. MCP retains the native report as an artifact for the caller to export."},
     "cli:cmd:profiler mem-analyzer jsleak:opt:--leaklist": {"status":"full","to":"device action=memory memory.kind=jsleak memory.leaklist","reason":"memory.leaklist supplies the analysis definition file."},
     "cli:cmd:profiler mem-analyzer jsleak:opt:--auto-open": {"status":"host","reason":"Opening the exported report in a browser is a host action."},
     "cli:cmd:profiler mem-analyzer jsleak:opt:--out-dir": {"status":"skip","reason":"The CLI controls its report directory. MCP retains native reports as artifacts for the caller to export."},

@@ -17,7 +17,7 @@ fs.writeFileSync(entry, [
   `export { previewFrame } from ${JSON.stringify(path.join(root, "src/domains/previewer.ts"))};`,
   `export { validatePreview, scenarios } from ${JSON.stringify(path.join(root, "src/domains/preview-input.ts"))};`,
   `export { pngGray, blankScore } from ${JSON.stringify(path.join(root, "src/domains/ui-media.ts"))};`,
-  `export { parseWindows, select, flatten, compactTree } from ${JSON.stringify(path.join(root, "src/domains/ui.ts"))};`,
+  `export { parseWindows, select, flatten, compactTree, center } from ${JSON.stringify(path.join(root, "src/domains/ui.ts"))};`,
   `export { checklist } from ${JSON.stringify(path.join(root, "src/domains/uitest.ts"))};`,
   `export { mergeCodexToml, mergeJsonConfig, installMcp } from ${JSON.stringify(path.join(root, "src/domains/hostconfig.ts"))};`,
   `export { projectAclPermissions, signedProfile } from ${JSON.stringify(path.join(root, "src/domains/sign.ts"))};`,
@@ -167,6 +167,32 @@ test("tree depth and interactivity retain their semantics and explain every omit
   assert.match(limited.tree,/2 more matching nodes/);
   assert.equal(m.compactTree(nodes,{bundle:'other'}).filtered_nodes.bundle,3);
   assert.equal(m.compactTree([]).shown_nodes,0);
+});
+
+test("only a later modal in the same window covers a control and a presence query cannot bypass it", () => {
+  const item = (type, key, attrs = {}, children = []) => ({
+    attributes: { type, key, hostWindowId:"4", bounds:"[10,20][80,80]", visible:true, ...attrs }, children
+  });
+  const nodes = m.flatten(item("Root", "root", {}, [
+    item("Button", "behind"), item("Button", "peer", {hostWindowId:"5"}),
+    item("Button", "partial", {bounds:"[0,0][85,85]"}),
+    item("SheetWrapper", "wrapper", {clickable:true}, [item("SheetPage", "sheet", {}, [
+      item("Button", "done"), item("Button", "disabled", {enabled:false}), item("Button", "hidden", {visible:false})
+    ])])
+  ]));
+  const find = (key, state) => m.select(nodes, {key,state});
+  assert.equal(find("behind").length,0);
+  assert.equal(find("behind","covered")[0].covered_by.type,"SheetPage");
+  assert.equal(find("partial")[0].covered_by.extent, "center");
+  assert.equal(find("peer","actionable").length,1);
+  assert.equal(find("done","actionable").length,1);
+  assert.equal(find("disabled","actionable").length,0);
+  assert.equal(find("hidden","present").length,1);
+  assert.throws(()=>m.center(find("behind","present")[0]),{code:"UI_OCCLUDED"});
+  assert.throws(()=>m.center(find("disabled")[0]),{code:"UI_NOT_ACTIONABLE"});
+  const many = m.flatten(item("Root", "root", {}, [item("Button", "behind"), item("Dialog", "cover"),
+    ...Array.from({length:20},(_,i)=>item("Popup", "other"+i, {bounds:"[200,200][240,240]"}))]));
+  assert.equal(m.select(many,{key:"behind",state:"covered"})[0].covered_by.type,"Dialog");
 });
 
 test("UI selectors combine semantic attributes, text modes, subtree and negative indices", () => {
@@ -824,6 +850,11 @@ test("native crash and freeze keep fault-thread and app-frame attribution", () =
     "#01 at onClick (phone|phone|1.0.0|src/main/ets/pages/Index.ts:80:5)",
   ].join("\n");
   const pf = m.parseCrash(freeze, "appfreeze-com.dream.toollist-20020075-20261002112233.log");
+  const hsp = "Reason:Signal:SIGABRT\nLastFatalMessage:[runtime] load hsp failed, hsp name:example.provider/Shared, errorMsg:Get shared HspPath failed, private payload";
+  const failed = m.parseCrash(hsp,"cppcrash-org.demo-1-20260701121212.log");
+  assert.deepEqual(failed.failed_dependency, { kind:"hsp", bundle:"example.provider", module:"Shared", stage:"lookup" });
+  assert.ok(!JSON.stringify(failed).includes("private payload"));
+  assert.equal(m.parseCrash("Reason:Signal:SIGSEGV\nHiLog:\n"+hsp).failed_dependency,undefined);
   assert.equal(pc.type, "cppcrash"); assert.equal(pc.kind, "SIGSEGV"); assert.equal(pc.frames.length, 2); assert.ok(pc.app_frames.length >= 1);
   assert.equal(pf.type, "appfreeze"); assert.equal(pf.kind, "THREAD_BLOCK_6S"); assert.ok(pf.app_frames.length >= 1);
 });
@@ -922,6 +953,10 @@ test("package selection requires matching payloads, independent of output timest
   fs.rmSync(secondSignature);
   fs.rmSync(signed);
   assert.equal((await m.buildOutputs(project))[0].path, unsigned);
+  assert.equal((await m.buildOutputs(project))[0].signature, "unsigned_name");
+  fs.writeFileSync(path.join(dir, "library.har"), "archive");
+  const [library] = await m.buildOutputs(project, "assembleHar");
+  assert.equal(library.signed, false); assert.equal(library.signature, "not_applicable");
   fs.mkdirSync(path.join(out, "build/outputs/default"), { recursive: true });
   fs.writeFileSync(path.join(out, "build/outputs/default/wrong.app"), "different product");
   assert.deepEqual(await m.buildOutputs(project, "assembleApp"), []);
@@ -1032,8 +1067,8 @@ test('checker confirms repeated component arguments against every same-name decl
     return read(file, ...args);
   });
   for (const calls of [1, 9]) {
-    fs.writeFileSync(caller, '@Builder\nroute() {\n Card()\n}\n.navDestination(this.route)\n' + 'Card({ value: 1 })\n'.repeat(calls));
-    for (const [name, rootNode] of [['Other', 'Column'], ['Card', 'NavDestination']]) {
+    fs.writeFileSync(caller, '@Builder\nroute() {\n Card()\n}\n.navDestination(this.route)\n' + 'Card({ action: (count: number,\n value: string): void => {}, nested: [{value:1}], value: 1 })\n'.repeat(calls) + 'Card({ cb: (id: number, value: number) => ({value:2}) })\n');
+    for (const [name, rootNode] of [['Other', 'Column'], ['Other', 'HdsNavDestination'], ['Card', 'NavDestination']]) {
       fs.writeFileSync(alias, `@Component\nstruct ${name} {\n @Param value: number = 0\n}`);
       fs.writeFileSync(card, `@ComponentV2\nstruct Card {\n value: number = 0\n build() {\n ${rootNode}() {}\n }\n}`);
       unrelatedReads = 0;
@@ -1042,7 +1077,7 @@ test('checker confirms repeated component arguments against every same-name decl
       assert.deepEqual(issues.map(d => d.rule), Array(name === 'Card' ? 0 : calls).fill('regular-property-init'));
       assert.ok(unrelatedReads <= 1, 'more calls should not rescan unrelated declarations');
       const components = new Map([['Column', 'container'], ['NavDestination', 'container']]);
-      assert.equal(validateNavDestinationRoot([caller], project, components, files).length, rootNode === 'NavDestination' ? 0 : 1);
+      assert.equal(validateNavDestinationRoot([caller], project, components, files).length, rootNode === 'Column' ? 1 : 0);
       failNextAliasRead = true;
       assert.throws(() => validateRegularPropertyInit([caller], project, files), /temporarily unreadable declaration/);
       assert.deepEqual(validateRegularPropertyInit([caller], project, files), issues);
@@ -1129,6 +1164,22 @@ test("HTML capture accepts static CSS and rejects active markup before starting 
     assert.throws(() => m.checkStaticHtml(html), { code: "CAPABILITY_UNAVAILABLE" });
   }
   assert.throws(() => m.checkStaticHtml("<div>".repeat(70)), { code: "INVALID_INPUT" });
+});
+
+test("design scope checks the full input before isolating one screen and enforces the rendered budget", () => {
+  const selected = '<section id="settings"><div data-width="small"><div class="app">sample</div></div></section>';
+  const large = selected + '<p class="app">different</p>'.repeat(3010);
+  const path = "#settings [data-width=small] .app";
+  assert.throws(() => m.checkStaticHtml(large), /3000/);
+  assert.throws(() => m.checkStaticHtml(large, ".app"), { code: "CONFLICT" });
+  assert.throws(() => m.checkStaticHtml(large, ".missing"), { code: "NOT_FOUND" });
+  assert.throws(() => m.checkStaticHtml(large + '<script>run()</script>', path), { code: "CAPABILITY_UNAVAILABLE" });
+  assert.throws(() => m.checkStaticHtml('<main id="one">' + large + '</main>', "#one"), /3000/);
+  const { source, selection } = m.checkStaticHtml(large, path);
+  assert.ok(selection.source_elements > 3000);
+  assert.match(source, /sample/);
+  assert.doesNotMatch(source, /different/);
+  assert.equal(m.checkStaticHtml(large, undefined, true).catalog.total, 2);
 });
 
 test("HTML export without its selected browser fails without staging a candidate", async t => {

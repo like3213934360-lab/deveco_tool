@@ -328,7 +328,38 @@ export async function startRecording(target: string, signal?: AbortSignal) {
     "Inspect device recorder logs and consent/setup UI. No video is verified; do not blindly repeat record_start");
 }
 
+// Restrict evidence to this filename, recorder process and request. Never return raw log lines.
+export function recorderFailure(output: string, file: string) {
+  let request: { pid: string; at: number } | undefined;
+  for (const line of output.split(/\r?\n/)) {
+    const row = /^(\d+\.\d+)\s+(\d+)\s+\d+\s+\w\s+\w+\/com\.huawei\.hmos\.screenrecorder\/\[ScreenRecorder\]:\s+(.*)$/.exec(line);
+    if (!row) continue;
+    const [, time, pid, message] = row;
+    const start = /onRequest with fileName:\s*(.*)$/.exec(message!);
+    if (start) {
+      request = start[1] === file ? { pid: pid!, at: Number(time) } : undefined;
+      continue;
+    }
+    if (!request || request.pid !== pid || Number(time) < request.at || Number(time) - request.at > 30) continue;
+    const failed = /AvScreenCaptureRecorder startRecording, error code:\s*(-?\d+), message:\s*StartRecording AVRecorder Prepare failed\.?$/.exec(message!);
+    if (failed) return { phase: "prepare", platform_code: failed[1], source: "ScreenRecorder" };
+  }
+}
+
+async function explainExportFailure(target: string, file: string, signal?: AbortSignal) {
+  try {
+    const logs = await shell(target, ["hilog", "-T", "[ScreenRecorder]", "-v", "epoch", "-z", "256"], signal, 5000);
+    if (logs.code || logs.truncated || logs.stderr) return { status: "unavailable", exit_code: logs.code };
+    const match = recorderFailure(logs.stdout, file);
+    return match ? { status: "matched", ...match } : { status: "no_match" };
+  } catch (error) {
+    signal?.throwIfAborted();
+    return { status: "unavailable", error: errorResult(error).code };
+  }
+}
+
 export async function stopRecording(target: string, options: { discard?: boolean; external?: boolean; save_path?: string } = {}, signal?: AbortSignal) {
+  const stopRequested = Date.now();
   const current = await session(target);
   if (current) {
     const identity = await recordingIdentity(target, signal);
@@ -352,6 +383,7 @@ export async function stopRecording(target: string, options: { discard?: boolean
   }
   invariant(await waitRecorderIdle(target, 10000, signal, current.recorder), "UI_RECORD_FAILED", "Recorder has not stopped; session retained, stop toggle will not be repeated");
   if (options.discard) { await setSession(target, undefined, current.name); return { stopped: true, discarded: current.name, note: "Any media file remains in the device gallery" }; }
+  const idle = Date.now();
   // The file appears in the media library after the recorder finalizes it.
   let uri: string | undefined;
   for (let i = 0; i < 20 && !uri; i++) {
@@ -364,14 +396,24 @@ export async function stopRecording(target: string, options: { discard?: boolean
   const id = `a_${crypto.randomBytes(8).toString("hex")}`;
   const staging = `/data/local/tmp/${id}-${current.name}`;
   const local = path.join(artifactDir(), `${id}.mp4`);
-  let failure: unknown;
+  let failure: unknown, video: Awaited<ReturnType<typeof mp4Video>>;
+  const found = Date.now();
+  let exportedAt = 0, transferred = 0;
   try {
     const exported = await shell(target, ["mediatool", "recv", uri, staging], signal, 120000);
-    invariant(exported.code === 0 && exported.stdout.includes(staging) && !/\[FAIL\]|\berror\b/i.test(exported.stdout + exported.stderr), "UI_RECORD_FAILED", `Export failed: ${(exported.stdout + exported.stderr).trim().slice(0, 400)}`,
-      { file: current.name, uri }, "Session retained; no video recovered. An unreadable or empty source is not proof that media export is unsupported. Inspect recorder/media logs before retrying; discard=true explicitly releases the receipt");
+    const output = exported.stdout + exported.stderr;
+    if (exported.code !== 0 || !exported.stdout.includes(staging) || /\[FAIL\]|\berror\b/i.test(output)) {
+      const recorder = await explainExportFailure(target, current.name, signal);
+      const reason = "platform_code" in recorder ? `Recorder preparation failed (${recorder.platform_code}). ` : "";
+      throw new ToolError("UI_RECORD_FAILED", `${reason}Export failed: ${output.trim().slice(0, 400)}`,
+        { file: current.name, uri, recorder }, "Session retained; no video recovered. An unreadable source alone cannot establish recorder support. Inspect the recorder evidence before retrying; discard=true explicitly releases the receipt");
+    }
+    exportedAt = Date.now();
     const transfer = await hdc(["-t", target, "file", "recv", staging, local], signal, 120000, true);
     invariant(fileTransferCompleted(transfer), "UI_RECORD_FAILED", "Recording transfer was not confirmed; session retained");
-    invariant(await mp4Video(local, signal), "UI_RECORD_FAILED", "Export is not a finalized MP4 video; recording session retained");
+    transferred = Date.now();
+    video = await mp4Video(local, signal);
+    invariant(video, "UI_RECORD_FAILED", "Missing finalized MP4 video track or duration; recording session retained");
   } catch (error) {
     failure = error;
   }
@@ -384,7 +426,9 @@ export async function stopRecording(target: string, options: { discard?: boolean
   const copy = options.save_path ? await saveCopy(local, options.save_path) : undefined;
   const artifact = await commitArtifact(id, local, "video/mp4");
   await setSession(target, undefined, current.name);
-  return { saved: copy ?? local, bytes: artifact.bytes, seconds: Math.round((Date.now() - current.started) / 1000), artifact_id: artifact.artifact_id };
+  return { saved: copy ?? local, bytes: artifact.bytes, seconds: video!.seconds, artifact_id: artifact.artifact_id,
+    timings_ms: { session_before_stop: stopRequested - current.started, stop: idle - stopRequested, lookup: found - idle,
+      export: exportedAt - found, transfer: transferred - exportedAt, finalize: Date.now() - transferred } };
 }
 
 /** A filename must resolve to exactly one media entry; never select the first ambiguous URI. */
@@ -397,49 +441,60 @@ export function recordingUri(output: string) {
   return uris[0];
 }
 
-/** Container sanity check; codec playback is verified separately on the target environment. */
+/** Read a finalized video track's media time. Skip media payloads, including extended-size boxes. */
 export async function mp4Video(file: string, signal?: AbortSignal) {
   const handle = await fs.promises.open(file, "r");
   try {
-    const header = Buffer.allocUnsafe(16), metadata = Buffer.allocUnsafe(65536);
     const { size: length } = await handle.stat();
-    let format = false, samples = false, video = false;
-    const read = async (buf: Buffer, size: number, offset: number) => {
-      let total = 0;
-      while (total < size) {
+    const bytes = Buffer.allocUnsafe(32);
+    let budget = 4096, format = false, samples = false, seconds: number | undefined;
+    const read = async (offset: number, size: number) => {
+      for (let n = 0; n < size;) {
         signal?.throwIfAborted();
-        const { bytesRead } = await handle.read(buf, total, size - total, offset + total);
+        const { bytesRead } = await handle.read(bytes, n, size - n, offset + n);
         if (!bytesRead) return false;
-        total += bytesRead;
+        n += bytesRead;
       }
       return true;
     };
-    for (let offset = 0; offset < length;) {
-      if (length - offset < 8 || !await read(header, Math.min(16, length - offset), offset)) return false;
-      let size = header.readUInt32BE(0), headerBytes = 8;
-      if (size === 1) {
-        if (length - offset < 16) return false;
-        const extended = header.readBigUInt64BE(8);
-        if (extended > BigInt(Number.MAX_SAFE_INTEGER)) return false;
-        size = Number(extended); headerBytes = 16;
-      }
-      if (size === 0) size = length - offset;
-      if (size < headerBytes || size > length - offset) return false;
-      const end = offset + size, type = header.toString("ascii", 4, 8);
-      if (type === "ftyp") format = true;
-      if (type === "mdat" && size > headerBytes) samples = true;
-      if (type === "moov" && !video) {
-        for (let pos = offset + headerBytes; end - pos >= 4;) {
-          const n = Math.min(metadata.length, end - pos);
-          if (!await read(metadata, n, pos)) return false;
-          if (metadata.subarray(0, n).includes("vide")) { video = true; break; }
-          if (pos + n === end) break;
-          pos += n - 3; // A video handler marker may straddle chunks.
+    async function scan(start: number, end: number, parent: "file" | "moov" | "trak" | "mdia"): Promise<boolean> {
+      let handler: string | undefined, duration: number | undefined;
+      for (let offset = start; offset < end;) {
+        if (--budget < 0 || end - offset < 8 || !await read(offset, 8)) return false;
+        const type = bytes.toString("latin1", 4, 8);
+        let size = bytes.readUInt32BE(), header = 8;
+        if (size === 1) {
+          if (end - offset < 16 || !await read(offset + 8, 8)) return false;
+          size = Number(bytes.readBigUInt64BE());
+          header = 16;
+        } else if (size === 0) size = end - offset;
+        if (!Number.isSafeInteger(size) || size < header || size > end - offset) return false;
+        const body = offset + header, available = size - header;
+        if (parent === "file" && type === "ftyp" && available >= 4) format = true;
+        if (parent === "file" && type === "mdat" && available) samples = true;
+        if ((parent === "file" && type === "moov") || (parent === "moov" && type === "trak") || (parent === "trak" && type === "mdia")) {
+          if (!await scan(body, offset + size, type)) return false;
+        } else if (parent === "mdia" && type === "hdlr") {
+          if (handler || available < 12 || !await read(body, 12)) return false;
+          handler = bytes.toString("latin1", 8, 12);
+        } else if (parent === "mdia" && type === "mdhd") {
+          if (duration !== undefined || available < 20 || !await read(body, Math.min(32, available))) return false;
+          const v = bytes[0];
+          if (v !== 0 && v !== 1 || v === 1 && available < 32) return false;
+          const scale = bytes.readUInt32BE(v ? 20 : 12);
+          const ticks = v ? Number(bytes.readBigUInt64BE(24)) : bytes.readUInt32BE(16);
+          duration = scale && Number.isSafeInteger(ticks) && (v || ticks !== 0xffffffff) ? ticks / scale : 0;
         }
+        offset += size;
       }
-      offset = end;
+      if (handler === "vide") {
+        if (!duration || seconds !== undefined) return false;
+        seconds = duration;
+      }
+      return true;
     }
+    const valid = await scan(0, length, "file");
     signal?.throwIfAborted();
-    return format && samples && video && (await handle.stat()).size === length;
+    return valid && format && samples && seconds && (await handle.stat()).size === length ? { seconds } : undefined;
   } finally { await handle.close(); }
 }

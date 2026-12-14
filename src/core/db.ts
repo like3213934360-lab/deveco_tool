@@ -23,6 +23,15 @@ CREATE TABLE IF NOT EXISTS jobs (
   updated INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS jobs_updated ON jobs(updated);
+CREATE TABLE IF NOT EXISTS job_timing (
+  job_id TEXT PRIMARY KEY,
+  attempt INTEGER,
+  started INTEGER NOT NULL,
+  finished INTEGER,
+  prior_ms INTEGER
+);
+CREATE TRIGGER IF NOT EXISTS job_timing_cleanup AFTER DELETE ON jobs
+BEGIN DELETE FROM job_timing WHERE job_id=old.id; END;
 CREATE TABLE IF NOT EXISTS effects (
   job_id TEXT NOT NULL,
   step TEXT NOT NULL,
@@ -112,7 +121,7 @@ async function openState(signal: AbortSignal) {
     await waitForSqlite(() => handle.exec("PRAGMA busy_timeout=0; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=OFF;"), signal);
     await writeTransaction(handle, () => handle.exec(schema), signal);
     // An existing table can be unreadable even when CREATE IF NOT EXISTS succeeds.
-    for (const t of ["jobs", "effects", "events", "artifacts", "audit_events", "credentials", "exported_files", "retention_failures", "retention_pins", "kv", "ui_tests"])
+    for (const t of ["jobs", "job_timing", "effects", "events", "artifacts", "audit_events", "credentials", "exported_files", "retention_failures", "retention_pins", "kv", "ui_tests"])
       handle.prepare(`SELECT 1 FROM ${t} LIMIT 1`).get();
     return handle;
   } catch (error) {

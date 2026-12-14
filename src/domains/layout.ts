@@ -14,12 +14,20 @@ import type { UiNode, WindowInfo } from "./ui.js";
  */
 
 // Previewer can report text presence without retaining the content in a job receipt.
-export type LayoutNode = Pick<UiNode, "i" | "parent" | "type" | "key" | "rect" | "clickable" | "visible"> &
-  { text: string | boolean; bundle?: string | null; source?: Source };
-export interface LayoutIssue { source?: Source; other_source?: Source; rule: "offscreen" | "overlap" | "clipped" | "collapsed" | "tiny_target"; element: string; bounds: number[]; other?: string; other_bounds?: number[]; detail?: string }
+export type LayoutNode = Pick<UiNode, "i" | "parent" | "type" | "key" | "rect" | "clickable" | "visible" | "covered_by"> &
+  { text: string | boolean; bundle?: string | null; window?: string | null; source?: Source };
+export interface LayoutIssue { source?: Source; other_source?: Source; rule: "offscreen" | "overlap" | "clipped" | "collapsed" | "tiny_target" | "placeholder" | "system_bar"; element: string; bounds: number[]; other?: string; other_bounds?: number[]; detail?: string }
 
 const SCROLL = /^(Scroll|List|ListItem|ListItemGroup|Grid|GridItem|WaterFlow|FlowItem|Swiper|Tabs|TabContent|Refresh|ArcList)$/;
 export const isScrollContainer = (type: string) => SCROLL.test(type);
+/** Caller opts into literal display checks. Keep content and application semantics out of findings. */
+export function placeholder(value: string) {
+  if (value.length > 512) return;
+  if (/(?:^|[^\w])(?:NaN|[+-]?Infinity)(?!\w)/.test(value)) return "non_finite_number";
+  if (/^\s*(?:undefined|null)\s*$/.test(value) || value.includes("[object Object]")) return "unresolved_value";
+  if (/^\s*(?:\$r\(['"](?:app|sys)\.[\w.]+['"]\)|\$\{[\w.]+\}|\$string:[\w.]+)\s*$/.test(value)) return "unresolved_reference";
+}
+
 function label(n: LayoutNode) {
   if (typeof n.text === "boolean") return `${n.type} ${n.key}`;
   return `${n.type}${n.text ? ` "${n.text.slice(0, 30)}"` : n.key ? ` key=${n.key}` : ` #${n.i}`}`;
@@ -27,13 +35,56 @@ function label(n: LayoutNode) {
 const box = (n: LayoutNode) => [n.rect!.x1, n.rect!.y1, n.rect!.x2, n.rect!.y2];
 const area = (r: { x1: number; y1: number; x2: number; y2: number }) => Math.max(0, r.x2 - r.x1) * Math.max(0, r.y2 - r.y1);
 
+type Display = { width: number; height: number };
+type BarScope = { display: number; window?: number; bundle?: string };
+
+/** System windows and the unmerged component tree use absolute display pixels.
+ * Window type 2111 can also cover the entire display. Only use measured edge strips. */
+export function barEvidence(windows: WindowInfo[], screen: Display, scope: BarScope, nodes: LayoutNode[], reader: "inspector" | "unmerged") {
+  const visible = windows.filter(w => w.visible && w.display === scope.display);
+  const bands = visible.flatMap(w => {
+    if (!w.bounds || (w.type !== 2108 && w.type !== 2111)) return [];
+    const [x, y, width, height] = w.bounds;
+    const status = w.type === 2108;
+    if (x !== 0 || width !== screen.width || !height || height >= screen.height / 2 ||
+        (status ? y !== 0 : y! + height !== screen.height)) return [];
+    return [{ id: w.id, edge: status ? "status" : "gesture", top: y!, bottom: y! + height }];
+  });
+  const app = visible.filter(w => w.type < 2000 && (scope.window !== undefined ? w.id === scope.window : w.focused));
+  const window = app.length === 1 ? app[0]!.id : undefined;
+  const byIndex = new Map(nodes.map(n => [n.i, n]));
+  const candidates = window === undefined ? [] : nodes.filter(n => {
+    if (!n.rect || n.covered_by || n.visible === false || !(n.text || n.clickable) || !area(n.rect)) return false;
+    if (reader !== "inspector" && (n.window !== String(window) || scope.bundle && n.bundle !== scope.bundle)) return false;
+    const cx = (n.rect.x1 + n.rect.x2) / 2, cy = (n.rect.y1 + n.rect.y2) / 2;
+    if (cx < 0 || cx >= screen.width || cy < 0 || cy >= screen.height) return false;
+    // Both readers can retain labels beyond the scrollport with visible=true.
+    for (let i = n.parent; i !== null; i = byIndex.get(i)?.parent ?? null) {
+      const parent = byIndex.get(i), r = parent?.rect;
+      if (r && isScrollContainer(parent!.type) && (cx < r.x1 || cx >= r.x2 || cy < r.y1 || cy >= r.y2)) return false;
+    }
+    return true;
+  });
+  const reason = !bands.length ? "no_visible_edge_bands" : !candidates.length ? "no_identified_app_content" : undefined;
+  return { candidates, summary: { reader, display: scope.display, window, bands, checked: candidates.length,
+    status: reason ? "unavailable" : "measured", reason } };
+}
+
+export async function readBars(target: string, scope: BarScope, screen: Display, signal: AbortSignal, windows?: WindowInfo[]) {
+  const { dumpTree, listWindows } = await import("./ui.js");
+  const [nodes, inventory] = await Promise.all([
+    dumpTree(target, signal, { display: scope.display, unmerged: true }), windows ?? listWindows(target, true, signal)
+  ]);
+  return barEvidence(inventory, screen, scope, nodes, "unmerged");
+}
+
 /**
  * screen: window size in px; density: px per vp (deviceInfo VirtualPixelRatio, e.g. 3.5).
  * bundle: only the app's own elements (system bars and launcher are not the app's layout). Pure.
  */
-export function checkLayout(nodes: LayoutNode[], screen: { w: number; h: number; x?: number; y?: number }, options: { bundle?: string; density?: number; limit?: number; min_target_vp?: number; strict_targets?: boolean } = {}) {
+export function checkLayout(nodes: LayoutNode[], screen: { w: number; h: number; x?: number; y?: number }, options: { bundle?: string; density?: number; limit?: number; bars?: ReturnType<typeof barEvidence>; text_checks?: boolean; min_target_vp?: number; strict_targets?: boolean } = {}) {
   const byIndex = new Map(nodes.map((n) => [n.i, n]));
-  const own = nodes.filter((n) => n.rect && n.visible !== false && (!options.bundle || n.bundle === options.bundle));
+  const own = nodes.filter((n) => n.rect && n.covered_by?.extent !== "full" && n.visible !== false && (!options.bundle || n.bundle === options.bundle));
   const inScroll = (n: LayoutNode) => {
     for (let p = n.parent; p !== null; p = byIndex.get(p)?.parent ?? null) if (isScrollContainer(byIndex.get(p)?.type ?? "")) return true;
     return false;
@@ -46,13 +97,22 @@ export function checkLayout(nodes: LayoutNode[], screen: { w: number; h: number;
     total++;
     counts[rule] = (counts[rule] ?? 0) + 1;
     if (issues.length < limit || limit < 0)
-      issues.push({ rule, element: label(node), bounds: box(node), ...(node.source && { source: node.source }),
+      issues.push({ rule, element: rule === "placeholder" || rule === "system_bar" ? `${node.type} #${node.i}` : label(node), bounds: box(node), ...(node.source && { source: node.source }),
         ...(other && { other: label(other), other_bounds: box(other), ...(other.source && { other_source: other.source }) }), ...(detail && { detail }) });
   }
   const interesting = own.filter((n) => n.text || n.clickable);
   const density = options.density && Number.isFinite(options.density) && options.density > 0 ? options.density : undefined;
   const { x = 0, y = 0 } = screen;
 
+  const barResult = options.bars && { bar_check: options.bars.summary };
+  if (options.bars) {
+    const { candidates, summary } = options.bars;
+    for (const n of candidates) {
+      const r = n.rect!, cy = (r.y1 + r.y2) / 2;
+      const band = summary.bands.find(b => cy >= b.top && cy < b.bottom);
+      if (band) report("system_bar", n, undefined, `Center in ${band.edge} window ${band.id} on display ${summary.display} (display px)`);
+    }
+  }
   for (const n of interesting) {
     const r = n.rect!;
     const w = r.x2 - r.x1, h = r.y2 - r.y1;
@@ -61,6 +121,10 @@ export function checkLayout(nodes: LayoutNode[], screen: { w: number; h: number;
       continue;
     }
     const out = r.x1 < x - 2 || r.x2 > x + screen.w + 2 || r.y1 < y - 2 || r.y2 > y + screen.h + 2;
+    if (options.text_checks && typeof n.text === "string" && r.x2 > x && r.y2 > y && r.x1 < x + screen.w && r.y1 < y + screen.h) {
+      const problem = placeholder(n.text);
+      if (problem) report("placeholder", n, undefined, problem);
+    }
     if (out && !inScroll(n)) report("offscreen", n, undefined, `screen ${screen.w}x${screen.h}`);
     if (n.clickable && density && (w / density < (options.min_target_vp ?? 32) || h / density < (options.min_target_vp ?? 32)) && n.type !== "Text")
       report("tiny_target", n, undefined, `${Math.round(w / density)}x${Math.round(h / density)} vp`);
@@ -113,9 +177,9 @@ export function checkLayout(nodes: LayoutNode[], screen: { w: number; h: number;
   }
 
   // Nothing of the app on screen (covered by a system dialog, still starting, crashed): no verdict.
-  if (!interesting.length) return { passed: false, checked: 0, counts, issues, error: "No elements of the app on screen (covered by a dialog, still loading, or not in front): nothing was checked" };
+  if (!interesting.length) return { ...barResult, passed: false, checked: 0, counts, issues, error: "No elements of the app on screen (covered by a dialog, still loading, or not in front): nothing was checked" };
   const missingDensity = !density && interesting.some(n => n.clickable && n.type !== "Text");
-  return { passed: !(missingDensity && options.strict_targets) && (total === 0 || (!options.strict_targets && total === counts.tiny_target)),
+  return { ...barResult, passed: !options.bars?.summary.reason && !(missingDensity && options.strict_targets) && (total === 0 || (!options.strict_targets && total === counts.tiny_target)),
     checked: interesting.length, checked_unit: "nodes", density_source: density ? "device" : "unavailable", counts,
     ...(missingDensity ? { skipped_rule: "tiny_target", hint: "Device density unavailable. Touch target size in vp could not be measured." } : {}),
     issues: limit < 0 ? issues : issues.slice(0, limit), ...(limit >= 0 && total > limit ? { more: total - limit } : {}) };
@@ -134,7 +198,9 @@ const LAYOUT_FORMS: Record<string, { device_type: string; states: string[] }> = 
 /* ------------------------------- device runs ------------------------------- */
 
 export interface LayoutInput {
-  project: string; product?: string; forms?: string[]; then_flow?: string; flow_variables?: Record<string, string>;
+  project: string; product?: string; module?: string; text_checks?: boolean; bar_checks?: boolean;
+  state_checks?: { form?: string; state?: string; visible?: import("./selectors.js").Selector; hidden?: import("./selectors.js").Selector }[];
+  forms?: string[]; then_flow?: string; flow_variables?: Record<string, string>;
   /** keep the emulators running afterwards (default: stop the ones this check started) */
   keep_running?: boolean;
   min_target_vp?: number; strict_targets?: boolean;
@@ -206,7 +272,7 @@ type MatrixState = {
   window?: string; viewport_vp?: { w: number; h: number }; screenshot?: string; tree?: string;
   error?: unknown; flow?: unknown; assertion_passed?: boolean;
 };
-type MatrixReport = { form: string; results?: MatrixState[]; error?: unknown; skipped?: string };
+type MatrixReport = { form: string; module?: string; package_sha256?: string; results?: MatrixState[]; error?: unknown; skipped?: string };
 
 /** Compare observed rule counts only. A different number of nodes can be intentional on a wider screen. */
 function compareLayouts(reports: MatrixReport[]) {
@@ -265,11 +331,18 @@ async function checkForm(form: string, input: LayoutInput, packages: string[], a
           }
           navigated = true;
         }
-        const [nodes, windows] = await Promise.all([dumpTree(target, signal), listWindows(target, false, signal)]);
+        const [nodes, windows] = await Promise.all([dumpTree(target, signal), listWindows(target, !!input.bar_checks, signal)]);
         const size = layoutViewport(nodes, app.bundle, windows, screen);
-        const check = checkLayout(nodes, size, { bundle: app.bundle, density, min_target_vp: input.min_target_vp, strict_targets: input.strict_targets });
-        const selector = assertion?.visible ?? assertion?.hidden;
-        const assertionPassed = selector ? (select(nodes, selector).length > 0) === !!assertion?.visible : undefined;
+        const bars = input.bar_checks ? await readBars(target, { display: 0, bundle: app.bundle }, screen, signal, windows) : undefined;
+        const check = checkLayout(nodes, size, { bundle: app.bundle, bars, density, text_checks: input.text_checks, min_target_vp: input.min_target_vp, strict_targets: input.strict_targets });
+        const conditions = (input.state_checks ?? []).flatMap((rule, index) =>
+          (!rule.form || rule.form === form) && (!rule.state || rule.state === state) ? [{ rule, index }] : []);
+        const checks = [...conditions, ...(assertion ? [{ rule: assertion, index: "flow" }] : [])].map(({ rule, index }) => {
+          const selector = (rule.visible ?? rule.hidden)!;
+          const matches = select(nodes, { ...selector, bundle: selector.bundle ?? app.bundle }).length;
+          return { index, matches, passed: (matches > 0) === !!rule.visible };
+        });
+        const assertionPassed = checks.length ? checks.every(check => check.passed) : undefined;
         const [tree, shot] = await Promise.allSettled([saveTree(nodes), screenshot(target, { format: "jpeg", width: 720, measuredScreen: screen, artifactOnly: true }, signal)]);
         signal.throwIfAborted();
         const evidence = { tree: tree.status === "fulfilled" ? tree.value?.artifact_id : undefined,
@@ -277,7 +350,7 @@ async function checkForm(form: string, input: LayoutInput, packages: string[], a
         const missing = !evidence.tree || !evidence.screenshot;
         results.push({ state, window: `${size.w}x${size.h}`, ...check, ...evidence,
           ...(density && Number.isFinite(density) && density > 0 ? { viewport_vp: { w: Math.round(size.w / density), h: Math.round(size.h / density) } } : {}),
-          ...(assertionPassed === undefined ? {} : { assertion_passed: assertionPassed }),
+          ...(assertionPassed === undefined ? {} : { assertion_passed: assertionPassed, checks }),
           passed: check.passed && !missing && assertionPassed !== false,
           ...(missing ? { error: { code: "EVIDENCE_MISSING", tree: tree.status === "rejected" ? errorResult(tree.reason) : undefined,
             screenshot: shot.status === "rejected" ? errorResult(shot.reason) : undefined } } : {}) });
@@ -329,14 +402,18 @@ export async function layoutCheck(input: LayoutInput, signal: AbortSignal, log: 
   invariant(forms.length && new Set(forms).size === forms.length, "INVALID_INPUT", "Specify distinct layout forms");
   const unknown = forms.filter((f) => !Object.hasOwn(LAYOUT_FORMS, f));
   invariant(!unknown.length, "INVALID_INPUT", `Unknown forms: ${unknown.join(", ")}`, { forms: Object.keys(LAYOUT_FORMS) });
-  const entry = project.modules.find((m) => m.type === "entry");
-  invariant(entry, "PROJECT_INVALID", "No entry module");
-  const main = mainAbility(project, entry.name);
-  const haps = await buildOutputs(project, "assembleHap", [entry]);
-  invariant(haps.length, "NOT_FOUND", "No built package", undefined, "Build first: project action=build (or run action=build_run)");
+  const entries = project.modules.filter(m => m.type === "entry" && (!input.module || m.name === input.module));
+  invariant(entries.length, input.module ? "INVALID_INPUT" : "PROJECT_INVALID", "No matching entry module", { module: input.module });
+  const { validateSelector } = await import("./ui-query.js");
+  for (const rule of input.state_checks ?? []) {
+    invariant(forms.some(form => (!rule.form || form === rule.form) && (!rule.state || LAYOUT_FORMS[form]!.states.includes(rule.state))),
+      "INVALID_INPUT", "State check does not match any requested form/state", { form: rule.form, state: rule.state });
+    const selector = (rule.visible ?? rule.hidden)!;
+    validateSelector(selector);
+    invariant(!selector.bundle || selector.bundle === project.bundleName, "INVALID_INPUT", "Matrix checks must select the project bundle");
+  }
   const hsp = await buildOutputs(project, "assembleHsp", project.modules.filter((m) => m.type === "shared"));
-  const packages = [...haps, ...hsp].map((p) => p.path);
-  const supported = entry.deviceTypes.map((t) => t.toLowerCase());
+  const artifacts = new Map<string, Awaited<ReturnType<typeof buildOutputs>>>();
   const reports: MatrixReport[] = [];
   let flow;
   if (input.then_flow) {
@@ -346,12 +423,22 @@ export async function layoutCheck(input: LayoutInput, signal: AbortSignal, log: 
     requireFlowVariables(flow, input.flow_variables);
   }
   for (const form of forms) {
-    // A foldable is a phone-class device: entry modules declaring only "phone" still install on it.
-    const allowed = !supported.length || supported.includes("default") || supported.includes(form)
-      || (supported.includes("phone") && DEFAULT_FORMS.includes(form)) || (form === "triplefold" && supported.includes("tablet"));
-    if (!allowed) { reports.push({ form, skipped: `entry deviceTypes ${supported.join("/")} exclude ${form}` }); continue; }
+    const candidates = entries.filter(entry => {
+      const supported = entry.deviceTypes.map(t => t.toLowerCase());
+      return !supported.length || supported.includes(form) || (supported.includes("default") && form !== "tablet")
+        || (supported.includes("phone") && DEFAULT_FORMS.includes(form)) || (form === "triplefold" && supported.includes("tablet"));
+    });
+    if (!candidates.length) { reports.push({ form, skipped: "Entry deviceTypes exclude " + form }); continue; }
     try {
-      reports.push(await checkForm(form, input, packages, { bundle: project.bundleName, ability: main.ability, module: main.module }, signal, log, owner, flow?.assert));
+      invariant(candidates.length === 1, "INVALID_INPUT", "Multiple entries support " + form + ". Specify module: " + candidates.map(m => m.name).join(", "));
+      const entry = candidates[0]!, main = mainAbility(project, entry.name);
+      invariant(!flow || flow.app.module === main.module, "INVALID_INPUT", "Layout flow belongs to a different entry");
+      if (!artifacts.has(entry.name)) artifacts.set(entry.name, await buildOutputs(project, "assembleHap", [entry]));
+      const haps = artifacts.get(entry.name)!;
+      invariant(haps.length === 1, "NOT_FOUND", "Build the requested entry first: " + entry.name);
+      const packages = [...haps, ...hsp].map(p => p.path);
+      const result = await checkForm(form, input, packages, { bundle: project.bundleName, ability: main.ability, module: main.module }, signal, log, owner, flow?.assert);
+      reports.push({ ...result, module: main.module, package_sha256: haps[0]!.sha256 });
     } catch (error) {
       if (error instanceof ToolError && error.code === "EMULATOR_CLEANUP_FAILED") throw error;
       signal.throwIfAborted();

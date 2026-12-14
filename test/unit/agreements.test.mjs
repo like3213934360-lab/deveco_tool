@@ -30,6 +30,19 @@ test("negative, ordinary, consequential, disabled and unrelated-window controls 
   assert.equal(agreementAction([n(0, "A chat message: terms of service"), n(1, "Agree", "TextInput")]), undefined);
   assert.equal(agreementAction([n(0, "A chat message: terms of service"), n(1, "Agree", "TextInput", { clickable: true })]), undefined);
 });
+test("a denial selected on its parent row or adjacent radio is not changed automatically", () => {
+  const prompt = [n(0, "Access to your camera requires permission"), n(1, "Allow", "Button")];
+  for (const choice of ["row", "radio", "label"]) {
+    const page = [...prompt, n(2, "", "Row", { selected: choice === "row" }),
+      n(3, "Don't allow", "Text", { parent: 2, selected: choice === "label" }),
+      n(4, "", "Radio", { parent: 2, checked: choice === "radio" })];
+    assert.equal(agreementAction(page), undefined, choice);
+    page[1].window = page[0].window = "independent";
+    assert.equal(agreementAction(page).node.i, 1);
+    page[1].window = page[0].window = "front";
+  }
+});
+
 test("checkbox then Continue and a second differently named agreement are handled in one bounded loop", async () => {
   const first = [n(0, "用户协议和隐私政策"), n(1, "我已阅读并同意用户协议", "Checkbox", { checked: false }), n(2, "Continue", "Button", { enabled: false })];
   const checked = first.map((v) => ({ ...v, ...(v.i === 1 ? { checked: true } : v.i === 2 ? { enabled: true } : {}) }));

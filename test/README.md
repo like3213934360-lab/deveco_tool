@@ -18,7 +18,7 @@
 | `npm run test:ui-checkpoints` | E2E_DIR、E2E_TARGET、E2E_DEVICE_KIND（usb 或 tcp）和已签名的专用 E2E_PROJECT。使用含 TapBox 计数器的 FullProbe 工程和支持 Inspector、UiTest 空闲等待的设备。应用须未安装。验证多帧总览、原图、裁剪、调试位置可用性、历史复核和设备调用计数，结束时卸载测试应用。 |
 | `npm run test:ui-selectors` | 指定应用上的 XPath/正则查找、断言和批量等待；E2E_DIR、E2E_TARGET、E2E_BUNDLE、E2E_ABILITY，可选 E2E_MODULE |
 | `npm run test:ui-displays` | 指定设备显示器的基础及扩展清单，对照设备的主屏尺寸；E2E_DIR、E2E_TARGET |
-| `npm run test:design-layout` | 检查 HTML 首次生成的 ArkUI（`E2E_DESIGN_CANDIDATE=reviewed` 可测固定样例）。每个主题的首帧使用同密度浏览器原图和未裁切的真机整屏 PNG，按 [DevEco Code HTML 完整模式](https://gitcode.com/openharmony-sig/deveco-code/blob/d93b90ebeac05d35a3bf607ae692d5f5c28c1a60/packages/opencode/resources/skills/hmos-design-to-arkts/references/others-html/full/stages/05-visual-calibration.md)的默认门槛 80/100 判定。设置 `E2E_DESIGN_REFERENCE=window` 可对局部页面额外按真机窗口验收。部署前从系统窗口读取状态栏和手势区，由 Chromium 在实际内容区渲染原 HTML。两组分数使用同一张未裁切真机截图和同一评分脚本；此模式对窗口参考图应用 80 分线，同时报告原稿分数。滚动帧检查内容与控件状态。缺失控件、错误状态和构建失败会使对应测试失败。分辨率媒体查询夹具单独检查设备密度的颜色。需要 Chrome、Python 3 + Pillow、绝对路径 `E2E_SCORE_SCRIPT`（[固定版本 ui_score.py](https://gitcode.com/openharmony-sig/deveco-code/blob/d93b90ebeac05d35a3bf607ae692d5f5c28c1a60/packages/opencode/resources/skills/hmos-design-to-arkts/references/capabilities/hmos-d2a-ui-reconstruction-score/scripts/ui_score.py)）、`E2E_DIR`、`E2E_TARGET`、已签名且未安装的专用 `E2E_PROJECT`，入口 pages/Index，主屏可用区域至少 360 × 650 vp。结束后恢复主题、入口和路由，移除测试媒体并卸载测试包。 |
+| `npm run test:design-layout` | 检查 HTML 首次生成的 ArkUI（`E2E_DESIGN_CANDIDATE=reviewed` 可测固定样例）。每个主题的首帧使用同密度浏览器原图和未裁切的真机整屏 PNG，按 [DevEco Code HTML 完整模式](https://gitcode.com/openharmony-sig/deveco-code/blob/d93b90ebeac05d35a3bf607ae692d5f5c28c1a60/packages/opencode/resources/skills/hmos-design-to-arkts/references/others-html/full/stages/05-visual-calibration.md)的默认门槛 80/100 判定。设置 `E2E_DESIGN_REFERENCE=window` 可对局部页面额外按真机窗口验收。部署前从系统窗口读取状态栏和手势区，由 Chromium 在实际内容区渲染原 HTML 并核对导出的 `window_reference` 文件摘要。两次独立渲染若摘要不同，整图差异必须不超过 0.01% 像素、两张参考图互评分必须为 100，且两者对设备图都要达标。两组分数使用同一张未裁切真机截图和同一评分脚本；此模式对窗口参考图应用 80 分线，同时报告原稿分数。滚动帧检查内容与控件状态。缺失控件、错误状态和构建失败会使对应测试失败。分辨率媒体查询夹具单独检查设备密度的颜色。需要 Chrome、Python 3 + Pillow、绝对路径 `E2E_SCORE_SCRIPT`（[固定版本 ui_score.py](https://gitcode.com/openharmony-sig/deveco-code/blob/d93b90ebeac05d35a3bf607ae692d5f5c28c1a60/packages/opencode/resources/skills/hmos-design-to-arkts/references/capabilities/hmos-d2a-ui-reconstruction-score/scripts/ui_score.py)）、`E2E_DIR`、`E2E_TARGET`、已签名且未安装的专用 `E2E_PROJECT`，入口 pages/Index，主屏可用区域至少 360 × 650 vp。结束后恢复主题、入口和路由，移除测试媒体并卸载测试包。 |
 | `npm run test:ui-multidisplay` | 在同一模拟器的两个屏幕启动测试应用，核对点击、手势、文本和取证的屏幕归属。输入框使用测试应用自带的键盘，以独立检查文本路由。需 E2E_DIR、E2E_TARGET、专用 E2E_PROJECT 和已启用的副屏 ID E2E_DISPLAY。 |
 | `npm run test:debug` | E2E_DIR、E2E_TARGET（临时模拟器）、E2E_PROJECT（专用工程）、E2E_HDC（所选 SDK 的绝对路径）；调试启动、附加、主线程和 Worker、断点和日志点、变量修改、单步和退出后的转发回收 |
 | `npm run test:build-signing` | 真实 SDK 单次签名选择、签名包校验、失败恢复；E2E_DIR、E2E_PROJECT（专用单入口工程）、E2E_SIGNING_CONFIG、E2E_BUNDLE，可选 E2E_BUILD_MODE |
@@ -29,7 +29,7 @@
 | `npm run test:cli-local` | 本地 init 模式/范围/保护、SQLite + ZIP 知识包构建及本地安装、缺工程的 serve-lsp 拒绝；Node >=22.18、tar、POSIX zip，无 SDK/账号/远程 registry |
 | `npm run test:lsp` | 真实 SDK 的编辑器 stdio：initialize、ArkTS hover / C++ 符号、shutdown/exit、独立 EOF/SIGTERM、ArkTS 分块 exit；POSIX、E2E_DIR、含 leaf/Add 与 compile_commands.json 的完整 E2E_PROJECT，无设备 |
 | `npm run test:device-controls` | 专用应用安装/启停/清缓存/清数据/卸载、独占文件、私有剪贴板恢复、屏幕/时间只读查询；E2E_DIR/PROJECT/TARGET 和明确设备类型；不写真机系统设置 |
-| `npm run test:device-simulation` | 在明确授权的设备上验证预置与自定义弱网、坐标和 GPX 定位及恢复；E2E_DIR、E2E_TARGET、E2E_NET_ID（选该设备网络支持的预置场景）、E2E_ALLOW_SYSTEM_WRITE=1；设备初始弱网须关闭、未开启模拟定位 |
+| `npm run test:device-simulation` | 在明确授权的设备上验证预设清单的临时启用与恢复、预置与自定义弱网、坐标和 GPX 定位及恢复；E2E_DIR、E2E_TARGET、E2E_NET_ID（选该设备网络支持的预置场景）、E2E_ALLOW_SYSTEM_WRITE=1；设备初始弱网须关闭、未开启模拟定位 |
 | `npm run test:emulator-controls` | 仅本轮新建可销毁模拟器；E2E_DIR/TARGET、E2E_DEVICE_KIND=emulator、E2E_ALLOW_SYSTEM_WRITE=1；休眠、旋转、主题、系统面板、时间/时区写入与恢复，禁止用于真机 |
 | `npm run test:e2e` | 现有 SDK 的模板、SDK Previewer 多模块分组、同组多页面共编、设备资源、页面点击与横屏、布局异常留图和独立解码、短会话隔离、改码失效、按 Button ID 重放和重名或缺失时停止、独立组件及临时样例隔离、Chrome 采集静态 HTML 深浅色设计数据、浏览器复用时的请求与存储隔离、取消、崩溃和回收、直接生成的首版 ArkTS 编译、宿主候选 ArkTS 页面导出、ArkUI 页面与资源审查导入、HDS 候选修订、离线 PNG 比对、Native C++ HAP、混合诊断、语言服务重同步、ELF 符号化、外部 HAR、编译失败后修复并恢复任务、Kit、增量 HAR/HSP 构建；仅在专用证据目录创建工程 |
 | SDK 本地验收（命令见表下） | 构建 MCP 后指定 `E2E_DIR`，需要 Git 和 SDK Previewer。覆盖静态导入选页、预览证据、布局判定、13 页分批、显式变更和诊断失败时停止，无需设备 |
@@ -124,14 +124,14 @@ node --test --test-concurrency=1 test/e2e/hotreload.test.mjs
 | `e2e/device.test.mjs` | 完整夹具及明确设备类型，`E2E_HDC` 为现有 SDK HDC 绝对路径，仅用于清理本轮传输文件（MCP shell 为只读）；会构建、安装、写专用 SQLite、交互、卸载再安装；不能把单独运行后续依赖步骤称为整套通过 |
 | `e2e/lsp.test.mjs` | 使用 `npm run test:lsp`；直接 node 运行前必须构建，陈旧构建明确失败。完整夹具中 Util.ets 有 leaf、napi_init.cpp 有 Add，C++ 已生成编译数据库；保留原始 stdio 和写入边界，仅清理本轮独立进程组，不与修改同工程/构建身份的任务并行 |
 | `e2e/device-controls.test.mjs` 的 `device controls` | 使用对应 npm 入口；专用单签名 HAP，接入下述标记夹具，当前路径前提为 user 100。会清空专用应用数据，成功后留未安装；失败不补装/补卸。剪贴板原文不落调用日志，只留哈希/长度并立即恢复；不支持的查询真实失败，不用写入制造可读值 |
-| 同文件 `disposable emulator system controls` | 使用独立 npm 入口并显式开启双门，运行前确认实例属于本轮且可销毁；有 getter 的能力独立回读，无 getter 的 rotation_lock/sleeptime 或系统手势不声称状态已验证。时间修改最后执行，先恢复壁钟再恢复时区；恢复失败保留原错误并失败 |
+| 同文件 `disposable emulator system controls` | 使用独立 npm 入口并显式开启双门，运行前确认实例属于本轮且可销毁；有 getter 的能力独立回读，区分休眠超时配置读回与屏幕实际休眠，无 getter 的 rotation_lock 或系统手势不声称状态已验证。时间修改最后执行，先恢复壁钟再恢复时区；恢复失败保留原错误并失败 |
 | 同文件 `device read-only command contracts` | 仅 E2E_DIR 和 E2E_TARGET；只读 shell、内存 SQLite 与参数拒绝，不安装/卸载应用或改变设备配置 |
 | `e2e/hotreload.test.mjs`（`npm run test:hotreload`） | 已签名完整夹具及显式设备。覆盖热补丁、自动重启选择、基线恢复、独立数据标记、多轮时限、依赖变更部署，以及安装后改源码导致重新构建。结束时恢复测试源码。 |
-| `e2e/ui.test.mjs` | 完整夹具已安装；批量负例、超时、视觉稳定性/损坏基线、滚动性能和失效流程；只删除本轮命名的基线/流程 |
+| `e2e/ui.test.mjs` | 完整夹具已安装，调试器用例要求临时模拟器和支持 ArkTS Profiler 的可调试应用，检查主线程采样、暂停拒绝和批量操作的采样复核；批量负例、超时、视觉稳定性/损坏基线、滚动性能和失效流程；只删除本轮命名的基线/流程 |
 | 同文件 `UI window input and installation-bound evidence` | E2E_DIR、E2E_TARGET、专用 E2E_PROJECT。真机需有效 Debug 签名，测试前专用包未安装。验证窗口操作、测试会话继承窗口、截图/布局/日志取证和更换安装后的失效判定，结束后清理本轮应用。 |
 | `e2e/verification.test.mjs` 的 `verification runs real Code Linter` | E2E_DIR、带 Code Linter 和 API 扫描器的真实 SDK；验证同份计划的原始诊断、扫描制品及验收判定 |
 | 同文件 `verification carries the selected product` | E2E_DIR、E2E_TARGET、含默认产品的专用 E2E_PROJECT。验证多产品启动验收和完整报告导出。 |
-| `e2e/soak.test.mjs` | 完整夹具、POSIX ps/lsof；100 次操作及 20 次部署，原 RSS/进程/句柄/临时文件/输出预算。采样包含宿主临时目录，同机其他测试也必须暂停，不能并行运行离线套件 |
+| `e2e/soak.test.mjs` | 完整夹具、POSIX ps/lsof；100 次操作及 20 次部署，原 RSS/进程/句柄/临时文件/输出预算。帧率采集失败单独报错，继续检查部署和资源开销。采样包含宿主临时目录，同机其他测试也必须暂停，不能并行运行离线套件 |
 | `e2e/process.test.mjs` | POSIX、真实 SDK；仅 SIGKILL 本轮 MCP/检查器/LSP 子进程，验证任务恢复与无遗留子进程 |
 | `e2e/services.test.mjs` | 现有登录、知识库、SDK 和指定的 USB 或 TCP 真机。云端检索需要 CodeGenie，团队查询需要开发者账号。分别核验双账号状态和开发者团队清单。 |
 | `e2e/signing.test.mjs` | `E2E_TEAM`；列出现有签名对象、在证据目录生成密钥/CSR、验证 HAP，不改变工程签名 |

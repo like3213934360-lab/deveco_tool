@@ -11,6 +11,7 @@ export interface ToolDef<S extends z.ZodType = z.ZodType> {
   name: string;
   title: string;
   description: string;
+  focused?: string;
   schema: S;
   /** Annotations describe every action in this tool, including optional write modes. */
   readOnly?: boolean;
@@ -25,7 +26,8 @@ export interface ToolDef<S extends z.ZodType = z.ZodType> {
 }
 
 export function tool<S extends z.ZodType>(def: ToolDef<S>): ToolDef<S> {
-  return def.params ? { ...def, description: `Required: action=<operation>. ${def.description}` } : def;
+  const prefix = def.params ? "Required: action=<operation>. " : "";
+  return { ...def, description: prefix + def.description, focused: def.focused && prefix + def.focused };
 }
 
 /** Shared field helpers keep descriptions consistent across tools. */

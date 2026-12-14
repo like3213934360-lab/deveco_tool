@@ -49,8 +49,11 @@ export async function openPreviewer(file: string, args: string[],
   const peers = new Set<net.Socket>();
   const failure = new AbortController();
   let stop = AbortSignal.any([failure.signal, signal]);
+  let phase = "start", exception: string | undefined, missing: string | undefined;
+  const details = () => ({ variant: input.id, phase, ...(exception && { exception }), ...(missing && { native_module: missing }) });
   const fail = (cause: unknown) => failure.abort(cause instanceof ToolError ? cause :
-    new ToolError("PREVIEW_FAILED", cause instanceof Error ? cause.message : String(cause)));
+    new ToolError("PREVIEW_FAILED", cause instanceof Error ? cause.message : String(cause), details(),
+      missing ? "The SDK Previewer reported a missing native module. Check this page on a matching device." : undefined));
   let command: net.Socket | undefined, images: WebSocket | undefined;
   let frame: ReturnType<typeof previewFrame> | undefined, changed = 0;
   let pending: string | undefined, tree: string | undefined;
@@ -91,10 +94,11 @@ export async function openPreviewer(file: string, args: string[],
   }
   // A command receipt does not prove that a new frame has arrived. Ignore transient resize frames.
   const until = async <T>(read: () => T | Promise<T>, description: string) => {
+    phase = description;
     const start = performance.now();
     for (;;) {
       stop.throwIfAborted();
-      invariant(performance.now() - start < 6000, "PREVIEW_TIMEOUT", "No " + description + " within 6 seconds", { announced, listening });
+      invariant(performance.now() - start < 6000, "PREVIEW_TIMEOUT", "No " + description + " within 6 seconds", { ...details(), announced, listening });
       const value = await read();
       stop.throwIfAborted();
       if (value) return value;
@@ -222,11 +226,19 @@ export async function openPreviewer(file: string, args: string[],
       let tail = "";
       output.setEncoding("utf8").on("data", chunk => {
         const part = tail + chunk;
+        // SDKs can abort and close IPC without sending an engine error. Keep only fixed
+        // exception forms and native module identifiers, never app logs or sample text.
+        if (!data) {
+          for (const match of part.matchAll(/(?:Throw error: |TypeError: )(Cannot read property [\w$]{1,100} of (?:undefined|null)|undefined is not callable|[\w$]{1,100} is not a function)/g))
+            exception = match[1];
+          const native = /load \.\/module\/[\w./-]*\/([\w-]+)\.abc failed/.exec(part);
+          if (native) missing = native[1];
+        }
         const error = /\[FATAL\]|\[Engine Log\]Error message:[^\n]*/.exec(part);
         if (error) fail(data ? "Preview component failed while using temporary data" : error[0].slice(0, 300));
         if (part.includes("MCP_PREVIEW_DATA_READY")) ready = true;
         if (part.includes("Engine Websocket protocol init")) listening = true;
-        tail = part.slice(-40);
+        tail = part.slice(-240);
       });
     }
     // The port announcement precedes bind. Connect once, after the SDK initializes the protocol.

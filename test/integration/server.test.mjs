@@ -168,7 +168,12 @@ test("Skill removal protects local edits and unlinks copies without deleting the
 
   assert.equal((await exportSkill()).isError, false);
   const reference = path.join(target, "custom-notes.md");
+  assert.deepEqual((await exportSkill()).data.unchanged, [name]);
   fs.writeFileSync(reference, "User edits");
+  assert.equal((await exportSkill()).data.error.code, "CONFLICT");
+  const init = await client.call("skills", {action:"init", host:"deveco", path:directory, force:true});
+  assert.equal(init.data.error.code, "CONFLICT");
+  assert.deepEqual(fs.readdirSync(directory), [name]);
   const refused = await uninstall();
   assert.equal(refused.data.error.code, "CONFLICT");
   assert.equal(fs.readFileSync(reference, "utf8"), "User edits");
@@ -178,6 +183,7 @@ test("Skill removal protects local edits and unlinks copies without deleting the
   const local = path.join(directory, "owned-skill-files");
   fs.mkdirSync(local); fs.writeFileSync(path.join(local, "SKILL.md"), "User skill");
   fs.symlinkSync(local, target, "junction");
+  assert.equal((await exportSkill()).data.error.code, "CONFLICT");
   const unlinked = await uninstall();
   assert.equal(unlinked.isError, false); assert.equal(unlinked.data.link_only, true);
   assert.equal(fs.readFileSync(path.join(local, "SKILL.md"), "utf8"), "User skill");
@@ -210,6 +216,12 @@ test("documented action boundaries reject cross-action fields before execution",
 
 test("invalid source and device operations fail before SDK or device resolution", async (t) => {
   const client = await clientFor(t);
+  for (const fields of [{ op: "cpu_profile", seconds: 0 }, { op: "cpu_profile", seconds: 11 }, { op: "status", seconds: 1 }]) {
+    const invalid = await client.call("code", { action: "debug", ...fields });
+    assert.equal(invalid.data.error.code, "INVALID_INPUT");
+  }
+  const single = await client.call("ui", { action: "act", op: "click", x: 2, y: 2, cpu_session: "unknown" });
+  assert.equal(single.data.error.code, "INVALID_INPUT");
   const mixed = await client.call("code", { action: "check", project: state, files: ["Native.cpp", "Index.ets"], fix: true });
   assert.equal(mixed.isError, true);
   assert.equal(mixed.data.error.code, "INVALID_INPUT");
@@ -358,6 +370,46 @@ test("diagnose groups sampled stacks without counting submitter or system frames
   assert.ok(report_artifact);
   fs.writeFileSync(file, "Signal: SIGSEGV");
   assert.equal((await client.call("diagnose", { action: "stack", file })).data.error.code, "INVALID_INPUT");
+});
+
+test("diagnose reads ArkTS CPU profiles and separates script frames from runtime and unattributed samples", async (t) => {
+  const client = await clientFor(t), file = path.join(state, "profile.json");
+  const frame = (id, functionName, url, hitCount, children) => ({
+    id, callFrame: { functionName, url, lineNumber: url ? 7 : -1, columnNumber: url ? 6 : -1 }, hitCount, children,
+  });
+  const source = "entry/src/main/ets/Main.ets";
+  const nodes = [
+    frame(1, "(root)", "", 0, [2, 3, 5]), frame(2, "(program)", "", 1, []),
+    frame(3, "render", source, 2, [4, 6]), frame(4, "(ARKUI_ENGINE)", source, 2, []),
+    frame(5, "render", source, 1, []), frame(6, "getValue", "other.ets", 1, []),
+  ];
+  const data = { tid: 77, startTime: 50, endTime: 3550, nodes, samples: [2, 2, 3, 4, 4, 5, 6], timeDeltas: Array(7).fill(500) };
+  const analyze = (changes) => {
+    fs.writeFileSync(file, typeof changes === "string" ? changes : JSON.stringify({ ...data, ...changes }));
+    return client.call("diagnose", { action: "stack", file, limit: 1 });
+  };
+  const result = await analyze({});
+  assert.equal(result.isError, false, JSON.stringify(result.data));
+  const d = result.data;
+  assert.equal(d.format, "arkts_cpu_profile"); assert.equal(d.thread_id, 77);
+  assert.equal(d.sample_count, 7); assert.equal(d.duration_ms, 3.5); assert.equal(d.cpu_time_ms, null);
+  assert.equal(d.timing_consistent, true); assert.equal(d.linked_samples, 5); assert.equal(d.hotspot_count, 2);
+  assert.deepEqual(d.leaf_samples, { script: 3, runtime: 2, unattributed: 2 });
+  assert.deepEqual(d.hotspots, [{ file: source, line: 7, column: 6, function: "render", samples: 4, direct: 2 }]);
+  assert.equal(d.hit_counts.mismatched_nodes, 2); assert.ok(d.report_artifact);
+  const fromSaved = await client.call("diagnose", { action: "stack", artifact_id: d.report_artifact });
+  assert.equal(fromSaved.data.report_artifact, d.report_artifact);
+  assert.deepEqual(fromSaved.data.hotspots[0], d.hotspots[0]); assert.equal(fromSaved.data.hotspots.length, 2);
+  assert.equal((await client.call("diagnose", { action: "stack", file, artifact_id: d.report_artifact })).data.error.code, "INVALID_INPUT");
+  assert.equal((await analyze({ endTime: 4050 })).data.timing_consistent, false);
+  for (const changes of ["", "{", "{}", { samples: [] }, { nodes: [...nodes, nodes[0]] },
+    { nodes: nodes.slice(0, 5) }, { nodes: [...nodes, frame(7, "cycle", "", 0, [7])] },
+    { nodes: nodes.map(n => n.id === 3 ? { ...n, children: [2, 4, 6] } : n) },
+    { samples: [9], timeDeltas: [1] }, { timeDeltas: [] }, { samples: [1], timeDeltas: [-1] }]) {
+    const invalid = await analyze(changes);
+    assert.equal(invalid.isError, true);
+    assert.equal(invalid.data.error.code, "INVALID_INPUT");
+  }
 });
 
 test("recording receipt tools are offline and preserve legacy bytes", async (t) => {

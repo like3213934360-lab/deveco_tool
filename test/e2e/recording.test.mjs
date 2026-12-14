@@ -57,6 +57,8 @@ test("system recording exports actual frames and decodes without errors", async 
     receipt("media.json", { ...media, sha256: hash });
     const videos = media.streams.filter((s) => s.codec_type === "video");
     assert.equal(videos.length, 1);
+    assert.ok(Math.abs(saved.seconds - Number(videos[0].duration)) < 0.05);
+    assert.ok(saved.timings_ms.transfer >= 0);
     assert.ok(videos[0].width > 0 && videos[0].height > 0 && Number(videos[0].nb_read_frames) > 10 && Number(videos[0].duration) >= 1);
     const ended = await call("ui", { action: "record_status", target });
     assert.equal(ended.status, "idle"); assert.equal(ended.file, undefined);
