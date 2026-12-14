@@ -24,13 +24,13 @@ export const doctorTool = tool({
 
 export const projectTool = tool({
   name: "project",
-  title: "Project create/sync/build",
+  title: "Local preview, verification and builds",
   description: [
-    "Fullscreen: await setWindowLayoutFullScreen(true) in UIAbility.onWindowStageCreate before loadContent. V2 API 23+: @Env(SystemProperties.WINDOW_AVOID_AREA) vp. Inset once.",
+    "Layout → preview: local SDK ArkUI page/@Preview. Batch variants (id,page,theme,device), images=overview. preview_steps tap/resize. After edits session=refresh + session_id replays steps.",
+    "verify: diagnostics + registered pages locally. Narrow via files or changed_only+base. Check verdict/coverage. Optional plan, output.",
     "info/templates/clean/sync/create(app_name,bundle_name). build restores signing_config. Build already checks edited files: no code check first.",
-    "preview: local SDK ArkUI page/@Preview. preview_steps tap/resize (Button id or x/y). variants share builds. images=overview. session refresh replays edits.",
-    "verify: local checks + previews. Narrow via files or changed_only+base. plan: custom. output: evidence.",
-    "test instrument needs allow_data_reset. entries/stop_daemon. export_page: HTML source.viewport, fullscreen + system_bars for window_setup. Omit output to inspect, export to new dir. Review candidate_page/themes. import_page: plan, review_sha256 applies.",
+    "Fullscreen: await setWindowLayoutFullScreen(true) in UIAbility.onWindowStageCreate before loadContent. V2 API 23+: @Env(SystemProperties.WINDOW_AVOID_AREA) vp. Inset once.",
+    "test instrument needs allow_data_reset. entries/stop_daemon. export_page: HTML source.viewport, fullscreen + system_bars for window_setup. Inspect without output, export to new dir. Review candidate_page/themes. import_page: plan, review_sha256 applies.",
     "request_key/wait: sync/build/preview/clean/test/verify/export_page/testing start/install/update only.",
   ].join(" "),
   schema: z.object({
@@ -250,8 +250,8 @@ export const codeTool = tool({
   readOnly: false,
   openWorld: false,
   description: [
-    "map: modules, paths/globs, file outline. query: symbol/resource or literal text. impact: edits -> importers/tests/flows. lsp op=status: indexing.",
-    "origin: source candidates/Git blame. check, lint, api_scan, api_versions: compiler is the final judge. action=lsp requires op: see enum. lsp_restart resync=true.",
+    "map: modules/paths/outline. query: symbol/resource/text. impact lists importers/tests/flows. check: static files. For affected pages use project verify.",
+    "origin: source candidates/Git blame. lint, api_scan, api_versions: compiler is the final judge. action=lsp requires op: status for indexing. lsp_restart resync=true.",
     "debug: start(project, module/ability); attach(project or bundle, pid). output_path: NDJSON. break_add: file/line.",
   ].join(" "),
   schema: z.object({
@@ -713,7 +713,7 @@ export const skillsTool = tool({
   name: "skills",
   title: "Skills",
   readOnly: false,
-  description: "Skill placement and updates are user-managed. Built-ins: deveco-mcp-workflow, hmos-test-design, hmos-arkui-develop-skill, hmos-runtime-fix-skill, hmos-performance, hmos-design-to-arkui, hmos-ui-verification. list/read; compare: read-only host diff; export: SKILL.md; install_mcp: host registration; init: export+install_mcp; search/install/uninstall: market.",
+  description: "Skill placement and updates are user-managed. list/read on demand (discover suggests a skill). compare: read-only diff. export: SKILL.md. install_mcp: host registration. init: export+install_mcp. search/install/uninstall: market.",
   schema: z.object({
     action: z.enum(["list", "read", "compare", "export", "install_mcp", "init", "search", "install", "uninstall"]),
     name: z.string().optional(),

@@ -1,89 +1,35 @@
 ---
 name: hmos-arkui-develop-skill
-description: 编写或修改 HarmonyOS .ets、ArkTS、ArkUI 页面和组件，迁移 TypeScript，修复编译报错或核对 API、状态管理、导航和布局约束时使用。纯运行时崩溃走 hmos-runtime-fix-skill，只有构建部署时走 deveco-mcp-workflow。
+description: 编写或修改鸿蒙 ArkTS 与 ArkUI 页面、组件、布局和状态，核对 SDK 签名、修复编译错误、迁移 TypeScript 或在本地检查多页面适配。运行时闪退用 hmos-runtime-fix-skill。
 ---
 
-# ArkTS/ArkUI 编码约束
+# ArkTS 与 ArkUI 开发
 
-为 agent 写 ArkTS/ArkUI 代码提供致命陷阱清单和准确的 API 参考入口。
+## 选取与改动相符的验证
 
-## API 和约束查表优先
+- 样式、主题、响应式布局优先在电脑上用 SDK Previewer。`project action=preview` 传可信工程的绝对路径 `project` 和已注册的 `page="pages/Index"`。路径相对模块的 `src/main/ets`，省略 `.ets`。
+- 一起看多个页面、设备或尺寸时，用一次请求传 `variants` 和 `images=overview`。每个场景用唯一 `id`，每批至多 12 个。同产品、模块和构建目标共用编译。例中替换成实际页面，`device` 必须已在工程声明，`viewport={width,height,dpi}` 只改变视口。
 
-1. **写任何组件前，必须同时查两类文件**：
-   - **API 签名**：在 `references/quick-apis/_index.md` 定位组件所在文件，用 Grep 取卡片（勿整读大文件）。卡片仅作索引，用 knowledge search/read 核实文档，再用 code lsp op=hover/definition 查工程 SDK。签名冲突时以工程 SDK 和编译结果为准
-   - **约束规则**：在 `references/quick-rules/_index.md` 按任务特征查对应规则文件，提前预防错误
-2. **组件→规则文件交叉索引**（写某组件时，必查对应的规则文件）：
+  ```json
+  {"action":"preview","project":"/workspace/Demo","variants":[{"id":"home","page":"pages/Home"},{"id":"details-night","page":"pages/Details","theme":"dark"}],"images":"overview"}
+  ```
 
-| 写这些组件/功能时 | 必查 API 文件 | 必查规则文件 |
-|---|---|---|
-| List / Grid / WaterFlow / Tabs / Scroll | 01-layout | 12-layout（子组件约束）+ 06-rendering（ForEach/LazyForEach/Repeat） |
-| Navigation / NavDestination | 12-navigation | 08-navigation（路由栈、pushPath param） |
-| @State/@Link/@Prop/@Local/@Param 等 | 08-state-decorators | 05-state（V1/V2 混用、@Builder 传参、@ObjectLink 限制） |
-| Button / Text / Image / TextInput | 02-basic-components | 07-attribute-params（臆造 API 清单） |
-| DatePicker / TimePicker / TextPicker | 04-selectors | 07-attribute-params（构造参数字段名高发错） |
-| AlertDialog / ActionSheet / bindSheet | 11-dialog-menu | 09-dialog（堆叠规则） |
-| animateTo / transition | 09-animation | 07-attribute-params（curve 必须枚举等） |
-| 手势 / 拖拽 | 10-gesture | 11-extension（手势绑定、拖拽冲突） |
-| import / router / promptAction | — | 01-import（kit 路径）+ 02-uicontext（全局接口替换） |
+- 独立 `@Preview` 组件改传 `component={source:"components/Card",name:"CardPreview"}`，同文件不能有 `@Entry`。优先用工程样例。仅在容器声明 `previewData: string` 并校验 JSON 时传临时 `data`，不放敏感数据。
+- 单页连续调整用 `session=open`，同一实例、工程和产品下用 `session_id` 继续。未改码用 `session=continue` 和 `preview_steps`。改码后直接 `session=refresh images=overview`，对照前后画面并换用返回的新 ID。刷新重编并重放累计成功的点击、尺寸调整，最多 10 步，不恢复内存。结束用 `session=close` 和最新 ID。
+- 点击唯一可见、启用且默认命中区的 Button 优先用 `{op:"tap",id:"save"}` 对应 `.id("save")`，重放时重新定位。坐标点击只用于明确的固定点。核对 `frames[].layout` 的 `geometry_count`、`review`、`unverified` 并看图。预览默认保存末帧和异常帧。用 `job read` 加 `artifact_id` 和 `crop` 放大细节，无需重编。
+- 改公共组件后要检查受影响的注册页面，用 `project action=verify files=[...]`，看 `result.verdict` 和 `result.coverage`。只检查源码用 `code action=check files=[...]`。仅构建用 `project action=build`。需验证设备交互或系统能力用 `run action=build_run` 复现。构建和部署已含改动文件预检，无需重复。按需选用，预览不能证明业务结果。
 
-## 高频错误及约束
+## 查 API 和编译约束
 
-### ArkTS 语法
+API 问题先 `knowledge action=search` 带工程路径，再按命中章节 `read`。精确签名用 `code action=lsp`，传 `op=hover` 或 `definition` 及 `file`、`symbol`。以工程 SDK 声明、版本和编译结果为准。编译诊断可交给 `diagnose action=build`，只传 `diagnostics`。
 
-1. 不使用 any/unknown 类型、以及...解构赋值
-2. 从回调 / Map.get / Array.find / 可选属性取值时做空安全处理（`??` 默认值或判空）
-3. 函数与箭头函数参数必须显式标注类型；泛型函数调用必须显式指定类型参数——`arr.map(x => x.id)` ❌、`arr.map((x: Item): string => x.id)` ✅；`new Map()` ❌、`new Map<string, number>()` ✅；`arr.find(x => x.id === 1)` ❌、`arr.find((x: Item): boolean => x.id === 1)` ✅（依赖推断会报 `arkts-no-any-unknown` 或 `arkts-no-inferred-generic-params`）
+按组件查[API 索引](references/quick-apis/_index.md)和[规则索引](references/quick-rules/_index.md)中的相关小节。按错误码查[编译错误表](references/quick-apis/18-error-code.md)。常见检查点如下。
 
-### 命名与作用域
-
-4. ArkTS 不支持声明合并（arkts-no-decl-merging），同一项目中不同文件的顶层 interface/class/struct 名不能重复，也不能与系统组件/全局类型重名——自定义名称一律加业务前缀
-    - WRONG: 文件A声明 `interface Item`，文件B也声明 `interface Item`
-    - RIGHT: 文件A用 `interface CartItem`，文件B用 `interface OrderItem`，按业务语义区分命名
-5. 变量名/参数名/方法名避开框架保留字（如 `builder`/`create`/`value`），否则报 `arkts-unique-names` 或 `10505001`——见 `references/quick-rules/03-component.md` 保留字全表
-6. **@State/@Prop/@Local 等成员名禁止与链式方法重名**——`value`/`width`/`height`/`margin`/`padding`/`offset`/`position`/`border`/`backgroundColor`/`opacity`/`visibility`/`scale`/`rotate`/`size`/`direction`/`enabled`/`zIndex`/`layoutWeight`/`alignItems`/`justifyContent`/`alignContent` 等通用属性名均为禁区 → **10505001**。用业务前缀消歧义：`currentValue` 而非 `value`
-
-### build() 与组件结构
-
-7. @Entry 根节点必须是单个容器组件（Column/Row/Stack 等）；@Component 根节点可为非容器，但必须是唯一节点，但 **`ForEach` 仍不可作为根节点**
-
-8. build() 中不声明本地变量、不用 console，详细可以参考`references/quick-rules/04-build.md`
-
-9. ForEach / LazyForEach / Repeat 必须显式提供 key（用业务 ID 不用索引）；省略时 ForEach 默认 `JSON.stringify`（bigint/循环引用会 jscrash），Repeat 生成随机值（每次更新全量重建）
-
-10. `@Entry` 不能用 `@ObjectLink`，必须抽子组件
-
-11. **Button('label') 与子组件互斥**——`Button('OK') { Text('x') }` ❌ → **10905202**；`Button('OK')` ✅ 或 `Button() { Text('x') }` ✅
-
-12. **@Builder 返回 void，调用处不可链式**——`myBuilder().onClick(...)` ❌
-
-13. **嵌套 ForEach 参数名必须不同**——外层 `row` 内层 `cell`，不用 `item`/`item`
-
-### 状态管理
-
-14. V1/V2 状态管理不混用——@Component 内只能用 @State/@Prop/@Link/@Provide/@Consume/@Watch/@ObjectLink/@Observed；@ComponentV2 内只能用 @Local/@Param/@Provider/@Consumer/@Monitor/@Computed/@ObservedV2/@Trace；AppStorageV2/PersistenceV2 只能在@ComponentV2 内使用；@Link/@ObjectLink 不本地初始化（值从父组件传入）
-15. `@State` 只代理第一层；嵌套属性变化不刷新，需 `@Observed` 类 + 子组件 `@ObjectLink` 逐层代理
-16. `@Builder` 按引用传递：形参用 `$$: InterfaceType` 接收，调用时传单参数对象字面量 `myBuilder({ key: this.val })`；多参数不刷新；@Builder 方法定义在 build() 之前；参数类型必须用显式声明的 interface/class，禁止内联对象字面量类型 → **10605040**
-17. **@Param 只读**——`this.x = ...` 在 @ComponentV2 内报 `Cannot assign to 'x' because it is a read-only property`；@Local 只能内部初始化，调用处传值不生效
-18. **@ObjectLink 禁止整体赋值**——`this.objLink = new Info()` ❌，只能改属性
-
-### 布局与渲染
-
-19. 部分容器组件内部只允许放对应的子组件，如`List与ListItem、Grid与GridItem`等
-20. `ForEach`/`LazyForEach`/`Repeat` **不是真实组件**，返回的 `ForEachAttribute` 等不支持 `.layoutWeight()`/`.width()` 等通用布局属性
-21. Repeat (V2)设置了virtualScroll懒加载情况下仅 `@ComponentV2` 内可用
-22. **Repeat 的 cachedCount 放滚动容器上**——`Repeat(arr).cachedCount(3)` ❌ → **10505001**；`List() { Repeat(arr) }.cachedCount(3)` ✅
-23. **LazyForEach 的 dataSource 不可重新赋值**，修改数据后必须通过 DataChangeListener 通知更新
-
-### API 参数（编译必挂高频）
-
-24. 传给组件构造/API 的对象字面量，字段名与 Options 类型逐字一致
-25. 回调参数类型用编译器声明的联合类型，不自行收窄（如 `onChange(index: number)` → 实际签名是 `onChange(index: number | string)`）
-26. **构造参数字段名不能凭记忆编造**——实测高发：`TimePicker({ useMilitaryTime: true })` ❌（useMilitaryTime 是 TimePickerDialog 的字段）；`Tabs(this.tabsController)` ❌（构造参数是 `{ controller: ... }`）；`MenuItem({ value: '复制', icon: $r(...) })` ❌（正确字段是 content + startIcon）；`Shape({ viewPort: {...} })` ❌（viewPort 是链式方法）；`PersistentStorage.persistProps([{ key: 'k', default: 'v' }])` ❌（正确字段是 defaultValue）
-
-详细规则文件索引见 `references/quick-rules/_index.md`。
-
-## 与 deveco MCP 配合
-
-- 只检查改动文件时用 `code action=check files=[...]`。构建直接用 `project action=build`，部署直接用 `run action=build_run`。两者已检查改动文件，避免重复检查。
-- 需要项目 SDK 下的精确签名时，用 `code action=lsp op=hover symbol=<名称>`；查官方文档用 `knowledge action=search`。
-- 编译错误码（如 10505001、10905202）可以在 `references/quick-apis/18-error-code.md` 查，也可以用 `diagnose action=build`。
+| 改动 | 检查 | 规则 |
+| --- | --- | --- |
+| TS 迁移、导入 | 明确回调和泛型参数类型，处理空值，避免 any、unknown、解构和声明合并。核对 kit 路径与 UIContext | 00–02 |
+| 组件与 `build()` | 避免状态名和属性方法重名。保持单根，`@Entry` 根用容器。变量计算移出 build。`Button(label)` 不再嵌子组件 | [组件](references/quick-rules/03-component.md)、[构建](references/quick-rules/04-build.md) |
+| 状态和 `@Builder` | 区分 V1/V2、外部输入与内部状态、只读 `@Param`、嵌套属性观察。引用传参检查单对象与 `$$`，Builder 返回 void | [状态](references/quick-rules/05-state.md) |
+| 列表、网格、滚动 | 核对直接子组件、稳定唯一的业务 key 和 LazyForEach 数据通知。通用布局属性放在实际组件上，缓存放滚动容器 | [渲染](references/quick-rules/06-rendering.md)、[布局](references/quick-rules/12-layout.md) |
+| 选择器、菜单、动画 | 按 SDK 核实构造字段、链式方法、枚举和联合类型，不凭记忆编造参数 | [参数](references/quick-rules/07-attribute-params.md) |
+| 页面跳转、弹窗、样式、手势 | 核对路由栈参数、弹层、主题及事件绑定 | 08–11 |

@@ -3,7 +3,7 @@ import { tool } from "../registry.js";
 
 export const discoverTool = tool({
   name: "discover", title: "Find a HarmonyOS operation", readOnly: true, openWorld: false,
-  description: "Search Chinese/English tasks for candidates and a top example. Exact tool.action returns its schema. detail=true inlines all matches' schemas. No commands run.",
+  description: "Find by goal (中文/English). tool.action for schema, detail=true for all. Read only.",
   schema: z.object({
     query: z.string().trim().min(1).max(300),
     limit: z.number().int().min(1).max(8).optional(),

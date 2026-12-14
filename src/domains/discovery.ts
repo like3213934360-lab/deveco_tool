@@ -21,8 +21,9 @@ const guides: Record<string, [string, Args?, string?]> = {
   "project.sync":["同步依赖 ohpm install dependencies", {project}],
   "project.build":["编译构建打包 无需先检查 build compile hap", {project,wait:20000}],
   "project.test":["本地单元测试 仪器测试 hypium local instrument test",{project,kind:"local"},"Instrument uninstalls the app. Explicit data reset consent required."],
-  "project.testing":["DevEco Testing 服务稳定性测试",{operation:"services"}], "project.verify":["工程验收 增量验收 自动验证 新工程检查 测试计划 输出证据包 regression verify",{project},"No plan: local diagnostics and previews. Narrow with files or changed_only + base. Custom plan: reviewed JSON. output: new evidence directory."],
-  "project.preview":["ArkUI 预览 本地预览 电脑渲染 多尺寸布局 多设备预览 自动布局检查 组件预览 多页面预览 改码刷新 Previewer",{project,page:"pages/Index",wait:20000},"Local SDK. page or variants[].page share compatible builds. Use images=overview. component {source,name} samples need previewData: string. Session refresh replays up to 10 steps. Tap by unique Button id or explicit x/y."],
+  "project.testing":["DevEco Testing 服务稳定性测试",{operation:"services"}],
+  "project.verify":["新工程检查 增量验收 测试计划 受影响页面 regression",{project},"Local diagnostics + registered pages. Limit with files or changed_only + base. Check result.verdict and coverage. Custom plan: reviewed JSON."],
+  "project.preview":["ArkUI 本地预览 多页面预览 主题 尺寸 改码刷新 Previewer",{project,page:"pages/Index",images:"overview"},"Batch variants [{id,page,theme,device}] per build. Use session=refresh + session_id after edits (≤10 steps). Tap by Button id or x/y. Component samples need previewData: string."],
   "project.export_page":["本地 HTML 设计稿 转换 ArkUI 页面还原 导出 dark light theme",{project,plan:"/absolute/design.json"},"HTML needs source.viewport {width,height}. Omit output for a summary. Export to a new directory, review candidate_page, then export arkts_plan to another new directory for the import plan."],
   "project.import_page":["导入页面 ArkTS 导入预览",{project,plan:"/absolute/import.json"},"Review preview before apply."],
   "run.build_run":["编译安装 构建并运行 部署后回到页面 部署后返回页面 运行应用 真机部署运行 启动 自动热更新 deploy build and run",{project,target,wait:20000},"Already checks edits. Revisit via then_flow after checking ui_flow show. Flow failure stops the job before the final assertion."],
@@ -30,7 +31,7 @@ const guides: Record<string, [string, Args?, string?]> = {
   "run.launch":["打开已安装应用 启动应用 launch",{project,target}], "run.stop":["停止应用 停止运行 关闭应用 stop",{project,target}], "run.uninstall":["卸载应用 清除数据",{project,target}],
   "code.map":["工程结构 项目画像 模块依赖 文件目录 页面概览 codebaseMap overview",{project}],
   "code.query":["工程代码搜索 查找符号 资源引用 调用方 谁调用 codebaseQuery reference callers",{project,query:"Index"},"Pass query for symbol/resource or text for literal. include_code adds declarations and resource values. Static matches need LSP confirmation."],
-  "code.impact":["改动 影响范围 影响 依赖关系 受影响文件 回归推荐 blast radius",{project,files}],
+  "code.impact":["改动 影响范围 影响 依赖关系 受影响文件 回归推荐 blast radius",{project,files},"Lists candidates only. Test affected pages via project.verify with files."],
   "code.lsp":["语言服务 精确声明 精确签名 SDK 签名 SDK signature 定义 类型 引用 调用层级 索引进度 hover definition symbols clangd",{project,op:"hover",file,symbol:"Index"}],
   "code.lsp_restart":["重启语言服务",{project,language:"arkts"}], "code.debug":["断点调试 变量 堆栈 debugger",{op:"status"}],
   "code.check":["仅静态检查 语法错误 ArkTS C++",{project,files}], "code.lint":["代码风格检查 linter",{project}],
@@ -50,7 +51,7 @@ const guides: Record<string, [string, Args?, string?]> = {
   "ui.tree":["控件树 界面树 UI树 页面元素 组件树 快照短引用 layout tree",{target,refs:true}],
   "ui.inspector":["ArkUI Inspector 组件源码行 页面源码位置 按钮源码 代码行号 debugLine",{target,depth:4},"Source lines need API 26+ and a debug_line build."],
   "ui.find":["查找多个控件 批量定位元素 selector",{target,selectors:[selector,{text:"确定"}]}],
-  "ui.act":["点击 单击 点按 点一下 滑动 手势 输入文本 拖拽 连续点击 连续操作 批量交互 点击后检查页面 检查多个页面布局 多页巡检 异常时截图 关键帧 click tap swipe",{target,steps:[{op:"click",selector}],assert:{visible:{key:"settings-page"}},selectors:[{key:"theme"},{key:"language"}]},"Batch steps + assert + selectors without screenshots. Add checkpoints (0-based) for layout and keyframes. Inspect stopped_at."],
+  "ui.act":["点击 滑动 输入文本 连续操作 批量交互 多页巡检 关键帧 click tap swipe",{target,steps:[{op:"click",selector}],assert:{visible:{key:"settings-page"}},selectors:[{key:"theme"},{key:"language"}]},"Use selector.key for ArkUI .id(). Batch steps + assert. For layout add zero-based checkpoints, screenshots=all for every frame. Inspect stopped_at."],
   "ui.assert":["控件可见 是否可见 是否存在 断言 等待出现 显示 失败断言 校验隐藏",{target,visible:selector}],
   "ui.observe":["观察当前界面 截图加控件",{target}], "ui.screenshot":["截屏 截图 保存画面",{target,format:"png"}],
   "ui.windows":["窗口列表",{target}], "ui.displays":["显示器 刷新率 屏幕密度 VPR",{target,all:true}], "ui.diagnose":["界面诊断 现场证据",{target,bundle}],
@@ -72,7 +73,7 @@ const guides: Record<string, [string, Args?, string?]> = {
   "skills.compare":["本地技能版本 差异对比 更新预览",{host:"codex",scope:"project",project}],
   "skills.read":["读取技能 工作流指导",{name:"deveco-mcp-workflow"}],"skills.list":["内置技能列表",{}],
   "job.metrics":["MCP 太慢 工具耗时 工具调用速度 调用慢 统计 错误率 延迟 p50 p95 metrics",{}],"job.wait":["等待任务 等待结果 running",{job_id,wait:30000}],
-  "job.status":["任务状态 查看任务 进度 needs_input",{job_id}],"job.read":["读取日志制品 完整报告 多图复核 批量看图 截图总览 截图变化 对比两张截图 局部裁剪 放大截图",{artifact_id:"a_0000000000000000"},"Saved only. Use artifact_ids for overview/originals, images=changes with two ordered IDs, or artifact_id with crop {x,y,width,height} in pixels."],
+  "job.status":["任务状态 查看任务 进度 needs_input",{job_id}],"job.read":["读取日志制品 完整报告 批量看图 既有截图对比 局部裁剪",{artifact_id:"a_0000000000000000"},"Offline. artifact_ids for overview, images=changes for two same-size frames in order, artifact_id + crop {x,y,width,height} in pixels."],
   "job.resume":["恢复中断任务",{job_id},"Inspect effects first."],"job.cancel":["取消任务",{job_id}],
   "run.patch":["应用热补丁 热重载 热修复 hot reload HQF",{project,target}],"run.reset_patch":["撤回 移除热修复补丁 恢复原包 reset hot reload",{project,target}],
   "sign.auto":["调试签名 自动签名证书",{project,team}], "sign.sign":["签名安装包",{project,file:"/absolute/unsigned.hap",out:"/absolute/signed.hap"}],
@@ -100,13 +101,22 @@ const guides: Record<string, [string, Args?, string?]> = {
   "skills.install":["安装市场技能",{host,name:"example-skill"}], "skills.uninstall":["卸载技能",{host,name:"example-skill"}],
 };
 
+// Extra search terms stay out of the host prompt and result summaries.
+const keywords: Record<string,string> = {
+  "project.preview": "预览页面 组件预览 多设备预览 电脑渲染 多尺寸布局 自动布局检查 页面布局 首页布局 调整布局 样式 配色 页面效果 深色模式 浅色 深浅色 主题适配 一张图 预览会话 弹窗样式 修改后重放 本地页面 看效果 preview pages dark mode responsive styles",
+  "project.verify": "工程验收 自动验证 验证新项目 检查源码 注册页面 变更验证 检查改动 验证受影响 修改影响 影响其他页面 改动后检查 公共组件 检查引用 覆盖范围 输出证据包 verify affected pages edits regression",
+  "ui.act": "单击 点按 点一下 手势 拖拽 连续点击 点击后检查页面 检查多个页面布局 检查每一步 分步检查 逐页检查 逐步截图 异常时截图 沿途 逐步布局 device interactions",
+  "ui.layout": "当前页面 真机布局 设备布局 inspect layout device",
+  "job.read": "多图复核 已有截图 历史图片 之前保存 截图总览 截图变化 对比两张截图 放大截图 对比截图 变化区域 保存的截图 两张图 像素 compare saved screenshots crop zoom differences",
+};
+
 function skillFor(id: string) {
   if (/^device\.(profile|memory|compare_perf|trace)|^ui\.perf/.test(id)) return "hmos-performance";
   if (/^project\.(export|import)_page|^ui\.visual/.test(id)) return "hmos-design-to-arkui";
   if (/^ui/.test(id)) return "hmos-ui-verification";
   if (/^diagnose\.(crash|stack|symbolize)/.test(id)) return "hmos-runtime-fix-skill";
   if (/^project\.(test|verify)/.test(id)) return "hmos-test-design";
-  if (/^code\.|^knowledge\.(search|read)/.test(id)) return "hmos-arkui-develop-skill";
+  if (/^code\.|^knowledge\.(search|read)|^project\.preview$/.test(id)) return "hmos-arkui-develop-skill";
   return "deveco-mcp-workflow";
 }
 const required: Record<string,string> = {
@@ -149,7 +159,7 @@ function createIndex() {
     for (const action of Object.keys(tool.params ?? {"":[] })) {
       const id = [tool.name,action].filter(Boolean).join(".");
       const fields = tool.params?.[action] ?? [];
-      const title = guides[id]?.[0] ?? tool.title;
+      const title = [guides[id]?.[0] ?? tool.title, keywords[id]].join(" ");
       const words = terms([id,id,title,title,...fields].join(" "));
       const tf = new Map<string,number>();
       for (const word of words) tf.set(word,(tf.get(word) ?? 0)+1);
@@ -162,7 +172,7 @@ function createIndex() {
 }
 function rank(query: string, limit: number, { rows, df, avg }: ReturnType<typeof createIndex>) {
   // Keep an explicit exclusion out of the search without dropping the next clause.
-  const intent = query.toLowerCase().split(/[，,。；;.!！?？\n]/u)
+  const intent = query.toLowerCase().replace(/\ba_[0-9a-f]{16}\b/g," artifact_id ").split(/[，,。；;.!！?？\n]/u)
     .map(c => c.trim().replace(/(?:先别|不要|暂不|不想|不用|无需|请勿|禁止|避免|\b(?:do not|don't|without)\b).*/u,""))
     .filter(c => !/^[不别]/.test(c) || !rows.some(row => row.phrases.some(p => c.startsWith(p, 1))))
     .join(" ").trim();
@@ -194,7 +204,7 @@ export function discover(query:string, limit:number, detail = false) {
   const ranked = exact ? [exact] : rank(query, limit, catalog);
   const matches = ranked.map(({id,tool,action},i)=>{
     const [purpose,sample,note] = guides[id] ?? [tool.title];
-    if (i > 0 && !detail) return { id, purpose, note };
+    if (i > 0 && !detail) return { id, purpose };
     const schema = actionSchema(tool,action,mandatory(id),detail);
     return { id, tool:tool.name, action:action||undefined, purpose, skill:skillFor(id), note,
       example:sample && action ? { action, ...sample } : sample,

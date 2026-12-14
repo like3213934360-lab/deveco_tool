@@ -1,41 +1,22 @@
 ---
 name: hmos-test-design
-description: 设计、编写、审查和修复鸿蒙测试，选择官方测试框架与运行方式，并通过 DevEco MCP 或工程工具链执行验证。
+description: 鸿蒙工程自动验收、验证本次改动影响的页面、编写或执行 Hypium 测试、审查自定义验收计划。单纯查看当前屏幕用 hmos-ui-verification。
 ---
 
-# 鸿蒙测试设计
+# 鸿蒙测试与工程验收
 
-优先使用鸿蒙官方测试能力，复用现有测试和入口。优先通过 DevEco MCP 获取环境信息并执行测试，未覆盖的操作使用工程工具链。
+## 按目标选范围
 
-按所选路线读取[测试执行要点](references/harmonyos-testing.md)的相关部分。API、配置或命令不确定时，通过项目 SDK／依赖、DevEco MCP 或官方文档核实。
+- 新工程技术检查用 `project action=verify`，只传可信工程的绝对路径 `project` 即可。默认在电脑执行源码诊断并分批预览已注册页面，需要 SDK 和就绪的工程依赖，无需手机。只想看指定页面外观用 `project action=preview`。
+- 仅验证改动时，已知文件传 `files=["entry/src/main/ets/pages/Index.ets"]`。按 Git 选变更则传 `changed_only=true` 与实际 `base`，如 `HEAD`。两者互斥。直接改动和静态导入链可关联注册页，动态路由和未解析依赖需另验。只列可能受影响的模块、测试和流程用 `code action=impact`。
+- 需设备检查、命令或基线时，先审查自定义 `plan` 的执行范围和副作用，再交给 `verify`。只授权已审查的命令。`files` 仅限无计划模式。计划按 Git 筛选时核对 `affects` 覆盖。记录基线不算通过。
+- 任务运行中用 `job action=wait` 等原任务。验收看 `result.verdict`，本地检查对照 `result.coverage` 的注册、计划、实测和未测范围。按需用 `job action=read` 读 `report_artifact` 或批量复核预览图。任务执行完毕不等于检查通过。
 
-## 先选执行范围
+## 测试业务和平台行为
 
-- 只测逻辑时优先用 `project action=test kind=local`。选择对应模块和测试范围，核对发现、执行和通过数。零用例、跳过或无报告不能算通过。
-- 必须依赖系统环境的 Instrument Test 会卸载应用并清除数据。先核对工程、设备和数据清除授权，授权范围匹配才传 `kind=instrument allow_data_reset=true`。不要用普通部署授权代替。
-- 已有验收计划用 `project action=verify`，先读计划中会执行的命令和基线写入。仅需检查当前界面时用 `hmos-ui-verification`。不确定选项时先查 `discover query="project.test"`。
+已有测试优先按模块、`scope=["Suite#method"]` 选取，有明确用例数时传 `expected_tests`。按需读取[测试执行要点](references/harmonyos-testing.md)。
 
-## 选择测试方式
-
-| 目标 | 优先路线 |
-|---|---|
-| Stage 工程中 Local Test 支持的 ArkTS 逻辑 | Hypium + Local Test |
-| 真实系统 API、持久化、生命周期或平台集成 | Instrument Test |
-| UI 交互 | Instrument Test + UiTest |
-| 代码段或 PerfTest 支持的场景性能 | Instrument Test + PerfTest；其他性能目标选择对应专项工具 |
-| C++／NAPI | Instrument Test 的原生测试入口，复用已有测试设施 |
-
-Hypium 指 `@ohos/hypium`；Local／Instrument 是运行方式，不等同于单元／集成测试的划分。
-
-## 编写用例
-
-- 按需求覆盖相关的正常、边界、错误和状态转换，断言可观察结果；预期来自需求或独立样本，不复制实现算法。
-- Mock 只替换依赖，不替换被测行为；需要证明真实系统或集成行为时，使用实际依赖。
-- 用例相互独立并清理资源；异步设置超时并等待业务完成，UI 使用稳定选择器和条件等待。
-- 回归用例尽可能验证修复前失败、修复后通过；不通过削弱断言或改变业务规则换取通过。
-
-## 执行与交付
-
-- 确认目标用例已注册、被发现并实际执行；构建成功、应用启动或零用例不算测试通过。
-- 根据报告区分测试失败、运行错误、跳过和环境阻碍；结论仅覆盖实际运行的环境与依赖。
-- 简要报告实际执行方式与环境、测试结果、报告位置及未验证项。
+- Stage 工程支持的 ArkTS 逻辑用 Hypium 和 `project action=test kind=local`。
+- 真实系统 API、持久化、生命周期及原生测试按需使用 Instrument Test，交互可配合 UiTest，性能场景按适用性选择 PerfTest。`kind=instrument` 会卸载应用并清数据。先核对设备、应用和清数据授权，明确允许才传 `allow_data_reset=true`。普通部署授权不足以清数据。
+- 用例覆盖正常、边界、错误和状态转换。预期来自需求或独立样本。只模拟外部依赖，真实集成用实际依赖。异步操作设超时并等待可观察条件，用例独立且清理资源。
+- 核对实际发现、执行、通过和跳过数量。报告运行环境、结果及未验范围。零用例、缺报告或环境受阻不能算通过。回归尽量验证修复前失败、修复后通过，不削弱断言。

@@ -281,12 +281,12 @@ MCP 运行时按文件到期时间清理；退出或电脑休眠期间不能执�
 
 | Skill | 用途 |
 | --- | --- |
-| `hmos-arkui-develop-skill` | 写 ArkTS/ArkUI 前必读：26 条高频致命错误、组件 API 速查卡片（`quick-apis`）和约束规则（`quick-rules`）。来自上游 DevEco Code，MIT 许可 |
+| `hmos-arkui-develop-skill` | ArkTS/ArkUI 编码、多页面本地预览与会话刷新。按需查阅 API 卡片（`quick-apis`）和约束规则（`quick-rules`）。来自上游 DevEco Code，MIT 许可 |
 | `hmos-runtime-fix-skill` | 闪退、崩溃、白屏排查流程和 9 类崩溃模式库；已改为使用本服务的 `diagnose`、`device log`。来自上游 DevEco Code，MIT 许可 |
-| `hmos-test-design` | 鸿蒙测试设计、编写、审查与修复；选择官方测试框架和运行方式，通过 DevEco MCP 或工程工具链验证 |
+| `hmos-test-design` | 新工程本地验收、改动关联页面检查、自定义计划和 Hypium 测试 |
 | `hmos-performance` | 快滑、冷启动、内存和同条件对比 |
 | `hmos-design-to-arkui` | 本地 HTML 转 ArkUI、导入审查与多设备适配 |
-| `hmos-ui-verification` | 控件、回放、视觉审查和验收证据 |
+| `hmos-ui-verification` | 真机批量操作、布局检查、复用截图和视觉复核 |
 | `deveco-mcp-workflow` | 各种场景下该用哪个 deveco 工具、按什么顺序调用 |
 
 项目级导出（`scope=project` 或 `init --project`）写入 `<project>/.agents/skills`，Codex、Claude Code、Cursor、Qoder、OpenCode、DevEco Code 都会读取这个目录，一份即可通用。
@@ -570,12 +570,12 @@ Seven built-in skills. Use `skills action=compare host=codex scope=project proje
 
 | Skill | Purpose |
 | --- | --- |
-| `hmos-arkui-develop-skill` | Read before writing ArkTS/ArkUI: 26 high-frequency fatal mistakes, component API cards (`quick-apis`) and constraint rules (`quick-rules`). From upstream DevEco Code, MIT |
+| `hmos-arkui-develop-skill` | ArkTS/ArkUI coding, grouped local previews and session refresh. Look up relevant API cards (`quick-apis`) and rules (`quick-rules`) as needed. From upstream DevEco Code, MIT |
 | `hmos-runtime-fix-skill` | Crash / white-screen diagnosis flow and a 9-category crash pattern library, adapted to this server's `diagnose` and `device log`. From upstream DevEco Code, MIT |
-| `hmos-test-design` | Design, write, review and fix HarmonyOS tests; select official test frameworks and execution modes, and validate through DevEco MCP or the project toolchain |
+| `hmos-test-design` | Local project checks, affected pages, custom plans and Hypium tests |
 | `hmos-performance` | Scroll, cold launch, memory and comparable measurements |
 | `hmos-design-to-arkui` | Local HTML conversion, review and adaptive layouts |
-| `hmos-ui-verification` | Element selection, replay, visual review and evidence |
+| `hmos-ui-verification` | Batched device actions, layout checks, saved screenshots and visual review |
 | `deveco-mcp-workflow` | Which deveco tool to use for each task, and in what order |
 
 Project-scope export (`scope=project` or `init --project`) writes `<project>/.agents/skills`, which Codex, Claude Code, Cursor, Qoder, OpenCode and DevEco Code all read, so one copy serves every tool.

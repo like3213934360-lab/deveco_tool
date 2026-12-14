@@ -21,15 +21,20 @@ async function loadContracts() {
         'export { ToolError } from "./src/core/errors.ts";',
         'export { isRecord } from "./src/mcp.ts";',
         'export { requestView } from "./src/tools/contracts.ts";',
+        'export { validatePreview } from "./src/domains/preview-input.ts";',
+        'export { validateBatchSteps } from "./src/domains/uibatch.ts";',
         'export { allTools } from "./src/tools/index.ts";',
       ].join("\n") },
     });
   } finally { work.remove(); }
 }
-const { allTools, checkArguments, requestView, ToolError, isRecord } = await loadContracts();
+const { allTools, checkArguments, requestView, validatePreview, validateBatchSteps, ToolError, isRecord } = await loadContracts();
 const definitions = new Map(allTools.map(t => [t.name, t]));
 
-export const scenarios = JSON.parse(fs.readFileSync(path.join(root, "test/fixtures/model-scenarios.json"), "utf8"));
+// Keep blind goals out of the batch containing guided examples of the same actions.
+const fixtures = JSON.parse(fs.readFileSync(path.join(root, "test/fixtures/model-scenarios.json"), "utf8"));
+export const routeCases = fixtures.filter(s => s.evidence);
+export const scenarios = fixtures.filter(s => !s.evidence);
 export const actionScenarios = [...scenarios, ...JSON.parse(fs.readFileSync(path.join(root, "test/fixtures/model-actions.json"), "utf8"))];
 const matches = (actual, expected) => Array.isArray(expected)
   ? Array.isArray(actual) && actual.length === expected.length && expected.every((v, i) => matches(actual[i], v))
@@ -59,6 +64,11 @@ function validateCalls(raw, tools) {
       const { args } = checkArguments(definition, requestView(name, rawArgs).args);
       const parsed = definition.schema.safeParse(args);
       if (!parsed.success) { failures.push({ invalid_call: call, issues: parsed.error.issues }); continue; }
+      if (name === "project" && args.action === "preview") {
+        const { action, wait, request_key, ...options } = parsed.data;
+        validatePreview(options);
+      }
+      if (name === "ui" && args.action === "act" && parsed.data.steps) validateBatchSteps(parsed.data.steps);
       // Match only supplied keys, so a default cannot satisfy a required explicit field.
       calls.push({ ...call, tool: name, arguments: args });
     } catch (error) {
@@ -101,6 +111,7 @@ export function actualCalls(trace) {
     const text = response?.result?.content?.find((c) => c.type === "text")?.text;
     const result = text === undefined ? undefined : JSON.parse(text);
     return { tool: params.name, arguments: params.arguments ?? {}, result,
+      image_count: response?.result?.content?.filter(c => c.type === "image").length,
       received: !!response, succeeded: !!response?.result && !response.result.isError && !result?.error && (result?.passed === undefined || result.passed === true) && result?.checked !== false && result?.supported !== false
         && !["failed", "cancelled", "interrupted", "needs_input", "inconclusive", "blocked", "unsupported", "unverified", "not_run"].includes(result?.status),
       pending: ["running", "queued"].includes(result?.status) };

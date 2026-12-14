@@ -1,153 +1,51 @@
 ---
 name: hmos-runtime-fix-skill
-description: Load for HarmonyOS ArkTS/JavaScript jscrash, native cppcrash, ELF symbolization, uncaught exception, stack trace, faultlog, or hilog diagnosis. Also load when the app 闪退/崩溃/白屏, exits after 点击/启动/launch, or build succeeds but runtime fails (no compile error). Use before broad Read/Glob on crash-only tasks.
+description: 排查鸿蒙应用启动或交互后的闪退、白屏、卡死、jscrash、cppcrash，分析 HiLog、faultlog、异常栈及 ELF 符号。编译报错用 hmos-arkui-develop-skill。
 ---
 
-# HarmonyOS Crash Diagnosis
+# 鸿蒙运行时故障定位
 
-Identify the crash type and locate the first relevant application frame before proposing a fix.
+先找复现步骤、故障时间、异常消息和首个相关应用栈帧，再读对应源码。已给出线索时直接使用，避免重新部署、广搜工程或重复拉取日志。
 
-> Adapted from DevEco Code's `hmos-runtime-fix-skill` (MIT). Device access and crash parsing go through the **deveco MCP tools** (`diagnose`, `device`, `run`, `ui`) instead of `devecocli` and private scripts.
+## 根据现有证据选择入口
 
-## When To Load
+- 启动检查已返回 `crash.source` 时先查对应文件。白屏不一定有崩溃报告，按发生时段查页面状态、截图与应用日志。
+- 已有崩溃文本或文件，用 `diagnose action=crash` 只传一种本地输入。`log` 是原文，`file` 是 UTF-8 日志绝对路径（上限 4 MB），`directory` 可按 `name` 或 `latest` 选取。可加匹配工程的绝对路径 `project` 查 ArkTS 源码，不传设备筛选字段。
+- 只有真机症状时，先读取指定目标的近期记录，保留复现现场。包名取 `AppScope/app.json5` 的 `app.bundleName`。设备未知才用 `device list`，多个候选未明确时询问。示例为查询最近十分钟故障。
 
-Load this skill when the issue looks like one of these:
+  ```text
+  diagnose action=crash target=<设备> bundle=<包名> project=<工程绝对路径> since_minutes=10 strict=true
+  ```
 
-- Runtime logs show `TypeError`, `ReferenceError`, `RangeError`, `SyntaxError`, `BusinessError`, or similar exceptions.
-- The app exits, flashes back, or white-screens during launch or after a tap (`run` reports `smoke: FAIL_CRASH` or `FAIL_BLANK`).
-- The user provides a `jscrash` or `cppcrash` report, a stack trace, or a native PC and Build ID.
-- Build succeeds, but runtime behavior fails immediately.
+- 需要核对时间线、捕获异常或白屏时，用 `device action=log` 指定 `target`、`bundle` 和时间范围，如 `from=5m`。仅有带时间戳的线程采样需要分析热点时用 `diagnose action=stack`。区分没有匹配故障与采集失败，后者报告原因，不自动改用其他来源或重跑应用。
 
-## Core Approach
+## 逐条核对 reports
 
-Prefer a concrete crash anchor before broad code exploration. A good anchor can come from:
+原报告用 `job read artifact_id=<report_artifact>`。先对照故障头与异常线程 `frames`，`guidance` 和 `candidates` 只作为线索。
 
-- a provided crash log
-- a stack trace
-- a clear page or module named by the user
-- a recent device-side faultlog or hilog when no better evidence is available
+- `jscrash` 对照 `kind`、`message`、`code` 和 `app_frames`，结合触发路径定位。引用 `source` 行号前核实 `mapping_note` 与 `stale`。编译产物的 .ts 行号需同版本 Source Map 才能映射到 .ets。
+- `cppcrash` 查信号并按动态库分组。每组用 `diagnose action=symbolize`，传该库含调试信息的 ELF 绝对路径 `file`、报告中的 `build_id` 和 1–40 个镜像相对的十六进制 `pc` 偏移。Build ID 缺失或不符时停止。逐帧核对 `status`，仅 `source` 可从 `symbols` 引用文件行号，`symbol` 只确定函数，`unresolved` 表示位置未知。
+- `appfreeze` 按卡死分析。类型未知或证据冲突时先取得完整报告，避免把首个应用栈帧直接定为根因。
 
-Avoid broad `Read` / `Glob` / `Explore` across the whole project until you have at least one concrete anchor: error type, error message, suspected file, top app stack frame, or a clearly named crash entry point from the user.
+## 按异常类型查修复依据
 
-Do not over-collect logs. If the user already gave enough crash evidence, parse that evidence first and move into focused reading and minimal fixes.
+根据[故障模式库](references/fault-mode-library.md)核实错误名、消息与错误码，按需读对应规则。
 
-## Getting Evidence (deveco MCP)
+| 线索 | 规则 |
+| --- | --- |
+| 初始化顺序、作用域、Provide 与 Consume | [ReferenceError](references/referenceerror_patterns.md) |
+| 空对象、不可调用、循环引用、N-API | [TypeError](references/typeerror_patterns.md) |
+| UI 上下文、Web 控制器、ForEach、数据库、资源和窗口 | [Error](references/error_patterns.md) |
+| 接口参数不合法 | [BusinessError](references/businesserror_patterns.md) |
+| JSON 解析失败 | [SyntaxError](references/syntaxerror_patterns.md) |
+| 数组长度、栈溢出 | [RangeError](references/rangeerror_patterns.md) |
+| 分配失败 | [OutOfMemoryError](references/outofmemoryerror_patterns.md) |
+| 解码失败 | [URIError](references/urierror_patterns.md) |
 
-### Case A: The user provided crash text or a log file
+规则来自 [hmos-jscrash-analysis](https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills/tree/main/03-solutions/quality/stability/hmos-jscrash-analysis)。涉及系统 API 时用 `knowledge search` 和工程 `code lsp op=hover` 核实。修复已证实的原因，不用重试、延时或吞错掩盖问题。
 
-Choose one offline input. Use an absolute path for a UTF-8 log file up to 4 MB. Omit device filters (`target`, `bundle`, `since_minutes`, `strict`). Add `project=/absolute/project` when the matching project is available for ArkTS source lookup.
+## 验证修复
 
-```text
-diagnose action=crash log="<crash text>"
-diagnose action=crash file="/absolute/fault.log"
-```
-
-### Case B: Only symptoms, no logs
-
-1. Read `AppScope/app.json5` and take the exact `app.bundleName`. Do not guess it from `vendor`, module folder names or prefixes.
-2. Resolve the device with `device action=list`:
-   - exactly one device → use it;
-   - several devices → ask the user which one (`target`);
-   - none → report that device evidence cannot be collected and ask for a device or a local crash log.
-3. Reproduce (ask the user, or use `run action=build_run` and `ui act`), then fetch the latest matching crash:
-
-```text
-diagnose action=crash target=<serial> bundle=<bundleName> since_minutes=10
-```
-
-4. If there is no crash report (e.g. a white screen or a caught exception), fall back to hilog:
-
-```text
-device action=log target=<serial> bundle=<bundleName> level=E lines=400
-```
-
-If no matching crash is returned, reproduce and retry immediately. Avoid guessing from symptoms alone.
-
-### Interpret each entry in `reports`
-
-Check `type` against the fault header and crashing thread in `frames`. Treat `guidance` and `candidates` as leads. Use `job action=read artifact_id=<report_artifact>` for the original report. Reserve `diagnose action=stack` for hotspots in timestamped thread samples.
-
-- `jscrash` (ArkTS/JavaScript) — compare `kind`, `message` and `code` with the first relevant `app_frames` entry and the JS patterns below. If `source` is an array, check `mapping_note` and `stale` before citing a line. A compiled `.ts` line needs the matching build's source map to establish an original `.ets` location.
-- `cppcrash` (native) — check the signal (e.g. `SIGSEGV`) and group `#… pc` frames by library. For each library use its matching local ELF with debug information, the Build ID from the report and 1–40 image-relative hexadecimal PC offsets. Stop if the ID is missing or mismatched.
-- `appfreeze` indicates a hang. For `unknown` or conflicting evidence, request the complete report before assigning a cause.
-
-Use `discover query=diagnose.symbolize` to check the fields. Replace these example values with those for the same library.
-
-```text
-diagnose action=symbolize file="/absolute/debug/libentry.so" build_id="28ecad2b6a815087c25e2126360b8cc5ea47c322" pc=["00001cb4"]
-```
-
-Check each returned frame's `status`. Only `source` gives a file and line in `symbols`. Report `symbol` as a function only and `unresolved` as an unknown location.
-
-## JSCrash Fix Knowledge Base
-
-Knowledge source (synced): [hmos-jscrash-analysis](https://gitcode.com/HarmonyOS_Skills/harmonyos-agent-skills/tree/main/03-solutions/quality/stability/hmos-jscrash-analysis). The same tables drive `diagnose` pattern matching.
-
-After obtaining the error type, match patterns from the knowledge base and apply the corresponding fix. Do not invent root causes or fixes outside these references.
-
-1. Start from `candidates` returned by `diagnose`.
-2. Read [references/fault-mode-library.md](./references/fault-mode-library.md) to confirm: match `JSError` → secondary cause → tertiary cause using `Reason` / `Error name` / `Error message`.
-3. Based on the error type, read only the corresponding patterns file:
-   - `ReferenceError` → [references/referenceerror_patterns.md](./references/referenceerror_patterns.md)
-   - `TypeError` → [references/typeerror_patterns.md](./references/typeerror_patterns.md)
-   - `Error` → [references/error_patterns.md](./references/error_patterns.md)
-   - `BusinessError` → [references/businesserror_patterns.md](./references/businesserror_patterns.md)
-   - `SyntaxError` → [references/syntaxerror_patterns.md](./references/syntaxerror_patterns.md)
-   - `RangeError` → [references/rangeerror_patterns.md](./references/rangeerror_patterns.md)
-   - `OutOfMemoryError` → [references/outofmemoryerror_patterns.md](./references/outofmemoryerror_patterns.md)
-   - `URIError` → [references/urierror_patterns.md](./references/urierror_patterns.md)
-4. When multiple patterns match, prefer the one supported by error message + error code + top application stack frame simultaneously (see credibility rules in each reference file).
-5. Apply a minimal fix to the suspected file from the stack. Do not refactor broadly.
-
-### Quick Reference
-
-| Error type / message keyword | Root cause | Reference |
-|---|---|---|
-| ReferenceError + `@Provide` / `@Consume` | Missing or duplicate @Provide/@Consume | [referenceerror_patterns.md](./references/referenceerror_patterns.md) |
-| ReferenceError + `is not initialized` | Variable used before assignment | [referenceerror_patterns.md](./references/referenceerror_patterns.md) |
-| ReferenceError + `<name> is not defined` | Variable scope or import missing | [fault-mode-library.md](./references/fault-mode-library.md) |
-| ReferenceError + `super()` before `this` | super() not called before this | [fault-mode-library.md](./references/fault-mode-library.md) |
-| TypeError + `Cannot read property` / `null or undefined` | Accessing property on undefined/null | [typeerror_patterns.md](./references/typeerror_patterns.md) |
-| TypeError + `is not callable` | Calling a non-function value | [typeerror_patterns.md](./references/typeerror_patterns.md) |
-| TypeError + `circular structure` | Circular reference in JSON.stringify | [typeerror_patterns.md](./references/typeerror_patterns.md) |
-| TypeError + `Receiver is not a JSObject` / N-API scope | N-API receiver type mismatch | [typeerror_patterns.md](./references/typeerror_patterns.md) |
-| SyntaxError + `Unexpected Text in JSON` / `Invalid Token` | Malformed JSON.parse input | [syntaxerror_patterns.md](./references/syntaxerror_patterns.md) |
-| RangeError + `Invalid array length` | Negative or non-integer array length | [rangeerror_patterns.md](./references/rangeerror_patterns.md) |
-| RangeError + `Stack overflow` | Unbounded recursion | [rangeerror_patterns.md](./references/rangeerror_patterns.md) |
-| URIError + `DecodeURI: invalid character` | Malformed URI in decodeURI | [urierror_patterns.md](./references/urierror_patterns.md) |
-| Error + `UI execution context not found` / `100001` | UI context not bound to router | [error_patterns.md](./references/error_patterns.md) |
-| Error + `WebviewController must be associated` / `17100001` | WebviewController not linked to Web component | [error_patterns.md](./references/error_patterns.md) |
-| Error + `ForEach id` / id generator | ForEach keyGenerator missing or invalid | [error_patterns.md](./references/error_patterns.md) |
-| Error + `ArrayBuffer is null or detached` | Using detached ArrayBuffer | [fault-mode-library.md](./references/fault-mode-library.md) |
-| Error + `Map's constructor cannot be directly invoked` | ArkTS Map constructor misuse | [fault-mode-library.md](./references/fault-mode-library.md) |
-| Error + SQLite / RDB / resource ID / window state | DB handle, resource ID, or window API misuse | [error_patterns.md](./references/error_patterns.md) |
-| BusinessError + `Parameter error` / URL / JSON / XML | Invalid API parameter type or value | [businesserror_patterns.md](./references/businesserror_patterns.md) |
-| OutOfMemoryError + allocate / leak | Heap allocation failure or memory leak | [outofmemoryerror_patterns.md](./references/outofmemoryerror_patterns.md) |
-| TerminationError + `Terminate execution!` | Forced termination by runtime | [fault-mode-library.md](./references/fault-mode-library.md) |
-| AggregateError + `Promise.any()` all rejected | All promises in Promise.any() rejected | [fault-mode-library.md](./references/fault-mode-library.md) |
-
-## Interpretation Rules
-
-- Prefer application frames over framework noise.
-- Treat the first concrete `.ets`, `.ts`, or `.js` path as the starting point, not the final truth.
-- If the user gave repro steps, trust them over a simplistic stack-only guess.
-- If the stack points to a non-entry page, assume an interaction-triggered path unless evidence proves a cold-start crash.
-- Do not refactor broadly. Fix the crash path first.
-
-## Verify The Fix
-
-1. Use `run action=build_run` directly. It checks edited files. Verify launch, then reproduce the original path. Use `code action=check` only for a standalone check.
-2. Repeat the repro steps with `ui act`, and confirm with `ui assert` (or a `ui test_start` session for multi-step repros).
-3. `diagnose action=crash bundle=<bundleName> since_minutes=5` must return no new report.
-
-## Conversational Shape
-
-1. Say what evidence you already have.
-2. If logs are missing, say whether you are using a crash log or hilog to get a better anchor.
-3. Once you have an anchor, switch into focused code reading and minimal fixing.
-
-## Constraints
-
-- Never claim a crash fix from prompt reasoning alone; verify on a device.
-- Never replace a root-cause fix with retries, arbitrary delays, or broad defensive rewrites.
-- If unfamiliar `@ohos.*` or `@kit.*` APIs are involved, check their constraints (`knowledge action=search`, `code action=lsp op=hover`) before editing.
+1. 在允许部署的原设备和版本条件下用 `run action=build_run`。已有匹配路径先核对 `ui_flow show`，可在部署后接 `then_flow`，避免重复执行。任务仍运行用 `job wait`。
+2. 按原触发步骤复现。已知交互用 `ui act steps=[...]` 加最终 `assert`，需审查画面加 `checkpoints`。核对用户要求的结果，并按复测时段排查新增故障，区分历史记录。
+3. 报告已确认的触发条件、修复与复测范围。只编译、预览、没有新故障记录或未复现原步骤时，不能确认问题已修复。

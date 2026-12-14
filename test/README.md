@@ -44,7 +44,7 @@
 | `npm run upstream:sync -- --json` | 当前上游清单与本地独立能力映射；需要 Git/network |
 | `npm run test:model -- --host opencode --model provider/id --suite live --cases /absolute/cases.json --out /absolute/new-run` | 明确选择宿主/原模型的真实调用验收；遵守用户指定的模型与模态范围 |
 | `npm run test:models -- --out /absolute/new-matrix --rounds 2 --models provider/id,...` | 明确授权后才运行所选 OpenCode 免费模型矩阵；先核对当前目录中的工具调用、模态和费用，不自动降级/替换模型 |
-| `npm run test:model-skills -- --list` 和 `npm run test:model-skills -- --events /absolute/redacted.json` | 列出 7 组正反例，或对已脱敏、按顺序记录的 Skill 加载及 MCP 调用评分。无需模型密钥，不启动宿主 |
+| `npm run test:model-skills -- --list [routes]` 和 `npm run test:model-skills -- --events /absolute/redacted.json` | 列出 7 组 Skill 正反例或 8 个自然需求，对已脱敏的有序记录评分。无需模型密钥，不启动宿主 |
 | `npm run test:model-report -- /absolute/private-run /absolute/new-summary.json` | 从真实证据生成脱敏摘要 |
 
 只运行本地 SDK 验收用例可用以下命令。
@@ -86,6 +86,14 @@ MCP 契约回归同样包含在 `npm test`：`integration/protocol.test.mjs`、`
 - 宿主主动加载用 `{"skill":"hmos-performance"}`。通过工具读取则直接记录成功的 `skills.read` 调用，避免重复记账。
 - MCP 调用可用已脱敏的 Codex `mcp_tool_call_end` 或 `{"tool":"device","arguments":{"action":"profiler","operation":"info"},"succeeded":true}`。异步任务需保留 result 中的 job_id、status 和终态回执。移除用户数据、密钥和无关日志。
 - 评分分开记录命中、误触发、首次任务前加载、调用顺序、参数和无关调用。未完成、缺场景或不达标退出 1，输入错误退出 2。来源由提交者声明，合成输入只验证评分逻辑。
+
+### 自主选择工具
+
+`npm run --silent test:model-skills -- --list routes` 仅输出编号和需求。在独立上下文逐条给出需求，避免提供引导题、评分文件、操作名或预期参数。分开测试有项目 Skill 和只有 MCP 的情况，分别注明模型、宿主和实际构建。
+
+- 拟调用沿用题中的示例值，绝不执行。给评分输入加 `"suite":"routes","source":"planned"`，每条事件仅含 `tool` 和 `arguments`。这只检查选择和参数。
+- 真实调用要先将示例值换成获授权的实际对象。使用同一模块中仅注册 Index 和 Details 的专用工程，Index 的修改只影响自身。准备两张同尺寸的截图，需要查看的局部应在图内。刷新题需先在有效页面会话中成功点击一次再改源码。真机题需已打开有 TapBox 和 HelloWorld 的专用测试页。缺条件要注明未执行。
+- 评分时把真实路径、设备、会话和截图编号在请求和回执中一致脱敏回题中示例值。采用 `"suite":"routes","source":"codex-app"` 和上面的 `trials` 格式。记录所有实际调用，保留 `succeeded`、脱敏 `result`（含任务终态、覆盖及画面索引）和 `image_count`，原始事件可只保留图片类型。只读发现、Skill 读取和同任务等待之外，每题应一次完成。重复下发、额外读取手机、缺少终态或证据不匹配都不能通过。评分只核验所选路径和回执，画面内容和最终回答另行复核。
 
 `integration/discovery.test.mjs` 对两种工具清单逐项检查字段、示例和 Skill 关联，并验证搜索、统计隐私与分页。`model/eval.mjs` 对拟调用和真实记录共用服务端字段检查和 Zod 校验，不能替代实际执行和结果核对。
 

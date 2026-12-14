@@ -97,12 +97,15 @@ async function readPreviewImage(raw, frame) {
   return result.content.find(item => item.type === "image").data;
 }
 
-async function decodePreviewFrames(directory, signal, captures) {
+async function decodePreviewFrames(t, captures) {
+  // E2E_DIR may be outside the checkout. The decoder imports the project's browser dependencies.
+  const scratch = workspace("preview-decoder");
+  t.after(scratch.remove);
   // Decode independently of Previewer's header and verify the page state at each size.
-  const { withDesignContext } = await importFixture(path.join(directory, "decode.mjs"), {
+  const { withDesignContext } = await importFixture(path.join(scratch.directory, "decode.mjs"), {
     entryPoints: [path.resolve("src/domains/design-browser.ts")],
   });
-  return withDesignContext({ width: 100, height: 100 }, 1, signal, "standalone", async context => {
+  return withDesignContext({ width: 100, height: 100 }, 1, t.signal, "standalone", async context => {
     const tab = await context.newPage();
     return tab.evaluate(async images => {
       const canvas = document.createElement("canvas"), ctx = canvas.getContext("2d");
@@ -155,7 +158,7 @@ struct Index {
   const updated = await raw("job", { action: "wait", job_id: next.job_id, wait: 55000 });
   assert.equal(updated.data.status, "succeeded", JSON.stringify(updated.data));
   captures.push(updated.content.find(item => item.type === "image").data);
-  const decoded = await decodePreviewFrames(directory, t.signal, captures);
+  const decoded = await decodePreviewFrames(t, captures);
   assert.deepEqual(decoded, [[540, 1080, 0], [540, 1080, 1], [854, 480, 1], [540, 1080, 2]]);
   // List can still be creating rows when JPEG updates stop. The first inspection must see the settled list.
   fs.writeFileSync(source, `@Entry
@@ -876,7 +879,7 @@ struct ${name} {
     [[1, 1, result.frames[0].artifact_id], [1, 2, result.frames[1].artifact_id]]);
   const images = [];
   for (const frame of result.frames) images.push(await readPreviewImage(raw, frame));
-  assert.deepEqual(await decodePreviewFrames(directory, t.signal, images), [[540, 1080, 0], [540, 1080, 2]]);
+  assert.deepEqual(await decodePreviewFrames(t, images), [[540, 1080, 0], [540, 1080, 2]]);
 });
 
 test("ArkUI preview sessions isolate clicks, release project locks and reject closed or stale state", async t => {
@@ -998,7 +1001,7 @@ struct Index {
     captures.push(artifact.content.find(item => item.type === "image").data);
     assert.equal((await preview({ session: "continue", session_id: id })).data.error.code, "NOT_FOUND");
   }
-  assert.deepEqual(await decodePreviewFrames(directory, t.signal, captures), [0, 1, 1, 0, 0].map(c => [540, 1080, c]));
+  assert.deepEqual(await decodePreviewFrames(t, captures), [0, 1, 1, 0, 0].map(c => [540, 1080, c]));
 });
 
 test("ArkUI preview retains six finals, two flagged intermediate steps or all thirty frames on request", async t => {
@@ -1055,7 +1058,7 @@ struct Index {
     assert.equal(again.content.find(item => item.type === "image").data, captures.at(-1));
     assert.equal(fs.readdirSync(path.join(state.directory, "artifacts")).filter(f => f.endsWith(".jpg")).length, captures.length);
   }
-  assert.deepEqual(await decodePreviewFrames(directory, t.signal, captures), expected);
+  assert.deepEqual(await decodePreviewFrames(t, captures), expected);
 });
 
 test("ArkUI @Preview selects a named component and injects isolated samples without rebuilding", async t => {
@@ -1134,7 +1137,7 @@ struct NeedsParent {
   const other = await preview({ component });
   assert.equal(other.data.status, "succeeded", JSON.stringify(other.data));
   images.push(other.content.find(item => item.type === "image").data);
-  assert.deepEqual(await decodePreviewFrames(directory, t.signal, images), [0, 2, 1, 0, 0, 2].map(c => [540, 1080, c]));
+  assert.deepEqual(await decodePreviewFrames(t, images), [0, 2, 1, 0, 0, 2].map(c => [540, 1080, c]));
 
   for (const [args, code] of [
     [{ component: { source, name: "Missing" } }, "INVALID_INPUT"],
@@ -1199,7 +1202,7 @@ struct Index {
   assert.deepEqual(result.frames.map(f => f.variant), variants.map(v => v.id));
   const images = [];
   for (const frame of result.frames) images.push(await readPreviewImage(raw, frame));
-  assert.deepEqual(await decodePreviewFrames(directory, t.signal, images), [0, 2, 1, 2, 0].map(c => [540, 1080, c]));
+  assert.deepEqual(await decodePreviewFrames(t, images), [0, 2, 1, 2, 0].map(c => [540, 1080, c]));
   fs.appendFileSync(watchPage, "\nlet invalid: number = 'bad';\n");
   const failed = await raw("project", { ...request, variants: variants.slice(0, 2) });
   assert.equal(failed.data.error?.code, "BUILD_FAILED", JSON.stringify(failed.data));

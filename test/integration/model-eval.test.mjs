@@ -8,6 +8,7 @@ import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { connect } from "../support/mcp.mjs";
 import { actualCalls, waitHostExit, actionScenarios, callSet, grade, gradeLive, scenarios, unfinishedJobs } from "../model/eval.mjs";
+import { gradeSkills } from "../model/skill-eval.mjs";
 
 let client, tools, state;
 before(async () => {
@@ -62,6 +63,97 @@ test("visual plans require the selected frames and pages and exclude extra devic
   plans[1].calls.push({ tool: "ui", arguments: { action: "screenshot" } });
   plans[2].calls[0].arguments.variants.pop();
   assert.deepEqual(grade(plans, tools, cases).map(c => c.passed), [false, false, false]);
+});
+
+test("blind goals expose no reference calls and planned routes cannot stand in for observed replies", () => {
+  const output = execFileSync(process.execPath, [fileURLToPath(new URL("../model/skill-eval.mjs", import.meta.url)), "--list", "routes"]);
+  const goals = JSON.parse(output.toString());
+  assert.equal(goals.length, 8);
+  assert.ok(goals.every(g => /^route-\d+$/.test(g.id) && Object.keys(g).sort().join() === "goal,id"));
+  assert.ok(goals.every(g => !scenarios.some(s => s.id === g.id)));
+  const check = (source, trials) => gradeSkills({ suite: "routes", source, trials });
+  const project = "/workspace/Demo", files = ["entry/src/main/ets/pages/Index.ets"];
+  const ids = ["a_1111111111111111", "a_2222222222222222"];
+  const operations = [
+    ["project", { action: "preview", project, images: "overview", variants: [{ id: "a", page: "pages/Index" }, { id: "b", page: "pages/Details" }] }],
+    ["project", { action: "verify", project, files }],
+    ["project", { action: "verify", project }],
+    ["job", { action: "read", artifact_ids: ids, images: "changes" }],
+    ["project", { action: "preview", project, session_id: "12345678-1234-4234-8234-123456789abc", session: "refresh", images: "overview" }],
+    ["ui", { action: "act", target: "device-1", steps: ["TapBox", "HelloWorld"].map(key => ({ op: "click", selector: { key } })), checkpoints: [0, 1], screenshots: "all" }],
+    ["code", { action: "check", project, files }],
+    ["job", { action: "read", artifact_id: ids[0], crop: { x: 20, y: 60, width: 240, height: 100 } }],
+  ];
+  const trials = operations.map(([tool, args], i) => ({ id: goals[i].id, complete: true, events: [{ tool, arguments: args }] }));
+  assert.equal(check("planned", trials).passed, true);
+  assert.equal(check("synthetic", trials).routes.matched, 0);
+  const args = trials.map(t => t.events[0].arguments);
+  for (const extra of [{ window: 2 }, { display: 0 }, { steps: [{ ...args[5].steps[0], x: 1, y: 2 }, args[5].steps[1]] }]) {
+    const event = { tool: "ui", arguments: { ...args[5], ...extra } };
+    assert.equal(check("planned", [{ ...trials[5], events: [event] }]).routes.matched, 0);
+  }
+  const empty = { ...trials[6].events[0], succeeded: true, result: { errors: 0, passed: true, files: 0 } };
+  assert.equal(check("synthetic", [{ ...trials[6], events: [empty] }]).routes.matched, 0);
+  args[0].variants[1].id = "a";
+  delete args[1].files;
+  args[2].target = "device-1";
+  ids.reverse();
+  args[4].page = "pages/Index";
+  args[5].checkpoints = [1];
+  args[6].fix = true;
+  trials[7].events.push({ tool: "ui", arguments: { action: "screenshot" } });
+  assert.equal(check("planned", trials).routes.matched, 0);
+});
+
+test("route grading binds the verdict and coverage to the original job and rejects a repeated submission", () => {
+  const request = { tool: "project", arguments: { action: "verify", project: "/workspace/Demo", wait: 0 },
+    succeeded: true, result: { status: "running", job_id: "job-a" } };
+  const summary = { verdict: "passed", scope: "local", coverage: { registered: 2, measured: 2, remaining: 0 } };
+  const wait = { tool: "job", arguments: { action: "wait", job_id: "job-a" }, succeeded: true,
+    result: { status: "succeeded", job_id: "job-a", result: summary } };
+  const row = (...events) => gradeSkills({ suite: "routes", source: "synthetic", trials: [{ id: "route-03", complete: true, events }] }).results[0];
+  assert.ok(row(request, wait).passed);
+  assert.ok(!row(request).passed);
+  assert.ok(!row(request, wait, request, wait).passed);
+  assert.ok(!row(request, { ...wait, result: { ...wait.result, job_id: "other" } }).passed);
+  assert.ok(!row(request, { ...wait, succeeded: false }).passed);
+  for (const change of [{ verdict: "inconclusive" }, { verdict: "failed" }, { coverage: { registered: 2, measured: 1, remaining: 1 } }])
+    assert.ok(!row(request, { ...wait, result: { ...wait.result, result: { ...summary, ...change } } }).passed);
+});
+
+test("a replay overview must show the saved original followed by the new final frame", () => {
+  const first = "a_1111111111111111", last = "a_2222222222222222";
+  const gallery = [first, last].map(artifact_id => ({ artifact_id, image: 1 }));
+  const result = { source: "sdk_previewer", replayed_steps: 1, frames: [{ artifact_id: last }],
+    comparison: { previous_artifact_id: first, artifact_id: last } };
+  const event = { tool: "project", arguments: { action: "preview", project: "/workspace/Demo", session: "refresh",
+    session_id: "12345678-1234-4234-8234-123456789abc", images: "overview" }, succeeded: true, image_count: 1,
+    result: { job_id: "j1", status: "succeeded", result, gallery } };
+  const score = () => gradeSkills({ suite: "routes", source: "synthetic", trials: [{ id: "route-05", complete: true, events: [event] }] }).routes.matched;
+  assert.equal(score(), 1);
+  gallery.reverse();
+  assert.equal(score(), 0);
+  gallery.reverse();
+  delete result.comparison;
+  assert.equal(score(), 0);
+});
+
+test("saved-image review checks receipt order and actual image count without disclosing image content", () => {
+  const ids = ["a_1111111111111111", "a_2222222222222222"];
+  const comparison = { artifact_ids: [...ids], method: "rgb_max_mean", region_count: 1 };
+  const ok = { structuredContent: { comparison }, content: [{ type: "image", data: "private-data" }] };
+  const event = { type: "mcp_tool_call_end", invocation: { server: "deveco", tool: "job",
+    arguments: { action: "read", artifact_ids: ids, images: "changes" } }, result: { Ok: ok } };
+  const score = () => gradeSkills({ suite: "routes", source: "synthetic", trials: [{ id: "route-04", complete: true, events: [event] }] });
+  assert.ok(score().results[0].passed);
+  assert.ok(!score().passed); // Missing trials remain missing.
+  assert.ok(!JSON.stringify(score()).includes("private-data"));
+  ok.content = [];
+  assert.ok(!score().results[0].passed);
+  comparison.region_count = 0;
+  assert.ok(score().results[0].passed);
+  comparison.artifact_ids.reverse();
+  assert.ok(!score().results[0].passed);
 });
 
 test("model grader checks exact scenario coverage", () => {

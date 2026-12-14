@@ -23,9 +23,9 @@ export const uiTool = tool({
   name: "ui",
   title: "Device UI",
   description: [
-    "act steps=[...]: waits for each element, stops at first failure. Check stopped_at. after=changes to app's on-screen elements; no extra observe.",
-    "Use assert + selectors, not screenshots alone. checkpoints: zero-based steps for layout + keyframes. screenshots=issues on findings only. wait by selector or idle_ms.",
-    "tree/find: controls. observe adds screenshot. refs=true: one-use act ref. windows/displays. diagnose: bundle. inspector/layout source_lines: debugLine.",
+    "Batch act steps=[...]: waits for each element, stops at first failure. Check stopped_at. after=changes to app's on-screen elements, no extra observe.",
+    "For checks during clicks use action=act with zero-based checkpoints, screenshots=all for overview or issues for findings. ArkUI .id() → selector.key. Use assert + selectors, not screenshots alone. wait by selector or idle_ms.",
+    "layout: current screen. inspector/layout source_lines: debugLine. tree/find: controls. observe adds screenshot. refs=true: one-use act ref. windows/displays. diagnose: bundle.",
     'selector/visible/hidden: objects, e.g. {"text":"Hi"}. swipe/drag to=end; scroll_find to=selector. steps+assert+save_flow; reuse via ui_flow list/show.',
     "Auto consent (agreements_accepted) and setup preserving defaults (onboarding_completed) by window text/control state, never app names/fixed IDs. If still blocked, observe; never blindly repeat.",
     "visual: PNGs/baseline. perf: scroll smoothness/jank. wait/request_key: layout forms and form. record_start/record_stop/record_status: MP4. record_receipts/record_archive/record_restore.",

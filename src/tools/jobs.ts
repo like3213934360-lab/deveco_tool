@@ -44,7 +44,7 @@ export async function startAndWait(kind: string, input: unknown, key: string | u
 export const jobTool = tool({
   name: "job",
   title: "Jobs",
-  description: `metrics: RPC time/bytes, HDC, captures/images. resources: reservations. release_resource(resource,owner_pid): exact owner, confirmed dead; reconcile effects first. wait: default 20000 ms (max ${MAX_WAIT_MS}); repeat while running, never restart. status/list/cancel; resume failed/interrupted/needs_input only after inspection (force=true retries uncertain steps). read: artifact by artifact_id (optional crop or line/limit, grep); artifact_ids (≤12 images), images=changes for [before,after]. Artifacts and tracked local exports expire after 24h.`,
+  description: `read: reuse saved artifacts offline. artifact_ids for one overview (≤12), images=changes for [before,after] of equal size. Single artifact_id + crop or line/limit, grep. Artifacts and tracked local exports expire after 24h. wait: 20000 ms (max ${MAX_WAIT_MS}), repeat while running. status/list/cancel. resume failed/interrupted/needs_input only after inspection (force=true retries uncertain steps). metrics: RPC time/bytes, HDC, captures/images. resources: reservations. release_resource(resource,owner_pid): confirmed dead owner only, reconcile effects first.`,
   schema: z.object({
     action: z.enum(["wait", "status", "list", "cancel", "resume", "read", "resources", "release_resource", "metrics"]),
     resource: z.string().optional(),

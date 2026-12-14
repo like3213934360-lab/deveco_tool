@@ -1,21 +1,24 @@
 ---
 name: hmos-performance
-description: 分析鸿蒙应用快速滑动掉帧、帧率、首帧慢、冷启动、CPU 热点、内存快照与分配，比较优化前后表现。只查 MCP 自身耗时用 job metrics，普通崩溃用 hmos-runtime-fix-skill。
+description: 分析鸿蒙应用快滑掉帧、冷启动、CPU 热点、内存快照与分配，对比优化前后的性能证据。仅查 MCP 调用开销时用 job metrics。
 ---
 
 # 鸿蒙性能验证
 
-先确定要测的页面、包名、设备、版本和复现动作。以下写法省略 action=，参数直接放在顶层，具体字段用 `discover query="ui.perf"` 等查询。
+## 先确认要比较的指标
+
+- 已有两次同条件的滑动诊断 `diagnostic_artifact` 或冷启动报告 `report_artifact`，直接用 `device action=compare_perf`，分别传 `before` 和 `after`。样本不一致时说明差异，不混合指标。已有启动 trace 用 `device profile local=<绝对路径>` 离线分析。
+- 工具交互慢、重复截图用 `job metrics`。看分操作延迟、HDC 调用、界面树和截图采集、返回图片数。仅统计本进程最近的请求，后台任务另看 `elapsed_ms`。内容字节数不能直接当 Token 或应用性能。
+- 需要实测才采集，先确定目标应用、设备、版本和复现动作。SDK 页面预览耗时不代表真机性能。
 
 ## 滑动与掉帧
 
-1. 查看 `ui_flow list` 和匹配项的 `show`，确认起点和最终断言。回到目标页后用 `ui assert` 确认列表存在。用 `ui displays all=true` 读取屏幕尺寸和当前刷新率，用控件树确认可滚区域。
-2. 用 `ui perf` 传 target、bundle、steps、repeat。用户要求快速连续滑动时，用连续 swipe 或 fling，明确起终点、speed、次数和方向。避免撞到列表底部或系统手势区。优化前后保持同设备、同一内容和滚动位置、相同手势、速度、距离和采样条件。
-3. 确认实际发生滚动，检查采样覆盖和帧数据。保留两次 diagnostic_artifact，交给 `device compare_perf` 的 before/after。报告平均 FPS、帧耗时 P95、卡顿率、样本范围和差值。遇到 `unattributed_gaps` 时，说明长间隔可能来自静止、卡顿或采样缺口，不能直接计算提速。缺帧数据或滑动无效时说明无法判断。两次观测不能定位根因。
+1. 复用经 `ui_flow show` 核对的路径。用 `ui assert` 确认列表已出现，`ui displays all=true` 查屏幕尺寸和刷新率，用控件树确认可滚区域。
+2. `ui perf` 传 `target`、`bundle`、`steps`、`repeat`。快滑用连续 swipe 或 fling。前后保持同一设备、内容、起点、方向、速度、距离、次数和采样条件，避开列表底部与系统手势区。
+3. 确认实际滚动和帧覆盖后对比 FPS、P95 帧耗时、卡顿率和样本范围。`unattributed_gaps` 可能来自静止、卡顿或采样缺口。缺帧或滑动无效时不能判断提速，差值也不能证明根因。
 
 ## 启动与内存
 
-- 先用 `device profiler operation=info` 检查可用分析器。冷启动用 `device profile` 加 target 和 bundle 或 project，会重启应用。以同启动入口和采集时长复测，用两次 report_artifact 比较。已有 trace 只传 local 和适用的分析字段。
-- 内存采集要求应用已运行。`device profile` 用 target、bundle 和 `capture=snapshot` 抓堆快照，或 `capture=allocation` 记录原生分配，只有后者可传 seconds（2 到 30）。原始文件可能含敏感内容，保留在本机。
-- 按返回的 next 用 `device memory` 做离线分析。区分采集、分析、复现和归因。缺少分析器时保留制品并报告限制。缓存用 `device profiler operation=status` 查看。
-- 返回 job_id 且任务仍在运行时用 `job wait`，完整证据用 `job read`。比较拒绝不一致样本时先找出不同条件，再决定是否重测。
+- `device profiler operation=info` 查可用分析器。冷启动采集用 `device profile` 加 `target` 和 `bundle` 或 `project`，会重启应用。复测保持同入口和时长。
+- 已运行的应用用 `device profile` 加 `target`、`bundle`。ArkTS 堆快照用 `capture=snapshot`，原生分配用 `capture=allocation`，仅后者可传 `seconds`（2 到 30）。文件可能含隐私，留在本机。
+- 按 `next` 用 `device memory` 离线分析，缓存用 `device profiler operation=status` 查。运行中的任务用 `job wait`，完整证据用 `job read`。区分采集成功、分析成功和确认根因。
