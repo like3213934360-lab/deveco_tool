@@ -111,7 +111,7 @@ before(async () => {
   const timer = path.join(work, "time.cjs");
   fs.writeFileSync(clock, "0");
   fs.writeFileSync(timer, `const now = Date.now, fs = require("node:fs"); Date.now = () => now() + Number(fs.readFileSync(${JSON.stringify(clock)}, "utf8"));`);
-  client = connect({ NODE_OPTIONS: `--require="${timer}"`, DEVECO_STATE_DIR: path.join(work, "state"), DEVECO_CONFIG: config, DEVECO_AGC_URL: base, DEVECO_LOGIN_URL: base });
+  client = connect({ NODE_OPTIONS: `--require=${JSON.stringify(timer)}`, DEVECO_STATE_DIR: path.join(work, "state"), DEVECO_CONFIG: config, DEVECO_AGC_URL: base, DEVECO_LOGIN_URL: base });
   await client.initialize();
 });
 after(async () => { await client?.close(); server?.close(); });

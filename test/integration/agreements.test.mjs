@@ -70,7 +70,13 @@ const m = await importFixture(bundle, { stdin: { contents: `export {screenshot, 
         return {stdout:receipt, stderr:'fixture observation unavailable', code:1};
       }
       f().dumps.push(command);
-      if(f().dumpDelay)await pause(f().dumpDelay,undefined,{signal:f().ignoreDumpAbort?undefined:signal});
+      if (f().dumpDelay) {
+        // A timer can fire early. Honor the simulated read latency on the same monotonic clock as the action.
+        const end = performance.now() + f().dumpDelay;
+        for (let left = f().dumpDelay; left > 0; left = end - performance.now()) {
+          await pause(Math.ceil(left), undefined, { signal: f().ignoreDumpAbort ? undefined : signal });
+        }
+      }
       return {stdout:receipt+(f().dumpOutput??f().layoutPacket(f().chosenTree?.(command)??f().frames[0])),stderr:'',code:0}
     };` }));
 } }] });
@@ -865,6 +871,7 @@ test("batch actions, wait, assertion and ordered queries share only the final ac
     assert.deepEqual(f.dumps.slice(1), f.inputs, "each click and its new frame share one shell call");
     assert.deepEqual(result.results.map(r => r.count), [1, 0, 1]);
     assert.deepEqual(result.results[0].matches, result.assert.matches);
+    assert.equal(result.results[0].matches[0].text, "taps:2");
     assert.equal(Object.hasOwn(result, "nodes"), false);
   } finally { delete f.onTap; delete f.dumpDelay; }
 });
