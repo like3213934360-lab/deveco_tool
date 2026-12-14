@@ -3,6 +3,10 @@ import { checkLayout, isScrollContainer, type LayoutIssue, type LayoutNode } fro
 import type { Viewport } from "./preview-input.js";
 
 type Fields = Record<string, unknown>;
+export interface PreviewLayout {
+  checked: number; geometry_count: number; anomaly: boolean; unverified: string[];
+  geometry?: LayoutIssue[]; review?: LayoutIssue[]; more?: number;
+}
 const record = (value: unknown): value is Fields => !!value && typeof value === "object" && !Array.isArray(value);
 const limit = 8;
 const decimal = (value: unknown) => typeof value === "string" && /^-?\d+(?:\.\d+)?$/.test(value) && Number.isFinite(+value) ? +value : NaN;
@@ -28,10 +32,58 @@ function pixels(value: unknown, density: number) {
   return match ? Number(match[1]) * (match[2] === "vp" ? density : 1) : NaN;
 }
 
+function defaultButton(type: unknown, attrs: Fields) {
+  return type === "Button" && attrs.enabled === true && attrs.touchable === true &&
+    attrs.hitTestBehavior === "HitTestMode.Default" && Array.isArray(attrs.responseRegion) && !attrs.responseRegion.length;
+}
+
+// Only the authored .id() survives a rebuild. Never reuse a prior point, engine $ID or label.
+export function previewTap(tree: unknown, viewport: Viewport, id: string) {
+  if (!record(tree) || tree.$type !== "root" || decimal(tree.width) !== viewport.width || decimal(tree.height) !== viewport.height ||
+    !(Math.abs(decimal(tree.$resolution) - viewport.dpi / 160) <= 0.0001)) return "UI_OBSERVATION_FAILED";
+  const parents = new Map<Fields, Fields>([[tree, tree]]);
+  let target: Fields | undefined;
+  // Map iteration includes newly inserted children and keeps the path back to the root.
+  for (const node of parents.keys()) {
+    if (record(node.$attrs) && node.$attrs.id === id) {
+      if (target) return "UI_AMBIGUOUS";
+      target = node;
+    }
+    if (node.$children === undefined) continue;
+    if (!Array.isArray(node.$children)) return "UI_OBSERVATION_FAILED";
+    for (const child of node.$children) {
+      if (!record(child)) return "UI_OBSERVATION_FAILED";
+      parents.set(child, node);
+    }
+  }
+  if (!target) return "UI_NOT_FOUND";
+  parents.delete(tree);
+  if (!record(target.$attrs) || !defaultButton(target.$type, target.$attrs)) return "UI_ACTION_FAILED";
+  const rect = bounds(target.$rect);
+  if (!rect || rect.x1 < 0 || rect.y1 < 0 || rect.x2 > viewport.width || rect.y2 > viewport.height) return "UI_NO_BOUNDS";
+  const x = Math.floor((rect.x1 + rect.x2) / 2), y = Math.floor((rect.y1 + rect.y2) / 2);
+  const covers = (r: typeof rect) => x >= r.x1 && y >= r.y1 && x < r.x2 && y < r.y2;
+  for (let node = target; node !== tree;) {
+    const attrs = node.$attrs, box = bounds(node.$rect);
+    if (!box || !covers(box)) return "UI_NO_BOUNDS";
+    if (!record(attrs) || attrs.visibility !== "Visibility.Visible" || !(Number(attrs.opacity) > 0) ||
+      attrs.enabled !== true || attrs.touchable !== true || attrs.hitTestBehavior !== "HitTestMode.Default") return "UI_ACTION_FAILED";
+    const parent = parents.get(node)!;
+    parents.delete(node);
+    node = parent;
+  }
+  // Inspector geometry cannot establish stacking order. A second box at the point makes it unsafe.
+  for (const node of parents.keys()) {
+    const box = bounds(node.$rect);
+    if (!box || covers(box)) return "UI_AMBIGUOUS";
+  }
+  return { x, y };
+}
+
 // Previewer clamps $rect to the display and emits zero for inactive or fully off-screen nodes.
 // Measured boxes can establish geometry but cannot prove which pixels or gestures reached a user.
-export function checkPreviewLayout(tree: unknown, viewport: Viewport, synchronized: boolean) {
-  const unavailable = (reason: string) => ({ checked: 0, anomaly: true, unverified: [reason] });
+export function checkPreviewLayout(tree: unknown, viewport: Viewport, synchronized: boolean): PreviewLayout {
+  const unavailable = (reason: string) => ({ checked: 0, geometry_count: 0, anomaly: true, unverified: [reason] });
   if (!synchronized) return unavailable("frame_sync");
   invariant(record(tree) && tree.$type === "root", "PREVIEW_TREE_INVALID", "Unexpected Previewer inspector root");
   const { width, height, dpi } = viewport;
@@ -42,7 +94,11 @@ export function checkPreviewLayout(tree: unknown, viewport: Viewport, synchroniz
   if (!(density > 0)) unverified.add("density");
   const nodes: LayoutNode[] = [];
   const review: LayoutIssue[] = [];
-  let more = 0;
+  let collapsed = 0, reviewCount = 0;
+  function flag(issue: LayoutIssue) {
+    reviewCount++;
+    if (review.length < limit) review.push(issue);
+  }
   const stack = [{ branch: tree, parent: null as number | null, scroll: false }];
   while (stack.length) {
     const { branch, parent, scroll } = stack.pop()!;
@@ -61,30 +117,33 @@ export function checkPreviewLayout(tree: unknown, viewport: Viewport, synchroniz
       if (!rect || !visible) unverified.add("incomplete_nodes");
       if (!visible) continue;
       const text = type === "Text" && typeof attrs.content === "string" && !!attrs.content.trim();
-      const button = type === "Button" && attrs.enabled === true && attrs.touchable === true &&
-        attrs.hitTestBehavior === "HitTestMode.Default" && Array.isArray(attrs.responseRegion) && !attrs.responseRegion.length;
+      const button = defaultButton(type, attrs);
       const i = nodes.length, key = reference(item);
       stack.push({ branch: item, parent: i, scroll: scroll || isScrollContainer(type) });
       const empty = rect && (rect.x1 === rect.x2 || rect.y1 === rect.y2);
-      nodes.push({ i, type, parent, key, visible: !(scroll && empty), text, rect, clickable: button });
+      // A zero Previewer box is inconclusive. Keep it out of both clipping and geometry sampling.
+      if (rect && empty && text && !scroll) {
+        collapsed++;
+        flag({ rule: "collapsed", element: type + " " + key, bounds: [rect.x1, rect.y1, rect.x2, rect.y2] });
+      }
+      nodes.push({ i, type, parent, key, visible: !(empty && (scroll || text)), text, rect, clickable: button });
       if (!rect || scroll || empty || !(text || button)) continue;
       // An explicit size larger than the box at a screen edge can also be intentional flex shrinking.
       const { x1, y1, x2, y2 } = rect;
       if (((x1 === 0 || x2 === width) && pixels(attrs.width, density) > x2 - x1 + 2) ||
           ((y1 === 0 || y2 === height) && pixels(attrs.height, density) > y2 - y1 + 2)) {
-        if (review.length < limit) review.push({ rule: "offscreen", element: type + " " + key, bounds: [x1, y1, x2, y2],
+        flag({ rule: "offscreen", element: type + " " + key, bounds: [x1, y1, x2, y2],
           detail: "Visible edge box smaller than specified size" });
-        else more++;
       }
     }
   }
   if (!nodes.length) return unavailable("no_nodes");
   const result = checkLayout(nodes, { w: width, h: height }, { density, limit });
-  const geometry = result.issues.filter(issue => issue.rule !== "collapsed");
-  review.unshift(...result.issues.filter(issue => issue.rule === "collapsed"));
-  if ("more" in result) more += result.more ?? 0;
-  more += review.splice(limit - geometry.length).length;
-  if (!result.checked) unverified.add("no_measurable_controls");
-  return { checked: result.checked, anomaly: !!(review.length || geometry.length), unverified: [...unverified],
+  const geometry = result.issues, geometry_count = Object.values(result.counts).reduce((sum, count) => sum + count, 0);
+  const checked = result.checked + collapsed;
+  review.length = Math.min(review.length, limit - geometry.length);
+  const more = geometry_count + reviewCount - geometry.length - review.length;
+  if (!checked) unverified.add("no_measurable_controls");
+  return { checked, geometry_count, anomaly: !!(reviewCount || geometry_count), unverified: [...unverified],
     ...(geometry.length && { geometry }), ...(review.length && { review }), ...(more && { more }) };
 }

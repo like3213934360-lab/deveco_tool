@@ -99,7 +99,7 @@ export async function initHost(host: string, options: { scope?: "user" | "projec
   const mcp = options.mcp !== false && host in hosts;
   return {
     ...(options.skills !== false ? { skills: exportSkills(host, scope, options.project, undefined, options.dir) } : {}),
-    ...(mcp ? { mcp: installMcp(host, { scope, project: options.project, force: options.force }) } : {}),
+    ...(mcp ? { mcp: await installMcp(host, { scope, project: options.project, force: options.force }) } : {}),
     ...(options.mcp !== false && !mcp ? { mcp: { skipped: `${host} has no MCP configuration file; register the server in its settings manually` } } : {}),
   };
 }

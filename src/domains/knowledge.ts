@@ -552,20 +552,25 @@ async function preparePack(work: string, source: string, signal: AbortSignal, re
 async function installPack(root: string, dir: string, manifest: Manifest, signal: AbortSignal) {
   const directory = `${manifest.version}-${crypto.randomBytes(8).toString("hex")}`;
   const destination = path.join(root, directory);
-  let previous, moved = false;
+  // Collection may run while a Windows reader holds current.json open.
+  const { previous, release } = await storageGuard((db) => {
+    signal.throwIfAborted();
+    const previous = activePack(), release = pinStorage(db, destination);
+    fs.renameSync(dir, destination);
+    return { previous, release };
+  });
+  let published = false;
   try {
-    previous = await storageGuard(() => {
-      signal.throwIfAborted();
-      const current = activePack();
-      fs.renameSync(dir, destination);
-      moved = true;
-      atomicWrite(path.join(root, "current.json"), JSON.stringify({ version: manifest.version, directory,
-        previous: current?.origin === "updated" ? path.basename(current.dir) : null, at: new Date().toISOString() }));
-      return current;
-    });
-  } catch (error) {
-    if (moved) reportCleanup(await removeStorage(destination));
-    throw error;
+    const pointer = JSON.stringify({ version: manifest.version, directory,
+      previous: previous?.origin === "updated" ? path.basename(previous.dir) : null, at: new Date().toISOString() });
+    await atomicWrite(path.join(root, "current.json"), pointer, { signal, guard: (promote) => storageGuard(() => {
+      invariant(activePack()?.dir === previous?.dir, "CONFLICT", "Knowledge pack changed during installation");
+      promote();
+    }) });
+    published = true;
+  } finally {
+    await release();
+    if (!published) reportCleanup(await removeStorage(destination));
   }
   await closeKnowledge();
   requestStorageCleanup();
@@ -616,13 +621,14 @@ export async function rollback() {
       invariant(candidate.slice(0, -17) === manifest.version, "INVALID_INPUT", "Rollback directory version does not match its manifest");
       await validatePack(dir, manifest);
     }
-    await storageGuard(() => {
+    const guard = (promote: () => void) => storageGuard(() => {
       invariant(fs.readFileSync(pointer, "utf8") === before, "CONFLICT", "Knowledge pack changed while validating rollback");
-      if (candidate) {
-        const manifest = readManifest(path.join(kbRoot(), candidate));
-        atomicWrite(pointer, JSON.stringify({ version: manifest.version, directory: candidate, previous: null, at: new Date().toISOString() }));
-      } else fs.rmSync(pointer);
+      promote();
     });
+    if (candidate) {
+      const manifest = readManifest(path.join(kbRoot(), candidate));
+      await atomicWrite(pointer, JSON.stringify({ version: manifest.version, directory: candidate, previous: null, at: new Date().toISOString() }), { guard });
+    } else await guard(() => fs.rmSync(pointer));
   } finally { await release?.(); }
   await closeKnowledge();
   requestStorageCleanup();

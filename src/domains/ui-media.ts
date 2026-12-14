@@ -10,7 +10,7 @@ import { cleanupDevice, captureDeviceFile } from "./device-resources.js";
 import { deviceScreen, hdc, shell } from "./device.js";
 
 /** Strict bounded PNG decoder: 8-bit grayscale/RGB/RGBA, non-interlaced. */
-export function pngGray(buf: Buffer): { width: number; height: number; gray: Uint8Array } | undefined {
+export function pngPixels(buf: Buffer) {
   if (buf.length < 33 || !buf.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return undefined;
   let offset = 8, width = 0, height = 0, colorType = 0, depth = 0;
   let ended = false, dataEnded = false;
@@ -64,6 +64,13 @@ export function pngGray(buf: Buffer): { width: number; height: number; gray: Uin
       out[i] = (x + predictor) & 0xff;
     }
   }
+  return { width, height, channels, pixels };
+}
+
+export function pngGray(buf: Buffer) {
+  const decoded = pngPixels(buf);
+  if (!decoded) return undefined;
+  const { width, height, channels, pixels } = decoded;
   const gray = new Uint8Array(width * height);
   for (let i = 0; i < width * height; i++) gray[i] = channels === 1 ? pixels[i]! : (pixels[i * channels]! * 299 + pixels[i * channels + 1]! * 587 + pixels[i * channels + 2]! * 114) / 1000;
   return { width, height, gray };

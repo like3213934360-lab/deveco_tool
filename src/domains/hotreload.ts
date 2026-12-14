@@ -296,7 +296,7 @@ export async function recordBaseline(project: Project, selection: string | strin
     const clicks = candidates && await scanInputs({ kind: "handlers", files: candidates }, signal);
     const baseline: Baseline = { ...first!, ...(others.length ? { others } : {}), bundle, target, at: Date.now(), ...patchOptions, patchVersion: 0,
       build_identity: identity, click_shapes: clicks, input_identity: clicks && sourceIdentity(snapshot.inputs), restore: { directory, install: stamp, packages: saved } };
-    atomicWrite(file, JSON.stringify(baseline));
+    await atomicWrite(file, JSON.stringify(baseline));
   } catch (error) {
     fs.rmSync(archive, { recursive: true, force: true });
     throw error;
@@ -497,20 +497,22 @@ export async function applyHotReload(project: Project, module: string, signal: A
   invariant(patches.every((p) => p.version === patchVersion), "BUILD_FAILED", "Hvigor produced conflicting HQF versions for one installation");
   const signingMs = Date.now() - signingStarted;
 
-  const verifyInputs = async () => {
+  const verifyInputs = async (restarting: boolean) => {
     for (const plan of active) {
       const compiledSources = sourceDigests(plan.m, plan.harRoots);
       invariant(plan.patchSources.every((f) => compiledSources[f] === plan.current[f]), "CONFLICT", "Sources changed during patch compilation; patch was not applied");
       for (const asset of plan.patchResources) invariant(await fileSha256(asset) === plan.resources[asset],
         "CONFLICT", "Resources changed during patch compilation; patch was not applied", { file: asset });
     }
-    const current = await patchBase(target, bundle, signal);
+    const current = await patchBase(target, bundle, signal, restarting);
     invariant(current.install === restore.install, "CONFLICT", "Installed app changed during patch compilation");
     const observed = patchVersionFrom(bundle, current.status);
     invariant(observed === baseline.patchVersion && observed !== patchVersion, "CONFLICT",
       "The current patch differs from the saved baseline or the new HQF reuses its version", { observed, expected: baseline.patchVersion, patchVersion });
+    invariant(!restarting || current.before, "EVIDENCE_MISSING", "Missing pre-patch crash inventory");
+    return current.before;
   };
-  await verifyInputs();
+  let before = await verifyInputs(!!launchTarget && !others?.length);
   log("Applying quick fix on device");
   let transferMs = 0, applyMs = 0, after: number | undefined;
   const remoteFiles: string[] = [];
@@ -524,9 +526,9 @@ export async function applyHotReload(project: Project, module: string, signal: A
       invariant(fileTransferCompleted(sent), "PROCESS_FAILED", "HQF transfer failed", { module: patch.module, output: clip(sent.stdout, 200) });
       invariant(await fileSha256(patch.hqf) === patch.hash, "CONFLICT", "HQF changed during transfer; patch was not applied");
     }
-    if (others?.length) await verifyInputs();
+    if (others?.length) before = await verifyInputs(!!launchTarget);
     // A lost response may mean the patch was installed. Require reset before another apply.
-    atomicWrite(file, JSON.stringify({ ...baseline, pending: true }));
+    await atomicWrite(file, JSON.stringify({ ...baseline, pending: true }));
     if (!options.process) clearState(project.root, target);
     // Query the installed version only on an exact success receipt. Never resubmit on a lost response.
     const apply = ["bm", "quickfix", "-a", "-f", ...remoteFiles, "-d", ...(overwrite ? ["-o"] : [])].join(" ");
@@ -547,7 +549,7 @@ export async function applyHotReload(project: Project, module: string, signal: A
     invariant(observed === patchVersion, "EFFECT_UNCERTAIN", "The installed HQF version could not be verified", { expected: patchVersion, observed });
     if (!launchTarget) after = processId(bundle, { ...applied, code: Number(receipt[2]), stdout: receipt[3] ?? "" });
     const [next, ...nextOthers] = plans.map((p) => p.next);
-    atomicWrite(file, JSON.stringify({ ...baseline, ...next, ...(others ? { others: nextOthers } : {}), click_shapes: shapes, at: Date.now(), pending: undefined, patchVersion }));
+    await atomicWrite(file, JSON.stringify({ ...baseline, ...next, ...(others ? { others: nextOthers } : {}), click_shapes: shapes, at: Date.now(), pending: undefined, patchVersion }));
   } catch (error) {
     failure = error;
     throw error;
@@ -561,7 +563,7 @@ export async function applyHotReload(project: Project, module: string, signal: A
   let launch: Awaited<ReturnType<typeof import("./device.js").launchAndCheck>> | undefined;
   if (launchTarget) {
     const { launchAndCheck } = await import("./device.js");
-    launch = await launchAndCheck(target, bundle, launchTarget.ability, launchTarget.module, signal, 1500);
+    launch = await launchAndCheck(target, bundle, launchTarget.ability, launchTarget.module, signal, 1500, undefined, before);
     await requireLaunch(launch, target, bundle, project.root, signal, { path: "hot_reload", applied: true, files: requested.map(f => path.relative(project.root, f)) });
     after = launch.pid;
   }

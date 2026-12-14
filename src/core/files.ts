@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import JSON5 from "json5";
 import { invariant, ToolError } from "./errors.js";
 
@@ -35,16 +36,51 @@ export class JsonObjectBoundary {
   }
 }
 
-/** Write via a sibling temp file so readers never observe partial content. */
-export function atomicWrite(file: string, data: string | Buffer, mode?: number) {
+function fileRevision(file: string) {
+  const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  return stat && [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+}
+
+/** Write via a sibling temp file so readers never observe partial content.
+ * A storage guard, if provided, holds its lock only during each synchronous promotion. */
+export async function atomicWrite(file: string, data: string | Buffer, options: {
+  mode?: number; signal?: AbortSignal; guard?: (promote: () => void) => Promise<void>;
+} = {}) {
+  const { mode, signal, guard } = options;
+  signal?.throwIfAborted();
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const temp = `${file}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  const fd = fs.openSync(temp, "wx", mode);
+  let staged: string | undefined;
   try {
-    const fd = fs.openSync(temp, "wx", mode);
     try { fs.writeFileSync(fd, data); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-    fs.renameSync(temp, file);
-  } finally {
-    fs.rmSync(temp, { force: true });
+    if (process.platform !== "win32" && !guard) return fs.renameSync(temp, file);
+    // Only a sharing violation on the same pending rename may wait. Never retry
+    // a write, a guard failure, or an operation that may already have committed.
+    staged = fileRevision(temp);
+    const original = fileRevision(file);
+    for (let attempt = 0; ; attempt++) {
+      let busy = false;
+      const promote = () => {
+        signal?.throwIfAborted();
+        invariant(staged && fileRevision(temp) === staged && fileRevision(file) === original,
+          "CONFLICT", "A file changed while waiting for replacement", { file });
+        try { fs.renameSync(temp, file); }
+        catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (process.platform !== "win32" || attempt === 10 || !["EBUSY", "EPERM", "EACCES"].includes(code ?? "") ||
+              fileRevision(temp) !== staged || fileRevision(file) !== original) throw error;
+          busy = true;
+        }
+      };
+      if (guard) await guard(promote);
+      else promote();
+      if (!busy) return;
+      await delay((attempt + 1) * 10, undefined, { signal });
+    }
+  } catch (error) {
+    if (!staged || fileRevision(temp) === staged) fs.rmSync(temp, { force: true });
+    throw error;
   }
 }
 

@@ -219,5 +219,5 @@ export function readState(file: string): HotState | undefined {
 }
 export async function writeState(file: string, state: HotState) {
   const release = await storageGuard((db) => pinStorage(db, file));
-  try { atomicWrite(file, JSON.stringify(state)); } finally { await release(); }
+  try { await atomicWrite(file, JSON.stringify(state)); } finally { await release(); }
 }

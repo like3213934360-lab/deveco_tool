@@ -1,4 +1,7 @@
 [
+  {"id":"keyframes","goal":"设备 device-1 上依次点 key 为 settings、theme 的两个按钮，每一步都检查布局，只在异常时截图，一次调用完成。","expect":[{"tool":"ui","arguments":{"action":"act","target":"device-1","steps":[{"op":"click","selector":{"key":"settings"}},{"op":"click","selector":{"key":"theme"}}],"checkpoints":[0,1],"screenshots":"issues"}}],"forbid":[{"tool":"ui","arguments":{"action":"observe"}},{"tool":"ui","arguments":{"action":"screenshot"}}]},
+  {"id":"saved-images","goal":"将已有 a_1111111111111111 和 a_2222222222222222 截图按顺序合成一张总览，不能再访问手机。","expect":[{"tool":"job","arguments":{"action":"read","artifact_ids":["a_1111111111111111","a_2222222222222222"]}}],"forbid":[{"tool":"ui"},{"tool":"device"},{"tool":"job","arguments":{"images":"originals"}}]},
+  {"id":"preview-pages","goal":"在本机给 /workspace/Demo 的 pages/Home 和 pages/Detail 一起预览，依次在 variants 内指定页面，共用编译，直接返回编号总览。","expect":[{"tool":"project","arguments":{"action":"preview","project":"/workspace/Demo","images":"overview","variants":[{"page":"pages/Home"},{"page":"pages/Detail"}]}}],"forbid":[{"tool":"run"},{"tool":"ui"}]},
   {"id":"environment","goal":"不知道本机鸿蒙工具链、SDK 和登录是否就绪，先检查环境。","expect":[{"tool":"doctor"}]},
   {"id":"project-types","goal":"在 /workspace/Demo 新建 Demo 工程，包名 com.example.demo，同时支持手机和平板。","expect":[{"tool":"project","arguments":{"action":"create","device_types":["phone","tablet"]}}]},
   {"id":"build","goal":"刚改好 /workspace/Demo 的页面，检查并构建它，避免重复静态检查。","expect":[{"tool":"project","arguments":{"action":"build"}}],"forbid":[{"tool":"code","arguments":{"action":"check"}}]},

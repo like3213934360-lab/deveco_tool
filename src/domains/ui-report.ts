@@ -54,7 +54,7 @@ export async function writeUiReport(file: string, session: TestSession, missing:
     yield `</ol><details><summary>Original plan</summary><pre>${escape(s.plan)}</pre></details></section>
       <main><h2>Steps</h2>`;
     for (const st of s.steps) {
-      const outcome = st.kind === "review" ? s.reviews.find(r => r.screenshot === st.after)?.outcome : st.passed === undefined ? "observed" : st.passed ? "passed" : "failed";
+      const outcome = st.kind === "review" ? (st.detail as { outcome?: string } | undefined)?.outcome : st.passed === undefined ? "observed" : st.passed ? "passed" : "failed";
       yield `<article><h3>#${escape(st.n)} · ${escape(st.kind)} ${badge(outcome ?? "pending")}</h3>
         <p>${escape(st.description ?? st.action?.action ?? "")}</p>`;
       if (st.detail !== undefined) yield `<details><summary>Result</summary><pre>${escape(JSON.stringify(st.detail, null, 2))}</pre></details>`;

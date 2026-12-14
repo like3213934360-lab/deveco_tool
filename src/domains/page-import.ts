@@ -117,8 +117,8 @@ export async function importPage(project: Project, plan: string, accepted: strin
   const journal = fs.mkdtempSync(path.join(journalRoot, "import-")), written: number[] = [], created: string[] = [];
   let keep = false;
   try {
-    for (const [index, item] of changes.entries()) if (item.before && !item.reuse) atomicWrite(path.join(journal, String(index)), item.before, 0o600);
-    atomicWrite(path.join(journal, "review.json"), JSON.stringify({ ...review, review_sha256, restore_modes: changes.map((item) => item.mode ?? null) }), 0o600);
+    for (const [index, item] of changes.entries()) if (item.before && !item.reuse) await atomicWrite(path.join(journal, String(index)), item.before, { mode: 0o600, signal });
+    await atomicWrite(path.join(journal, "review.json"), JSON.stringify({ ...review, review_sha256, restore_modes: changes.map((item) => item.mode ?? null) }), { mode: 0o600, signal });
     for (const dir of directories) {
       directory(path.dirname(dir));
       fs.mkdirSync(dir);
@@ -132,14 +132,15 @@ export async function importPage(project: Project, plan: string, accepted: strin
       invariant((current ? sha256(current.bytes) : null) === info.before_sha256, "CONFLICT", "Destination changed during import", { file: item.file });
       if (item.reuse) continue;
       if (item.before) {
-        atomicWrite(item.file, item.after, item.mode);
+        await atomicWrite(item.file, item.after, { mode: item.mode, signal });
         written.push(index);
       } else {
         // Publish a complete new file without replacing a concurrent writer's file.
         const stage = fs.mkdtempSync(path.join(path.dirname(item.file), ".page-import-"));
         try {
           const stagedFile = path.join(stage, "new");
-          atomicWrite(stagedFile, item.after);
+          await atomicWrite(stagedFile, item.after, { signal });
+          signal.throwIfAborted();
           fs.linkSync(stagedFile, item.file);
           written.push(index);
         } finally { fs.rmSync(stage, { recursive: true, force: true }); }
@@ -156,7 +157,7 @@ export async function importPage(project: Project, plan: string, accepted: strin
       try {
         const current = fileSnapshot(item.file, 4_194_304);
         invariant(current && sha256(current.bytes) === review.files[index]!.after_sha256, "CONFLICT", "Destination changed before rollback", { file: item.file });
-        if (item.before) atomicWrite(item.file, item.before, item.mode);
+        if (item.before) await atomicWrite(item.file, item.before, { mode: item.mode });
         else fs.unlinkSync(item.file);
       } catch (rollback) { conflicts.push(errorResult(rollback)); }
     }

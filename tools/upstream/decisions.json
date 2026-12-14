@@ -7,8 +7,12 @@
     "  '<tool> [param] [param=value] ...'  checked against the live tools/list schema. Dotted paths name nested fields. A nested field=value must advertise that enum value or constant.",
     "  'cli:<text>'  src/cli.ts must contain the text;  'prompt:<name>' / 'skill:<name>'  must be served by the MCP server"
   ],
-  "upstream_rev": {"deveco-code":"e77c4d89579420ece4ea6046cebc861caad588c4","deveco-cli":"32a556f4003b1ad5bda33d6c9b43e8e3a64895ea"},
+  "upstream_rev": {"deveco-code":"2f0922f2add4b7b7930b6b2ca512f356a12fb283","deveco-cli":"4dc6efcadb915829d4cf11d22171b4eb8bd37cba"},
   "items": {
+    "cli:cmd:device connect": {"status":"skip","reason":"Wireless HDC connection management stays with the host. MCP uses already connected targets."},
+    "cli:cmd:device connect:arg:address": {"status":"skip","reason":"Wireless HDC connection management stays with the host. MCP uses already connected targets."},
+    "cli:cmd:device disconnect": {"status":"skip","reason":"Wireless HDC connection management stays with the host. MCP uses already connected targets."},
+    "cli:cmd:device disconnect:arg:address": {"status":"skip","reason":"Wireless HDC connection management stays with the host. MCP uses already connected targets."},
     "cli:cmd:profiler cache": {"status":"full","to":"device action=profiler operation=status","reason":"Process-local offline trace cache only. Does not affect on-disk CLI data."},
     "cli:cmd:profiler cache clear": {"status":"full","to":"device action=profiler operation=clear_cache","reason":"Process-local offline trace cache only. Does not affect on-disk CLI data."},
     "cli:cmd:profiler cache clear:arg:extra": {"status":"skip","reason":"CLI argument parser plumbing. Unexpected parameters are rejected before MCP dispatch."},

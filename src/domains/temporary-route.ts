@@ -103,15 +103,15 @@ export async function verifyTemporaryRoute(project: Project, target: string, opt
       fs.copyFileSync(output, file, fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE);
       outputs.set(output, { file, sha256: await fileSha256(file) });
     }
-    atomicWrite(path.join(backup, "recovery.json"), JSON.stringify({ target, bundle, stamp,
-      files: edits.map(({ file, mode, original, replacement, backup }) => ({ file, mode, original, replacement, backup })), packages: saved, outputs: Object.fromEntries(outputs) }), 0o600);
+    await atomicWrite(path.join(backup, "recovery.json"), JSON.stringify({ target, bundle, stamp,
+      files: edits.map(({ file, mode, original, replacement, backup }) => ({ file, mode, original, replacement, backup })), packages: saved, outputs: Object.fromEntries(outputs) }), { mode: 0o600, signal });
     for (const edit of edits) {
+      await atomicWrite(path.join(backup, edit.backup), edit.bytes, { mode: 0o600, signal });
       signal.throwIfAborted();
       invariant(fs.realpathSync(edit.file) === edit.file && sha256(fs.readFileSync(edit.file)) === edit.original,
         "CONFLICT", "Source changed before the temporary edit", { file: edit.file });
-      atomicWrite(path.join(backup, edit.backup), edit.bytes, 0o600);
       written.push(edit);
-      atomicWrite(edit.file, edit.content, edit.mode);
+      await atomicWrite(edit.file, edit.content, { mode: edit.mode, signal });
       fs.chmodSync(edit.file, edit.mode);
     }
     invariant(await installStamp(target, bundle, signal) === stamp, "CONFLICT", "The app changed while the temporary route was prepared");
@@ -141,7 +141,7 @@ export async function verifyTemporaryRoute(project: Project, target: string, opt
         const current = sha256(fs.readFileSync(edit.file));
         if (current === edit.original) continue;
         invariant(current === edit.replacement, "CONFLICT", "Source was edited during verification", { file: edit.file });
-        atomicWrite(edit.file, edit.bytes, edit.mode);
+        await atomicWrite(edit.file, edit.bytes, { mode: edit.mode });
         fs.chmodSync(edit.file, edit.mode);
         invariant(sha256(fs.readFileSync(edit.file)) === edit.original, "EVIDENCE_MISSING", "Restored source digest differs", { file: edit.file });
       } catch (error) { errors.push(errorResult(error)); }

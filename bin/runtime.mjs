@@ -2,44 +2,51 @@
 // as the identity of compiled code. Source checkouts also bind the build to its exact inputs.
 import fs from "node:fs";
 import path from "node:path";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, hash, randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
 
-export const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
+export const digest = (bytes) => hash("sha256", bytes, "hex");
 export const packageInfo = (root) => JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
 export const leaseMarker = JSON.stringify({ lease_protocol: 1 });
 
 // Reuse a bounded buffer: verifying source maps must not leave megabytes of dead Buffers
 // resident in a long-lived server before its first GC. No timers or explicit GC are needed.
-function hashFile(hash, file, buffer) {
+function hashFile(file, buffer, aggregate, relative) {
   const fd = fs.openSync(file, "r");
   try {
-    for (;;) {
-      const length = fs.readSync(fd, buffer, 0, buffer.length, null);
-      if (length <= 0) break;
-      hash.update(buffer.subarray(0, length));
-      if (length < buffer.length) break;
+    const size = fs.fstatSync(fd).size;
+    let length = fs.readSync(fd, buffer);
+    if (!aggregate && length === size) return digest(buffer.subarray(0, length));
+    const stream = aggregate ?? createHash("sha256");
+    if (aggregate) stream.update(`${relative}\0${size}\0`);
+    let total = 0;
+    while (total < size && length) {
+      stream.update(buffer.subarray(0, length));
+      total += length;
+      if (total < size) length = fs.readSync(fd, buffer);
     }
+    if (total !== size) throw new Error(`File changed during hashing: ${file}`);
+    if (!aggregate) return stream.digest("hex");
   } finally {
     fs.closeSync(fd);
   }
 }
 
 export function sourceFingerprint(root) {
+  const base = path.resolve(root) + path.sep;
   const files = ["package.json", "package-lock.json", "tools/build.mjs"];
   for (const dir of ["src", "bin", "resources", "templates", "knowledge"]) {
-    for (const file of fs.readdirSync(path.join(root, dir), { recursive: true })) {
-      if (![".DS_Store", "Thumbs.db"].includes(path.basename(file)) && fs.statSync(path.join(root, dir, file)).isFile() && (dir !== "src" && dir !== "bin" || String(file).endsWith(dir === "src" ? ".ts" : ".mjs")))
-        files.push(`${dir}/${String(file).split(path.sep).join("/")}`);
+    for (const entry of fs.readdirSync(base + dir, { recursive: true, withFileTypes: true })) {
+      const { name } = entry;
+      if (name === ".DS_Store" || name === "Thumbs.db" || dir === "src" && !name.endsWith(".ts") || dir === "bin" && !name.endsWith(".mjs")) continue;
+      const file = entry.parentPath + path.sep + name;
+      if (entry.isFile() || entry.isSymbolicLink() && fs.statSync(file).isFile())
+        files.push(file.slice(base.length).replaceAll(path.sep, "/"));
     }
   }
   const hash = createHash("sha256");
   const buffer = Buffer.allocUnsafe(64 * 1024);
-  for (const file of files.sort()) {
-    const absolute = path.join(root, file);
-    hash.update(`${file}\0${fs.statSync(absolute).size}\0`);
-    hashFile(hash, absolute, buffer);
-  }
+  for (const file of files.sort()) hashFile(base + file, buffer, hash, file);
   return hash.digest("hex");
 }
 
@@ -80,14 +87,12 @@ export function verifyBuild(root, expectedFingerprint) {
   const prefix = `builds/${generation[1]}/`;
   if (!manifest.files || typeof manifest.files !== "object" || Array.isArray(manifest.files)
     || !Object.hasOwn(manifest.files, manifest.entry)) throw new InvalidBuild("Incomplete build manifest");
-  const buffer = Buffer.allocUnsafe(64 * 1024);
+  const buffer = Buffer.allocUnsafe(64 * 1024), dist = path.join(root, "dist") + path.sep;
   for (const [file, hash] of Object.entries(manifest.files)) {
-    if (!file.startsWith(prefix) || !file.split("/").every((part) => part.length && !/[\\\x00-\x1f]/.test(part))
-      || file.split("/").some((part) => part === ".." || part === ".") || !/^[a-f0-9]{64}$/.test(hash))
+    if (!file.startsWith(prefix) || /[\\\x00-\x1f]/.test(file)
+      || file.split("/").some((part) => !part || part === ".." || part === ".") || !/^[a-f0-9]{64}$/.test(hash))
       throw new InvalidBuild(`Invalid build output: ${file}`);
-    const actual = createHash("sha256");
-    hashFile(actual, path.join(root, "dist", file), buffer);
-    if (actual.digest("hex") !== hash)
+    if (hashFile(dist + file, buffer) !== hash)
       throw new InvalidBuild(`Missing or changed build output: ${file}`);
   }
   return manifest;

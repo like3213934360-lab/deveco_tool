@@ -29,7 +29,7 @@ const loginFlow = {
   assert: { visible: { text: "首页", text_match: "contains" }, timeoutMs: 5000 },
 };
 
-test("native flow files load, list and preserve selectors and step metadata", (t) => {
+test("native flow files load, list and preserve selectors and step metadata", async (t) => {
   const project = fs.mkdtempSync(path.join(out, "proj-"));
   fs.mkdirSync(path.join(project, ".arkpilot/flows"), { recursive: true });
   fs.writeFileSync(path.join(project, ".arkpilot/flows/login-flow.json"), JSON.stringify(loginFlow));
@@ -42,7 +42,7 @@ test("native flow files load, list and preserve selectors and step metadata", (t
   assert.ok(list.find((f) => f.id === "broken").invalid);
   t.mock.method(fs, "readdirSync", () => assert.fail("Opening a single flow must not recurse through matchFlows"));
   const flow = flows.readFlow(project, "login-flow");
-  flows.writeFlow(project, flow);
+  await flows.writeFlow(project, flow);
   const again = JSON.parse(fs.readFileSync(path.join(project, ".arkpilot/flows/login-flow.json"), "utf8"));
   assert.deepEqual(again, loginFlow);
 });
@@ -72,7 +72,7 @@ test("replay and deployment require every referenced variable and reject misspel
   const project = path.join(out, "variable-uses");
   const flow = structuredClone(loginFlow);
   flow.variables.user.required = false;
-  flows.writeFlow(project, flow);
+  await flows.writeFlow(project, flow);
   const values = { password: "private-password", usr: "private-name" };
   const rejected = error => {
     assert.equal(error.code, "INVALID_INPUT");
@@ -99,7 +99,7 @@ test("all persisted selector positions enforce the native UI contract before rep
   ];
   for (const slot of slots) {
     const flow = { ...loginFlow, id: "selectors", ...slot(advanced) };
-    flows.writeFlow(project, flow);
+    await flows.writeFlow(project, flow);
     assert.deepEqual(await flows.showFlow(project, flow.id), flow);
     for (const [key, value] of Object.entries({ textMode: "exact", node_id: "go", bundle_name: "b", clickableOnly: true, onScreenOnly: true, limit: 2 })) {
       const raw = JSON.stringify({ ...flow, ...slot({ ...advanced, [key]: value }) });
@@ -188,7 +188,7 @@ test("flow recording preflights every step before recording and retains selector
   }
   await flows.prepareRecording("offline", [...steps, { op: "wait", selector: ready }], true);
   const action = { action: "swipe", x: 1, y: 1, x2: 3, y2: 4, speed: 700, to: { key: "End" } };
-  flows.saveExecutedFlow(out, "selector-wait", "ready", loginFlow.app, [
+  await flows.saveExecutedFlow(out, "selector-wait", "ready", loginFlow.app, [
     { action, selector: ready },
     { action: { action: "wait" }, selector: ready, timeoutMs: 1800 },
   ], { visible: ready });
@@ -198,10 +198,10 @@ test("flow recording preflights every step before recording and retains selector
   assert.deepEqual(saved.steps[1], { id: "s2", action: "waitVisible", selector: ready, timeoutMs: 1800 });
 });
 
-test("flow search ranks labels, steps and assertions, discloses invalid files and never indexes input values", () => {
+test("flow search ranks labels, steps and assertions, discloses invalid files and never indexes input values", async () => {
   const project = path.join(out, "search");
-  flows.writeFlow(project, { ...loginFlow, steps: [...loginFlow.steps, { id: "s6", action: "input", selector: { key: "comment" }, value: "NeverIndexThis" }] });
-  flows.writeFlow(project, { ...loginFlow, id: "home", name: "打开首页", steps: [], start: { mode: "attach" } });
+  await flows.writeFlow(project, { ...loginFlow, steps: [...loginFlow.steps, { id: "s6", action: "input", selector: { key: "comment" }, value: "NeverIndexThis" }] });
+  await flows.writeFlow(project, { ...loginFlow, id: "home", name: "打开首页", steps: [], start: { mode: "attach" } });
   fs.writeFileSync(path.join(project, ".arkpilot/flows/invalid.json"), "{");
   const result = flows.matchFlows(project, "首页", 1);
   assert.equal(result.total, 2);

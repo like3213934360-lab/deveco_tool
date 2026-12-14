@@ -9,7 +9,8 @@
 // It also lists upstream commits since decisions.upstream_rev for behaviour-level review.
 //
 // Usage: node tools/upstream-sync.mjs [--code <dir>] [--cli <dir>] [--json] [--report <file.md>]
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -21,20 +22,33 @@ import { verifyToolTarget } from "./upstream/target.mjs";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const arg = (name) => { const i = process.argv.indexOf(name); return i >= 0 ? process.argv[i + 1] : undefined; };
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), "upstream-"));
-// Always remove the temp clones, including after a failed clone, a thrown error or Ctrl-C.
-const removeTemp = () => fs.rmSync(temp, { recursive: true, force: true });
-process.on("exit", removeTemp);
-for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) process.once(sig, () => { removeTemp(); process.exit(130); });
-function checkout(name, given) {
+// Stop a clone (including its transport helpers on POSIX) before deleting its files.
+process.on("exit", () => fs.rmSync(temp, { recursive: true, force: true }));
+let clone, cancelled = false;
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => {
+  if (cancelled) return;
+  cancelled = true;
+  if (!clone?.pid || clone.exitCode !== null || clone.signalCode !== null) process.exit(130);
+  try {
+    if (process.platform === "win32") clone.kill("SIGKILL");
+    else process.kill(-clone.pid, "SIGKILL");
+  } catch (error) { if (error.code !== "ESRCH") throw error; }
+});
+async function checkout(name, given) {
   if (given) return path.resolve(given);
   const dir = path.join(temp, name);
-  execFileSync("git", ["clone", "-q", "--branch", "develop", "--filter=blob:none", `https://gitcode.com/openharmony-sig/${name}.git`, dir], { stdio: "ignore" });
+  clone = spawn("git", ["clone", "-q", "--branch", "develop", "--filter=blob:none", `https://gitcode.com/openharmony-sig/${name}.git`, dir],
+    { stdio: ["ignore", "ignore", "inherit"], detached: process.platform !== "win32" });
+  const [status, signal] = await once(clone, "close");
+  clone = undefined;
+  if (cancelled) process.exit(130);
+  if (status !== 0) throw new Error(`git clone ${name} failed (${signal ?? status})`);
   return dir;
 }
 const git = (dir, ...a) => { try { return execFileSync("git", ["-C", dir, ...a], { encoding: "utf8" }).trim(); } catch { return ""; } };
 
-const code = checkout("deveco-code", arg("--code"));
-const cli = checkout("deveco-cli", arg("--cli"));
+const code = await checkout("deveco-code", arg("--code"));
+const cli = await checkout("deveco-cli", arg("--cli"));
 const decisions = JSON.parse(fs.readFileSync(path.join(root, "tools/upstream/decisions.json"), "utf8"));
 const items = extract({ code, cli });
 

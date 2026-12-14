@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { invariant } from "../core/errors.js";
+import { errorResult, invariant, ToolError } from "../core/errors.js";
 import { MAX_WAIT_MS, tool } from "../registry.js";
 
 /* Job definitions are registered lazily the first time a job-producing tool runs. */
@@ -10,12 +10,26 @@ function ensureJobs() {
 async function waitResult(id: string, ms: number, signal: AbortSignal) {
   const status = await (await import("../core/jobs.js")).waitJob(id, ms, signal);
   if (status.kind !== "preview" || status.status !== "succeeded" || status.result?.closed === true) return status;
-  const artifact = status.result?.frames?.at(-1);
-  invariant(artifact?.artifact_id, "EVIDENCE_MISSING", "Missing final preview image reference");
-  const { readArtifact } = await import("../core/artifacts.js");
-  const result = await readArtifact(artifact.artifact_id, {}, signal);
-  invariant("image" in result && result.image, "EVIDENCE_MISSING", "Missing final preview image");
-  return { ...status, _image: { data: result.image, mime: result.mime } };
+  const frames: { artifact_id?: string }[] = status.result?.frames ?? [];
+  const ids = frames.flatMap(f => f.artifact_id ? [f.artifact_id] : []);
+  try {
+    invariant(frames.at(-1)?.artifact_id, "EVIDENCE_MISSING", "Missing final preview image reference");
+    const presentation = status.result.images;
+    if (presentation === "overview" || presentation === "originals") {
+      if (presentation === "overview" && status.result.comparison) ids.unshift(status.result.comparison.previous_artifact_id);
+      const { presentImages } = await import("../domains/gallery.js");
+      return { ...status, ...await presentImages(ids, presentation, signal) };
+    }
+    const { readArtifact } = await import("../core/artifacts.js");
+    const result = await readArtifact(ids.at(-1)!, {}, signal);
+    invariant("image" in result && result.image, "EVIDENCE_MISSING", "Missing final preview image");
+    return { ...status, _image: { data: result.image, mime: result.mime } };
+  } catch (error) {
+    signal.throwIfAborted();
+    throw new ToolError("EVIDENCE_MISSING", "Preview completed but its images could not be presented",
+      { job_id: id, session_id: status.result?.session_id, artifact_ids: ids, cause: errorResult(error) },
+      "Inspect job status or read the saved frames in smaller groups. Do not repeat the preview.");
+  }
 }
 
 export async function startAndWait(kind: string, input: unknown, key: string | undefined, wait: number | undefined, signal: AbortSignal) {
@@ -30,7 +44,7 @@ export async function startAndWait(kind: string, input: unknown, key: string | u
 export const jobTool = tool({
   name: "job",
   title: "Jobs",
-  description: `metrics: local process call latency, errors and size. resources lists same-host reservations; release_resource(resource,owner_pid): exact owner, confirmed dead; reconcile effects first. wait: default 20000 ms (max ${MAX_WAIT_MS}); repeat while running, never restart. status/list/cancel; resume failed/interrupted/needs_input only after inspection (force=true retries uncertain steps). read: full log/report/image artifacts by artifact_id; line/limit page, grep filters. Artifacts and tracked local exports expire after 24h.`,
+  description: `metrics: RPC time/bytes, HDC, captures/images. resources: reservations. release_resource(resource,owner_pid): exact owner, confirmed dead; reconcile effects first. wait: default 20000 ms (max ${MAX_WAIT_MS}); repeat while running, never restart. status/list/cancel; resume failed/interrupted/needs_input only after inspection (force=true retries uncertain steps). read: artifact by artifact_id (optional crop or line/limit, grep); artifact_ids (≤12 images), images=changes for [before,after]. Artifacts and tracked local exports expire after 24h.`,
   schema: z.object({
     action: z.enum(["wait", "status", "list", "cancel", "resume", "read", "resources", "release_resource", "metrics"]),
     resource: z.string().optional(),
@@ -41,7 +55,10 @@ export const jobTool = tool({
     force: z.boolean().optional(),
     status: z.string().optional().describe("list: filter by status"),
     limit: z.number().int().min(1).max(2000).optional(),
-    artifact_id: z.string().optional(),
+    artifact_id: z.string().min(1).optional(),
+    artifact_ids: z.array(z.string().min(1)).min(1).max(12).optional(),
+    images: z.enum(["overview", "originals", "changes"]).optional(),
+    crop: z.strictObject({ x: z.int().nonnegative(), y: z.int().nonnegative(), width: z.int().positive(), height: z.int().positive() }).optional(),
     line: z.number().int().min(0).optional().describe("read: next_line (0-based)"),
     offset: z.number().int().min(0).optional().describe("read: next_offset within line"),
     grep: z.string().optional().describe("read: regex filter, e.g. 'error|ERROR'"),
@@ -49,7 +66,7 @@ export const jobTool = tool({
   params: {
     metrics: [], resources: [], release_resource: ["resource", "owner_pid"],
     wait: ["job_id", "wait"], status: ["job_id", "detail"], list: ["limit", "status"], cancel: ["job_id"],
-    resume: ["job_id", "force"], read: ["artifact_id", "line", "offset", "limit", "grep"],
+    resume: ["job_id", "force"], read: ["artifact_id", "artifact_ids", "crop", "images", "line", "offset", "limit", "grep"],
   },
   async handler(input, { signal }) {
     if (input.action === "metrics") return (await import("../core/metrics.js")).statistics();
@@ -58,11 +75,16 @@ export const jobTool = tool({
       invariant(input.resource && input.owner_pid, "INVALID_INPUT", "Exact resource and owner_pid required after reconciling side effects");
       return (await import("../core/coordination.js")).releaseResource(input.resource, input.owner_pid);
     }
-    await ensureJobs();
-    const jobs = await import("../core/jobs.js");
-    if (input.action === "list") return { jobs: await jobs.listJobs(input.limit ?? 20, input.status) };
     if (input.action === "read") {
-      invariant(input.artifact_id, "INVALID_INPUT", "artifact_id is required");
+      if (input.artifact_ids || input.crop || input.images) {
+        invariant(input.line === undefined && input.offset === undefined && input.grep === undefined && input.limit === undefined &&
+          (input.artifact_ids ? !input.artifact_id && !input.crop : input.artifact_id && input.crop && !input.images),
+          "INVALID_INPUT", "Use artifact_ids with optional images, or artifact_id with crop. Omit text filters.");
+        const { compareImages, gallery } = await import("../domains/gallery.js");
+        if (input.images === "changes") return compareImages(input.artifact_ids!, signal);
+        return gallery(input.artifact_ids ?? [input.artifact_id!], input.images ?? "overview", signal, input.crop);
+      }
+      invariant(input.artifact_id, "INVALID_INPUT", "artifact_id or artifact_ids is required");
       const { readArtifact } = await import("../core/artifacts.js");
       const result = await readArtifact(input.artifact_id, { line: input.line, offset: input.offset, limit: input.limit, grep: input.grep }, signal);
       if ("image" in result && result.image) {
@@ -71,6 +93,9 @@ export const jobTool = tool({
       }
       return result;
     }
+    await ensureJobs();
+    const jobs = await import("../core/jobs.js");
+    if (input.action === "list") return { jobs: await jobs.listJobs(input.limit ?? 20, input.status) };
     invariant(input.job_id, "INVALID_INPUT", "job_id is required");
     switch (input.action) {
       case "wait": return waitResult(input.job_id, input.wait ?? 20000, signal);

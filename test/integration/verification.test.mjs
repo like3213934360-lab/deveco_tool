@@ -124,11 +124,65 @@ test('cleanup failure and source contamination cannot pass', async () => {
   assert.deepEqual(report.results.find((r) => r.id === 'source-integrity').detail.changed_files, ['unexpected.ets']);
   fs.unlinkSync(path.join(project, 'unexpected.ets'));
 });
+test('local verification rejects contradictory scope and missing inputs before starting work', async () => {
+  const bad = path.join(work, 'invalid-plan.json');
+  fs.writeFileSync(bad, '{"schema":1,"checks":[]}');
+  for (const options of [
+    { plan: '' }, { plan: bad }, { plan: bad, files: ['Index.ets'] }, { files: [] }, { files: ['../config.json'] },
+    { files: ['removed.ets'] }, { files: ['Index.ets'], changed_only: true, base: 'HEAD' },
+    { base: 'HEAD' }, { changed_only: true }, { target: 'unused' }, { allow_commands: true }, { baseline_mode: 'record' },
+  ]) {
+    const reply = await client.call('project', { action: 'verify', project, ...options });
+    assert.equal(reply.isError, true, JSON.stringify({ options, data: reply.data }));
+    assert.equal(reply.data.job_id, undefined);
+  }
+  assert.equal(fs.existsSync(path.join(project, '.arkpilot')), false);
+});
+
 test('all tool options validate before prepare can mutate anything', async () => {
-  for (const [type, options] of [['entries', { nonexistent: true }], ['lint', { fix: true }], ['lint', { options: { fix: true } }], ['lint', { options: { output_path: 'ignored' } }], ['api_scan', { files: ['A.ets'], modules: ['entry'] }]]) {
+  for (const [type, options] of [
+    ['entries', { nonexistent: true }], ['lint', { fix: true }], ['lint', { options: { fix: true } }],
+    ['lint', { options: { output_path: 'ignored' } }], ['api_scan', { files: ['A.ets'], modules: ['entry'] }],
+    ['preview', {}], ['preview', { page: 'pages/Index', session: 'open' }], ['preview', { page: 'pages/Index', images: 'overview' }],
+    ['preview', { page: 'pages/Index', variants: [{ id: 'sample', product: 'outside-plan' }] }],
+  ]) {
     const { result } = await verify({ schema: 1, prepare: cmd('require("fs").writeFileSync("should-not-exist","bad")'), cleanup: cmd('console.log(JSON.stringify({verdict:"passed"}))'), checks: [{ id: 'bad', type, options }] });
     assert.equal(result.status, 'failed'); assert.equal(fs.existsSync(path.join(project, 'should-not-exist')), false);
   }
+});
+
+test('static importers never cover unmapped changes, start a phone or leak preview data', async () => {
+  const root = path.join(work, 'impact'), shared = 'entry/src/main/ets/Shared.ets', page = 'entry/src/main/ets/pages/Index.ets';
+  fs.mkdirSync(path.dirname(path.join(root, page)), { recursive: true });
+  fs.cpSync(path.join(project, 'AppScope'), path.join(root, 'AppScope'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'build-profile.json5'), JSON.stringify({ app: { products: [{ name: 'default' }] }, modules: [{ name: 'entry', srcPath: 'entry' }] }));
+  fs.writeFileSync(path.join(root, 'entry/src/main/module.json5'), JSON.stringify({ module: { name: 'entry', type: 'entry', deviceTypes: ['phone'] } }));
+  fs.writeFileSync(path.join(root, shared), 'export const label = "original";');
+  fs.writeFileSync(path.join(root, page), "import { label } from '../Shared';");
+  const git = (...args) => {
+    const result = spawnSync('git', args, { cwd: root, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  git('init'); git('add', '.');
+  const extra = { project: root, changed_only: true, base: git('write-tree'), target: 'unused' };
+  fs.writeFileSync(path.join(root, shared), 'export const label = "updated";');
+  const preview = { id: 'page', type: 'preview', affects: [page], options: { component: { source: 'pages/Index', name: 'Title' }, data: { label: 'private-sample-title' } } };
+  const phone = { id: 'phone', type: 'assert', affects: [page], options: { visible: { key: 'label' } } };
+  const { report } = await verify({ schema: 1, checks: [preview, phone] }, extra);
+  assert.equal(report.verdict, 'blocked');
+  assert.deepEqual(report.results[0].detail.uncovered, [shared]);
+  assert.equal(report.device, undefined);
+  assert.doesNotMatch(JSON.stringify(report), /private-sample-title/);
+  const direct = { ...check('direct', 'passed'), affects: [shared] };
+  const { report: selected } = await verify({ schema: 1, checks: [direct, preview, phone] }, extra);
+  assert.deepEqual(selected.impact, [{ id: 'page', file: page, via: shared, distance: 1 }]);
+  assert.equal(selected.device, undefined);
+  assert.equal(selected.results[0].verdict, 'passed');
+  assert.equal(selected.results[1].id, 'page');
+  assert.ok(['failed', 'blocked'].includes(selected.results[1].verdict), 'Cannot pass or skip a preview without its SDK');
+  assert.equal(selected.results[2].verdict, 'not_run');
+  assert.doesNotMatch(JSON.stringify(selected), /private-sample-title/);
 });
 test('changed-only only reserves devices for checks that will run and blocks unmapped paths', async () => {
   for (const args of [['init'], ['add', '.'], ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'fixture']]) assert.equal(spawnSync('git', args, { cwd: project }).status, 0);
@@ -147,6 +201,12 @@ test('changed-only only reserves devices for checks that will run and blocks unm
     assert.equal(report.results.find(c => c.id === 'screen').verdict, 'not_run');
     return report;
   };
+  const auto = await waitJob(call, await call('project', { action: 'verify', project, changed_only: true, base: 'HEAD', wait: 0 }));
+  assert.equal(auto.status, 'succeeded', JSON.stringify(auto.error));
+  assert.equal(auto.result.scope, 'local-changes');
+  assert.equal(auto.result.coverage.measured, 0);
+  assert.match(auto.result.coverage.unmeasured.join(' '), /unmapped.ets/);
+  assert.notEqual(auto.result.verdict, 'passed');
   const empty = await offline([phone]);
   assert.equal(empty.verdict, 'blocked');
   assert.deepEqual(empty.results[0].detail.uncovered, ['unmapped.ets']);

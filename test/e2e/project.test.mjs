@@ -631,6 +631,24 @@ test("a declared external HAR builds into the project's HAP", async (t) => {
   const hap = result.artifacts.find(({ path: file }) => file.endsWith(".hap"));
   assert.ok(hap && hap.path.startsWith(path.join(project, "entry", "build") + path.sep));
   assert.ok(fs.statSync(hap.path).size > 0);
+  // The HAR changes for the thirteenth render, then returns to its original bytes.
+  // A before/after source check alone would incorrectly accept the mixed evidence.
+  const plan = path.join(directory, "external.json"), output = path.join(directory, "evidence");
+  const write = text => ({ file: process.execPath, args: ["-e",
+    `require("node:fs").writeFileSync("../ExternalHar/Index.ets", ${JSON.stringify(text)}); console.log(JSON.stringify({verdict:"passed"}))`] });
+  const page = "pages/Index";
+  fs.writeFileSync(plan, JSON.stringify({ schema: 1, checks: [
+    { id: "first", type: "preview", options: { page, variants: Array.from({ length: 12 }, (_, i) => ({ id: "p" + i })) } },
+    { id: "edit", type: "command", command: write(original.toString().replace("External HAR", "Changed HAR")) },
+    { id: "last", type: "preview", options: { page } },
+  ], cleanup: write(original.toString()) }));
+  await job("project", { action: "verify", project, plan, output, allow_commands: true, wait: 0 });
+  const report = JSON.parse(fs.readFileSync(path.join(output, "report.json"), "utf8"));
+  assert.equal(report.previews[0].frames, 12);
+  assert.equal(report.results.find(r => r.id === "last").detail.code, "PREVIEW_STALE");
+  assert.equal(report.results.find(r => r.id === "source-integrity").verdict, "passed");
+  assert.deepEqual(fs.readFileSync(path.join(project, externalFile)), original);
+  assert.equal(report.verdict, "failed");
   model.modules.at(-1).srcPath = "../Missing";
   fs.writeFileSync(profile, JSON.stringify(model));
   try { assert.equal((await raw("project", { action: "info", project })).data.error.code, "PROJECT_INVALID"); }
@@ -827,6 +845,40 @@ test("local SDK runtime labels do not establish a native failure", async (t) => 
   }
 });
 
+test("ArkUI preview renders different registered pages from one build", async t => {
+  const { call, raw, directory } = await session(t);
+  const project = path.join(directory, "Pages"), main = path.join(project, "entry/src/main");
+  await call("project", { action: "create", project, app_name: "Pages", bundle_name: "com.devecomcp.pages" });
+  for (const [name, color] of [["Index", "Red"], ["Details", "Blue"]]) {
+    fs.writeFileSync(path.join(main, "ets/pages", name + ".ets"), `@Entry
+@Component
+struct ${name} {
+  build() {
+    Column() {}.width('100%').height('100%').backgroundColor(Color.${color})
+  }
+}`);
+  }
+  const variants = [{ id: "index", page: "pages/Index" }, { id: "details", page: "pages/Details" }];
+  const request = { action: "preview", project, variants, images: "overview", wait: 55000 };
+  const missing = await raw("project", request);
+  assert.equal(missing.data.error.code, "INVALID_INPUT");
+  assert.equal(missing.data.error.details.variant, "details");
+  assert.equal(missing.images.length, 0);
+  fs.writeFileSync(path.join(main, "resources/base/profile/main_pages.json"), JSON.stringify({ src: variants.map(v => v.page) }));
+  const rendered = await raw("project", request);
+  assert.equal(rendered.data.status, "succeeded", JSON.stringify(rendered.data));
+  const { result } = rendered.data;
+  assert.equal(result.build_count, 1);
+  assert.deepEqual(result.builds[0].variants, ["index", "details"]);
+  assert.deepEqual(result.variants.map(({ id, page }) => ({ id, page })), variants);
+  assert.deepEqual(rendered.content.filter(c => c.type === "image").map(c => c.mimeType), ["image/png"]);
+  assert.deepEqual(rendered.data.gallery.map(g => [g.image, g.tile, g.artifact_id]),
+    [[1, 1, result.frames[0].artifact_id], [1, 2, result.frames[1].artifact_id]]);
+  const images = [];
+  for (const frame of result.frames) images.push(await readPreviewImage(raw, frame));
+  assert.deepEqual(await decodePreviewFrames(directory, t.signal, images), [[540, 1080, 0], [540, 1080, 2]]);
+});
+
 test("ArkUI preview sessions isolate clicks, release project locks and reject closed or stale state", async t => {
   const { call, raw, directory } = await session(t);
   const project = path.join(directory, "PreviewSessions"), page = "pages/Index";
@@ -835,9 +887,9 @@ test("ArkUI preview sessions isolate clicks, release project locks and reject cl
   const render = async options => {
     const { data, images } = await preview(options);
     assert.equal(data.status, "succeeded", JSON.stringify(data));
-    assert.equal(data.result.build_count, options.session === "open" ? 1 : 0);
+    assert.equal(data.result.build_count, options.session === "continue" ? 0 : 1);
     assert.equal(images.length, 1);
-    return { id: data.result.session_id, image: images[0].sha256, frame: data.result.frames.at(-1) };
+    return { id: data.result.session_id, image: images[0].sha256, frame: data.result.frames.at(-1), replayed: data.result.replayed_steps, comparison: data.result.comparison, gallery: data.gallery };
   };
   const first = await render({ session: "open", page }), second = await render({ session: "open", page });
   assert.ok(first.id && second.id && first.id !== second.id);
@@ -850,6 +902,12 @@ test("ArkUI preview sessions isolate clicks, release project locks and reject cl
   assert.notEqual(clicked.image, first.image);
   assert.equal((await render(current(second.id))).image, second.image);
   assert.equal((await render(current(first.id))).image, clicked.image);
+  const ten = Array.from({ length: 10 }, (_, i) => ({ op: "resize", width: i % 2 ? 540 : 600, height: 1080, dpi: 240 }));
+  const overflow = await preview({ ...current(first.id), preview_steps: ten });
+  assert.equal(overflow.data.result.replayable, false);
+  const refused = await preview({ session: "refresh", session_id: first.id });
+  assert.equal(refused.data.error.code, "INVALID_INPUT");
+  assert.equal(refused.images.length, 0);
   const closed = await preview({ session: "close", session_id: first.id });
   assert.equal(closed.data.result.closed, true);
   assert.equal(closed.images.length, 0);
@@ -865,6 +923,8 @@ test("ArkUI preview sessions isolate clicks, release project locks and reject cl
     assert.equal(staleBuild.images.length, 0);
   } finally { fs.writeFileSync(abc, bytes); }
 
+  const before = await render({ session: "open", page });
+  const tapped = await render({ ...current(before.id), preview_steps: [{ op: "tap", x: 270, y: 540 }] });
   const source = path.join(project, "entry/src/main/ets/pages/Index.ets");
   const original = fs.readFileSync(source, "utf8"), edited = original.replace("Welcome", "New result");
   assert.notEqual(edited, original);
@@ -873,6 +933,72 @@ test("ArkUI preview sessions isolate clicks, release project locks and reject cl
   assert.equal(stale.data.error.code, "PREVIEW_STALE");
   assert.equal(stale.images.length, 0);
   assert.equal((await preview(current(second.id))).data.error.code, "NOT_FOUND");
+  const refreshed = await render({ session: "refresh", session_id: before.id, images: "overview" });
+  assert.deepEqual(refreshed.comparison, { previous_artifact_id: tapped.frame.artifact_id, artifact_id: refreshed.frame.artifact_id, jpeg_changed: true });
+  assert.deepEqual(refreshed.gallery.map(f => f.artifact_id), [tapped.frame.artifact_id, refreshed.frame.artifact_id]);
+  assert.notEqual(refreshed.id, before.id);
+  assert.equal(refreshed.replayed, 1);
+  assert.equal(refreshed.frame.op, "tap");
+  const after = await render(current(refreshed.id));
+  assert.notEqual(after.image, before.image);
+  assert.notEqual(after.image, tapped.image);
+  assert.equal((await preview(current(before.id))).data.error.code, "NOT_FOUND");
+  assert.equal((await raw("job", { action: "read", artifact_id: refreshed.frame.artifact_id })).images[0].sha256, after.image);
+  fs.appendFileSync(source, "\nlet invalid: number = 'bad';\n");
+  const failed = await preview({ session: "refresh", session_id: refreshed.id });
+  assert.equal(failed.data.error.code, "BUILD_FAILED");
+  assert.equal(failed.images.length, 0);
+  assert.equal((await preview(current(refreshed.id))).data.error.code, "NOT_FOUND");
+});
+
+test("ArkUI preview resolves Button IDs after edits and stops before ambiguous or missing taps", async t => {
+  const { call, raw, directory } = await session(t);
+  const project = path.join(directory, "PreviewTargets"), page = "pages/Index";
+  await call("project", { action: "create", project, app_name: "Targets", bundle_name: "com.devecomcp.targets" });
+  const preview = options => raw("project", { action: "preview", project, wait: 55000, ...options });
+  const source = path.join(project, "entry/src/main/ets/pages/Index.ets");
+  const save = "Button('Save').id('save').width(200).height(56).onClick(() => { this.color = Color.Green })";
+  const other = "Button('Save').id('other').width(200).height(56).onClick(() => { this.color = Color.Blue })";
+  const edit = (...buttons) => fs.writeFileSync(source, `@Entry
+@Component
+struct Index {
+  @State color: Color = Color.Red
+  build() {
+    Column() {
+      ${buttons.join("\n      ")}
+    }.width('100%').height('100%').backgroundColor(this.color)
+  }
+}`);
+  const captures = [], preview_steps = [{ op: "tap", id: "save" }];
+  edit(save, other);
+  const first = await call("project", { action: "preview", project, page, session: "open", wait: 55000 });
+  assert.equal(first.status, "succeeded", JSON.stringify(first));
+  captures.push(await readPreviewImage(raw, first.result.frames[0]));
+  const clicked = await preview({ session: "continue", session_id: first.result.session_id, preview_steps });
+  assert.equal(clicked.data.status, "succeeded", JSON.stringify(clicked.data));
+  captures.push(await readPreviewImage(raw, clicked.data.result.frames.at(-1)));
+  // The original location and label now belong to the wrong button.
+  edit(other, save.replace("Save", "Submit"));
+  const moved = await preview({ session: "refresh", session_id: first.result.session_id });
+  assert.equal(moved.data.status, "succeeded", JSON.stringify(moved.data));
+  assert.equal(moved.data.result.replayed_steps, 1);
+  captures.push(await readPreviewImage(raw, moved.data.result.frames.at(-1)));
+  const second = await preview({ session: "open", page, preview_steps });
+  assert.equal(second.data.status, "succeeded", JSON.stringify(second.data));
+  for (const [id, buttons, code] of [
+    [moved.data.result.session_id, [save, save], "UI_AMBIGUOUS"],
+    [second.data.result.session_id, [other, other.replace("other", "cancel")], "UI_NOT_FOUND"],
+  ]) {
+    edit(...buttons);
+    const { data } = await preview({ session: "refresh", session_id: id });
+    assert.equal(data.error?.code, code, JSON.stringify(data));
+    assert.equal(data.error.details.step, 1);
+    assert.equal(data.error.details.action_completed, false);
+    const artifact = await raw("job", { action: "read", artifact_id: data.error.details.artifact_id });
+    captures.push(artifact.content.find(item => item.type === "image").data);
+    assert.equal((await preview({ session: "continue", session_id: id })).data.error.code, "NOT_FOUND");
+  }
+  assert.deepEqual(await decodePreviewFrames(directory, t.signal, captures), [0, 1, 1, 0, 0].map(c => [540, 1080, c]));
 });
 
 test("ArkUI preview retains six finals, two flagged intermediate steps or all thirty frames on request", async t => {

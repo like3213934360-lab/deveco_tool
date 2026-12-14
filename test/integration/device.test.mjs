@@ -73,6 +73,59 @@ test("HiLog rejects ambiguous time ranges before reading the clock or process ID
   assert.equal(fixture.calls.length, before);
 });
 
+test("timed bundle logs read the process and clock once, then filter by both", async () => {
+  const app = "com.example.app", calls = [];
+  fixture.respond = ({ args }) => {
+    const cmd = args.slice(3).join(" ");
+    calls.push(cmd);
+    let stdout;
+    if (cmd.startsWith("pidof ")) stdout = "42";
+    else if (cmd.includes("pidof")) stdout = "PID 0 42 43\r\nCLOCK 0 20270101000030\r\n";
+    else stdout = "12-31 23:59:58.000 I old\n01-01 00:00:29.250 I recent\n__DEVECO_HILOG_EXIT__0\n";
+    return { code: 0, stdout, stderr: "" };
+  };
+  try {
+    for (const options of [{ from: "5s" }, { from: "5s", to: "0s" }, { follow: true, wait_ms: 0 }]) {
+      calls.length = 0;
+      const result = await m.hilog("fixture-device", { bundle: app, ...options });
+      assert.equal(calls.length, 2);
+      assert.match(calls[0], /pidof com\.example\.app.*date \+%Y%m%d%H%M%S/);
+      assert.match(calls[1], /hilog -x -P 42 /);
+      assert.equal(result.tail, "01-01 00:00:29.250 I recent");
+    }
+    for (const options of [{}, { follow: true, wait_ms: 0, cursor: "01-01 00:00:28.000" }]) {
+      calls.length = 0;
+      await m.hilog("fixture-device", { bundle: app, ...options });
+      assert.equal(calls.length, 2);
+      assert.equal(calls[0], "pidof " + app);
+    }
+  } finally { delete fixture.respond; }
+});
+
+test("combined log queries reject partial observations without retries or unscoped reads", async () => {
+  const read = (bundle = "com.example.app") => m.hilog("fixture-device", { bundle, from: "5s" });
+  const stdout = "PID 0 42\nCLOCK 0 20270101000030\n";
+  try {
+    const start = fixture.calls.length;
+    await assert.rejects(read("bad; id"), { code: "INVALID_INPUT" });
+    assert.equal(fixture.calls.length, start);
+    for (const [patch, code = "DEVICE_OUTPUT_INVALID"] of [
+      [{ code: 1 }], [{ truncated: true }], [{ stderr: "permission denied" }],
+      [{ stdout: stdout.replace("PID 0", "PID 2") }], [{ stdout: stdout.replace("42", "42 invalid") }],
+      [{ stdout: stdout.replace("PID 0 42", "PID 1 ") }, "NOT_FOUND"],
+      [{ stdout: stdout.replace("CLOCK 0", "CLOCK 1") }, "DEVICE_UNAVAILABLE"],
+      [{ stdout: stdout.replace("202701", "bad") }, "DEVICE_UNAVAILABLE"],
+      [{ stdout: stdout.replace("20270101", "20270229") }],
+      [{ stdout: "PID 0 42\n" }], [{ stdout: "noise\n" + stdout }], [{ stdout: stdout + "unexpected\n" }],
+    ]) {
+      fixture.respond = () => ({ code: 0, stdout, stderr: "", ...patch });
+      const before = fixture.calls.length;
+      await assert.rejects(read(), { code });
+      assert.equal(fixture.calls.length, before + 1);
+    }
+  } finally { delete fixture.respond; }
+});
+
 test("HiLog snapshot windows and earlier cursors cross December to January", async () => {
   const raw = [
     '12-31 23:58:59.000 I outside the requested window',

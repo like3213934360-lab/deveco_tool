@@ -172,13 +172,13 @@ test('verification rejects changes to the submitted plan or selected paths befor
   await mismatched();
   assert.equal(fs.existsSync(output), false);
 });
-test('baselines require explicit recording and matching measurement identity', () => {
+test('baselines require explicit recording and matching measurement identity', async () => {
   const measurement = { metrics: { size: { value: 100, direction: 'lower' } }, diagnostics: ['old'] };
-  assert.throws(() => m.qualityBaseline(work, 'quality', { api: 26 }, measurement, 'compare'), { code: 'BASELINE_MISSING' });
-  assert.equal(m.qualityBaseline(work, 'quality', { api: 26 }, measurement, 'record').verdict, 'recorded');
-  assert.throws(() => m.qualityBaseline(work, 'quality', { api: 25 }, measurement, 'compare'), { code: 'BASELINE_INCOMPATIBLE' });
+  await assert.rejects(m.qualityBaseline(work, 'quality', { api: 26 }, measurement, 'compare'), { code: 'BASELINE_MISSING' });
+  assert.equal((await m.qualityBaseline(work, 'quality', { api: 26 }, measurement, 'record')).verdict, 'recorded');
+  await assert.rejects(m.qualityBaseline(work, 'quality', { api: 25 }, measurement, 'compare'), { code: 'BASELINE_INCOMPATIBLE' });
   const changed = { metrics: { size: { value: 111, direction: 'lower' } }, diagnostics: ['new'] };
-  const result = m.qualityBaseline(work, 'quality', { api: 26 }, changed, 'compare', 10);
+  const result = await m.qualityBaseline(work, 'quality', { api: 26 }, changed, 'compare', 10);
   assert.equal(result.verdict, 'failed'); assert.equal(result.regression.length, 1); assert.deepEqual(result.diagnostics.added, ['new']);
 });
 test('source identity detects untracked contamination, excluding generated test output', async () => {
@@ -186,6 +186,13 @@ test('source identity detects untracked contamination, excluding generated test 
   const first = await m.sourceIdentity(project); fs.mkdirSync(path.join(project, '.test')); fs.writeFileSync(path.join(project, '.test', 'report'), 'generated');
   assert.equal((await m.sourceIdentity(project)).sha256, first.sha256);
   fs.writeFileSync(path.join(project, 'untracked.ets'), 'two'); assert.notEqual((await m.sourceIdentity(project)).sha256, first.sha256);
+  const shared = path.join(work, 'shared');
+  fs.mkdirSync(shared);
+  fs.writeFileSync(path.join(shared, 'Index.ets'), 'before');
+  const snapshot = await m.sourceIdentity(project, [shared]);
+  assert.ok(snapshot.files.some(f => f.file === '../shared/Index.ets'));
+  fs.writeFileSync(path.join(shared, 'Index.ets'), 'after');
+  assert.notEqual((await m.sourceIdentity(project, [shared])).sha256, snapshot.sha256);
 });
 test('permanent evidence is complete after original artifacts are removed', async () => {
   const artifact = await m.saveArtifact('raw evidence', 'text/plain');

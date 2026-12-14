@@ -21,6 +21,8 @@ const harness = path.join(out, "harness.ts");
 fs.writeFileSync(harness, `
 export * from ${JSON.stringify(path.resolve("src/core/jobs.ts"))};
 export { startAndWait, jobTool } from ${JSON.stringify(path.resolve("src/tools/jobs.ts"))};
+export { presentImages } from ${JSON.stringify(path.resolve("src/domains/gallery.ts"))};
+export { pngGray, pngPixels } from ${JSON.stringify(path.resolve("src/domains/ui-media.ts"))};
 export { encodePng } from ${JSON.stringify(path.resolve("src/domains/visual.ts"))};
 export * from ${JSON.stringify(path.resolve("src/core/artifacts.ts"))};
 export * from ${JSON.stringify(path.resolve("src/core/db.ts"))};
@@ -1101,6 +1103,32 @@ test('job list and wait project only state until the final status response',asyn
   }finally{mock.mock.restore();db.prepare('DELETE FROM jobs WHERE id=?').run(id)}
 });
 
+test("verify verdicts survive the 64 KiB result boundary for immediate and deferred reads", async () => {
+  m.defineJob({ kind: "verify", steps: [{ id: "verify", run: async ({ input }) => input.report }], summarize: o => o.verify });
+  const signal = new AbortController().signal;
+  for (const verdict of ["passed", "failed", "blocked", "inconclusive", "not_run", "recorded"]) {
+    for (const extra of [0, 1]) {
+      const report = { verdict, scope: "full-plan", evidence: { manifest: "manifest.json" }, report_artifact: "a_report", impact: ["界".repeat(10000)] };
+      report.impact[0] += "x".repeat(64 * 1024 + extra - Buffer.byteLength(JSON.stringify(report)));
+      const { job_id, result, status } = await m.startAndWait("verify", { report }, undefined, 5000, signal);
+      assert.equal(status, "succeeded");
+      assert.equal(result.verdict, verdict);
+      assert.equal(result.scope, report.scope);
+      assert.deepEqual(result.evidence, report.evidence);
+      assert.equal(result.report_artifact, report.report_artifact);
+      if (extra) {
+        assert.ok(result.result_artifact);
+        assert.ok(Buffer.byteLength(JSON.stringify(result)) < 1024);
+        assert.deepEqual(JSON.parse((await m.readArtifact(result.result_artifact)).content), report);
+      } else assert.deepEqual(result, report);
+      for (const action of ["wait", "status"]) {
+        const deferred = await m.jobTool.handler({ action, job_id }, { signal });
+        assert.deepEqual(deferred.result, result);
+      }
+    }
+  }
+});
+
 test("preview inputs stay out of SQLite and large receipts preserve saved images for direct and deferred waits", async () => {
   const signal = new AbortController().signal, db = await m.database();
   const data = { title: "private-preview-sample-alpha", count: 12 };
@@ -1137,6 +1165,9 @@ test("preview inputs stay out of SQLite and large receipts preserve saved images
       assert.deepEqual(deferred._image, direct._image);
     }
     assert.equal(db.prepare("SELECT count(*) n FROM artifacts WHERE job_id=?").get(job_id).n, large ? 3 : 2);
+    const last = direct.result.frames.at(-1).artifact_id;
+    fs.unlinkSync(db.prepare("SELECT file FROM artifacts WHERE id=?").get(last).file);
+    await assert.rejects(wait(job_id), err => err.code === "EVIDENCE_MISSING" && err.details.job_id === job_id && err.details.artifact_ids.at(-1) === last);
     db.prepare("UPDATE jobs SET status='interrupted' WHERE id=?").run(job_id);
     const interrupted = await m.jobStatus(job_id, true);
     assert.doesNotMatch(JSON.stringify(interrupted), /private-preview-sample/);
@@ -1148,4 +1179,110 @@ test("preview inputs stay out of SQLite and large receipts preserve saved images
   assert.equal(closed.result.closed, true);
   assert.equal((await wait(closed.job_id))._image, undefined);
   for (const file of ["state.db", "state.db-wal"]) assert.ok(!fs.readFileSync(path.join(out, file)).includes("private-preview-sample"));
+});
+
+test("job.read returns ordered, deduplicated image blocks and lossless crops over MCP", async (t) => {
+  const client = connect({ DEVECO_STATE_DIR: out, DEVECO_COORDINATION_DIR: path.join(out, "coordination") });
+  t.after(() => client.close());
+  await client.initialize();
+  const read = args => client.call("job", { action: "read", ...args });
+  const png = values => m.encodePng(2, 2, Uint8Array.from(values));
+  const a = png([25, 50, 75, 100]), b = png([1, 2, 3, 4]);
+  const ids = await Promise.all([a,b,a].map(async bytes => (await m.saveArtifact(bytes, "image/png")).artifact_id));
+  const images = await read({ artifact_ids: ids, images: "originals" });
+  assert.equal(images.isError, false, JSON.stringify(images.data));
+  assert.deepEqual(images.data.gallery.map(x => x.image), [1,2,1]);
+  assert.deepEqual(images.content.filter(x => x.type === "image").map(x => Buffer.from(x.data,"base64")), [a,b]);
+  assert.ok(!JSON.stringify(images.data).includes(a.toString("base64")));
+  const sheet = await read({ artifact_ids: ids });
+  assert.deepEqual(sheet.data.gallery.map(x => x.tile), [1,2,1]);
+  assert.equal(sheet.content.length, 2);
+  const crop = { x: 1, y: 0, width: 1, height: 2 };
+  const part = await read({ artifact_id: ids[0], crop });
+  assert.deepEqual([...m.pngGray(Buffer.from(part.content[1].data, "base64")).gray], [50,100]);
+  const stats = (await client.call("job", { action: "metrics" })).data;
+  assert.equal(stats.images_returned, 4);
+  assert.equal(stats.hdc_calls, 0);
+  assert.equal(stats.screenshot_captures, 0);
+  const thirteen = [ids[1], ...Array(12).fill(ids[0])];
+  const summary = await m.presentImages(thirteen, "overview", new AbortController().signal);
+  assert.equal(summary.omitted_images, 1);
+  assert.deepEqual(summary.omitted_artifact_ids, [ids[1]]);
+  assert.deepEqual(summary.gallery.map(g => g.artifact_id), thirteen.slice(1));
+  const earlier = await read({ artifact_ids: summary.omitted_artifact_ids, images: "originals" });
+  assert.deepEqual(Buffer.from(earlier.content[1].data, "base64"), b);
+  const broken = await m.saveArtifact(Buffer.from("invalid"), "image/jpeg");
+  const log = await m.saveArtifact("not an image");
+  for (const args of [{artifact_ids: ids, artifact_id: ids[0]}, { artifact_ids: ids, crop }, {artifact_ids: ids, grep:"x"},
+    {artifact_ids: [ids[0], "unknown"]}, {artifact_ids:[broken.artifact_id]}, {artifact_ids:[log.artifact_id]},
+    {artifact_id: ids[0], crop: {...crop,x:2}}, {artifact_ids:Array(13).fill(ids[0])}]) {
+    const result = await read(args);
+    assert.equal(result.isError, true, JSON.stringify(args));
+    assert.equal(result.content.length, 1);
+  }
+});
+
+test("job.read compares full-frame color, returns crop-ready regions and never recaptures", async (t) => {
+  const client = connect({ DEVECO_STATE_DIR: out, DEVECO_COORDINATION_DIR: path.join(out, "coordination") });
+  t.after(() => client.close());
+  await client.initialize();
+  const compare = (...artifact_ids) => client.call("job", { action: "read", artifact_ids, images: "changes" });
+  const save = async (bytes, mime = "image/png") => (await m.saveArtifact(bytes, mime)).artifact_id;
+  const w = 360, h = 600;
+  const red = Buffer.alloc(w * h * 3, Buffer.from([255,0,0]));
+  const base = await save(m.encodePng(w, h, red, 3));
+  const paint = (x, y, width, height, color) => {
+    const frame = Buffer.from(red);
+    for (let row = y; row < y + height; row++) frame.fill(Buffer.from(color), (row*w + x)*3, (row*w + x + width)*3);
+    return frame;
+  };
+  const changed = async pixels => compare(base, await save(m.encodePng(w, h, pixels, 3)));
+
+  // Red and this green both map to gray level 76.
+  const tint = await changed(paint(144, 240, 48, 48, [0,130,0]));
+  assert.equal(tint.isError, false, JSON.stringify(tint.data));
+  const { regions, artifact_ids } = tint.data.comparison;
+  assert.deepEqual(regions, [{ x: 144, y: 240, width: 48, height: 48 }]);
+  assert.equal(tint.content.length, 2);
+  const panel = m.pngPixels(Buffer.from(tint.content[1].data, "base64"));
+  const pixel = (x, y) => [...panel.pixels.subarray((y*panel.width+x)*3, (y*panel.width+x)*3+3)];
+  assert.ok(panel.width < w && panel.height < h);
+  assert.deepEqual(pixel(panel.width / 4, 60), [255,0,0]);
+  assert.deepEqual(pixel(panel.width * 3 / 4, 60), [0,130,0]);
+  const detail = await client.call("job", { action: "read", artifact_id: artifact_ids[1], crop: regions[0] });
+  assert.deepEqual(m.pngPixels(Buffer.from(detail.content[1].data, "base64")).pixels, Buffer.alloc(48 * 48 * 3, Buffer.from([0,130,0])));
+
+  const white = [255,255,255];
+  for (const y of [0,h-1]) {
+    const edge = await changed(paint(0, y, w, 1, white));
+    assert.equal(edge.data.comparison.regions[0].y, y === 0 ? 0 : h-12);
+    const image = m.pngGray(Buffer.from(edge.content[1].data, "base64"));
+    assert.ok(image.gray.subarray(image.width * 24).includes(255), "the edge survives thumbnail scaling");
+  }
+  const popup = paint(45, 211, 264, 211, white);
+  assert.deepEqual((await changed(popup)).data.comparison.regions, [{ x: 36, y: 204, width: 276, height: 228 }]);
+  const { default: jpeg } = await import("jpeg-js");
+  const rgba = Buffer.alloc(w * h * 4, 255);
+  for (let i = 0; i < w*h; i++) popup.copy(rgba, i*4, i*3, i*3+3);
+  const compress = quality => save(jpeg.encode({ width: w, height: h, data: rgba }, quality).data, "image/jpeg");
+  for (const result of [await compare(base, base), await compare(await compress(75), await compress(90))]) {
+    assert.equal(result.content.length, 1);
+    assert.equal(result.data.comparison.region_count, 0);
+    assert.deepEqual(result.data.comparison.regions, []);
+    assert.equal(result.data.comparison.verdict, undefined);
+  }
+  const scattered = Buffer.from(red);
+  for (let i = 0; i < 13; i++) scattered.fill(255, i * 24 * 3, (i * 24 + 12) * 3);
+  const many = (await changed(scattered)).data.comparison;
+  assert.equal(many.region_count, 13);
+  assert.equal(many.regions.length, 12);
+  assert.ok(many.crop.width >= 300, "combined view includes regions past the summary limit");
+
+  const small = await save(m.encodePng(1, 1, Uint8Array.of(0)));
+  assert.equal((await compare(base, small)).data.error.code, "VISUAL_SIZE_MISMATCH");
+  assert.equal((await compare(base)).data.error.code, "INVALID_INPUT");
+  assert.equal((await compare(base, base, base)).data.error.code, "INVALID_INPUT");
+  const stats = (await client.call("job", { action: "metrics" })).data;
+  assert.equal(stats.hdc_calls, 0);
+  assert.equal(stats.screenshot_captures, 0);
 });

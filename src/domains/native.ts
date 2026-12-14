@@ -30,7 +30,7 @@ export function findCompileCommands(root: string) {
 }
 
 /** Publish only after every module database has been read and validated. */
-export function mergeCompileCommands(project: Project) {
+export async function mergeCompileCommands(project: Project) {
   const merged: unknown[] = [];
   for (const module of project.modules) {
     for (const file of walk(path.join(module.root, ".cxx"), new Set())) {
@@ -47,6 +47,6 @@ export function mergeCompileCommands(project: Project) {
       for (const row of rows) merged.push(row);
     }
   }
-  if (merged.length) atomicWrite(compileCommandsPath(project.root), JSON.stringify(merged));
+  if (merged.length) await atomicWrite(compileCommandsPath(project.root), JSON.stringify(merged));
   return merged.length;
 }

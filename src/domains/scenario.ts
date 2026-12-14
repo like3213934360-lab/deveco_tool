@@ -43,9 +43,9 @@ export async function fixture(target: string, input: { operation: "prepare" | "i
     const rows = input.rows.map((r) => JSON.stringify(r));
     const sql = `BEGIN IMMEDIATE; CREATE TABLE ${table}(id INTEGER PRIMARY KEY, value TEXT NOT NULL); ${rows.map((r, i) => `INSERT INTO ${table} VALUES(${i + 1},'${r.replaceAll("'", "''")}');`).join(" ")} COMMIT;`;
     const receipt = { schema: 1, id, target, db, bundle: input.bundle, table, values: rows, expected: sha256(JSON.stringify(rows.map((value, i) => ({ id: i + 1, value })))), rows: rows.length, phase: "intent" };
-    atomicWrite(path.join(directory, `${id}.json`), JSON.stringify(receipt));
+    await atomicWrite(path.join(directory, `${id}.json`), JSON.stringify(receipt));
     await sqlite(target, db, sql, { write: true }, signal);
-    atomicWrite(path.join(directory, `${id}.json`), JSON.stringify({ ...receipt, phase: "prepared" }));
+    await atomicWrite(path.join(directory, `${id}.json`), JSON.stringify({ ...receipt, phase: "prepared" }));
     return { fixture_id: id, table, db, rows: rows.length, cleanup: { tool: "device", action: "fixture", operation: "cleanup", target, fixture_id: id } };
   }
   invariant(input.fixture_id && /^[a-f0-9]{24}$/.test(input.fixture_id), "INVALID_INPUT", "fixture_id required");
@@ -61,7 +61,7 @@ export async function fixture(target: string, input: { operation: "prepare" | "i
   const conditions = [`(SELECT count(*) FROM ${receipt.table})=${receipt.rows}`, ...receipt.values.map((value: string, i: number) => `(SELECT count(*) FROM ${receipt.table} WHERE id=${i + 1} AND value='${value.replaceAll("'", "''")}')=1`)];
   // Guard and drop share the same SQLite write transaction, excluding app writers between them.
   await sqlite(target, receipt.db, `BEGIN IMMEDIATE; CREATE TEMP TABLE fixture_guard(value); CREATE TEMP TRIGGER fixture_guard_check BEFORE INSERT ON fixture_guard WHEN NOT (${conditions.join(" AND ")}) BEGIN SELECT RAISE(ABORT,'fixture changed'); END; INSERT INTO fixture_guard VALUES(1); DROP TABLE ${receipt.table}; COMMIT;`, { write: true }, signal);
-  atomicWrite(file, JSON.stringify({ ...receipt, phase: "cleaned" }));
+  await atomicWrite(file, JSON.stringify({ ...receipt, phase: "cleaned" }));
   return { fixture_id: receipt.id, cleaned: true, preserved_other_tables: true };
 }
 

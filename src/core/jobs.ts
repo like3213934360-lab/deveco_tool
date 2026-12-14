@@ -214,20 +214,25 @@ async function boundedJson(value: unknown, jobId: string, kind: string) {
   if (Buffer.byteLength(json) <= detailBudget) return json;
   const artifact = await saveArtifact(json, "application/json", jobId);
   const receipt = { result_artifact: artifact.artifact_id, note: "Result too large; read it with job read" };
+  // The CLI exits on the verification verdict. A successful job only means the plan ran.
+  if (kind === "verify") {
+    const { verdict, scope, evidence, report_artifact } = JSON.parse(json);
+    return JSON.stringify({ ...receipt, verdict, scope, evidence, report_artifact });
+  }
   if (kind !== "preview") return JSON.stringify(receipt);
   // Keep a bounded index of saved frames. Polling needn't parse the full layout report
   // or write any new evidence, even when the caller wants the final image inline.
-  const { frames, session_id, idle_ms } = JSON.parse(json);
+  const { frames, session_id, idle_ms, replayable, replayed_steps, comparison, variants, images: presentation } = JSON.parse(json);
   invariant(frames?.at(-1)?.artifact_id, "EVIDENCE_MISSING", "Missing final preview image reference");
   const images = frames.filter((f: { artifact_id?: string }) => f.artifact_id)
     .map(({ variant, step, artifact_id }: Record<string, unknown>) => ({ variant, step, artifact_id }));
-  return JSON.stringify({ ...receipt, session_id, idle_ms, frame_count: frames.length, frames: images });
+  return JSON.stringify({ ...receipt, session_id, idle_ms, replayable, replayed_steps, comparison, variants, images: presentation, frame_count: frames.length, frames: images });
 }
 
 // Complete small receipts first, even if an earlier step returned a massive UI tree.
 // No new artifacts are written by status polling. The normal result and error retain their evidence.
 const receiptKeys = new Set(["project", "target", "install", "cleanup", "compensation", "reachability", "preflight",
-  "stamp", "package_files", "source_identity", "error", "errors", "passed", "status"]);
+  "stamp", "package_files", "source_identity", "error", "errors", "passed", "verdict", "status"]);
 function preview(fields: Record<string, unknown>, budget: number, depth = 0) {
   const priority = (key: string) => receiptKeys.has(key) || /artifact(?:_id)?$/.test(key);
   const entries = Object.entries(fields).map(([key, value]) => ({

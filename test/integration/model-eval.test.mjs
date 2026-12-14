@@ -48,6 +48,22 @@ test("extended discovery covers every action with schema-valid reference calls",
   assert.deepEqual(result.filter((c) => !c.passed), []);
 });
 
+test("visual plans require the selected frames and pages and exclude extra device reads", () => {
+  const cases = ["keyframes", "saved-images", "preview-pages"].flatMap(scenario);
+  const plans = [
+    { id: "keyframes", calls: [{ tool: "ui", arguments: { action: "act", target: "device-1",
+      steps: ["settings", "theme"].map(key => ({ op: "click", selector: { key } })), checkpoints: [0, 1], screenshots: "issues" } }] },
+    { id: "saved-images", calls: [{ tool: "job", arguments: { action: "read", artifact_ids: ["a_1111111111111111", "a_2222222222222222"] } }] },
+    { id: "preview-pages", calls: [{ tool: "project", arguments: { action: "preview", project: "/workspace/Demo", images: "overview",
+      variants: [{ id: "home", page: "pages/Home" }, { id: "detail", page: "pages/Detail" }] } }] },
+  ];
+  assert.deepEqual(grade(plans, tools, cases).filter(c => !c.passed), []);
+  plans[0].calls[0].arguments.checkpoints.pop();
+  plans[1].calls.push({ tool: "ui", arguments: { action: "screenshot" } });
+  plans[2].calls[0].arguments.variants.pop();
+  assert.deepEqual(grade(plans, tools, cases).map(c => c.passed), [false, false, false]);
+});
+
 test("model grader checks exact scenario coverage", () => {
   assert.throws(() => grade([], tools), /scenario set/);
   assert.throws(() => grade([{ id: "environment" }, { id: "environment" }], tools), /duplicate/);

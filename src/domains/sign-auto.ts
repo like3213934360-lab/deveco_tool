@@ -187,7 +187,7 @@ export async function commit(ctx: Context) {
   config.app.signingConfigs.push({ name: signingConfig, type: "HarmonyOS", material: { certpath: file(p, "cer"), keyAlias: "debugKey", keyPassword: p.password,
     profile: file(p, "p7b"), signAlg: "SHA256withECDSA", storeFile: file(p, "p12"), storePassword: p.password } });
   if (p.type !== "release") for (const v of config.app.products ?? []) if (v.name === p.product) v.signingConfig = p.product;
-  atomicWrite(profilePath, JSON5.stringify(config, null, 2));
+  await atomicWrite(profilePath, JSON5.stringify(config, null, 2), { signal: ctx.signal });
   return result(ctx, p);
 }
 export async function reconcileCommit(ctx: Context) {
@@ -222,7 +222,7 @@ export async function compensate(ctx: Context, error: unknown) {
     if (present) {
       if (fs.existsSync(intent)) throw uncertain("compensation");
       invariant(present.name === p.certName, "EFFECT_UNCERTAIN", "Certificate ownership changed");
-      atomicWrite(intent, JSON.stringify({ id: cert.id, state: "intent" }), 0o600);
+      await atomicWrite(intent, JSON.stringify({ id: cert.id, state: "intent" }), { mode: 0o600 });
       try { await request(p.team, "/api/cps/harmony-cert-manage/v1/cert/delete", "DELETE", { certIds: [cert.id] }, signal); }
       catch (cause) { throw uncertain("compensation", cause); }
       if ((await listCertificates(p.team, signal)).some((c) => c.id === cert.id)) throw uncertain("compensation");

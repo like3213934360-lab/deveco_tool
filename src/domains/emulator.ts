@@ -265,7 +265,13 @@ export async function startEmulator(name: string, options: StartInput, signal: A
   } finally { await child?.detach(); keys.forEach((key) => starting.delete(key)); }
 }
 
-export async function requireScopedStop(signal?: AbortSignal) {
+export async function requireDisposableEmulator(signal: AbortSignal) {
+  const help = await emulator(["-help"], signal, 30000);
+  invariant(["-create", "-list", "-details", "-start", "-bootMode", "coldboot", "-noWindow", "-stop", "-delete", "-force"].every(flag => help.includes(flag)),
+    "CAPABILITY_UNAVAILABLE", "SDK cannot manage a disposable emulator through its default registry");
+}
+
+async function requireScopedStop(signal?: AbortSignal) {
   const help = await emulator(["-help"], signal, 30000);
   invariant(/-stop[^\r\n]*-instancePath/.test(help), "CAPABILITY_UNAVAILABLE", "This SDK does not document stopping an emulator by instance directory; refusing a potentially different same-name instance");
 }

@@ -103,6 +103,7 @@ test("intent search distinguishes tasks and narrows nested operation enums", asy
     "先别登录，查看当前开发者账号":"auth.status", "装已有安装包，不用编译":"run.deploy",
     "只看登录按钮是否可见，不要点击":"ui.assert", "截图保存，暂不点击或输入":"ui.screenshot",
     "不要运行应用，先查按钮源码":"ui.inspector", "click login button":"ui.act",
+    "检查多个页面布局，异常时截图":"ui.act", "批量看图":"job.read", "多页面预览":"project.preview",
     "ArkUI 本地预览":"project.preview", "预览页面":"project.preview", "导入页面":"project.import_page",
     "不连接手机，预览页面":"project.preview", "别点击，只列出设备":"device.list", "模拟器":"emulator.list", "模拟器电量":"emulator.scenario",
   })) {

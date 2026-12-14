@@ -9,17 +9,20 @@ import { sdkInfo } from "../core/toolchain.js";
 import { buildInfo } from "../core/config.js";
 import { aggregate, exportEvidence, sourceIdentity, type CheckResult, type Verdict } from "./evidence.js";
 import { baselineName, qualityBaseline, diagnosticKeys, type Measurement } from "./quality.js";
-import { inspectProject } from "./project.js";
+import { inspectProject, externalModuleRoots } from "./project.js";
 import { analyzeApp, analyzerOptions } from "./appanalyzer.js";
 import { readRoutes, verifyTemporaryRoute } from "./temporary-route.js";
+import { scenarios, variantLimit, validatePreview, type PreviewInput } from "./preview-input.js";
+import type { LayoutIssue } from "./layout.js";
 
 const commandSchema = z.object({ file: z.string().min(1), args: z.array(z.string()).default([]), cwd: z.string().default("."), timeout_ms: z.number().int().min(100).max(600000).default(30000) }).strict();
+const checkLimit = 100;
 export const planSchema = z.object({
   schema: z.literal(1),
   prepare: commandSchema.optional(), cleanup: commandSchema.optional(),
   checks: z.array(z.object({
     id: z.string().regex(/^[\w.-]{1,80}$/),
-    type: z.enum(["build", "deploy", "test", "flow", "assert", "visual", "perf", "layout", "crash", "diagnostics", "lint", "api_scan", "launch", "command", "entries", "form", "appanalyzer", "deeplink", "profile"]),
+    type: z.enum(["build", "deploy", "test", "preview", "flow", "assert", "visual", "perf", "layout", "crash", "diagnostics", "lint", "api_scan", "launch", "command", "entries", "form", "appanalyzer", "deeplink", "profile"]),
     required: z.boolean().default(true), options: z.record(z.string(), z.unknown()).default({}),
     affects: z.array(z.string().min(1)).default([]),
     baseline: z.string().regex(baselineName).optional(),
@@ -27,7 +30,7 @@ export const planSchema = z.object({
     max: z.record(z.string(), z.number().finite()).default({}),
     repeats: z.number().int().min(1).max(10).default(1),
     command: commandSchema.optional(),
-  }).strict()).min(1).max(100),
+  }).strict()).min(1).max(checkLimit),
 }).strict().superRefine((p, ctx) => {
   if (!p.checks.some((c) => c.required)) ctx.addIssue({ code: "custom", message: "At least one required acceptance check is needed" });
   const ids = p.checks.map((c) => c.id);
@@ -38,17 +41,19 @@ export const planSchema = z.object({
 });
 type Plan = z.infer<typeof planSchema>;
 type Check = Plan["checks"][number];
-interface VerifyRequest { project: string; product?: string; plan: string; output: string; target?: string; changed_only?: boolean; base?: string; baseline_mode?: "compare" | "record"; allow_commands?: boolean }
+interface VerifyRequest { project: string; product?: string; plan?: string; output?: string; files?: string[]; target?: string; changed_only?: boolean; base?: string; baseline_mode?: "compare" | "record"; allow_commands?: boolean }
 export interface VerifyInput extends VerifyRequest { selection_sha256: string }
-const destinations: Record<string, [string, string]> = { build: ["project", "build"], deploy: ["run", "deploy"], test: ["project", "test"], flow: ["ui_flow", "replay"], assert: ["ui", "assert"], visual: ["ui", "visual"], perf: ["ui", "perf"], layout: ["ui", "layout"], crash: ["diagnose", "crash"], diagnostics: ["code", "check"], lint: ["code", "lint"], api_scan: ["code", "api_scan"], launch: ["run", "launch"], entries: ["project", "entries"], form: ["ui", "form"], profile: ["device", "profile"] };
+const destinations: Record<string, [string, string]> = { build: ["project", "build"], deploy: ["run", "deploy"], test: ["project", "test"], preview: ["project", "preview"], flow: ["ui_flow", "replay"], assert: ["ui", "assert"], visual: ["ui", "visual"], perf: ["ui", "perf"], layout: ["ui", "layout"], crash: ["diagnose", "crash"], diagnostics: ["code", "check"], lint: ["code", "lint"], api_scan: ["code", "api_scan"], launch: ["run", "launch"], entries: ["project", "entries"], form: ["ui", "form"], profile: ["device", "profile"] };
 const deviceTypes = new Set(["deploy", "flow", "assert", "visual", "perf", "layout", "crash", "launch", "form", "appanalyzer", "deeplink", "profile"]);
 const installationEvidence = new Set(["flow", "assert", "visual", "perf", "layout", "crash", "form", "appanalyzer", "profile"]);
 export function checkNeedsDevice(check: Check) {
   if (check.type === "visual") return check.options.candidate_image === undefined;
   return deviceTypes.has(check.type) || (check.type === "test" && check.options.kind === "instrument");
 }
+function matches(c: Check, file: string) {
+  return c.affects.some((prefix) => prefix === "*" || file === prefix || file.startsWith(prefix.replace(/\/$/, "") + "/"));
+}
 export function selectChanged(checks: Check[], files: string[]) {
-  const matches = (c: Check, file: string) => c.affects.some((prefix) => prefix === "*" || file === prefix || file.startsWith(prefix.replace(/\/$/, "") + "/"));
   return { selected: checks.filter((c) => files.some((f) => matches(c, f))), uncovered: files.filter((f) => !checks.some((c) => c.required && matches(c, f))) };
 }
 async function changedFiles(input: VerifyRequest, signal: AbortSignal) {
@@ -61,15 +66,62 @@ async function changedFiles(input: VerifyRequest, signal: AbortSignal) {
   invariant(!diff.truncated && !untracked.truncated, "EVIDENCE_MISSING", "Changed-file listing was truncated");
   return [...new Set((diff.stdout + untracked.stdout).split("\0").filter(Boolean))].sort();
 }
+async function localSelection(input: VerifyRequest, signal: AbortSignal) {
+  invariant(!input.target && !input.allow_commands && !input.baseline_mode,
+    "INVALID_INPUT", "Targets, commands and baselines require an explicit verification plan");
+  invariant(!input.files || !input.changed_only, "INVALID_INPUT", "Select files or changed_only, not both");
+  const changed = input.changed_only ? await changedFiles(input, signal) : input.files;
+  invariant(!changed || changed.length, "EVIDENCE_MISSING", "No changed sources selected for local verification");
+  const project = inspectProject(fs.realpathSync(input.project), input.product);
+  const { localPages } = await import("./codebase.js");
+  const { registered, variants, unmeasured, impact } = await localPages(project, changed, signal);
+  const files = changed?.filter(f => /\.(?:ets|ts|c|cc|cpp|cxx|h|hh|hpp|hxx|inl|inc|tpp)$/i.test(f));
+  invariant(!files || (files.length <= 200 && files.filter(f => !/\.(ets|ts)$/i.test(f)).length <= 20),
+    "INVALID_INPUT", "Local diagnostics support up to 200 changed sources, including 20 native files. Narrow the selection");
+  const checks: z.input<typeof planSchema>["checks"] = [
+    { id: "diagnostics", type: "diagnostics", options: files?.length ? { files } : {} },
+  ];
+  // Keep compatible pages together. A 12-page boundary in another module must not split this build.
+  for (const group of Map.groupBy(variants, v => v.module).values()) {
+    for (let i = 0; i < group.length; i += variantLimit) {
+      checks.push({ id: "preview-" + checks.length, type: "preview", options: { variants: group.slice(i, i + variantLimit) } });
+    }
+  }
+  invariant(checks.length <= checkLimit, "INVALID_INPUT", "Local verification exceeds the check limit. Narrow the selection",
+    { planned: variants.length, checks: checks.length, limit: checkLimit, measured: 0 });
+  const plan = planSchema.parse({ schema: 1, checks });
+  const local = { registered, planned: variants.length, unmeasured,
+    scope: "Registered pages only. Static imports cannot establish dynamic routes or unresolved dependencies." };
+  const digest = sha256(JSON.stringify(plan));
+  return { plan, local, file: undefined, sha256: digest, selected: plan.checks, changed, impact, uncovered: [], blocked: false,
+    needsDevice: false, selection_sha256: sha256(JSON.stringify([digest, local, changed, impact])) };
+}
+
 async function selection(input: VerifyRequest, signal: AbortSignal) {
+  invariant(input.base === undefined || input.changed_only, "INVALID_INPUT", "base requires changed_only=true");
+  if (input.plan === undefined) return localSelection(input, signal);
+  invariant(input.plan.trim() && !input.files, "INVALID_INPUT", "Supply a nonempty plan path. files only applies without a plan");
   const file = path.resolve(input.project, input.plan);
   const raw = fs.readFileSync(file, "utf8"), plan = planSchema.parse(JSON.parse(raw));
   const changed = input.changed_only ? await changedFiles(input, signal) : undefined;
-  const { selected, uncovered } = changed ? selectChanged(plan.checks, changed) : { selected: plan.checks, uncovered: [] };
-  const blocked = !!uncovered.length || !selected.length;
+  const { selected: direct, uncovered } = changed ? selectChanged(plan.checks, changed) : { selected: plan.checks, uncovered: [] };
+  const blocked = !!uncovered.length || !direct.length;
+  // Static importers can only add explicitly mapped local previews. They cannot cover an
+  // unmapped change, remove required work, launch commands or reserve a device.
+  const candidates = plan.checks.filter(c => c.type === "preview" && c.affects.length && !direct.includes(c));
+  const impact: { id: string; file: string; via: string; distance: number }[] = [];
+  if (changed && !blocked && candidates.length) {
+    const { changedImporters } = await import("./codebase.js");
+    const importers = await changedImporters(input.project, input.product, changed, signal);
+    for (const c of candidates) {
+      const importer = importers.find(({ file }) => matches(c, file));
+      if (importer) impact.push({ id: c.id, ...importer });
+    }
+  }
+  const selected = impact.length ? plan.checks.filter(c => direct.includes(c) || impact.some(i => i.id === c.id)) : direct;
   const digest = sha256(raw);
-  return { file, plan, sha256: digest, changed, selected, uncovered, blocked, needsDevice: !blocked && selected.some(checkNeedsDevice),
-    selection_sha256: changed ? sha256(JSON.stringify([digest, changed])) : digest };
+  return { file, plan, local: undefined, sha256: digest, changed, selected, uncovered, blocked, impact, needsDevice: !blocked && selected.some(checkNeedsDevice),
+    selection_sha256: changed ? sha256(JSON.stringify([digest, changed, impact])) : digest };
 }
 
 /** Pin both the authorized plan and its changed paths before choosing a device. */
@@ -91,6 +143,10 @@ function callInput(check: Check, input: VerifyInput, bundle: string | undefined)
   if (["perf", "layout", "crash", "profile"].includes(check.type)) args.bundle ??= bundle;
   if (check.type === "profile") invariant(args.local === undefined && args.capture === undefined, "INVALID_INPUT", "Verification profile checks measure the selected device");
   if (check.type === "visual" && args.reference_image === undefined) { args.require_baseline = input.baseline_mode !== "record"; args.update = input.baseline_mode === "record"; }
+  if (check.type === "preview") {
+    invariant(!["session", "session_id", "images"].some(k => k in args), "INVALID_INPUT", "Verification needs a fresh preview without sessions or inline images");
+    args.wait = 0;
+  }
   if (check.type === "diagnostics") invariant(!args.fix, "INVALID_INPUT", "Verification diagnostics cannot fix sources");
   if (check.type === "crash") args.strict = true;
   if (check.type === "crash") invariant(args.since_minutes && !args.log && !args.name, "INVALID_INPUT", "Crash checks need a since_minutes window, not pasted logs or a selected report");
@@ -143,8 +199,54 @@ async function command(cmd: z.infer<typeof commandSchema>, root: string, signal:
     throw new ToolError("COMMAND_FAILED", "Project command did not produce usable evidence", { error: cause, log_artifact: cause.details?.log_artifact });
   }
 }
+type Render = Extract<Awaited<ReturnType<typeof import("./preview.js").previewPage>>, { frames: unknown }>;
+type PreviewLocation = {
+  module: string; target: string; source: string; rule: LayoutIssue["rule"];
+  kind: "geometry" | "review"; frames: { variant: string; step: number; screenshot: string }[];
+};
+
+/** Retain the original frame evidence and index only SDK-reported source locations. */
+function previewSummary(check: Check, input: VerifyInput, result: Render) {
+  const expected = scenarios({ ...check.options, project: input.project, product: input.product });
+  const locations = new Map<string, PreviewLocation>();
+  let index = 0;
+  for (const item of expected) {
+    const build = result.builds.find(b => b.variants.includes(item.id));
+    invariant(build, "EVIDENCE_MISSING", "Missing preview build", { variant: item.id });
+    for (let step = 0; step <= item.steps.length; step++) {
+      const frame = result.frames[index++];
+      invariant(frame?.variant === item.id && frame.step === step && frame.layout, "EVIDENCE_MISSING", "Missing preview frame", { variant: item.id, step });
+      const { layout, artifact_id } = frame;
+      if (step === item.steps.length || layout.anomaly || check.options.screenshots === "all")
+        invariant(artifact_id, "EVIDENCE_MISSING", "Missing preview image", { variant: item.id, step });
+      for (const kind of ["geometry", "review"] as const) for (const issue of layout[kind] ?? []) {
+        const source = issue.element.match(/ (\S+\.ets\(\d+[:.]\d+\))$/)?.[1];
+        if (!source || !artifact_id) continue;
+        const { module, target } = build;
+        const key = JSON.stringify([module, target, source, kind, issue.rule]);
+        if (!locations.has(key)) locations.set(key, { module, target, source, kind, rule: issue.rule, frames: [] });
+        const entry = locations.get(key)!;
+        if (entry.frames.at(-1)?.step !== step || entry.frames.at(-1)?.variant !== item.id) entry.frames.push({ variant: item.id, step, screenshot: artifact_id });
+      }
+    }
+  }
+  invariant(index === result.frames.length, "EVIDENCE_MISSING", "Unexpected preview frame count");
+  return { check: check.id, scope: "measured_geometry", frames: index, builds: result.build_count, variants: result.variants,
+    screenshots: result.frames.flatMap(f => f.artifact_id ? [f.artifact_id] : []), locations: [...locations.values()] };
+}
+
+function reportOptions(c: Check) {
+  return c.type === "deeplink" || c.type === "preview" ? { sha256: sha256(JSON.stringify(c.options)) } : c.options;
+}
+
 export function judge(type: string, result: any): Verdict {
   if (["test", "command", "appanalyzer", "deeplink"].includes(type)) return result.verdict;
+  if (type === "preview") {
+    const frames: Render["frames"] = result.frames;
+    if (!frames?.length) return "inconclusive";
+    if (frames.some(f => f.layout.geometry_count > 0)) return "failed";
+    return frames.some(f => !f.layout.checked || f.layout.anomaly) ? "inconclusive" : "passed";
+  }
   if (type === "build") return result.success === true ? "passed" : "failed";
   if (type === "deploy") {
     if (result.flow?.passed === false || result.crashed || result.launch?.crashed || result.launch?.started === false || result.launch?.smoke?.startsWith("FAIL_")) return "failed";
@@ -170,6 +272,7 @@ export function judge(type: string, result: any): Verdict {
 function measurements(type: string, result: any, elapsed: number): Measurement {
   const lower = (value: number) => ({ value, direction: "lower" as const });
   if (type === "build") return { metrics: { build_ms: lower(result.elapsed_ms), warnings: lower(result.warnings ?? 0), package_bytes: lower((result.artifacts ?? []).reduce((n: number, a: any) => n + a.bytes, 0)) } };
+  if (type === "preview") return { metrics: { build_ms: lower(result.build_ms), build_count: lower(result.build_count), preview_ms: lower(elapsed) } };
   if (type === "launch") return { metrics: { launch_check_ms: lower(elapsed) } };
   if (type === "perf" && result.frame_ms) return { metrics: { p95_ms: lower(result.frame_ms.p95), jank_rate: lower(result.jank_rate), fps: { value: result.avg_fps, direction: "higher" } } };
   if (type === "profile" && typeof result.cold_start_ms === "number") return { metrics: { cold_start_ms: lower(result.cold_start_ms) } };
@@ -182,21 +285,34 @@ function measurements(type: string, result: any, elapsed: number): Measurement {
 
 /** A finite composition of existing capabilities. Every required check keeps its independent verdict. */
 export async function runVerification(input: VerifyInput, signal: AbortSignal, jobId?: string) {
-  const project = inspectProject(input.project, input.product), loaded = await selection(input, signal);
-  const { plan, selected, changed, uncovered, blocked } = loaded;
+  const project = inspectProject(input.project, input.product);
+  const external = input.plan === undefined ? [] : externalModuleRoots(project);
+  const identity = await sourceIdentity(project.root, external);
+  const loaded = await selection(input, signal);
+  const { plan, selected, changed, uncovered, blocked, local } = loaded;
   invariant(loaded.selection_sha256 === input.selection_sha256 && loaded.needsDevice === !!input.target,
     "CONFLICT", "Verification plan or changed paths differ from the submitted selection");
   const { validateTool } = await import("../server.js");
-  invariant(path.isAbsolute(input.output) && !fs.existsSync(input.output), "INVALID_INPUT", "output must be a new absolute evidence directory");
+  if (input.output !== undefined) {
+    invariant(path.isAbsolute(input.output) && !fs.existsSync(input.output), "INVALID_INPUT", "output must be a new absolute evidence directory");
+    const relative = path.relative(project.root, input.output);
+    invariant(relative.startsWith(".." + path.sep) || path.isAbsolute(relative) || relative.startsWith(`.arkpilot${path.sep}`), "INVALID_INPUT", "Evidence must be outside source files or under .arkpilot");
+  }
   invariant(input.allow_commands || (!plan.prepare && !plan.cleanup && !plan.checks.some((c) => c.command)), "INVALID_INPUT", "Project commands require allow_commands=true; review the plan first");
   for (const c of plan.checks) {
     if (c.type === "appanalyzer") analyzerOptions.parse(c.options);
     else if (c.type === "deeplink") readRoutes(c.options);
-    else if (c.type !== "command") { const call = callInput(c, input, project.bundleName); await validateTool(call.tool, call.args); }
+    else if (c.type !== "command") {
+      const call = callInput(c, input, project.bundleName);
+      const { data } = await validateTool(call.tool, call.args);
+      if (c.type === "preview") {
+        const args = data as PreviewInput;
+        validatePreview(args);
+        invariant(args.variants?.every(v => !v.product || v.product === project.product) ?? true, "INVALID_INPUT", "Preview variants must use the plan product");
+      }
+    }
   }
-  const identity = await sourceIdentity(project.root), sdk = sdkInfo();
-  const outputRelative = path.relative(project.root, input.output);
-  invariant(outputRelative.startsWith("..") || path.isAbsolute(outputRelative) || outputRelative.startsWith(`.arkpilot${path.sep}`), "INVALID_INPUT", "Evidence must be outside source files or under .arkpilot");
+  const sdk = sdkInfo();
   const device = input.target ? await (await import("./device.js")).deviceInfo(input.target, signal) : undefined;
   let installation: string | undefined, deployed = false;
   const verifyInstallation = async () => {
@@ -205,6 +321,8 @@ export async function runVerification(input: VerifyInput, signal: AbortSignal, j
       "EVIDENCE_MISSING", "The deployed app installation changed or cannot be verified", { bundle: project.bundleName });
   };
   const results: CheckResult[] = [];
+  const previews: ReturnType<typeof previewSummary>[] = [];
+  let previewIdentity: string | undefined;
   if (blocked) results.push({ id: "change-coverage", type: "selection", required: true, verdict: "blocked", elapsed_ms: 0, detail: { uncovered, changed, reason: selected.length ? "Changed paths need explicit required-check mappings" : "No checks selected; this is not a full acceptance pass" } });
   const appendCommand = async (id: string, cmd: z.infer<typeof commandSchema>, sig: AbortSignal) => {
     const start = Date.now();
@@ -215,6 +333,7 @@ export async function runVerification(input: VerifyInput, signal: AbortSignal, j
     if (!blocked && plan.prepare) await appendCommand("prepare", plan.prepare, signal);
     const checks = results.some((r) => r.verdict !== "passed") ? [] : selected;
     for (const c of checks) {
+      if (local && results.some(r => r.verdict === "failed" || r.verdict === "blocked")) break;
       const started = Date.now();
       if (signal.aborted) { results.push({ id: c.id, type: c.type, required: c.required, verdict: "not_run", elapsed_ms: 0, detail: "Cancelled" }); continue; }
       try {
@@ -257,6 +376,12 @@ export async function runVerification(input: VerifyInput, signal: AbortSignal, j
             invariant(row, "EVIDENCE_MISSING", "Full diagnostic report missing");
             const full = JSON.parse(fs.readFileSync(row.file, "utf8")); result.issues = full.issues ?? full;
           }
+          if (c.type === "preview") {
+            previewIdentity ??= result.input_sha256;
+            invariant(previewIdentity && result.input_sha256 === previewIdentity, "PREVIEW_STALE",
+              "Preview inputs changed between checks", { check: c.id, job_id: result.job_id });
+            previews.push(previewSummary(c, input, result));
+          }
           samples.push(result); verdicts.push(judge(c.type, result)); metrics.push(measurements(c.type, result, Date.now() - at));
         }
         const measured = metrics[0]!;
@@ -268,7 +393,7 @@ export async function runVerification(input: VerifyInput, signal: AbortSignal, j
         if (["perf", "launch", "profile"].includes(c.type) && !c.baseline && !Object.keys(c.max).length) verdicts.push("inconclusive");
         let baseline;
         if (c.baseline && !verdicts.some((v) => v === "failed" || v === "inconclusive")) {
-          baseline = qualityBaseline(project.root, c.baseline, { sdk, device, type: c.type, options: c.options, command_sha256: c.command ? sha256(JSON.stringify(c.command)) : undefined, repeats: c.repeats, product: project.product, measurement: "median-v1" }, measured, input.baseline_mode ?? "compare", c.tolerance_percent);
+          baseline = await qualityBaseline(project.root, c.baseline, { sdk, device, type: c.type, options: reportOptions(c), command_sha256: c.command ? sha256(JSON.stringify(c.command)) : undefined, repeats: c.repeats, product: project.product, measurement: "median-v1" }, measured, input.baseline_mode ?? "compare", c.tolerance_percent);
           verdicts.push(baseline.verdict);
         }
         results.push({ id: c.id, type: c.type, required: c.required, verdict: aggregate(verdicts.map((verdict) => ({ required: true, verdict }))), elapsed_ms: Date.now() - started, detail: { samples, measurement: measured, baseline, exceeded, missing_metrics: missing } });
@@ -281,8 +406,13 @@ export async function runVerification(input: VerifyInput, signal: AbortSignal, j
     // Independent bounded signal: cancellation must not cancel cleanup as well.
     if (!blocked && plan.cleanup) await appendCommand("cleanup", plan.cleanup, AbortSignal.timeout(plan.cleanup.timeout_ms + 5000));
   }
-  for (const c of plan.checks) if (!results.some((r) => r.id === c.id)) results.push({ id: c.id, type: c.type, required: !input.changed_only && c.required, verdict: "not_run", elapsed_ms: 0, detail: "Not selected or preparation blocked" });
-  const after = await sourceIdentity(project.root);
+  for (const c of plan.checks) if (!results.some((r) => r.id === c.id)) results.push({ id: c.id, type: c.type, required: (!input.changed_only || selected.includes(c)) && c.required, verdict: "not_run", elapsed_ms: 0, detail: "Not selected or preparation blocked" });
+  const measured = previews.reduce((n, p) => n + p.variants.length, 0);
+  if (local && (!local.planned || local.unmeasured.length || measured !== local.planned)) {
+    results.push({ id: "preview-coverage", type: "selection", required: true, verdict: "inconclusive", elapsed_ms: 0,
+      detail: { reason: local.planned ? "Incomplete local preview coverage" : "No registered page matched", ...local, measured } });
+  }
+  const after = await sourceIdentity(project.root, external);
   const changed_files: string[] = [];
   if (identity.sha256 !== after.sha256) {
     const before = new Map(identity.files.map(f => [f.file, f.sha256]));
@@ -293,8 +423,9 @@ export async function runVerification(input: VerifyInput, signal: AbortSignal, j
     for (const removed of before.keys()) changed_files.push(removed);
   }
   results.push({ id: "source-integrity", type: "integrity", required: true, verdict: identity.sha256 === after.sha256 ? "passed" : "failed", elapsed_ms: 0, detail: { before: identity.sha256, after: after.sha256, changed_files } });
-  const definition = { ...plan, checks: plan.checks.map((c) => c.type === "deeplink" ? { ...c, options: { sha256: sha256(JSON.stringify(c.options)) } } : c) };
-  const report = { schema: 1, verdict: aggregate(results), scope: input.changed_only ? "changed-only" : "full-plan", changed, base: input.base, project: project.root, bundle: project.bundleName, sdk, device, build: buildInfo, plan: { file: loaded.file, sha256: loaded.sha256, definition }, source: identity, audit: await (await import("../core/operations.js")).currentAudit(), results, created_at: new Date().toISOString() };
-  const exported = await exportEvidence(input.output, report);
-  return { verdict: report.verdict, scope: report.scope, checks: results.map(({ detail: _d, ...r }) => r), evidence: exported, report_artifact: (await saveArtifact(JSON.stringify(report), "application/json", jobId)).artifact_id };
+  const definition = { ...plan, checks: plan.checks.map(c => ({ ...c, options: reportOptions(c) })) };
+  const summary = { ...(local && { coverage: { ...local, measured, remaining: local.planned - measured } }), ...(loaded.impact.length && { impact: loaded.impact }), ...(previews.length && { previews }) };
+  const report = { schema: 1, verdict: aggregate(results), scope: local ? changed ? "local-changes" : "local" : input.changed_only ? "changed-only" : "full-plan", changed, ...summary, base: input.base, project: project.root, bundle: project.bundleName, sdk, device, build: buildInfo, plan: { file: loaded.file, sha256: loaded.sha256, definition }, source: identity, audit: await (await import("../core/operations.js")).currentAudit(), results, created_at: new Date().toISOString() };
+  const exported = input.output ? await exportEvidence(input.output, report) : undefined;
+  return { verdict: report.verdict, scope: report.scope, ...summary, checks: results.map(({ detail: _d, ...r }) => r), evidence: exported, report_artifact: (await saveArtifact(JSON.stringify(report), "application/json", jobId)).artifact_id };
 }

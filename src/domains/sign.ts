@@ -118,7 +118,7 @@ export async function download(team: string, source: string, file: string, signa
   invariant(response.ok, "HTTP_ERROR", `Download failed (HTTP ${response.status})`);
   const bytes = Buffer.from(await response.arrayBuffer());
   invariant(crypto.createHash("sha256").update(bytes).digest("hex") === first.sha256.toLowerCase(), "INTEGRITY_FAILED", "Downloaded signing file checksum mismatch");
-  atomicWrite(file, bytes, 0o600);
+  await atomicWrite(file, bytes, { mode: 0o600, signal });
   return file;
 }
 

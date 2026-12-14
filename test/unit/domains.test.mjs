@@ -74,6 +74,8 @@ test("preview validates independent scenarios and the boundaries of live request
     { page, variants: [small, small] }, { page, preview_steps: [tap], variants: [small] }, { page, modules: ["a", "b"] }, { page, modules: ["entry@"] },
     { page, session: "open", variants: [small] }, { component, session: "open" }, { page, session_id },
     { session: "continue" }, { session: "continue", session_id, viewport: small.viewport },
+    { component, variants: [{ id: "v", page }] }, { variants: [{ id: "a", page }, small] },
+    { session: "refresh", session_id, preview_steps: [] }, { session: "refresh" },
     { session: "close", session_id, preview_steps: [] }])
     assert.throws(() => m.validatePreview(invalid), { code: "INVALID_INPUT" });
 });
@@ -315,9 +317,9 @@ test("merges host MCP configs idempotently (JSON + TOML)", () => {
   assert.ok(merged.includes('args = ["/x/cli.js", "mcp"]') && merged.includes('A = "1"'));
 });
 
-test("skill-only hosts receive actionable MCP registration guidance", () => {
+test("skill-only hosts receive actionable MCP registration guidance", async () => {
   for (const host of ["deveco", "atomcode", "dsh"]) {
-    assert.throws(() => m.installMcp(host), (e) => e.code === "INVALID_INPUT" && /skill export\/install only/.test(e.hint) && e.details.hosts.includes("codex"));
+    await assert.rejects(m.installMcp(host), (e) => e.code === "INVALID_INPUT" && /skill export\/install only/.test(e.hint) && e.details.hosts.includes("codex"));
   }
 });
 
@@ -845,7 +847,7 @@ test("missing dependency data differs from unreadable project manifests and corr
   assert.equal(m.readDependencyStamp(project), original);
 });
 
-test("one broken native compilation database cannot replace the full project index with a partial merge", () => {
+test("one broken native compilation database cannot replace the full project index with a partial merge", async () => {
   const root = fs.mkdtempSync(path.join(out, "native-"));
   const modules = ["first", "second"].map(name => ({ root: path.join(root, name), name }));
   const files = modules.map(({ root }) => path.join(root, ".cxx", "compile_commands.json"));
@@ -855,12 +857,12 @@ test("one broken native compilation database cannot replace the full project ind
   });
   const project = { root, modules };
   assert.throws(() => m.findCompileCommands(root), { code: "CONFLICT" });
-  assert.equal(m.mergeCompileCommands(project), 2);
+  assert.equal(await m.mergeCompileCommands(project), 2);
   const index = path.join(root, ".idea", ".deveco", "cxx", "compile_commands.json"), original = fs.readFileSync(index);
   assert.equal(m.findCompileCommands(root), index);
   for (const invalid of ["[", "{}", "[null]", '[{"file":"x.cpp"}]']) {
     fs.writeFileSync(files[1], invalid);
-    assert.throws(() => m.mergeCompileCommands(project), { code: "PROJECT_INVALID" });
+    await assert.rejects(m.mergeCompileCommands(project), { code: "PROJECT_INVALID" });
     assert.deepEqual(fs.readFileSync(index), original);
   }
 });

@@ -3,6 +3,7 @@ import { temporaryDirectory } from "../support/workspace.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { gzipSync } from "node:zlib";
 import { after, test } from "node:test";
 import { serveAgent } from "../support/hypium.mjs";
 import { importFixture } from "../support/bundle.mjs";
@@ -11,7 +12,14 @@ process.env.DEVECO_STATE_DIR = work;
 const box = (type, text) => { const b = Buffer.alloc(8 + text.length); b.writeUInt32BE(b.length); b.write(type, 4); b.write(text, 8); return b; };
 const fixture = globalThis.__devecoLifecycle = { active: false, recorder: 1, toggles: 0, mode: "ok", removed: [], cli: [], running: true, stopping: false, polls: 0, video: Buffer.concat([box("ftyp", "isom"), box("mdat", "samples"), box("moov", "vide")]) };
 const bundle = path.join(work, "deveco-lifecycle.mjs");
-const m = await importFixture(bundle, { stdin: { contents: `export {withAgent,withAgentSession,withGestureAgent} from "./src/domains/ui-agent.ts";export * from ${JSON.stringify(path.join(root, "src/domains/ui-media.ts"))};export * from ${JSON.stringify(path.join(root, "src/domains/emulator.ts"))};export {closeDatabase,kvSet,kvGet} from ${JSON.stringify(path.join(root, "src/core/db.ts"))};`, resolveDir: root }, plugins: [{ name: "sdk", setup(b) {
+const m = await importFixture(bundle, { stdin: { contents: `
+  export {withAgent,withAgentSession,withGestureAgent,waitForIdle} from "./src/domains/ui-agent.ts";
+  export {runBatch,stepAction} from "./src/domains/uibatch.ts";
+  export {prepareRecording,startRecording as recordFlow} from "./src/domains/flows.ts";
+  export {batchStepSchema} from "./src/domains/ui-input.ts";
+  export * from "./src/domains/ui-media.ts";
+  export * from "./src/domains/emulator.ts";
+  export {closeDatabase,kvSet,kvGet} from "./src/core/db.ts";`, resolveDir: root }, plugins: [{ name: "sdk", setup(b) {
     b.onResolve({ filter: /(?:device|proc|toolchain)\.js$/ }, (a) => /domains\/(?:ui-media|ui-agent|device-resources|emulator)\.ts$/.test(a.importer.replaceAll("\\", "/")) ? { path: path.basename(a.path, ".js"), namespace: "fixture" } : undefined);
     b.onLoad({ filter: /.*/, namespace: "fixture" }, (a) => ({ contents: {
       toolchain: `export function toolCommand(_name,args){return {file:'fixture',args}};`,
@@ -171,7 +179,7 @@ test("reused emulator port and same-name recreated UUID cannot stop another iden
   fixture.emulatorName = undefined;
 });
 
-function agentDevice(t, { probe = "aarch64 1", sent = "FileTransfer finish", ready = "AGENT_READY", closed = "AGENT_CLOSED", forward = "Forwardport result:OK", delayedRemoval = false, disconnectAt } = {}) {
+function agentDevice(t, { probe = "aarch64 1", sent = "FileTransfer finish", ready = "AGENT_READY", closed = "AGENT_CLOSED", forward = "Forwardport result:OK", delayedRemoval = false, disconnectAt, onIdle } = {}) {
   const events = [], peers = new Set();
   const reply = stdout => ({ code: 0, stdout, stderr: "" });
   let extension;
@@ -195,11 +203,20 @@ function agentDevice(t, { probe = "aarch64 1", sent = "FileTransfer finish", rea
         peers.add(socket);
         events.push(params.api);
         if (params.api === disconnectAt) return socket.destroy();
+        if (params.api === "Driver.waitForIdle") return onIdle(socket, params);
         socket.write(JSON.stringify({ result: params.api === "Driver.create" ? "Driver#1" : true }));
       }, Number(args[3].slice(4)));
       return reply(forward);
     },
     shell([cmd, flag, file], signal) {
+      if (cmd.includes("uitest dumpLayout")) {
+        const click = cmd.includes("uitest uiInput click");
+        if (click) events.push("tap");
+        const text = events.includes("Driver.waitForIdle") || events.includes("tap") ? "ready" : "loading";
+        events.push("layout");
+        const tree = JSON.stringify({ attributes: { text, type: "Text", bounds: "[0,0][200,60]" } });
+        return reply(`${click ? "INPUT_DONE\n" : ""}LAYOUT_BYTES ${tree.length}\n${gzipSync(tree).toString("base64")}\nLAYOUT_DONE`);
+      }
       if (cmd.includes("uname -m")) { events.push("probe"); return reply(probe); }
       if (cmd.startsWith("uitest start-daemon")) {
         events.push("start");
@@ -243,6 +260,70 @@ test("a batch creates no idle agent and reuses one connection across separate ac
   assert.equal(peers.size, 1);
   assert.deepEqual(events, ["probe", "forward", "send", "start", "Driver.create", "Driver.mouseMoveTo",
     "Driver.mouseMoveTo", "remove forward", "stop", "forward removed"]);
+});
+
+test("newly visible batch goals use the action frame without extra layout requests", async t => {
+  const tap = { op: "click", x: 10, y: 10 }, selector = { text: "ready" };
+  for (const steps of [[tap], [tap, { op: "wait", selector }]]) {
+    const { events } = agentDevice(t);
+    const result = await m.runBatch("test", steps, { assert: { visible: selector } }, new AbortController().signal);
+    assert.equal(result.assert.passed, true);
+    assert.deepEqual(events, ["layout", "tap", "layout"]);
+  }
+  const { events } = agentDevice(t);
+  const unchanged = await m.runBatch("test", [tap], { assert: { visible: { type: "Text" } } }, new AbortController().signal);
+  assert.equal(unchanged.passed, true);
+  assert.ok(events.filter(event => event === "layout").length > 2, "a pre-existing selector does not signal arrival");
+});
+
+test("an explicit idle wait shares the gesture driver, then queries a fresh frame once", async t => {
+  const { events, peers } = agentDevice(t, { onIdle(socket, request) {
+    assert.equal(request.this, "Driver#1");
+    const [idle, remaining] = request.args;
+    assert.equal(idle, 120);
+    assert.ok(Number.isInteger(remaining) && remaining >= idle && remaining <= 2000);
+    socket.write('{"result":true}');
+  } });
+  const step = m.batchStepSchema.parse({ op: "wait", idle_ms: 120, timeout_ms: 2000 });
+  const selector = { text: "ready" };
+  await m.withAgentSession("test", async session => {
+    await move();
+    const result = await m.runBatch("test", [step], { assert: { visible: selector }, selectors: [selector] }, new AbortController().signal);
+    assert.equal(result.passed, true);
+    assert.equal(result.results[0].count, 1);
+    assert.equal(session.completed, 1, "waiting does not add an injected action");
+  });
+  assert.equal(peers.size, 1);
+  assert.deepEqual(events.slice(4), ["Driver.create", "Driver.mouseMoveTo", "layout", "Driver.waitForIdle", "layout", "remove forward", "stop"]);
+});
+
+test("idle waits reject conflicting modes before a device read and report false or malformed replies without retry", async t => {
+  const signal = new AbortController().signal;
+  const step = { op: "wait", idle_ms: 100 };
+  for (const extra of [{ ms: 0 }, { selector: { text: "x" } }, { timeout_ms: 100 }, { timeout_ms: 30001 }, { idle_ms: 0 }])
+    await assert.rejects(m.runBatch("test", [{ ...step, ...extra }], {}, signal), { code: "INVALID_INPUT" });
+  assert.throws(() => m.stepAction({ op: "scroll", direction: "up", idle_ms: 3 }), { code: "INVALID_INPUT" });
+  await assert.rejects(m.prepareRecording("saving", [step], true), { code: "INVALID_INPUT" });
+  await m.recordFlow(work, "recording", "idle-demo", "demo", { bundleName: "app.test", ability: "Main", module: "entry" });
+  await assert.rejects(m.prepareRecording("recording", [step], false), { code: "INVALID_INPUT" });
+  for (const [result, code] of [[false, "TIMEOUT"], ["true", "UI_AGENT_FAILED"]]) {
+    const { events } = agentDevice(t, { onIdle(socket) { socket.write(JSON.stringify({ result })); } });
+    const failure = await m.runBatch("test", [step, { op: "click", x: 1, y: 1 }], {}, signal);
+    assert.equal(failure.error.code, code);
+    assert.equal(failure.failed_step, 0);
+    assert.deepEqual(failure.executed, []);
+    assert.deepEqual(events, ["layout", "probe", "forward", "send", "start", "Driver.create", "Driver.waitForIdle", "remove forward", "stop"]);
+  }
+});
+
+test("an interrupted native idle wait releases its resources without reissuing a request", async t => {
+  for (const cancel of [true, false]) {
+    const controller = new AbortController();
+    const { events } = agentDevice(t, { onIdle() { if (cancel) controller.abort(); } });
+    await assert.rejects(m.waitForIdle("test", 50, cancel ? 5000 : 500, controller.signal),
+      cancel ? { name: "AbortError" } : { code: "TIMEOUT" });
+    assert.deepEqual(events.slice(4), ["Driver.create", "Driver.waitForIdle", "remove forward", "stop"]);
+  }
 });
 
 test("gesture cleanup disconnect retains the confirmed action and its observation error", async t => {

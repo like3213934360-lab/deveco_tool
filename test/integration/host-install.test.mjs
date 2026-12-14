@@ -37,7 +37,7 @@ test("all eleven hosts export real skills in both scopes; eight MCP writers pres
     assert.equal(first.mcp.written, true);
     const before = fs.readFileSync(file, "utf8"), second = await m.initHost(host, { scope, project });
     assert.equal(second.mcp.written, false); assert.equal(fs.readFileSync(file, "utf8"), before);
-    assert.equal(m.installMcp(host, { scope, project, force: true }).written, true);
+    assert.equal((await m.installMcp(host, { scope, project, force: true })).written, true);
     const final = fs.readFileSync(file, "utf8"); assert.match(final, /keep-me/); assert.match(final, /peer/); assert.match(final, /deveco/);
     if (entry.format !== "codex") { const data = JSON.parse(final); assert.equal(data.keep, "keep-me"); assert.deepEqual(data[entry.format === "opencode" ? "mcp" : "mcpServers"].peer, { command: "peer" }); }
   }

@@ -5,7 +5,7 @@ import { invariant, ToolError } from "../core/errors.js";
 import { shell } from "./device.js";
 import { listWindows, parseWindows, type Selector, type UiNode, type WindowInfo } from "./ui.js";
 
-type Source = { file: string; line: number; column: number; packageName: string };
+export type Source = { file: string; line: number; column: number; packageName: string };
 interface InspectorNode {
   index: number;
   parent: number | null;
@@ -176,6 +176,34 @@ export async function inspectWindow(target: string, options: InspectorOptions, s
   const win = identify(await listWindows(target, true, signal));
   const page = inspectorPage(await inspectedTree(target, win, identify, signal), options);
   return { window: win.id, display: win.display, pid: win.pid, ...page };
+}
+
+/** Use geometry and debug lines from a single, ownership-checked inspector dump. */
+export async function inspectLayout(target: string, options: InspectorOptions & { min_target_vp?: number; strict_targets?: boolean }, signal: AbortSignal) {
+  const identify = (windows: WindowInfo[]) => inspectorWindow(windows, options);
+  const win = identify(await listWindows(target, true, signal));
+  invariant(win.bounds && win.bounds[0] === 0 && win.bounds[1] === 0 && win.bounds[2]! > 0 && win.bounds[3]! > 0,
+    "EVIDENCE_MISSING", "Source layout requires an origin-aligned window with measured bounds");
+  const tree = parseInspector(await inspectedTree(target, win, identify, signal));
+  invariant(!tree.warning && tree.bundle && (!options.bundle || tree.bundle === options.bundle),
+    "EVIDENCE_MISSING", "Incomplete inspector attributes or unexpected application");
+  const { checkLayout } = await import("./layout.js");
+  const { deviceScreen } = await import("./device.js");
+  const { density } = await deviceScreen(target, signal, win.display);
+  const hidden = new Set<number>();
+  let unmeasured = 0;
+  const nodes = tree.nodes.map(n => {
+    if (n.visible === false || n.parent !== null && hidden.has(n.parent)) hidden.add(n.index);
+    const { left, top, width, height } = n;
+    const rect = typeof left === "number" && typeof top === "number" && typeof width === "number" && typeof height === "number" && width >= 0 && height >= 0
+      ? { x1: left, y1: top, x2: left + width, y2: top + height } : null;
+    if (!hidden.has(n.index) && (n.text || n.clickable) && (!rect || n.visible !== true)) unmeasured++;
+    return { i: n.index, type: n.type, parent: n.parent, key: n.id ?? null, clickable: n.clickable === true,
+      visible: n.visible === true && !hidden.has(n.index), text: typeof n.text === "string" ? n.text : "", source: n.debugLine, rect };
+  });
+  const report = checkLayout(nodes, { w: win.bounds[2]!, h: win.bounds[3]! }, { density, strict_targets: options.strict_targets, min_target_vp: options.min_target_vp });
+  return { window: win.id, display: win.display, bundle: tree.bundle, reader: "inspector", unmeasured,
+    has_debug_line: nodes.some(n => n.source), ...report, passed: report.passed && !unmeasured };
 }
 
 // Visible component queries only. Accessibility IDs, actions and absence assertions require UITest.

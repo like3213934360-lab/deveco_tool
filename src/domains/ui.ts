@@ -655,7 +655,7 @@ function sameFocusedEditor(nodes: UiNode[] | undefined, field: Extract<Action, {
 /** One caller-owned, same-action observation. Never serialize the raw tree in a tool result. */
 export interface ActionObservation { window?: number; display?: number; nodes?: UiNode[] }
 
-export async function act(target: string, a: Action, signal?: AbortSignal, exactSnapshot = false, observation?: ActionObservation) {
+export async function act(target: string, a: Action, signal?: AbortSignal, exactSnapshot = false, observation?: ActionObservation, untilVisible?: Selector) {
   const prepared = observation?.nodes;
   if (observation) delete observation.nodes;
   invariant(a.window === undefined || windowActions.has(a.action), "INVALID_INPUT", `${a.action} cannot be scoped to a window`);
@@ -696,7 +696,11 @@ export async function act(target: string, a: Action, signal?: AbortSignal, exact
       // UiTest waits for idle on dump. Count that read towards the setup window.
       const start = performance.now();
       const next = input ? await dumpRaw(target, [], signal, input) : undefined;
-      const settle = a.action === "mouse_move" ? 250 : 1000;
+      // A newly visible explicit goal ends speculative polling. Still process prompts on that
+      // frame and evaluate the caller's actual wait/assert on the resulting observation.
+      const arrived = initial && next && untilVisible && !untilVisible.xpath && !untilVisible.regex
+        && select(next, untilVisible).length && !select(initial, untilVisible).length;
+      const settle = arrived ? 0 : a.action === "mouse_move" ? 250 : 1000;
       const settled = exactSnapshot ? undefined : await acceptAgreements(target, signal, next,
         Math.max(0, settle - (performance.now() - start)), displayScope);
       if (settled) consent.accepted.push(...settled.accepted);

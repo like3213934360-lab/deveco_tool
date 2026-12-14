@@ -10,7 +10,7 @@ export const doctorTool = tool({
   name: "doctor",
   title: "Environment check",
   readOnly: true,
-  description: "Check SDK, tools, devices, project, knowledge and logins.",
+  description: "Check SDK, tools, devices, project, docs, logins.",
   schema: z.object({
     project: fields.project.optional(),
     target: fields.target,
@@ -26,11 +26,12 @@ export const projectTool = tool({
   name: "project",
   title: "Project create/sync/build",
   description: [
-    "Fullscreen: await setWindowLayoutFullScreen(true) in UIAbility.onWindowStageCreate before loadContent. V2 API 23+: @Env(SystemProperties.WINDOW_AVOID_AREA) in vp. Inset foreground once.",
+    "Fullscreen: await setWindowLayoutFullScreen(true) in UIAbility.onWindowStageCreate before loadContent. V2 API 23+: @Env(SystemProperties.WINDOW_AVOID_AREA) vp. Inset once.",
     "info/templates/clean/sync/create(app_name,bundle_name). build restores signing_config. Build already checks edited files: no code check first.",
-    "preview: local SDK ArkUI page (pages/Index) or @Preview component. variants override defaults. Pixel viewport + dpi, preview_steps tap/resize. Last image inline, job.read for layout review. Session continue/close needs session_id.",
-    "test: instrument needs allow_data_reset. testing: vendor operation. verify: JSON plan. entries: static graph. stop_daemon: stop project hvigor.",
-    "export_page: HTML needs source.viewport. Edge-to-edge: set source.fullscreen and source.system_bars (status/gesture IDs); apply window_setup in UIAbility before loadContent. Omit output for summary. Export to a new directory, review candidate_page and light/dark flags. Export arkts_plan to another new directory. Preview its plan with import_page, apply with review_sha256. request_key/wait: sync/build/preview/clean/test/verify/export_page/testing start/install/update only.",
+    "preview: local SDK ArkUI page/@Preview. preview_steps tap/resize (Button id or x/y). variants share builds. images=overview. session refresh replays edits.",
+    "verify: local checks + previews. Narrow via files or changed_only+base. plan: custom. output: evidence.",
+    "test instrument needs allow_data_reset. entries/stop_daemon. export_page: HTML source.viewport, fullscreen + system_bars for window_setup. Omit output to inspect, export to new dir. Review candidate_page/themes. import_page: plan, review_sha256 applies.",
+    "request_key/wait: sync/build/preview/clean/test/verify/export_page/testing start/install/update only.",
   ].join(" "),
   schema: z.object({
     action: z.enum(["info", "templates", "create", "sync", "build", "preview", "clean", "test", "testing", "verify", "entries", "stop_daemon", "export_page", "import_page"]),
@@ -53,6 +54,7 @@ export const projectTool = tool({
     plan: z.string().optional().describe("Plan path"),
     review_sha256: z.string().optional(),
     output: z.string().optional().describe("export_page: omit to inspect"),
+    files: z.array(z.string().trim().min(1)).min(1).max(200).optional().describe("verify: local changed source paths"),
     changed_only: z.boolean().optional(),
     base: z.string().optional().describe("changed_only Git base ref"),
     baseline_mode: z.enum(["compare", "record"]).optional(),
@@ -82,7 +84,7 @@ export const projectTool = tool({
     export_page: ["project", "product", "plan", "output", "request_key", "wait"],
     import_page: ["project", "product", "plan", "review_sha256"],
     test: ["project", "product", "kind", "modules", "scope", "coverage", "target", "timeout_ms", "allow_data_reset", "expected_tests", "request_key", "wait"],
-    verify: ["project", "product", "plan", "output", "target", "changed_only", "base", "baseline_mode", "allow_commands", "request_key", "wait"],
+    verify: ["project", "product", "files", "plan", "output", "target", "changed_only", "base", "baseline_mode", "allow_commands", "request_key", "wait"],
     create: ["project", "app_name", "bundle_name", "template", "sdk_version", "target_api", "compatible_api", "device_types", "merge"],
     sync: ["project", "product", "request_key", "wait"],
     build: ["project", "product", "modules", "task", "mode", "signing_config", "debug_line", "clean", "preflight", "request_key", "wait"],
@@ -136,10 +138,9 @@ export const projectTool = tool({
         invariant(input.kind, "INVALID_INPUT", "test requires kind=local|instrument");
         return startAndWait("project_test", input, input.request_key, input.wait, ctx.signal);
       case "verify": {
-        invariant(input.plan && input.output, "INVALID_INPUT", "verify requires plan and output");
         const { prepareVerification } = await import("../domains/verify.js");
-        const jobInput = await prepareVerification({ ...input, project: input.project, plan: input.plan, output: input.output }, ctx.signal);
-        return startAndWait("verify", jobInput, input.request_key, input.wait, ctx.signal);
+        const jobInput = await prepareVerification({ ...input, project: input.project }, ctx.signal);
+        return startAndWait("verify", jobInput, input.request_key, input.wait ?? 20000, ctx.signal);
       }
       case "info":
         return project.projectInfo(project.inspectProject(input.project, input.product));
@@ -167,10 +168,10 @@ export const runTool = tool({
   name: "run",
   title: "Deploy and launch",
   description: [
-    "build_run: check edited files, build/install/launch/crash; no code check first. signing_config is restored.",
-    "run_mode=auto: first build_run on the same device deploys; later code quick-fix. full deploys.",
+    "build_run: check edited files, build/install/launch/crash; no code check first. Restores signing_config.",
+    "run_mode=auto: first build_run on the same device deploys, then quick-fix. full deploys.",
     "then_flow=<id>: replay after launch; assert then verifies the final screen. deploy uses latest packages.",
-    "launch: project/product/target/module/ability/want only; stop/uninstall use project/product/target. wait/request_key: build_run/deploy only. hot_reload=true saves baseline after successful launch. patch: apply HQF; restart=auto keeps PID for verified inline onClick literal edits, otherwise relaunches. reset_patch: reinstall baseline, keep data, verify patch=0.",
+    "launch: project/product/target/module/ability/want only; stop/uninstall: project/product/target. wait/request_key: build_run/deploy only. hot_reload=true saves baseline after successful launch. patch HQF: restart=auto keeps PID only for verified inline onClick literals. reset_patch restores baseline, keeps data, checks patch=0.",
   ].join(" "),
   schema: z.object({
     action: z.enum(["build_run", "deploy", "launch", "stop", "uninstall", "patch", "reset_patch"]),
@@ -249,7 +250,7 @@ export const codeTool = tool({
   readOnly: false,
   openWorld: false,
   description: [
-    "map: project structure, query path/glob or file outline. query: static symbol/resource (query) or literal (text). impact: changed files -> importers, tests & flows. lsp op=status: index progress.",
+    "map: modules, paths/globs, file outline. query: symbol/resource or literal text. impact: edits -> importers/tests/flows. lsp op=status: indexing.",
     "origin: source candidates/Git blame. check, lint, api_scan, api_versions: compiler is the final judge. action=lsp requires op: see enum. lsp_restart resync=true.",
     "debug: start(project, module/ability); attach(project or bundle, pid). output_path: NDJSON. break_add: file/line.",
   ].join(" "),
@@ -396,7 +397,7 @@ export const codeTool = tool({
 export const deviceTool = tool({
   name: "device",
   title: "Devices/logs/files",
-  description: "list/info: devices. action=log: HiLog; shell: one read-only command (ls/cat), no pipes or redirects. file: exists/delete only. action=sqlite: write=true to mutate; databases: RDBs; fixture: owned table. scenario: testing; trace: hitrace; profile: cold-start or capture=snapshot|allocation on a running bundle; compare_perf: before/after artifact IDs from profile or ui perf; profiler: info/status/clear_cache; memory: offline CLT analysis job (trace=htrace, tshandle=ZIP, jsleak=heap snapshot). app/font/clipboard/screen/system: operation. send/recv: files. location: coordinates/GPX. network_sim: preset/limits. playback: session_id/bundle; seek s.",
+  description: "list/info: devices. action=log: HiLog; shell: one read-only command, no pipes/redirects. file: exists/delete only. action=sqlite: write=true to mutate; databases: RDBs; fixture: owned table. scenario: testing; trace: hitrace; profile: cold-start or capture=snapshot|allocation on a running bundle; compare_perf: profile/ui perf artifact IDs; profiler: info/status/clear_cache; memory: offline CLT (trace=htrace, tshandle=ZIP, jsleak=heap snapshot). app/font/clipboard/screen/system: operation. send/recv: files. location: coordinates/GPX. network_sim: preset/limits. playback: session_id/bundle; seek s.",
   schema: z.object({
     action: z.enum(["list", "info", "log", "shell", "sqlite", "send", "recv", "databases", "scenario", "fixture", "trace", "profile", "profiler", "compare_perf", "memory", "app", "file", "clipboard", "screen", "system", "font", "location", "network_sim", "playback"]),
     operation: z.enum(["background", "clear_data", "grant", "revoke", "prepare", "inspect", "cleanup", "list", "info", "foreground", "start", "stop", "uninstall", "install", "clear_cache", "exists", "delete", "read", "write", "clear", "size", "rotation", "rotate", "rotation_lock", "sleeptime", "viewmode", "wake", "sleep", "status", "time", "timezone", "unlock", "control_center", "notification_center", "set", "enable", "disable", "play", "pause", "next", "previous", "forward", "rewind", "seek"]).optional(),
@@ -648,7 +649,7 @@ export const knowledgeTool = tool({
   title: "Knowledge",
   readOnly: false,
   description: [
-    "Before answering ArkTS/ArkUI/@kit API questions use knowledge action=search/read. For exact signatures use code action=lsp op=hover/definition against the project SDK. Offline docs, rules/errors/crash patterns.",
+    "Before answering ArkTS/ArkUI/@kit API questions use knowledge action=search/read. For exact signatures use code action=lsp op=hover/definition against the project SDK. Offline docs/rules/errors/crashes.",
     "search: Chinese/English; read: id+section; rollback/catalog: no parameters; status/update: check.",
     "source=cloud: only query; CodeGenie auth; official(local_doc)/official_other_platform/unverified. Full answer: full_artifact via job read. SDK declarations and a successful build win, then official docs; unverified excerpts never define the API.",
   ].join(" "),
@@ -712,7 +713,7 @@ export const skillsTool = tool({
   name: "skills",
   title: "Skills",
   readOnly: false,
-  description: "Skill placement and updates are user-managed. Built-ins: deveco-mcp-workflow, hmos-test-design, hmos-arkui-develop-skill, hmos-runtime-fix-skill, hmos-performance, hmos-design-to-arkui, hmos-ui-verification. list/read; compare: read-only differences from host copies; export: SKILL.md; install_mcp: host registration; init: export+install_mcp; search/install/uninstall: market.",
+  description: "Skill placement and updates are user-managed. Built-ins: deveco-mcp-workflow, hmos-test-design, hmos-arkui-develop-skill, hmos-runtime-fix-skill, hmos-performance, hmos-design-to-arkui, hmos-ui-verification. list/read; compare: read-only host diff; export: SKILL.md; install_mcp: host registration; init: export+install_mcp; search/install/uninstall: market.",
   schema: z.object({
     action: z.enum(["list", "read", "compare", "export", "install_mcp", "init", "search", "install", "uninstall"]),
     name: z.string().optional(),
@@ -758,7 +759,7 @@ export const skillsTool = tool({
 export const authTool = tool({
   name: "auth",
   title: "Huawei login",
-  description: "codegenie: cloud knowledge; developer: signing certs/profiles/devices. login opens/returns Huawei URL; finish in browser, poll status: login_pending=false, logged_in=true, no error. logged_in alone may be an old session. logout cancels login and deletes credentials. teams lists developer teams.",
+  description: "codegenie: cloud knowledge; developer: signing certs/profiles/devices. login: Huawei URL, finish in browser. Poll status: login_pending=false, logged_in=true, no error. logged_in alone may be an old session. logout cancels login and deletes credentials. teams: developer.",
   schema: z.object({
     action: z.enum(["login", "status", "logout", "teams"]),
     provider: z.enum(["developer", "codegenie"]).optional().describe("login/logout: default codegenie; status: omitted=both; teams: no parameters"),

@@ -138,7 +138,7 @@ export function mergeJsonConfig(data: Record<string, any>, format: Format, name:
   return { changed: true, exists };
 }
 
-export function installMcp(host: string, options: { scope?: "user" | "project"; project?: string; force?: boolean; config?: string } = {}) {
+export async function installMcp(host: string, options: { scope?: "user" | "project"; project?: string; force?: boolean; config?: string } = {}) {
   const entry = hosts[host];
   invariant(entry, "INVALID_INPUT", `MCP registration is not supported for host ${host}`, { hosts: Object.keys(hosts) },
     ["deveco", "atomcode", "dsh"].includes(host)
@@ -151,11 +151,11 @@ export function installMcp(host: string, options: { scope?: "user" | "project"; 
   if (entry.format === "codex") {
     const existing = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
     const merged = mergeCodexToml(existing, SERVER_NAME, spec, !!options.force);
-    if (merged.changed) atomicWrite(file, merged.text);
+    if (merged.changed) await atomicWrite(file, merged.text);
     return { host, file, server: SERVER_NAME, written: merged.changed, ...(merged.exists && !merged.changed ? { note: "Entry exists; pass force=true to overwrite" } : {}) };
   }
   const data = readJson(file);
   const merged = mergeJsonConfig(data, entry.format, SERVER_NAME, spec, !!options.force);
-  if (merged.changed) atomicWrite(file, JSON.stringify(data, null, 2) + "\n");
+  if (merged.changed) await atomicWrite(file, JSON.stringify(data, null, 2) + "\n");
   return { host, file, server: SERVER_NAME, written: merged.changed, ...(merged.exists && !merged.changed ? { note: "Entry exists; pass force=true to overwrite" } : {}), restart: "Reload MCP servers in the host to pick it up" };
 }

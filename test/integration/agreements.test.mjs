@@ -21,7 +21,7 @@ const app = () => ({ attributes: { bundleName: "example.application", windowId: 
 const reset = (frames) => { f.frames = frames; f.clicks = []; f.taps = 0; f.contextReads = 0; f.screenQueries = 0; f.metadataQueries = 0; f.removed = []; f.dumps = []; f.inputs = []; f.shots = []; delete f.windowReply; m.invalidate("test"); };
 const bundle = path.join(work, "deveco-consent-integration.mjs");
 const m = await importFixture(bundle, { stdin: { contents: `export {screenshot, grayShot} from "./src/domains/ui-media.ts";export {encodePng} from "./src/domains/visual.ts";export {uiTool,uiFlowTool} from ${JSON.stringify(path.join(root, "src/tools/ui.ts"))};export * from ${JSON.stringify(path.join(root, "src/domains/ui.ts"))};export {runBatch} from ${JSON.stringify(path.join(root, "src/domains/uibatch.ts"))};export {replayFlow,writeFlow,readFlow,startRecording as startFlowRecording,stopRecording as stopFlowRecording} from ${JSON.stringify(path.join(root, "src/domains/flows.ts"))};export {resetConfig} from ${JSON.stringify(path.join(root, "src/core/config.ts"))};export {closeDatabase} from ${JSON.stringify(path.join(root, "src/core/db.ts"))};`, resolveDir: root }, plugins: [{ name: "transport", setup(b) {
-  b.onResolve({ filter: /device\.js$/ }, (a) => /(?:domains\/(?:ui|ui-media|ui-agent|device-resources|flows|uitest)\.ts|tools\/ui\.ts)$/.test(a.importer.replaceAll("\\", "/")) ? { path: "device", namespace: "fixture" } : undefined);
+  b.onResolve({ filter: /device\.js$/ }, (a) => /(?:domains\/(?:ui|uibatch|ui-media|ui-agent|device-resources|flows|uitest)\.ts|tools\/ui\.ts)$/.test(a.importer.replaceAll("\\", "/")) ? { path: "device", namespace: "fixture" } : undefined);
   b.onLoad({ filter: /.*/, namespace: "fixture" }, () => ({ contents: `import fs from 'node:fs';import {setTimeout as pause} from 'node:timers/promises';const f=()=>globalThis.__devecoConsent;export async function resolveTarget(){return 'test'};export async function forceStop(){};export async function launch(){};export async function launchDeepLink(){};export async function installStamp(){return '1:2'};export async function pidOf(){return undefined};
     export async function deviceInfo(target,signal,display){f().metadataQueries++;return {model:'fixture',...await deviceScreen(target,signal,display)}};
     export async function hilog(_target,options){if(!options.bundle)throw new Error('unscoped log');f().logQueries?.push(options);if(f().logError)throw f().logError;return {lines:0,errors:[],tail:''}}
@@ -470,6 +470,29 @@ test("a failed post-click screenshot stops the test step without repeating the a
   } finally { delete f.onTap; delete f.badTransfer; }
 });
 
+test("scoped steps reuse only a single owned window and never prove absence from the display", async t => {
+  const bundle = "example.application";
+  const call = args => m.uiTool.handler({ target: "test", ...args }, ctx);
+  const other = app();
+  Object.assign(other.attributes, { bundleName: "system.scene", windowId: "scene" });
+  const display = () => ({ attributes: {}, children: [app(), other] });
+  reset([display()]);
+  f.chosenTree = command => command.includes("-b " + bundle) ? app() : display();
+  t.after(() => { delete f.chosenTree; });
+  const { test_id } = await call({ action: "test_start", plan: "Tap", bundle, screenshots: "issues" });
+  const step = assertion => call({ action: "test_step", test_id, op: "click", selector: { id: "action" }, ...assertion });
+  const scoped = () => f.dumps.filter(cmd => cmd.includes("-b " + bundle)).length;
+  const start = scoped();
+  assert.equal((await step({ visible: { text: "taps:1" } })).passed, true);
+  assert.equal(scoped(), start, "a second window with another owner cannot supply the matching control");
+  assert.equal((await step({ hidden: { id: "missing" } })).passed, true);
+  assert.equal(scoped(), start + 1, "absence requires a scoped dump");
+  other.attributes.bundleName = bundle;
+  assert.equal((await step({ visible: { text: "taps:3" } })).passed, true);
+  assert.equal(scoped(), start + 3, "multiple app windows require scoped reads on both sides");
+  await call({ action: "test_finish", test_id });
+});
+
 test("a scoped test step keeps the assertion observation and reports app log errors", async () => {
   reset([app()]);
   const call = args => m.uiTool.handler({ target: "test", ...args }, ctx);
@@ -641,7 +664,7 @@ test("ordinary action accepts an agreement that appears after the requested clic
 test("a percentage point replay reads display bounds once and uses the measured size", async () => {
   reset([app()]);
   const id = "point-replay";
-  m.writeFlow(work, { version: 2, id, name: id, app: { bundleName: "example.application", ability: "EntryAbility", module: "entry" },
+  await m.writeFlow(work, { version: 2, id, name: id, app: { bundleName: "example.application", ability: "EntryAbility", module: "entry" },
     start: { mode: "attach" }, variables: {}, steps: [{ id: "tap", action: "tap", point: { xPercent: 25, yPercent: 52.5 } }] });
   const result = await m.replayFlow(work, id, "test", {}, {}, ctx.signal, () => {});
   assert.equal(result.passed, true);
@@ -652,7 +675,7 @@ test("a percentage point replay reads display bounds once and uses the measured 
 test("flow resolution bounds the first read and never issues an action after a timeout", async () => {
   reset([app()]);
   const id = "bounded-read";
-  m.writeFlow(work, { version: 2, id, name: id, app: { bundleName: "example.application", ability: "EntryAbility", module: "entry" },
+  await m.writeFlow(work, { version: 2, id, name: id, app: { bundleName: "example.application", ability: "EntryAbility", module: "entry" },
     start: { mode: "attach" }, variables: {}, steps: [{ id: "tap", action: "tap", timeoutMs: 50, selector: { id: "action" } }] });
   f.dumpDelay = 1000;
   try {
@@ -670,7 +693,7 @@ test("flow selection only checks declared alternatives with repair enabled and p
   reset([app()]);
   const id = "explicit-repair";
   const step = { id: "tap", action: "tap", timeoutMs: 0, selector: { id: "missing" }, alternates: [{ id: "action" }] };
-  m.writeFlow(work, { version: 2, id, name: id, app: { bundleName: "example.application", ability: "EntryAbility", module: "entry" },
+  await m.writeFlow(work, { version: 2, id, name: id, app: { bundleName: "example.application", ability: "EntryAbility", module: "entry" },
     start: { mode: "attach" }, variables: {}, steps: [step] });
   const play = (options) => m.replayFlow(work, id, "test", {}, options, ctx.signal, () => {});
   await assert.rejects(play({}), error => error.details.cause.code === "UI_NOT_FOUND");
@@ -691,12 +714,12 @@ test("explicitly repaired waits and final checks share the same frame and persis
     steps: [{ id: "wait", action: "waitVisible", timeoutMs: 0, selector: primary, alternates: [replacement] }],
     assert: { visible: { id: "done" }, timeoutMs: 0 } };
   const play = (repair) => m.replayFlow(work, id, "test", {}, { repair }, ctx.signal, () => {});
-  m.writeFlow(work, flow);
+  await m.writeFlow(work, flow);
   await assert.rejects(play(false), e => e.details.cause.code === "ASSERTION_FAILED");
   await assert.rejects(play(true), { code: "ASSERTION_FAILED" });
   assert.deepEqual(m.readFlow(work, id), flow);
   flow.assert.alternates = [replacement];
-  m.writeFlow(work, flow);
+  await m.writeFlow(work, flow);
   reset([app()]);
   const result = await play(true);
   assert.equal(result.repaired, true);
@@ -707,13 +730,13 @@ test("explicitly repaired waits and final checks share the same frame and persis
   assert.deepEqual(saved.steps[0].alternates, [primary]);
   assert.deepEqual(saved.assert.visible, replacement);
   assert.deepEqual(saved.assert.alternates, [flow.assert.visible]);
-  assert.throws(() => m.writeFlow(work, { ...flow, assert: { hidden: primary, alternates: [replacement] } }), /absence/);
+  await assert.rejects(m.writeFlow(work, { ...flow, assert: { hidden: primary, alternates: [replacement] } }), /absence/);
 });
 
 test("a failed flow observation never starts a second device read for diagnostics", async () => {
   reset([app()]);
   const id = "unreadable";
-  m.writeFlow(work, { version: 2, id, name: id, app: { bundleName: "example.application", ability: "EntryAbility", module: "entry" },
+  await m.writeFlow(work, { version: 2, id, name: id, app: { bundleName: "example.application", ability: "EntryAbility", module: "entry" },
     start: { mode: "attach" }, variables: {}, steps: [{ id: "tap", action: "tap", selector: { id: "action" } }] });
   let attempts = 0;
   f.chosenTree = () => { attempts++; throw new Error("layout unavailable"); };
@@ -731,7 +754,7 @@ test("a failed flow observation never starts a second device read for diagnostic
 test("replay handles consent at startup and in final assertion without recording consent as user steps", async () => {
   reset([dialog("首次使用，请阅读用户协议与隐私政策", "接受", "welcome.vendor"), app()]);
   f.onTap = () => { f.frames.unshift(dialog("Please read our terms of service", "Agree", "terms.vendor")); };
-  m.writeFlow(work, { version: 2, id: "consent", name: "consent", app: { bundleName: "example.application", ability: "EntryAbility", module: "entry" }, start: { mode: "attach" }, variables: {}, steps: [{ id: "tap", action: "tap", selector: { id: "action" } }], assert: { visible: { id: "action" } } });
+  await m.writeFlow(work, { version: 2, id: "consent", name: "consent", app: { bundleName: "example.application", ability: "EntryAbility", module: "entry" }, start: { mode: "attach" }, variables: {}, steps: [{ id: "tap", action: "tap", selector: { id: "action" } }], assert: { visible: { id: "action" } } });
   const result = await m.replayFlow(work, "consent", "test", {}, {}, ctx.signal, () => {});
   delete f.onTap;
   assert.equal(result.passed, true); assert.equal(result.steps, 1); assert.equal(result.agreements_accepted.length, 2);
@@ -797,7 +820,7 @@ test("batch and replay complete guides between actions without recording them as
   for (const mode of ["batch", "replay"]) {
     reset([app()]);
     f.onTap = () => f.frames.unshift(onboarding("请选择界面语言"));
-    m.writeFlow(work, { version: 2, id: "setup", name: "setup", app: { bundleName: "example.application", ability: "EntryAbility", module: "entry" }, start: { mode: "attach" }, variables: {}, steps: [{ id: "tap", action: "tap", selector: { id: "action" } }], assert: { visible: { id: "action" } } });
+    await m.writeFlow(work, { version: 2, id: "setup", name: "setup", app: { bundleName: "example.application", ability: "EntryAbility", module: "entry" }, start: { mode: "attach" }, variables: {}, steps: [{ id: "tap", action: "tap", selector: { id: "action" } }], assert: { visible: { id: "action" } } });
     const result = mode === "batch" ? await m.runBatch("test", [{ op: "click", selector: { id: "action" } }], { assert: { visible: { id: "action" } } }, ctx.signal) : await m.replayFlow(work, "setup", "test", {}, {}, ctx.signal, () => {});
     delete f.onTap;
     assert.equal(result.passed, true); assert.equal(result.onboarding_completed.length, 1); assert.equal(result.agreements_accepted, undefined);
@@ -826,7 +849,7 @@ test('scroll keeps the nested selector through tool, batch and flow; missing/amb
     } else if (mode === 'batch') {
       assert.equal((await m.runBatch('test', [{ op: 'scroll', selector: { key: 'nested' }, direction: 'up' }], {}, ctx.signal)).passed, true);
     } else {
-      m.writeFlow(work, { version: 2, id: 'scroll', name: 'nested scroll', app: { bundleName: 'example.application', ability: 'EntryAbility', module: 'entry' }, start: { mode: 'attach' }, variables: {}, steps: [{ id: 'scroll', action: 'dircFling', selector: { key: 'nested' }, direction: 2 }], assert: { visible: { text: 'after' } } });
+      await m.writeFlow(work, { version: 2, id: 'scroll', name: 'nested scroll', app: { bundleName: 'example.application', ability: 'EntryAbility', module: 'entry' }, start: { mode: 'attach' }, variables: {}, steps: [{ id: 'scroll', action: 'dircFling', selector: { key: 'nested' }, direction: 2 }], assert: { visible: { text: 'after' } } });
       assert.equal((await m.replayFlow(work, 'scroll', 'test', {}, {}, ctx.signal, () => {})).passed, true);
     }
     assert.equal(f.swipes.length, 1); assert.match(f.swipes[0], /swipe 300 680 300 320/);
@@ -1006,4 +1029,110 @@ test("without automatic setup a failed post-action diff is reported and the acti
     delete f.onTap; delete f.dumpFailure;
     fs.writeFileSync(process.env.DEVECO_CONFIG, "{}"); m.resetConfig();
   }
+});
+
+test("test evidence policies count actual shots and allow offline review without a second capture", async () => {
+  for (const [screenshots, count] of [[undefined, 1], ["issues", 0], ["all", 5]]) {
+    reset([app()]);
+    const call = args => m.uiTool.handler(m.uiTool.schema.parse(args), ctx);
+    const { test_id } = await call({ action: "test_start", plan: "Action is present", target: "test", screenshots });
+    const check = { action: "test_step", test_id, visible: { id: "action" } };
+    await call(check);
+    const tap = await call({ action: "test_step", test_id, op: "click", x: 100, y: 420 });
+    assert.equal(tap.passed, true);
+    const result = await call(check);
+    assert.equal(f.shots.length, count);
+    const review = { action: "review", test_id, requirement: "Inspect after click", step: tap.step };
+    if (screenshots === "issues") {
+      await assert.rejects(call(review), { code: "EVIDENCE_MISSING" });
+      const failed = await call({ ...check, visible: { id: "missing" }, timeout_ms: 100 });
+      assert.equal(failed.passed, false);
+      assert.ok(failed.after_screenshot);
+      assert.equal(f.shots.length, 1);
+      assert.equal((await call({ action: "test_finish", test_id })).status, "failed");
+      continue;
+    }
+    if (!screenshots) await assert.rejects(call({ ...review, step: result.step }), { code: "EVIDENCE_MISSING" });
+    const saved = await call(review);
+    assert.equal(saved.artifact_id, tap.after_screenshot);
+    assert.equal(saved.source, "saved");
+    assert.equal(saved._image.data, f.jpeg.toString("base64"));
+    assert.equal(f.shots.length, count);
+    await call({ action: "review", test_id, review_id: saved.review_id, outcome: "insufficient", reason: "fixture" });
+    assert.equal((await call({ action: "test_finish", test_id })).status, "inconclusive");
+  }
+});
+
+test("batch checkpoints reuse action observations, return selected images once and stop on a capture failure", async () => {
+  const call = args => m.uiTool.handler(m.uiTool.schema.parse({ target: "test", action: "act", ...args }), ctx);
+  const wait = { op: "wait", selector: { id: "action" } }, steps = [wait, wait];
+  const page = app();
+  page.children[0].attributes.bounds = "[0,400][200,500]";
+  reset([page]);
+  for (const checkpoints of [[2], [0,0]]) await assert.rejects(call({ steps, checkpoints }), { code: "INVALID_INPUT" });
+  assert.equal(f.dumps.length, 0);
+  const checked = await call({ steps, checkpoints: [0,1], screenshots: "issues" });
+  assert.equal(checked.passed, true);
+  assert.equal(checked.frames.length, 2);
+  assert.equal(checked.frames[0].layout.checked, 1);
+  assert.equal(f.shots.length, 0);
+  const final = await call({ steps, checkpoints: [0,1] });
+  assert.equal(final.frames[0].artifact_id, undefined);
+  assert.ok(final.frames[1].artifact_id);
+  assert.equal(f.shots.length, 1);
+  assert.equal(final._image.length, 1);
+  const every = await call({ steps, checkpoints: [0,1], screenshots: "all" });
+  assert.equal(every._image[0].mime, "image/png");
+  assert.deepEqual(every.gallery.map(item => item.tile), [1,1]);
+  assert.equal(f.shots.length, 3);
+  const miss = await call({ steps, checkpoints: [1], screenshots: "issues", assert: { visible: { id: "missing" }, timeout_ms: 100 } });
+  assert.equal(miss.passed, false);
+  assert.ok(miss.frames[0].artifact_id);
+  reset([app()]);
+  const tiny = await call({ steps, checkpoints: [0], screenshots: "issues" });
+  assert.equal(tiny.frames[0].layout.issues[0].rule, "tiny_target");
+  assert.equal(f.shots.length, 1);
+  reset([app()]);
+  f.badTransfer = true;
+  try {
+    const tap = { op: "click", x: 100, y: 420 };
+    const failed = await call({ steps: [tap,tap], checkpoints: [0] });
+    assert.equal(failed.passed, false);
+    assert.equal(failed.stopped_at, 1);
+    assert.equal(failed.observation_error.code, "SCREENSHOT_FAILED");
+    assert.equal(f.taps, 1);
+    assert.equal(f.shots.length, 1);
+  } finally { delete f.badTransfer; }
+});
+
+test("reviews of one saved image retain independent decisions in the HTML report", async () => {
+  reset([app()]);
+  const call = args => m.uiTool.handler(m.uiTool.schema.parse(args), ctx);
+  const { test_id } = await call({ action: "test_start", target: "test", plan: "Check appearance" });
+  const proof = await call({ action: "test_step", test_id, visible: { id: "action" }, capture: true });
+  for (const outcome of ["passed", "failed"]) {
+    const { review_id } = await call({ action: "review", test_id, step: proof.step, requirement: outcome });
+    await call({ action: "review", test_id, review_id, outcome });
+  }
+  assert.equal(f.shots.length, 1);
+  assert.equal((await call({ action: "test_finish", test_id })).status, "failed");
+  const directory = path.join(work, "dual-review");
+  await call({ action: "test_export", test_id, directory });
+  const html = fs.readFileSync(path.join(directory, "report.html"), "utf8");
+  assert.match(html, /#2 · review <strong class="badge pass">passed/);
+  assert.match(html, /#3 · review <strong class="badge fail">failed/);
+});
+
+test("a missing action target fails the test even after a successful checklist assertion", async () => {
+  reset([app()]);
+  const call = args => m.uiTool.handler(m.uiTool.schema.parse(args), ctx);
+  const { test_id } = await call({ action: "test_start", target: "test", plan: "Action available", screenshots: "issues" });
+  assert.equal((await call({ action: "test_step", test_id, visible: { id: "action" } })).passed, true);
+  const miss = await call({ action: "test_step", test_id, op: "click", selector: { id: "missing" } });
+  assert.equal(miss.passed, false);
+  assert.equal(miss.detail.error.code, "UI_NOT_FOUND");
+  assert.equal(miss.detail.action_completed, false);
+  assert.equal(f.taps, 0);
+  assert.equal(f.shots.length, 1);
+  assert.equal((await call({ action: "test_finish", test_id })).status, "failed");
 });

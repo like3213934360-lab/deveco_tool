@@ -11,7 +11,11 @@ after(work.remove);
 process.env.DEVECO_CONFIG = path.join(work.directory, "config.json");
 const sdk = path.join(work.directory, "studio");
 fs.writeFileSync(process.env.DEVECO_CONFIG, JSON.stringify({ studio: sdk }));
-const { inspectCode } = await importFixture(path.join(work.directory, "read.mjs"), { entryPoints: ["src/domains/codebase.ts"] });
+const { inspectCode, inspectProject, localPages } = await importFixture(path.join(work.directory, "read.mjs"), {
+  stdin: { resolveDir: path.resolve(import.meta.dirname, "../.."), contents: `
+    export { inspectCode, localPages } from "./src/domains/codebase.ts";
+    export { inspectProject } from "./src/domains/project.ts";` },
+});
 const run = (action, input = {}, signal = AbortSignal.timeout(4000)) => inspectCode(action, project, input, signal);
 function write(file, content) {
   const target = path.join(project, file);
@@ -21,7 +25,7 @@ function write(file, content) {
 write("build-profile.json5", { app: { products: [{ name: "default" }, { name: "watch" }] },
   modules: [{ name: "entry", srcPath: "app", targets: [{ name: "default", applyToProducts: ["default"] }] }, { name: "math", srcPath: "lib" }] });
 write("AppScope/app.json5", { app: { bundleName: "demo", label: "$string:sum" } });
-write("app/src/main/module.json5", { module: { type: "entry", mainElement: "Main", pages: "$profile:pages" } });
+write("app/src/main/module.json5", { module: { type: "entry", deviceTypes: ["phone"], mainElement: "Main", pages: "$profile:pages" } });
 write("app/src/main/resources/base/profile/pages.json", { src: ["pages/Total"] });
 write("lib/oh-package.json5", { name: "math", main: "Index.ets" });
 write("lib/Index.ets", "export { sum } from './src/Total'");
@@ -81,6 +85,41 @@ test("impact follows re-exports, local packages, tests and resource users, witho
   assert.equal((await run("impact", { files: ["app/src/main/Page.ets"] })).flow_candidates.flows[0].id, "total-view");
   const result = await run("impact", { files: ["app/src/main/resources/base/element/string.json"] });
   assert.ok(result.importers.some(i => i.file === "app/src/main/Page.ets" && i.distance === 1));
+});
+
+const selectPages = files => localPages(inspectProject(fs.realpathSync(project)), files, AbortSignal.timeout(4000));
+
+test("local preview credits both imports of one page, without counting unrelated or missing files", async t => {
+  const page = "app/src/main/ets/pages/Total.ets", format = "app/src/main/ets/Format.ets", library = "lib/src/Total.ets";
+  write(page, "import { sum } from 'math_alias'\nimport { format } from '../Format'\nText(format(sum(1)))");
+  write(format, "export function format(n: number) { return n.toString() }");
+  t.after(() => { for (const file of [page, format]) fs.unlinkSync(path.join(project, file)); });
+  for (const files of [undefined, [library], [format], [library, format], [format, library], [page, library]]) {
+    const result = await selectPages(files);
+    assert.deepEqual(result.variants.map(v => [v.page, v.module, v.device]), [["pages/Total", "entry@default", "phone"]]);
+    assert.deepEqual(result.unmeasured, [], JSON.stringify(files));
+  }
+  const unrelated = "app/src/test/Page.test.ets";
+  const partial = await selectPages([library, unrelated]);
+  assert.equal(partial.variants.length, 1);
+  assert.equal(partial.unmeasured.length, 1);
+  assert.ok(partial.unmeasured[0].includes(unrelated));
+  assert.deepEqual((await selectPages([unrelated])).variants, []);
+  await assert.rejects(selectPages([library, "lib/deleted.ets"]), { code: "EVIDENCE_MISSING" });
+});
+
+test("local preview refuses ambiguous targets and external modules before selecting a page", async t => {
+  const original = fs.readFileSync(path.join(project, "build-profile.json5"), "utf8");
+  t.after(() => write("build-profile.json5", original));
+  const profile = JSON.parse(original);
+  profile.modules[0].targets.push({ name: "demo" });
+  write("build-profile.json5", profile);
+  await assert.rejects(selectPages(), { code: "INVALID_INPUT", details: { module: "entry", targets: ["default", "demo"] } });
+  profile.modules[0].targets.pop();
+  profile.modules.push({ name: "external", srcPath: "../external" });
+  write("../external/src/main/module.json5", { module: { name: "external", type: "har" } });
+  write("build-profile.json5", profile);
+  await assert.rejects(selectPages(), { code: "EVIDENCE_MISSING", details: { skipped: ["external"] } });
 });
 
 test("explicit system resources read the selected SDK table as data", async () => {

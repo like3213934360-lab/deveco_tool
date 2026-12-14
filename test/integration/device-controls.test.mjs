@@ -53,6 +53,15 @@ test("installation identity requires a complete matching bundle, never a partial
     const prior = f.calls.length;
     assert.deepEqual(await m.patchBase("target", name, signal), { install: "123:456", status });
     assert.equal(f.calls.length, prior + 1);
+    const inventory = patch + "DIRECTORY\njscrash-com.example.app-1\nFAULTS_DONE\n";
+    f.respond = () => reply(inventory);
+    const observed = await m.patchBase("target", name, signal, true);
+    assert.deepEqual(observed.before, { names: ["jscrash-com.example.app-1"], source: "directory" });
+    assert.equal(f.calls.length, prior + 2, "a restarting patch uses one joint preflight");
+    for (const invalid of [patch, inventory.replace("FAULTS_DONE", ""), inventory.replace("DIRECTORY", "permission denied")]) {
+      f.respond = () => reply(invalid);
+      await assert.rejects(m.patchBase("target", name, signal, true), { code: /denied/.test(invalid) ? "EVIDENCE_MISSING" : "DEVICE_OUTPUT_INVALID" });
+    }
     for (const bad of [patch.replace("PATCH_STATUS_DONE", ""), patch.replace(dump, "malformed")]) {
       f.respond = () => reply(bad);
       await assert.rejects(m.patchBase("target", name, signal), { code: "DEVICE_OUTPUT_INVALID" });

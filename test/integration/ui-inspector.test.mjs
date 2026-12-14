@@ -361,3 +361,21 @@ test("test_export writes static, escaped, standalone HTML and reports missing ev
   assert.equal(images.length, 1);
   assert.deepEqual(Buffer.from(images[0][1], "base64"), bytes);
 });
+
+test("layout locates the exact overflowing component in a single inspector dump", async () => {
+  f.inspect.stdout = inspector.replace("left: 12.5", "left: 395\n      | top: 20\n      | width: 90");
+  const input = { action: "layout", bundle: "com.demo", source_lines: true };
+  const result = await call(input);
+  assert.equal(result.passed, false);
+  assert.equal(result.issues[0].rule, "offscreen");
+  assert.deepEqual(result.issues[0].source, { file: "entry/Demo.ets", line: 15, column: 7, packageName: "entry" });
+  assert.equal(f.commands.filter(c => c.includes("-inspector")).length, 1);
+  f.inspect.stdout = f.inspect.stdout.split("      | debugLine:")[0];
+  const missing = await call(input);
+  assert.equal(missing.has_debug_line, false);
+  assert.equal(missing.issues[0].source, undefined);
+  await assert.rejects(call({ ...input, bundle: "another.app" }), { code: "EVIDENCE_MISSING" });
+  f.tables = [windows(), windows(40)];
+  await assert.rejects(call(input), { code: "EVIDENCE_MISSING" });
+  assert.ok(!f.commands.some(c => c.includes("dumpLayout")));
+});

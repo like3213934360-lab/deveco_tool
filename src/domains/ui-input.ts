@@ -21,8 +21,9 @@ export const batchStepSchema = z.object({
   text: z.string().optional(), append: z.boolean().optional(), key: z.string().optional(), keys: z.array(z.string()).min(1).max(3).optional(),
   direction: z.enum(["up", "down", "left", "right"]).optional(), speed: z.number().int().min(200).max(40000).optional(),
   button: z.enum(["left", "right", "middle"]).optional(), ticks: z.number().int().min(1).max(50).optional(),
-  ms: z.number().int().min(0).max(10000).optional().describe("wait without selector: pause in ms"),
-  timeout_ms: z.number().int().min(1).optional().describe("selector wait or scroll deadline"),
+  ms: z.number().int().min(0).max(10000).optional().describe("wait: fixed pause"),
+  idle_ms: z.number().int().min(1).max(10000).optional().describe("wait: UITest idle threshold, excludes selector/ms. Deadline defaults to 5000"),
+  timeout_ms: z.number().int().min(1).optional().describe("selector, idle or scroll deadline"),
 }).strict();
 
 export type BatchStep = z.infer<typeof batchStepSchema>;

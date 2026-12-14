@@ -1,3 +1,4 @@
+import { count } from "../core/metrics.js";
 import fs from "node:fs";
 import path from "node:path";
 import { gunzipSync } from "node:zlib";
@@ -35,6 +36,7 @@ export function captureDeviceFile(target: string, spec: Capture & Shot, signal?:
 export async function captureDeviceFile(target: string, spec: Capture & (Layout | Shot), signal?: AbortSignal): Promise<Buffer | void> {
   const command = captureCommand(spec);
   const { kind, remote } = spec;
+  count(kind === "LAYOUT" ? "tree_captures" : "screenshot_captures");
   const code = kind === "LAYOUT" ? "UI_DUMP_FAILED" : "SCREENSHOT_FAILED";
   let removed = false, failure: unknown;
   try {

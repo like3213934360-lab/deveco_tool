@@ -26,7 +26,7 @@ fs.writeFileSync(entry, [
   `export { encodePng, compareGray, annotate, baselinePath } from ${src("domains/visual.ts")};`,
   `export { pngGray } from ${src("domains/ui-media.ts")};`,
   `export { checkLayout } from ${src("domains/layout.ts")};`,
-  `export { checkPreviewLayout } from ${src("domains/preview-layout.ts")};`,
+  `export { checkPreviewLayout, previewTap } from ${src("domains/preview-layout.ts")};`,
   `export { designSkeleton } from ${src("domains/design-skeleton.ts")};`,
   `export { parseComposerFps, mergeFrames, frameStats, perfVerdict, parsePss, composerCoverage } from ${src("domains/perf.ts")};`,
   `export { buildFailureHints, parseCrash } from ${src("domains/diagnose.ts")};`,
@@ -549,6 +549,38 @@ const previewNode = ($ID, $type, $rect, attrs = {}, ...$children) => ({
     hitTestBehavior: "HitTestMode.Default", responseRegion: [], id: "private sample id", content: "private sample label", ...attrs },
 });
 
+test("Previewer tap takes either an authored id or an explicit coordinate pair", async () => {
+  const validate = step => m.validateTool("project", {
+    project: "/fixture", action: "preview", page: "pages/Index", preview_steps: [{ op: "tap", ...step }],
+  });
+  for (const step of [{ id: "save" }, { x: 0, y: 0 }]) {
+    const { data } = await validate(step);
+    assert.deepEqual(data.preview_steps, [{ op: "tap", ...step }]);
+  }
+  for (const step of [{}, { x: 1 }, { y: 2 }, { id: "" }, { id: "save", x: 1 }, { id: "save", x: 1, y: 2 }])
+    await assert.rejects(validate(step), { code: "INVALID_INPUT" });
+});
+
+test("Previewer rejects unsafe Button targets and never infers id from label, node number or old position", () => {
+  const button = previewNode(7, "Button", "10,40,120,60", { id: "save", label: "Save" });
+  const tap = (...nodes) => m.previewTap(previewTree(...nodes), previewViewport, "save");
+  const column = (attrs, ...children) => previewNode(1, "Column", "0,0,540,1080", attrs, ...children);
+  assert.deepEqual(tap(column({}, button)), { x: 70, y: 70 });
+  assert.deepEqual(tap({ ...button, $ID: 9, $rect: "200,160,80,60" }), { x: 240, y: 190 });
+  for (const id of ["7", "Save", "missing"]) assert.equal(m.previewTap(previewTree(button), previewViewport, id), "UI_NOT_FOUND");
+  assert.equal(tap(button, { ...button, $ID: 9 }), "UI_AMBIGUOUS");
+  assert.equal(tap(button, previewNode(9, "Text", "60,65,40,30")), "UI_AMBIGUOUS");
+  assert.equal(tap(previewNode(9, "Column", "0,0,60,60", {}, button)), "UI_NO_BOUNDS");
+  for (const $rect of [undefined, "10,40,0,30", "480,0,120,60"]) assert.equal(tap({ ...button, $rect }), "UI_NO_BOUNDS");
+  for (const attrs of [{ visibility: "Visibility.Hidden" }, { opacity: 0 }, { touchable: false }, { enabled: false }, { hitTestBehavior: "HitTestMode.None" }]) {
+    assert.equal(tap(column(attrs, button)), "UI_ACTION_FAILED");
+    assert.equal(tap({ ...button, $attrs: { ...button.$attrs, ...attrs } }), "UI_ACTION_FAILED");
+  }
+  assert.equal(tap({ ...button, $attrs: { ...button.$attrs, responseRegion: ["custom"] } }), "UI_ACTION_FAILED");
+  assert.equal(tap({ ...button, $type: "Text" }), "UI_ACTION_FAILED");
+  assert.equal(m.previewTap(previewTree(button), { ...previewViewport, dpi: 320 }, "save"), "UI_OBSERVATION_FAILED");
+});
+
 test("Previewer measures visible boxes, flags ambiguous zeros and edge crops for review and retains no sample text", () => {
   const tree = previewTree(
     previewNode(7, "Row", "195,40,150,90", { clip: "true" }, previewNode(8, "Text", "195,63,300,45")),
@@ -559,6 +591,7 @@ test("Previewer measures visible boxes, flags ambiguous zeros and edge crops for
   const result = m.checkPreviewLayout(tree, previewViewport, true);
   assert.equal(result.checked, 6);
   assert.equal(result.anomaly, true);
+  assert.equal(result.geometry_count, 3);
   assert.deepEqual(result.geometry.map(x => x.rule), ["tiny_target", "overlap", "clipped"]);
   assert.equal(result.geometry[0].detail, "32x24 vp");
   assert.deepEqual(result.geometry[1].other_bounds, [230, 370, 311, 430]);
@@ -567,6 +600,31 @@ test("Previewer measures visible boxes, flags ambiguous zeros and edge crops for
   assert.deepEqual(result.review.map(x => x.rule), ["collapsed", "offscreen"]);
   assert.deepEqual(result.unverified, ["unclipped_bounds", "hit_regions", "glyph_clipping"]);
   assert.doesNotMatch(JSON.stringify(result), /private sample|passed/);
+});
+
+test("Previewer counts all geometry findings before limiting examples, independent of review order", () => {
+  const tiny = previewNode(1, "Button", "10,10,12,12");
+  const row = previewNode(2, "Row", "195,40,150,90", {}, previewNode(3, "Text", "195,63,300,45"));
+  for (const n of [7, 8, 9, 25]) {
+    const zeros = Array.from({ length: n }, (_, i) => previewNode(10 + i, "Text", "0,0,0,0"));
+    for (const nodes of [[tiny, ...zeros, row], [...zeros, tiny, row]]) {
+      const result = m.checkPreviewLayout(previewTree(...nodes), previewViewport, true);
+      assert.equal(result.geometry_count, 2);
+      assert.deepEqual(result.geometry.map(issue => issue.rule), ["tiny_target", "clipped"]);
+      assert.equal(result.review.length, 6);
+      assert.equal(result.more, n + 2 - 8);
+    }
+    const reviewOnly = m.checkPreviewLayout(previewTree(previewNode(1, "Column", "90,90,420,660", {}, ...zeros)), previewViewport, true);
+    assert.equal(reviewOnly.geometry_count, 0);
+    assert.equal(reviewOnly.geometry, undefined);
+    assert.equal(reviewOnly.review.length, Math.min(n, 8));
+    assert.equal(reviewOnly.more ?? 0, Math.max(0, n - 8));
+  }
+  const many = previewTree(...Array.from({ length: 11 }, (_, i) => previewNode(i, "Button", `0,${i * 40},20,20`)));
+  const result = m.checkPreviewLayout(many, previewViewport, true);
+  assert.equal(result.geometry_count, 11);
+  assert.equal(result.geometry.length, 8);
+  assert.equal(result.more, 3);
 });
 
 test("Previewer ignores hidden and scrolling controls, explicit ellipses, custom hit areas and parent-child stacking", () => {
@@ -733,6 +791,14 @@ test("artifact read hints: every artifact id in any response shape gets a job re
   assert.ok(m.artifactHint("job", { status: "succeeded", result: { log_artifact: a } }, "wait"), "job wait results point at their logs too");
   // not every a_ string is an id
   assert.equal(m.artifactIds({ text: a, id: b, name: "a_0123456789abcdeg" }).size, 0);
+  // Images are already inline or can be read together, even with a separate full report.
+  const frames = [a, b].map(artifact_id => ({ artifact_id }));
+  const saved = m.artifactHint("job", { kind: "preview", result: { frames, result_artifact: c }, _image: {} }, "wait");
+  assert.match(saved, /artifact_ids=.*overview.*images=originals/);
+  assert.ok(saved.includes(c) && !saved.includes(a) && !saved.includes(b));
+  assert.match(m.artifactHint("ui", { frames, gallery: frames, _image: [{}] }, "act"), /artifact_ids=/);
+  assert.equal(m.artifactHint("ui", { artifact_id: a, _image: {} }, "review"), undefined);
+  assert.match(m.artifactHint("ui", { after_screenshot: a, step: 2 }, "test_step"), /review.*step=2/);
   // bounded: many ids -> 3 listed + count
   const many = { files: Array.from({ length: 6 }, (_, i) => ({ artifact_id: `a_${String(i).repeat(16)}` })) };
   assert.match(m.artifactHint("ui", many), /\+3 more/);
@@ -786,16 +852,16 @@ test("state database rejects damaged bytes without replacing or moving the datab
   }
 });
 
-test("saveExecutedFlow: executed batch becomes a replayable flow with secret input variables", () => {
+test("saveExecutedFlow: executed batch becomes a replayable flow with secret input variables", async () => {
   const proj = fs.mkdtempSync(path.join(out, "flow-"));
-  const saved = m.saveExecutedFlow(proj, "open-rain", "打开雨雾悬停", { bundleName: "com.app", module: "entry", ability: "EntryAbility" }, [
+  const saved = await m.saveExecutedFlow(proj, "open-rain", "打开雨雾悬停", { bundleName: "com.app", module: "entry", ability: "EntryAbility" }, [
     { action: { action: "click", x: 10, y: 20 }, selector: { text: "工具", text_match: "exact" } },
     { action: { action: "input", x: 5, y: 5, text: "p@ss-w0rd" }, selector: { key: "search" } },
     { action: { action: "click", x: 500, y: 1000 } },
   ], { visible: { text: "选择壁纸" } }, { w: 1000, h: 2000 });
   assert.equal(saved.steps, 3);
   const original = fs.readFileSync(saved.file);
-  assert.throws(() => m.saveExecutedFlow(proj, "open-rain", "replacement", { bundleName:"com.app", module:"entry", ability:"EntryAbility" }, [
+  await assert.rejects(m.saveExecutedFlow(proj, "open-rain", "replacement", { bundleName:"com.app", module:"entry", ability:"EntryAbility" }, [
     { action: { action: "click", x: 20, y: 50 } }, { action: { action: "mouse_move", x: 1, y: 1 } },
   ], { visible: { key:"title" } }, { w:100, h:200 }), { code:"FLOW_INVALID" });
   assert.deepEqual(fs.readFileSync(saved.file), original, "an incomplete recording must never replace a valid one");
@@ -806,7 +872,7 @@ test("saveExecutedFlow: executed batch becomes a replayable flow with secret inp
   assert.equal(flow.variables.input1.secret, true);
   assert.deepEqual(flow.steps[2].point, { xPercent: 50, yPercent: 50 });
   assert.deepEqual(flow.assert.visible, { text: "选择壁纸" });
-  assert.throws(() => m.saveExecutedFlow(proj, "Bad Id", "x", { bundleName: "a", module: "b", ability: "c" }, [], { visible: { text: "x" } }), /Flow id/);
+  await assert.rejects(m.saveExecutedFlow(proj, "Bad Id", "x", { bundleName: "a", module: "b", ability: "c" }, [], { visible: { text: "x" } }), /Flow id/);
 });
 
 test("nested selector and assertion typos reject before any UI action", async () => {

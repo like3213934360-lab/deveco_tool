@@ -1,9 +1,6 @@
 import { errorResult, invariant, ToolError } from "../core/errors.js";
-import fs from "node:fs";
-import path from "node:path";
 import crypto from "node:crypto";
-import { stateDir } from "../core/config.js";
-import { atomicWrite } from "../core/files.js";
+import type { Source } from "./ui-inspector.js";
 import type { UiNode, WindowInfo } from "./ui.js";
 
 /*
@@ -18,8 +15,8 @@ import type { UiNode, WindowInfo } from "./ui.js";
 
 // Previewer can report text presence without retaining the content in a job receipt.
 export type LayoutNode = Pick<UiNode, "i" | "parent" | "type" | "key" | "rect" | "clickable" | "visible"> &
-  { text: string | boolean; bundle?: string | null };
-export interface LayoutIssue { rule: "offscreen" | "overlap" | "clipped" | "collapsed" | "tiny_target"; element: string; bounds: number[]; other?: string; other_bounds?: number[]; detail?: string }
+  { text: string | boolean; bundle?: string | null; source?: Source };
+export interface LayoutIssue { source?: Source; other_source?: Source; rule: "offscreen" | "overlap" | "clipped" | "collapsed" | "tiny_target"; element: string; bounds: number[]; other?: string; other_bounds?: number[]; detail?: string }
 
 const SCROLL = /^(Scroll|List|ListItem|ListItemGroup|Grid|GridItem|WaterFlow|FlowItem|Swiper|Tabs|TabContent|Refresh|ArcList)$/;
 export const isScrollContainer = (type: string) => SCROLL.test(type);
@@ -49,7 +46,8 @@ export function checkLayout(nodes: LayoutNode[], screen: { w: number; h: number;
     total++;
     counts[rule] = (counts[rule] ?? 0) + 1;
     if (issues.length < limit || limit < 0)
-      issues.push({ rule, element: label(node), bounds: box(node), ...(other && { other: label(other), other_bounds: box(other) }), ...(detail && { detail }) });
+      issues.push({ rule, element: label(node), bounds: box(node), ...(node.source && { source: node.source }),
+        ...(other && { other: label(other), other_bounds: box(other), ...(other.source && { other_source: other.source }) }), ...(detail && { detail }) });
   }
   const interesting = own.filter((n) => n.text || n.clickable);
   const density = options.density && Number.isFinite(options.density) && options.density > 0 ? options.density : undefined;
@@ -155,20 +153,34 @@ async function newestImage(deviceType: string, signal: AbortSignal) {
 export async function withOwnedEmulator<T>(input: { owner: string; purpose: string; device_type: string; os_version: string; keep_running?: boolean },
   signal: AbortSignal, work: (instance: { name: string; target: string; instancePath: string }) => Promise<T>): Promise<T> {
   const emu = await import("./emulator.js");
-  // Cleanup must be supported before creating any instance in a separate directory.
-  await emu.requireScopedStop(signal);
+  await emu.requireDisposableEmulator(signal);
   const available = (await emu.images(input.device_type, signal)).images;
   invariant(available.some((i) => i.downloaded && i.device_type?.toLowerCase() === input.device_type && i.os_version === input.os_version),
     "CAPABILITY_UNAVAILABLE", "No installed image matches the explicit emulator constraints", { device_type: input.device_type, os_version: input.os_version });
-  const name = `deveco_${input.purpose}_${input.owner}`.replace(/[^\w]/g, "_").slice(0, 60);
-  const instancePath = path.join(stateDir(), "emulators", input.owner, input.purpose), marker = path.join(instancePath, ".owner");
-  invariant(!fs.existsSync(instancePath), "CONFLICT", "Owned instance directory already exists; reconcile it before another attempt", { instancePath });
-  fs.mkdirSync(instancePath, { recursive: true }); atomicWrite(marker, input.owner, 0o600);
+  // SDK -stop addresses names in the default registry. Pin its UUID and path, never
+  // create in a private registry and then stop a same-named default instance.
+  const prefix = `deveco_${input.purpose}_${input.owner}`.replace(/[^\w]/g, "_").slice(0, 43);
+  const name = prefix + "_" + crypto.randomBytes(8).toString("hex");
+  const matching = async (s: AbortSignal) => (await emu.listEmulators(s, true)).filter(row => row.name === name);
+  await emu.createEmulator({ name, device_type: input.device_type, os_version: input.os_version, auto_accept_license: false }, signal);
+  const rows = await matching(AbortSignal.timeout(30000)).catch(error => {
+    throw new ToolError("EMULATOR_CLEANUP_FAILED", "Cannot verify the newly created emulator. Inspect it before cleanup",
+      { name, cleanup: errorResult(error) });
+  });
+  const row = rows[0];
+  invariant(rows.length === 1 && row && "uuid" in row && row.uuid && row.uuid.trim() && row.instancePath && row.instancePath.trim(),
+    "EMULATOR_CLEANUP_FAILED", "Cannot identify the newly created emulator. Inspect it before cleanup", { name });
+  const { uuid, instancePath } = row;
+  const check = async (s: AbortSignal) => {
+    const current = await matching(s);
+    invariant(current.length === 1 && "uuid" in current[0]! && current[0].uuid === uuid && current[0].instancePath === instancePath,
+      "CONFLICT", "Temporary emulator identity changed", { name, uuid, instancePath });
+  };
   let completed = false, original: unknown;
   try {
-    await emu.createEmulator({ name, device_type: input.device_type, os_version: input.os_version, instance_path: instancePath, auto_accept_license: false }, signal);
-    const started = await emu.startEmulator(name, { window: false, instance_path: instancePath, auto_accept_license: false }, signal);
+    const started = await emu.startEmulator(name, { boot_mode: "coldboot", window: false, auto_accept_license: false }, signal);
     invariant(started.target, "EVIDENCE_MISSING", "Owned emulator started without a target receipt");
+    await check(signal);
     const result = await work({ name, target: started.target, instancePath });
     signal.throwIfAborted(); completed = true; return result;
   } catch (error) { original = error; throw error; }
@@ -176,16 +188,13 @@ export async function withOwnedEmulator<T>(input: { owner: string; purpose: stri
     if (!input.keep_running || !completed) {
       const cleanup = AbortSignal.timeout(90000);
       try {
-        invariant(fs.readFileSync(marker, "utf8") === input.owner, "CONFLICT", "Owned emulator marker changed");
-        if ((await emu.listEmulators(cleanup, false, instancePath)).some((e) => e.name === name)) {
-          await emu.stopEmulator(name, cleanup, instancePath);
-          await emu.deleteEmulator(name, cleanup, instancePath);
-        }
-        fs.rmSync(instancePath, { recursive: true });
-        const parent = path.dirname(instancePath);
-        if (!fs.readdirSync(parent).length) fs.rmdirSync(parent);
+        await check(cleanup);
+        await emu.stopEmulator(name, cleanup);
+        await check(cleanup);
+        await emu.deleteEmulator(name, cleanup);
+        invariant(!(await matching(cleanup)).length, "EFFECT_UNCERTAIN", "Temporary emulator still listed after deletion", { name, uuid });
       } catch (error) {
-        throw new ToolError("EMULATOR_CLEANUP_FAILED", "Owned emulator cleanup failed; it is not retried automatically", { instancePath, name,
+        throw new ToolError("EMULATOR_CLEANUP_FAILED", "Owned emulator cleanup failed; it is not retried automatically", { instancePath, name, uuid,
           ...(original ? { original: errorResult(original) } : {}), cleanup: errorResult(error) });
       }
     }
@@ -344,6 +353,7 @@ export async function layoutCheck(input: LayoutInput, signal: AbortSignal, log: 
     try {
       reports.push(await checkForm(form, input, packages, { bundle: project.bundleName, ability: main.ability, module: main.module }, signal, log, owner, flow?.assert));
     } catch (error) {
+      if (error instanceof ToolError && error.code === "EMULATOR_CLEANUP_FAILED") throw error;
       signal.throwIfAborted();
       const e = error as { code?: string; message: string; hint?: string };
       reports.push({ form, error: { code: e.code, message: e.message.slice(0, 300), ...(e.hint ? { hint: e.hint } : {}) } });

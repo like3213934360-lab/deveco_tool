@@ -58,7 +58,7 @@ async function main() {
         if (values.has(key) && args[i + 1] && !args[i + 1]!.startsWith("--")) parsed[key] = args[++i]!;
         else if (!flags.has(key)) throw new Error(`Unknown or incomplete verify argument: ${key}`);
       }
-      if (!parsed["--project"] || !parsed["--plan"] || !parsed["--out"]) throw new Error("verify --project <absolute path> --plan <file> --out <new absolute directory> [--target id] [--changed-only --base ref] [--baseline-mode compare|record] [--allow-commands]");
+      if (!parsed["--project"]) throw new Error("verify --project <absolute path> [--plan <file>] [--out <new absolute directory>] [--target id] [--changed-only --base ref] [--baseline-mode compare|record] [--allow-commands]");
       const { invokeTool } = await import("./server.js");
       const { waitJob, cancelJob } = await import("./core/jobs.js");
       const signal = new AbortController();
@@ -148,7 +148,7 @@ async function main() {
       return;
     }
     default:
-      process.stderr.write("usage: deveco-mcp [mcp | verify --project <path> --plan <file> --out <directory> | doctor [project] | init --host <host> | serve-lsp [--cpp] [--project p | --auto-detect] | kb-build <dir> [out] | kb-update [file] | --version]\n");
+      process.stderr.write("usage: deveco-mcp [mcp | verify --project <path> [--plan <file>] [--out <directory>] | doctor [project] | init --host <host> | serve-lsp [--cpp] [--project p | --auto-detect] | kb-build <dir> [out] | kb-update [file] | --version]\n");
       process.exit(2);
   }
 }

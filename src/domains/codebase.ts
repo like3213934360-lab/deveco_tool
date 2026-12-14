@@ -6,7 +6,7 @@ import { invariant } from "../core/errors.js";
 import { inside, readJson5, walk } from "../core/files.js";
 import { json5Locations } from "../core/json5-source.js";
 import { maskNonCode } from "./code.js";
-import { inspectProject, type Project, type Module } from "./project.js";
+import { inspectProject, normalizeDeviceType, type Project, type Module } from "./project.js";
 
 interface Options {
   product?: string; file?: string; files?: string[];
@@ -41,8 +41,10 @@ function model(project: Project) {
   }).sort((a, b) => b.root.length - a.root.length);
   const packages = new Map<Module, Map<string, Module>>();
   const main = new Map<Module, string>();
+  const manifests = new Map<string, Record<string, unknown>>();
   const summary = modules.map(m => {
     const pkg = read(path.join(m.root, "oh-package.json5"));
+    manifests.set(m.root, pkg);
     const aliases = new Map<string, Module>();
     packages.set(m, aliases);
     for (const dependencies of [pkg.dependencies, pkg.dynamicDependencies, pkg.devDependencies]) {
@@ -59,11 +61,11 @@ function model(project: Project) {
     return {
       name: m.name, path: relative(project.root, m.root), type: m.type, target: m.target, devices: m.deviceTypes,
       main: main.get(m), ability: manifest?.mainElement, package: pkg.name, local_dependencies: Object.fromEntries([...aliases].map(([a, d]) => [a, d.name])),
-      ...(Array.isArray(pages) && { pages: pages.filter(p => typeof p === "string").slice(0, 12), page_count: pages.length }),
+      ...(Array.isArray(pages) && { pages: pages.filter(p => typeof p === "string"), page_count: pages.length }),
       source_sets: ["main/ets", "main/cpp", "main/resources", "test", "ohosTest"].filter(f => fs.existsSync(path.join(m.root, "src", f))),
     };
   });
-  return { project, modules, skipped, packages, main, summary, owner: (f: string) => modules.find(m => within(m.root, f)) };
+  return { project, modules, skipped, packages, main, summary, manifests, owner: (f: string) => modules.find(m => within(m.root, f)) };
 }
 type Model = ReturnType<typeof model>;
 
@@ -267,7 +269,7 @@ function importTarget(m: Model, files: Set<string>, from: string, spec: string, 
 }
 
 // A reverse graph keeps one shortest evidence path per importer. Module-level exposure is kept separate.
-async function impact(m: Model, files: Set<string>, changed: Set<string>, read: (file: string) => string, signal: AbortSignal) {
+async function traceImports(m: Model, files: Set<string>, changed: Set<string>, read: (file: string) => string, signal: AbortSignal) {
   const reverse = new Map<string, Set<string>>();
   const affected = new Set<Module>();
   const resourceKeys = new Map<string, string[]>();
@@ -323,6 +325,107 @@ async function impact(m: Model, files: Set<string>, changed: Set<string>, read: 
     if (mod) affected.add(mod);
     importers.push({ file: rel(file), via: rel(via), distance: distance + 1 });
   }
+  return { importers, affected, seen, keywords, reverse };
+}
+
+function sourceReader(m: Model) {
+  let bytes = 0;
+  return (file: string) => {
+    if (media.test(file)) return "";
+    const size = fs.statSync(file).size;
+    if (size > maxFile || bytes + size > maxBytes) {
+      m.skipped.push(relative(m.project.root, file));
+      return "";
+    }
+    bytes += size;
+    return fs.readFileSync(file, "utf8");
+  };
+}
+
+/** Verification needs all static importers, without pagination, flow suggestions or executing any flow. */
+export async function changedImporters(root: string, product: string | undefined, paths: string[], signal: AbortSignal) {
+  const m = model(inspectProject(fs.realpathSync(root), product));
+  return (await importersFor(m, paths, signal)).importers;
+}
+
+async function importersFor(m: Model, paths: string[], signal: AbortSignal) {
+  const files = await inventory(m, m.project.root, signal);
+  const changed = new Set(paths.map(file => path.resolve(m.project.root, file)).filter(file => files.has(file)));
+  const graph = changed.size ? await traceImports(m, files, changed, sourceReader(m), signal) : { importers: [], reverse: new Map<string, Set<string>>() };
+  invariant(!m.skipped.length, "EVIDENCE_MISSING", "Preview impact scan incomplete; run the full plan", { skipped: m.skipped.slice(0, 10) });
+  return graph;
+}
+
+/** Select only registered, statically attributable pages. No device or build work here. */
+export async function localPages(project: Project, paths: string[] | undefined, signal: AbortSignal) {
+  const m = model(project);
+  invariant(!m.skipped.length, "EVIDENCE_MISSING", "Local verification needs in-project modules and readable manifests", { skipped: m.skipped });
+  // Only production packages participate in page previews. A fresh template can declare
+  // dev-only test packages without asking the developer to install them to see the first page.
+  const missing: string[] = [];
+  for (const root of [project.root, ...m.modules.map(mod => mod.root)]) {
+    const manifest = path.join(root, "oh-package.json5");
+    if (!fs.existsSync(manifest)) continue;
+    const pkg = m.manifests.get(root) ?? readJson5(manifest);
+    for (const deps of [pkg.dependencies, pkg.dynamicDependencies]) {
+      for (const [name, spec] of Object.entries(deps ?? {})) {
+        if (typeof spec === "string" && /^(?:file:|\.{1,2}\/)/.test(spec)) {
+          if (fs.existsSync(path.resolve(root, spec.replace(/^file:/, "")))) continue;
+        } else if ([root, project.root].some(dir => fs.existsSync(path.join(dir, "oh_modules", name)))) continue;
+        missing.push(relative(project.root, manifest) + ": " + name);
+      }
+    }
+  }
+  invariant(!missing.length, "DEPENDENCIES_MISSING", "Install the missing project dependencies before verifying",
+    { missing }, "Review dependencies and explicitly run project sync");
+  const changed = paths?.map(file => {
+    const absolute = inside(project.root, file);
+    invariant(fs.lstatSync(absolute, { throwIfNoEntry: false })?.isFile() && fs.realpathSync(absolute) === absolute,
+      "EVIDENCE_MISSING", "Removed, missing or redirected input cannot be checked locally", { file });
+    return relative(project.root, absolute);
+  });
+  const graph = changed && await importersFor(m, changed, signal);
+  const impact = graph?.importers ?? [];
+  const affected = changed && new Set([...changed, ...impact.map(i => i.file)]);
+  const variants: { id: string; page: string; module: string; device: string }[] = [];
+  const unmeasured: string[] = [];
+  const covered = new Set<string>();
+  let registered = 0;
+  for (const [index, mod] of m.summary.entries()) {
+    if (mod.type !== "entry" && mod.type !== "feature") continue;
+    if (!mod.pages?.length || mod.pages.length !== mod.page_count) {
+      unmeasured.push(mod.name + ": missing or incomplete registered pages");
+      continue;
+    }
+    const targets = m.modules[index]!.applicableTargets;
+    invariant(!targets, "INVALID_INPUT", "Local verification needs an unambiguous target. Specify module@target in a preview plan",
+      { module: mod.name, targets });
+    const device = mod.devices.map(normalizeDeviceType).find(d => ["phone", "tablet", "wearable", "2in1"].includes(d));
+    for (const page of mod.pages) {
+      registered++;
+      const file = path.posix.join(mod.path, "src/main/ets", page + ".ets");
+      if (affected && !affected.has(file)) continue;
+      if (!device) { unmeasured.push(file + ": no supported preview device"); continue; }
+      covered.add(path.resolve(project.root, file));
+      variants.push({ id: "p" + registered, module: mod.name + "@" + mod.target, page, device });
+    }
+  }
+  if (graph) {
+    // A shortest path explains a selection, but a page can depend on several edited files.
+    const dependencies = new Map<string, string[]>();
+    for (const [dep, users] of graph.reverse) for (const user of users) {
+      if (!dependencies.has(user)) dependencies.set(user, []);
+      dependencies.get(user)!.push(dep);
+    }
+    for (const file of covered) for (const dep of dependencies.get(file) ?? []) covered.add(dep);
+    for (const file of changed!) if (!covered.has(path.resolve(project.root, file))) unmeasured.push(file + ": no proven path to a measured page");
+  }
+  return { registered, variants, unmeasured, impact };
+}
+
+async function impact(m: Model, files: Set<string>, changed: Set<string>, read: (file: string) => string, signal: AbortSignal) {
+  const { importers, affected, seen, keywords } = await traceImports(m, files, changed, read, signal);
+  const rel = (file: string) => relative(m.project.root, file);
   for (const target of affected) for (const [owner, deps] of m.packages) {
     if ([...deps.values()].includes(target)) affected.add(owner);
   }
@@ -354,12 +457,12 @@ export async function inspectCode(action: "map" | "query" | "impact", root: stri
   const report = () => ({ product: project.product, partial: m.skipped.length > 0, ...(m.skipped.length && { skipped: m.skipped.slice(0, 10), skipped_count: m.skipped.length }) });
   if (action === "map" && input.file === undefined && input.query === undefined) {
     return { ...report(), bundle: project.bundleName, products: project.products, compile_sdk: project.compileSdk, target_sdk: project.targetSdk,
-      compatible_sdk: project.compatibleSdk, modules: m.summary.slice(offset, offset + limit), ...page(m.summary.length),
+      compatible_sdk: project.compatibleSdk, modules: m.summary.slice(offset, offset + limit).map(mod => ({ ...mod, pages: mod.pages?.slice(0, 12) })), ...page(m.summary.length),
       next: "Use file=<module or path> or query=<path substring or glob> for files. Pass one source file for a symbol outline." };
   }
   const hits: Hit[] = [];
   const counts: Partial<Record<Hit["kind"], number>> = {};
-  let total = 0, bytes = 0, scanned = 0;
+  let total = 0, scanned = 0;
   const collect = action === "query" ? search(input, hit => {
     counts[hit.kind] = (counts[hit.kind] ?? 0) + 1;
     if (total++ >= offset && hits.length < limit) hits.push(hit);
@@ -367,16 +470,7 @@ export async function inspectCode(action: "map" | "query" | "impact", root: stri
   const resource = action === "query" && input.query ? resourceKey(input.query) : undefined;
   const sdk_resource = resource?.[1]?.startsWith("sys.") ? await systemResource(resource) : undefined;
   const files = await inventory(m, base, signal);
-  const read = (file: string) => {
-    if (media.test(file)) return "";
-    const size = fs.statSync(file).size;
-    if (size > maxFile || bytes + size > maxBytes) {
-      m.skipped.push(relative(project.root, file));
-      return "";
-    }
-    bytes += size;
-    return fs.readFileSync(file, "utf8");
-  };
+  const read = sourceReader(m);
   if (action === "map") {
     const needle = input.query?.trim().toLowerCase();
     invariant(input.query === undefined || needle && needle.length <= 256, "INVALID_INPUT", "Use a path substring or glob up to 256 characters");

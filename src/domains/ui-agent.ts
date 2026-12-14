@@ -1,3 +1,4 @@
+import { count } from "../core/metrics.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import crypto from "node:crypto";
 import net from "node:net";
@@ -109,17 +110,47 @@ async function connect(session: Session, signal?: AbortSignal) {
   return socket;
 }
 
+async function driverFor(session: Session, signal?: AbortSignal, rpcMs?: number) {
+  signal?.throwIfAborted();
+  const socket = session.socket ?? await connect(session, signal);
+  const call: AgentCall = (api, self, args) => agentRpc(socket, api, self, args, signal, rpcMs);
+  if (!session.driver) {
+    const driver = await call("Driver.create", "", []);
+    invariant(typeof driver === "string" && /^Driver#\d+$/.test(driver), "UI_AGENT_FAILED", "Invalid driver reference");
+    session.driver = driver;
+  }
+  return { call, driver: session.driver };
+}
+
 export function withAgent(target: string, signal: AbortSignal | undefined, fn: (call: AgentCall, driver: string) => Promise<void>, rpcMs?: number) {
   return withAgentSession(target, async session => {
-    signal?.throwIfAborted();
-    const socket = session.socket ?? await connect(session, signal);
-    if (!session.driver) {
-      const driver = await agentRpc(socket, "Driver.create", "", [], signal, rpcMs);
-      invariant(typeof driver === "string" && /^Driver#\d+$/.test(driver), "UI_AGENT_FAILED", "Invalid driver reference");
-      session.driver = driver;
-    }
-    await fn((api, self, args) => agentRpc(socket, api, self, args, signal, rpcMs), session.driver);
+    const { call, driver } = await driverFor(session, signal, rpcMs);
+    await fn(call, driver);
     session.completed++;
+  });
+}
+
+/** Explicit UI quiescence only. The deadline includes driver setup. Waiting never counts as an input. */
+export function waitForIdle(target: string, idleMs: number, timeoutMs: number, signal: AbortSignal) {
+  return withAgentSession(target, async session => {
+    const deadline = performance.now() + timeoutMs;
+    const timer = AbortSignal.timeout(timeoutMs);
+    const budget = AbortSignal.any([signal, timer]);
+    const timeout = () => new ToolError("TIMEOUT", "UITest did not confirm UI idle within the deadline",
+      { idle_ms: idleMs, timeout_ms: timeoutMs });
+    try {
+      const { call, driver } = await driverFor(session, budget, timeoutMs);
+      const remaining = Math.floor(deadline - performance.now());
+      if (remaining < idleMs) throw timeout();
+      const idle = await call("Driver.waitForIdle", driver, [idleMs, remaining]);
+      budget.throwIfAborted();
+      invariant(typeof idle === "boolean", "UI_AGENT_FAILED", "Invalid UITest idle response");
+      if (!idle || performance.now() >= deadline) throw timeout();
+    } catch (error) {
+      signal.throwIfAborted();
+      if (timer.aborted) throw timeout();
+      throw error;
+    }
   });
 }
 
@@ -162,6 +193,7 @@ export async function withGestureAgent(target: string, action: string, perform: 
 export function agentRpc(socket: net.Socket, api: string, self: string, args: unknown[], signal?: AbortSignal, timeoutMs = 15000): Promise<unknown> {
   signal?.throwIfAborted();
   if (socket.destroyed) return Promise.reject(new ToolError("UI_AGENT_CLOSED", "UiTest agent connection is closed; action was not sent"));
+  count("agent_calls");
   return new Promise((resolve, reject) => {
     let raw = "", bytes = 0;
     let settled = false;

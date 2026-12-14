@@ -67,7 +67,7 @@ export async function saveArtifact(data: string | Buffer, mime = "text/plain", j
   return commitArtifact(id, file, mime, jobId);
 }
 
-async function lookup(id: string) {
+export async function lookupArtifact(id: string) {
   const row = (await database()).prepare("SELECT file,mime,bytes FROM artifacts WHERE id=? AND created>?").get(id, Date.now() - DAY) as
     | { file: string; mime: string; bytes: number }
     | undefined;
@@ -81,7 +81,7 @@ async function lookup(id: string) {
  * `grep` filters lines first, which is usually what the model actually wants.
  */
 export async function readArtifact(id: string, options: { line?: number; offset?: number; limit?: number; grep?: string } = {}, signal?: AbortSignal) {
-  const row = await lookup(id);
+  const row = await lookupArtifact(id);
   if (row.mime.startsWith("image/"))
     return { artifact_id: id, mime: row.mime, bytes: row.bytes, image: fs.readFileSync(row.file).toString("base64") };
   if (!row.mime.startsWith("text/") && row.mime !== "application/json")

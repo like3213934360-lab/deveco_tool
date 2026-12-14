@@ -1,3 +1,4 @@
+import { count } from "../core/metrics.js";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -18,6 +19,7 @@ import { toolCommand } from "../core/toolchain.js";
 const TARGET_GONE = /Not match target founded|check connect-key|device offline|\[E001005\]\s*Device not found or connected/i;
 
 export async function hdc(args: string[], signal?: AbortSignal, timeoutMs = 30000, allowFailure = false): Promise<RunResult> {
+  count("hdc_calls");
   const result = await run(toolCommand("hdc", args), { signal, timeoutMs, allowFailure, keepBytes: 4 * 1024 * 1024 });
   // A device that disconnects mid-call makes later steps fail with misleading messages
   // (e.g. "layout file transfer failed"): report the real cause.
@@ -300,15 +302,20 @@ function stampOfBundle(bundle: string, data?: BundleInfo) {
 }
 
 /** Check the installation and its current patch together immediately before staging a new HQF. */
-export async function patchBase(target: string, bundle: string, signal: AbortSignal) {
+export async function patchBase(target: string, bundle: string, signal: AbortSignal, restarting = false) {
   requireBundle(bundle);
+  // Include the crash inventory before a restarting patch. This also covers crashes
+  // between applying the HQF and the subsequent launch, without an extra round trip.
   const result = await shell(target, [
-    `bm dump -n ${bundle} && echo PATCH_STATUS && bm quickfix -q -b ${bundle} && echo PATCH_STATUS_DONE`,
+    `bm dump -n ${bundle} && echo PATCH_STATUS && bm quickfix -q -b ${bundle} && echo PATCH_STATUS_DONE` +
+    (restarting ? ` && { ${faultQuery}; } && echo FAULTS_DONE` : ""),
   ], signal, 15000);
-  const frame = /^([\s\S]+?)\r?\nPATCH_STATUS\r?\n([\s\S]+?)\r?\nPATCH_STATUS_DONE\s*$/.exec(result.stdout);
-  invariant(frame && result.code === 0, "DEVICE_OUTPUT_INVALID", "Incomplete application and patch status", { bundle, code: result.code });
+  const frame = /^([\s\S]+?)\r?\nPATCH_STATUS\r?\n([\s\S]+?)\r?\nPATCH_STATUS_DONE(?:\r?\n([\s\S]+?)\r?\nFAULTS_DONE)?\s*$/.exec(result.stdout);
+  invariant(frame && result.code === 0 && restarting === (frame[3] !== undefined),
+    "DEVICE_OUTPUT_INVALID", "Incomplete application and patch status", { bundle, code: result.code });
   const { data } = bundleResult(bundle, { ...result, stdout: frame[1]! });
-  return { install: stampOfBundle(bundle, data), status: frame[2]! };
+  const before = restarting ? parseFaultlogs(target, { ...result, stdout: frame[3]! }) : undefined;
+  return { install: stampOfBundle(bundle, data), status: frame[2]!, ...(before && { before: { names: before.names, source: before.source } }) };
 }
 
 /** One device observation for patch selection. Each command must supply its own receipt. */
@@ -341,8 +348,9 @@ export function processId(bundle: string, { code, stdout, stderr, truncated }: P
 }
 
 /** Launch and watch for a few seconds: process alive and no new crash log means "started". */
-export async function launchAndCheck(target: string, bundle: string, ability: string, module: string | undefined, signal: AbortSignal, observeMs = 3000, want?: Parameters<typeof wantArgs>[0]) {
-  const before = await scanFaultlogs(target, signal);
+export async function launchAndCheck(target: string, bundle: string, ability: string, module: string | undefined, signal: AbortSignal,
+  observeMs = 3000, want?: Parameters<typeof wantArgs>[0], prior?: { names: string[]; source: string }) {
+  const before = prior ?? await scanFaultlogs(target, signal);
   await launch(target, bundle, ability, module, signal, { restart: true, want });
   (await import("./repeat.js")).noteLaunch(target);
   await delay(observeMs, undefined, { signal });
@@ -438,14 +446,31 @@ function logPrefixes(lower: number, upper: number) {
 }
 
 /** Device wall clock as pseudo-UTC ms (same convention as faultlog names). */
-async function deviceNow(target: string, signal?: AbortSignal) {
-  const result = await shell(target, ["date +%Y%m%d%H%M%S"], signal, 5000);
+function deviceNow(result: RunResult) {
   const s = result.stdout.trim();
   const n = (i: number, l: number) => Number(s.slice(i, i + l));
   invariant(result.code === 0 && !result.truncated && !result.stderr.trim() && /^\d{14}$/.test(s), "DEVICE_UNAVAILABLE", `Unexpected device clock: ${s.slice(0, 40)}`);
   const now = Date.UTC(n(0, 4), n(4, 2) - 1, n(6, 2), n(8, 2), n(10, 2), n(12, 2));
   invariant(new Date(now).toISOString().replace(/\D/g, "").startsWith(s), "DEVICE_OUTPUT_INVALID", "Invalid device date");
   return now;
+}
+
+// The clock and PID are read-only. Each needs its own exit code, even when HDC reports success.
+async function logContext(target: string, bundle: string | undefined, timed: boolean, signal?: AbortSignal) {
+  const date = "date +%Y%m%d%H%M%S";
+  if (!timed) return { pid: bundle ? await pidOf(target, bundle, signal) : undefined };
+  if (!bundle) return { now: deviceNow(await shell(target, [date], signal, 5000)) };
+  requireBundle(bundle);
+  const result = await shell(target, [
+    `p=$(pidof ${bundle}); echo "PID $? $p"; t=$(${date}); echo "CLOCK $? $t"`,
+  ], signal, 15000);
+  const frame = /^PID (\d+) ([^\r\n]*)\r?\nCLOCK (\d+) ([^\r\n]*)(?:\r?\n)?$/.exec(result.stdout);
+  invariant(frame && result.code === 0 && !result.truncated && !result.stderr.trim(),
+    "DEVICE_OUTPUT_INVALID", "Incomplete process and clock observation", { bundle, code: result.code });
+  return {
+    pid: processId(bundle, { ...result, code: Number(frame[1]), stdout: frame[2]! }),
+    now: deviceNow({ ...result, code: Number(frame[3]), stdout: frame[4]! }),
+  };
 }
 
 interface LogOptions {
@@ -516,8 +541,9 @@ export async function hilog(target: string, options: LogOptions, signal?: AbortS
   const filters: string[] = [];
   const levels = ["D", "I", "W", "E", "F"];
   if (options.level) filters.push("-L", levels.slice(levels.indexOf(options.level)).join(","));
+  const timed = from !== undefined || to !== undefined || !!options.follow && !options.cursor;
+  const { pid, now } = await logContext(target, options.bundle, timed, signal);
   if (options.bundle) {
-    const pid = await pidOf(target, options.bundle, signal);
     invariant(pid, "NOT_FOUND", `${options.bundle} is not running`, undefined, "Launch the app, or omit bundle to read all logs");
     filters.push("-P", String(pid));
   }
@@ -540,7 +566,6 @@ export async function hilog(target: string, options: LogOptions, signal?: AbortS
     return raw;
   };
 
-  const now = from !== undefined || to !== undefined || options.follow && !options.cursor ? await deviceNow(target, signal) : undefined;
   const lower = from === undefined ? undefined : now! - from;
   const upper = to === undefined ? undefined : now! - to;
   const boundClock = now === undefined ? undefined : logClock(new Date(now));

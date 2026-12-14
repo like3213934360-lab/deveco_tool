@@ -444,8 +444,8 @@ export function readDependencyStamp(project: Project) {
   return stamp;
 }
 
-function writeDependencyStamp(project: Project) {
-  atomicWrite(stampFile(project), dependencyStamp(project));
+async function writeDependencyStamp(project: Project) {
+  await atomicWrite(stampFile(project), dependencyStamp(project));
 }
 
 /** For a first build only, recognize a newer installation performed outside this server. */
@@ -463,7 +463,7 @@ export async function syncProject(project: Project, signal: AbortSignal, install
   }
   const result = await hvigor(project, ["--sync", "-p", `product=${project.product}`], signal, "Sync", jobId);
   // Stamp lives in .hvigor (build cache, gitignored by the templates): never in the sources.
-  writeDependencyStamp(project);
+  await writeDependencyStamp(project);
   return { synced: true, product: project.product, modules: project.modules.map((m) => m.name), elapsed_ms: Date.now() - started, log_artifact: result.log_artifact };
 }
 
@@ -555,7 +555,7 @@ export async function buildProject(
   const { withBuildSigning } = await import("./build-signing.js");
   const result = await withBuildSigning(project.root, project.product, options.signing_config, signal, (profile) => compileProject(project, options, signal, jobId, profile));
   if ("artifacts" in result && result.hot_inputs) {
-    for (const artifact of result.artifacts) atomicWrite(packageBuildReceipt(path.dirname(artifact.path)),
+    for (const artifact of result.artifacts) await atomicWrite(packageBuildReceipt(path.dirname(artifact.path)),
       JSON.stringify({ package: path.basename(artifact.path), sha256: artifact.sha256, inputs: result.hot_inputs }));
   }
   return result;
@@ -597,7 +597,7 @@ async function compileProject(
   if (noModules || depsChanged) {
     await syncProject(project, signal, true, jobId);
     syncReason = options.sync ? "requested" : noModules ? "dependencies not installed" : "oh-package.json5 / build-profile.json5 changed since the last install";
-  } else if (stamp === undefined) writeDependencyStamp(project);
+  } else if (stamp === undefined) await writeDependencyStamp(project);
   // A leftover hot-reload buildConfig.json (e.g. from an interrupted apply) breaks regular ArkTS compiles.
   for (const m of project.modules) fs.rmSync(path.join(m.root, "build", "config", "buildConfig.json"), { force: true });
   const args = task === "assembleApp"
@@ -633,7 +633,7 @@ async function compileProject(
   const inputsBefore = tracksHotInputs ? await capture() : undefined;
   const result = await compile(project, args, signal, jobId, restoreProfiles);
   // Any build of a C/C++ module emits per-module compile_commands.json; keep the central one fresh for clangd.
-  const compileCommands = hasNativeCode(project) ? mergeCompileCommands(project) : 0;
+  const compileCommands = hasNativeCode(project) ? await mergeCompileCommands(project) : 0;
   const syncResult = { synced: syncReason !== undefined, ...(syncReason ? { sync_reason: syncReason } : {}) };
   if (task === "compileNative")
     return { success: true, task, product: project.product, ...syncResult, compile_commands: compileCommands ? compileCommandsPath(project.root) : null, entries: compileCommands, log_artifact: result.log_artifact, elapsed_ms: result.elapsed_ms };

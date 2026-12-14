@@ -7,6 +7,129 @@ import { test } from 'node:test';
 import JSON5 from 'json5';
 import { app, session } from '../support/acceptance.mjs';
 
+test('verification adds previews of importers and preserves evidence across variants', async t => {
+  const { call, job, directory } = await session(t);
+  const project = path.join(directory, 'PreviewGate'), page = 'entry/src/main/ets/pages/Index.ets';
+  const shared = 'entry/src/main/ets/Title.ets', plan = path.join(directory, 'checks.json');
+  await call('project', { action: 'create', project, app_name: 'PreviewGate', bundle_name: 'com.devecomcp.previewgate' });
+  fs.writeFileSync(path.join(project, page), `import { height } from '../Title'
+@Entry
+@Component
+struct Index {
+  build() {
+    Column() {
+      Text('Hello').height(height)
+    }.height(44)
+  }
+}
+`);
+  const change = n => fs.writeFileSync(path.join(project, shared), `export const height: number = ${n}\n`);
+  change(36);
+  const git = (...args) => execFileSync('git', args, { cwd: project, encoding: 'utf8' }).trim();
+  git('init', '-q'); git('add', '.');
+  const base = git('write-tree');
+  const variants = [{ id: 'light' }, { id: 'dark', theme: 'dark' }];
+  fs.writeFileSync(plan, JSON.stringify({ schema: 1, checks: [
+    { id: 'direct', type: 'entries', affects: [shared] },
+    { id: 'page', type: 'preview', affects: [page], options: { page: 'pages/Index', variants } },
+    { id: 'other', type: 'preview', affects: ['other'], options: { page: 'pages/Other' } },
+    { id: 'phone', type: 'assert', affects: [page], options: { visible: { key: 'Title' } } },
+  ] }));
+  for (const [n, verdict, rule] of [[40, 'passed'], [0, 'inconclusive', 'collapsed'], [80, 'failed', 'clipped']]) {
+    change(n);
+    const output = path.join(directory, verdict);
+    const { result } = await job('project', { action: 'verify', project, plan, output, base, changed_only: true, wait: 0 });
+    const report = JSON.parse(fs.readFileSync(path.join(output, 'report.json'), 'utf8'));
+    assert.equal(report.device, undefined);
+    assert.equal(result.verdict, verdict, JSON.stringify(report.results));
+    assert.deepEqual(result.impact, [{ id: 'page', file: page, via: shared, distance: 1 }]);
+    assert.deepEqual(result.checks.map(c => [c.id, c.verdict]), [['direct','passed'], ['page',verdict], ['other','not_run'], ['phone','not_run'], ['source-integrity','passed']]);
+    const summary = result.previews[0];
+    assert.equal(summary.builds, 1);
+    assert.equal(summary.frames, 2);
+    assert.deepEqual(summary.variants.map(v => v.theme), ['light', 'dark']);
+    if (rule) {
+      assert.equal(summary.locations.length, 1);
+      const [site] = summary.locations;
+      assert.equal(site.rule, rule);
+      assert.equal(site.kind, n === 0 ? 'review' : 'geometry');
+      assert.match(site.source, /pages\/Index\.ets\(7[:.]7\)$/);
+      assert.deepEqual(site.frames, [
+        { variant: 'light', step: 0, screenshot: summary.screenshots[0] },
+        { variant: 'dark', step: 0, screenshot: summary.screenshots[1] },
+      ]);
+    }
+    const frames = report.results[1].detail.samples[0].frames;
+    assert.deepEqual(frames.map(f => f.artifact_id), summary.screenshots);
+    for (const frame of frames) {
+      assert.equal(fs.statSync(path.join(output, frame.artifact_id + '.jpg')).size, frame.bytes);
+      if (n === 0) assert.equal(frame.layout.review[0].rule, 'collapsed');
+      if (n === 80) assert.equal(frame.layout.geometry[0].rule, 'clipped');
+    }
+  }
+});
+
+test('local verification checks all registered pages in batches and isolates an explicit edit', async t => {
+  const { call, raw, job, directory } = await session(t);
+  const project = path.join(directory, 'LocalGate');
+  await call('project', { action: 'create', project, app_name: 'LocalGate', bundle_name: 'com.devecomcp.localgate' });
+  const run = (options = {}) => job('project', { action: 'verify', project, ...options, wait: 0 });
+  const src = path.join(project, 'entry/src/main'), module = path.join(project, 'entry/oh-package.json5');
+  const original = fs.readFileSync(module);
+  fs.writeFileSync(module, JSON.stringify({ name: 'entry', dependencies: { 'not-installed': '1.0.0' } }));
+  const missing = await raw('project', { action: 'verify', project });
+  assert.equal(missing.data.error.code, 'DEPENDENCIES_MISSING');
+  assert.equal(fs.existsSync(path.join(project, 'oh_modules')), false);
+  assert.equal(fs.existsSync(path.join(project, 'oh-package-lock.json5')), false);
+  fs.writeFileSync(module, original);
+  const pages = ['pages/Index'];
+  for (let i = 2; i <= 13; i++) {
+    pages.push('pages/Page' + i);
+    fs.writeFileSync(path.join(src, 'ets', pages.at(-1) + '.ets'), `@Entry
+@Component
+struct Page${i} {
+  build() {
+    Column() {
+      Text('Page ${i}')
+    }
+  }
+}
+`);
+  }
+  const profile = path.join(src, 'resources/base/profile/main_pages.json');
+  fs.writeFileSync(profile, JSON.stringify({ src: Array.from({ length: 1189 }, (_, i) => 'pages/Page' + i) }));
+  const limit = await raw('project', { action: 'verify', project });
+  assert.equal(limit.data.error.code, 'INVALID_INPUT');
+  assert.deepEqual(limit.data.error.details, { planned: 1189, checks: 101, limit: 100, measured: 0 });
+  fs.writeFileSync(profile, JSON.stringify({ src: pages }));
+  const { result } = await run();
+  assert.equal(result.scope, 'local');
+  assert.equal(result.verdict, 'passed', JSON.stringify(result));
+  assert.equal(result.evidence, undefined);
+  assert.equal(result.coverage.registered, 13);
+  assert.equal(result.coverage.planned, 13);
+  assert.equal(result.coverage.measured, 13);
+  assert.equal(result.coverage.remaining, 0);
+  assert.deepEqual(result.previews.map(p => p.frames), [12, 1]);
+  assert.deepEqual(result.previews.flatMap(p => p.variants.map(v => v.page)), pages);
+  const last = result.previews[1].screenshots[0];
+  const saved = await raw('job', { action: 'read', artifact_id: last });
+  assert.equal(saved.images.length, 1);
+  assert.equal(fs.existsSync(path.join(project, '.git')), false);
+  assert.equal(fs.existsSync(path.join(project, '.arkpilot')), false);
+  const edited = 'entry/src/main/ets/pages/Page13.ets';
+  const narrow = (await run({ files: [edited] })).result;
+  assert.equal(narrow.scope, 'local-changes');
+  assert.equal(narrow.verdict, 'passed');
+  assert.equal(narrow.coverage.measured, 1);
+  assert.equal(narrow.previews[0].variants[0].page, 'pages/Page13');
+  fs.appendFileSync(path.join(project, edited), '\nconst broken: number = "invalid"\n');
+  const failed = (await run({ files: [edited] })).result;
+  assert.equal(failed.verdict, 'failed');
+  assert.equal(failed.coverage.remaining, 1);
+  assert.equal(failed.checks.find(c => c.type === 'preview').verdict, 'not_run');
+});
+
 test('verification runs real Code Linter and API scanner into one report', async (t) => {
   const { call, job, directory } = await session(t);
   const project = path.join(directory, 'static'), file = 'entry/src/main/ets/pages/StaticProbe.ets';

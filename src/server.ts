@@ -5,17 +5,17 @@ import { isRecord, McpServer } from "./mcp.js";
 import type { ToolDef } from "./registry.js";
 
 async function readTools() {
-  const [zod, { allTools }, contracts, { record }] = await Promise.all([
+  const [zod, { allTools }, contracts, metrics] = await Promise.all([
     import("zod"), import("./tools/index.js"), import("./tools/contracts.js"), import("./core/metrics.js"),
   ]);
-  return { z: zod.z, tools: allTools, contracts, record, byName: new Map(allTools.map(tool => [tool.name, tool])) };
+  return { z: zod.z, tools: allTools, contracts, metrics, byName: new Map(allTools.map(tool => [tool.name, tool])) };
 }
 let loadedTools: ReturnType<typeof readTools> | undefined;
 function loadTools() { return loadedTools ??= readTools(); }
 
 // Some hosts repeat this text once per tool. Keep task-specific advice on its own tool.
 const instructions = [
-  "HarmonyOS/ArkTS. discover query=<goal or tool.action>. doctor for unknown/failing setups. project build, run deploy/patch, code SDK/LSP, knowledge docs, device logs/perf, ui tests, ui_flow replay, diagnose crashes, emulator, auth, sign, skills.",
+  "HarmonyOS/ArkTS. discover query=<goal or tool.action>. doctor for unknown/failing setups. project, run, code, knowledge, device, ui, ui_flow, diagnose, emulator, auth, sign, skills.",
   "Use absolute project paths. job action=wait, never repeat. Inspect needs_input before resume. DEVICE_AMBIGUOUS/TEAM_AMBIGUOUS: ask the user. Invalid parameters execute nothing. job action=read artifact_id=<id>.",
 ].join(" ");
 
@@ -36,10 +36,33 @@ export function artifactIds(value: unknown, out = new Map<string, string>(), key
  */
 export function artifactHint(tool: string, value: unknown, action?: unknown) {
   if (tool === "job" && action === "read") return undefined;
-  const ids = [...artifactIds(value)];
-  if (!ids.length) return undefined;
-  const shown = ids.slice(0, 3).map(([id, field]) => `${field}: job action=read artifact_id=${id}`).join("; ");
-  return `Complete content (summarised above) - ${shown}${ids.length > 3 ? `; +${ids.length - 3} more` : ""}. Page with line/limit, filter with grep`;
+  const refs = artifactIds(value);
+  if (!refs.size) return undefined;
+  const hints: string[] = [];
+  if (isRecord(value)) {
+    // Do not ask the model to fetch an image it has just received. A table of
+    // saved frames needs one batch-read hint, even when a report accompanies it.
+    if (value._image && typeof value.artifact_id === "string") refs.delete(value.artifact_id);
+    const result = isRecord(value.result) ? value.result : value;
+    const frames = value.kind === "verify" ? result.previews : (tool === "ui" || value.kind === "preview") ? result.frames : undefined;
+    if (Array.isArray(frames)) {
+      const images = artifactIds(frames);
+      if (isRecord(result.comparison)) artifactIds(result.comparison, images);
+      for (const id of images.keys()) refs.delete(id);
+      if (images.size > 1 || (images.size === 1 && !value._image))
+        hints.push("Saved frames: job action=read artifact_ids=[...] for one overview or images=originals. Use artifact_id + crop for detail.");
+    }
+    if (tool === "ui" && action === "test_step" && typeof value.after_screenshot === "string") {
+      refs.delete(value.after_screenshot);
+      hints.push(`Review saved image: ui action=review with test_id, step=${value.step} and requirement.`);
+    }
+  }
+  const ids = [...refs];
+  if (ids.length) {
+    const shown = ids.slice(0, 3).map(([id, field]) => `${field}: job action=read artifact_id=${id}`).join("; ");
+    hints.push(`${shown}${ids.length > 3 ? `; +${ids.length - 3} more` : ""}. Text: line/limit, grep.`);
+  }
+  return hints.join(" ") || undefined;
 }
 
 type Content = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
@@ -48,8 +71,9 @@ type Content = { type: "text"; text: string } | { type: "image"; data: string; m
 function respond(value: unknown, isError = false) {
   const content: Content[] = [];
   if (value && typeof value === "object" && "_image" in value) {
-    const { _image, ...rest } = value as { _image?: { data: string; mime: string } };
-    if (_image) content.push({ type: "image", data: _image.data, mimeType: _image.mime });
+    type Image = { data: string; mime: string };
+    const { _image, ...rest } = value as { _image?: Image | Image[] };
+    for (const image of [_image].flat()) if (image) content.push({ type: "image", data: image.data, mimeType: image.mime });
     value = rest;
   }
   content.unshift({ type: "text", text: JSON.stringify(value) });
@@ -206,15 +230,17 @@ export async function serve(generation?: URL) {
       || (params.arguments !== undefined && !isRecord(params.arguments)))
       throw new ToolError("INVALID_INPUT", "tools/call requires a nonempty name and object arguments");
     const started = performance.now();
-    const { z, byName, contracts, record } = await loadTools();
+    const { z, byName, contracts, metrics } = await loadTools();
     const name = params.name;
     const tool = byName.get(name);
     if (!tool) throw new ToolError("INVALID_INPUT", `Unknown tool: ${name}`);
     const raw = params.arguments ?? {};
+    const activity = metrics.counters();
     const finish = (value: unknown, code?: string) => {
       const response = respond(value, !!code);
       const bytes = response.content.reduce((n,c) => n + Buffer.byteLength(c.type === "text" ? c.text : c.data), 0);
-      record(tool, raw, started, bytes, code);
+      activity.images_returned = response.content.filter(c => c.type === "image").length;
+      metrics.record(tool, raw, started, bytes, code, activity);
       return response;
     };
     let notes: string[] = [];
@@ -231,7 +257,7 @@ export async function serve(generation?: URL) {
       const parsed = tool.schema.safeParse(args);
       if (!parsed.success) throw new ToolError("INVALID_INPUT", z.prettifyError(parsed.error), undefined, "Fix the listed fields and call again");
       const { withOperation } = await import("./core/operations.js");
-      const result = await withOperation(name, parsed.data as Record<string, unknown>, signal, () => tool.handler(parsed.data, { signal }));
+      const result = await metrics.measured.run(activity, () => withOperation(name, parsed.data as Record<string, unknown>, signal, () => tool.handler(parsed.data, { signal })));
       const read = artifactHint(name, result, (params.arguments as Record<string, unknown> | undefined)?.action);
       const extra = { ...(notes.length ? { notes } : {}), ...(read ? { read_full: read } : {}) };
       const payload = view === "summary" && !(name === "job" && raw.action === "read") ? summarize(result) : result;

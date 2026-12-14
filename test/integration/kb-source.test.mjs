@@ -11,6 +11,7 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { after, before, test } from "node:test";
 import { DatabaseSync } from "node:sqlite";
+import { transform } from "esbuild";
 import { importFixture } from "../support/bundle.mjs";
 import { zipFixture } from "../support/zip.mjs";
 
@@ -18,7 +19,7 @@ const root = path.resolve(import.meta.dirname, "../..");
 const work = temporaryDirectory("deveco-kb-source-");
 const upstreamName = "@deveco/deveco-cli-knowledgebase";
 const signal = new AbortController().signal;
-const fault = globalThis.__devecoKbSource = { pointer: false };
+const fault = globalThis.__devecoKbSource = { pointer: false, platform: process.platform };
 let m, server, url, registry, responseStatus, disconnect, transfer, tamper, state, downloads;
 let sequence = 0;
 const archives = new Map();
@@ -87,6 +88,10 @@ before(async () => {
     define: { "import.meta.url": JSON.stringify(pathToFileURL(path.join(root, "src/core/config.ts")).href) },
     banner: { js: `import {createRequire as testRequire} from 'node:module'; const require = testRequire(${JSON.stringify(path.join(root, "package.json"))});` },
     plugins: [{ name: "pointer-fault", setup(b) {
+      // Inject sharing failures in the file writer only. Keep path and SQLite behavior native.
+      b.onLoad({ filter: /[\\/]core[\\/]files\.ts$/ }, async ({ path }) => ({
+        contents: (await transform(fs.readFileSync(path), { loader: "ts", define: { "process.platform": "globalThis.__devecoKbSource.platform" } })).code,
+      }));
       b.onResolve({ filter: /^node:fs$/ }, (a) => /(?:files|knowledge)\.ts$/.test(a.importer) ? { path: "fs", namespace: "fault" } : undefined);
       b.onLoad({ filter: /.*/, namespace: "fault" }, () => ({ contents: "import fs from 'node:fs'; export default {...fs, renameSync:(a,b)=>{if(globalThis.__devecoKbSource.pointer&&b.endsWith('current.json'))throw new Error('injected pointer failure'); return fs.renameSync(a,b)}};" }));
     } }] });
@@ -153,6 +158,38 @@ test("an in-flight archive read survives two version switches and releases its r
     assert.equal(fs.existsSync(original), false);
     assert.equal(m.activePack().manifest.version, "3.0.0");
   } finally { resume(); await reading; }
+});
+
+test("a busy knowledge pointer releases the SQLite lock and cannot overwrite a concurrent rollback", async t => {
+  await isolate();
+  for (const version of ["1.0.0", "2.0.0"]) await m.update({ source: (await archive("@private/kb", version, false)).file }, signal);
+  const source = (await archive("@private/kb", "3.0.0", false)).file;
+  const kb = path.join(state, "kb"), rename = fs.renameSync;
+  let notify, staged;
+  const busy = new Promise(resolve => { notify = resolve; });
+  t.mock.method(fs, "renameSync", (from, to) => {
+    if (to === path.join(kb, "current.json")) {
+      const next = JSON.parse(fs.readFileSync(from, "utf8"));
+      if (next.version === "3.0.0") {
+        staged = path.join(kb, next.directory);
+        notify();
+        throw Object.assign(new Error("sharing violation"), { code: "EBUSY" });
+      }
+    }
+    return rename(from, to);
+  });
+  fault.platform = "win32";
+  try {
+    const update = assert.rejects(m.update({ source }, signal), { code: "CONFLICT" });
+    await Promise.race([busy, update]);
+    await m.collectStorage(true);
+    assert.ok(fs.existsSync(staged), "the unpublished pack must stay pinned while waiting");
+    await m.rollback();
+    await update;
+    assert.equal(m.activePack().manifest.version, "1.0.0");
+    assert.equal(fs.existsSync(staged), false);
+    assert.deepEqual(fs.readdirSync(kb).sort(), [path.basename(m.activePack().dir), "current.json"]);
+  } finally { fault.platform = process.platform; }
 });
 
 test("default latest upstream converts, searches, reads, fingerprints, no-ops and force rolls back", async () => {

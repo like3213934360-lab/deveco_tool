@@ -25,7 +25,7 @@ export async function withBuildSigning<T extends object>(root: string, product: 
         "Restore the interrupted override after inspecting this project; do not overwrite concurrent edits");
       const original = changed(current, edit);
       invariant(sha256(original) === edit.before, "SIGN_CONFIG_RESTORE_FAILED", "Signing selection receipt does not restore the original profile");
-      atomicWrite(file, original, fs.statSync(file).mode & 0o777);
+      await atomicWrite(file, original, { mode: fs.statSync(file).mode & 0o777 });
     }
     await kvDelete(key);
   };
@@ -55,7 +55,7 @@ export async function withBuildSigning<T extends object>(root: string, product: 
   let result: T;
   try {
     signal.throwIfAborted();
-    atomicWrite(file, selected, fs.statSync(file).mode & 0o777);
+    await atomicWrite(file, selected, { mode: fs.statSync(file).mode & 0o777, signal });
     result = await build(original);
   } catch (error) { failure = error; throw error;
   } finally {

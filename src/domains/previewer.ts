@@ -6,10 +6,11 @@ import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import WebSocket from "ws";
 import { saveArtifact } from "../core/artifacts.js";
+import { sha256 } from "../core/files.js";
 import { invariant, ToolError } from "../core/errors.js";
 import { killTree, spawnManaged, watchClose } from "../core/proc.js";
 import { localPort } from "./device-resources.js";
-import { checkPreviewLayout } from "./preview-layout.js";
+import { checkPreviewLayout, previewTap } from "./preview-layout.js";
 import { validateSteps, type Viewport, type Steps } from "./preview-input.js";
 import type { DataCommand } from "./preview-component.js";
 
@@ -108,10 +109,14 @@ export async function openPreviewer(file: string, args: string[],
     await until(() => !pending, name + " receipt");
   };
   let viewport = input.viewport;
-  let previous: Buffer | undefined;
+  let previous: Buffer | undefined, lastId: string | undefined;
+  function lastImage() {
+    invariant(previous && lastId, "EVIDENCE_MISSING", "No saved final preview image");
+    return { id: lastId, digest: sha256(previous) };
+  }
   const settled = () => !!frame && frame.width === viewport.width && frame.height === viewport.height && performance.now() - changed >= 150;
-  const capture = async (op: string, step: number, start: number, save: boolean, jobId: string) => {
-    const { captured, layout } = await until(async () => {
+  const observe = (op: string) => {
+    return until(async () => {
       if (!settled()) return;
       // The SDK also pushes unsolicited trees without request ids. Require two matching
       // observations bracketing a quiet image interval, never reuse a cached tree.
@@ -130,12 +135,16 @@ export async function openPreviewer(file: string, args: string[],
         await delay(80);
         return;
       }
-      return { captured, layout };
+      return { captured, layout, root, stamp };
     }, "settled " + op + " frame");
+  };
+  type Observation = Awaited<ReturnType<typeof observe>>;
+  const capture = async ({ captured, layout }: Observation, op: string, step: number, start: number, save: boolean, jobId: string) => {
     const artifact = save || layout.anomaly ? await saveArtifact(captured, "image/jpeg", jobId) : undefined;
     stop.throwIfAborted();
     const pixels = previous && { jpeg_changed: !previous.equals(captured) };
     previous = captured;
+    lastId = artifact?.artifact_id;
     return { variant: input.id, step, op, ...viewport, ...artifact, ...pixels, layout, elapsed_ms: Math.round(performance.now() - start) };
   };
   const run = async (steps: Steps, saveAll: boolean, jobId: string, request: AbortSignal) => {
@@ -143,12 +152,28 @@ export async function openPreviewer(file: string, args: string[],
     stop.throwIfAborted();
     validateSteps(steps, viewport);
     const frames = [];
-    if (!previous || !steps.length)
-      frames.push(await capture(previous ? "current" : "initial", 0, previous ? performance.now() : started, saveAll || !steps.length, jobId));
+    let current: Observation | undefined;
+    if (!previous || !steps.length) {
+      const op = previous ? "current" : "initial", start = previous ? performance.now() : started;
+      current = await observe(op);
+      frames.push(await capture(current, op, 0, start, saveAll || !steps.length, jobId));
+    }
     for (const [i, step] of steps.entries()) {
       const start = performance.now();
       if (step.op === "tap") {
-        const point = { x: step.x, y: step.y };
+        let point: { x: number; y: number };
+        if ("id" in step) {
+          // A continued session needs a fresh observation. Never persist an inspector tree across calls.
+          if (current?.stamp !== changed) current = await observe("target");
+          const target = previewTap(current.root, viewport, step.id);
+          if (typeof target === "string") {
+            const artifact_id = current.captured === previous && lastId ? lastId :
+              (await saveArtifact(current.captured, "image/jpeg", jobId)).artifact_id;
+            throw new ToolError(target, "Preview tap requires one visible, enabled, unobstructed Button with the requested id",
+              { variant: input.id, step: i + 1, action_completed: false, artifact_id });
+          }
+          point = target;
+        } else point = { x: step.x, y: step.y };
         await send("MousePress", point);
         frame = undefined;
         await send("MouseRelease", point);
@@ -157,7 +182,8 @@ export async function openPreviewer(file: string, args: string[],
         frame = undefined;
         await send("ResolutionSwitch", { originWidth: step.width, originHeight: step.height, width: step.width, height: step.height, screenDensity: step.dpi });
       }
-      frames.push(await capture(step.op, i + 1, start, saveAll || i + 1 === steps.length, jobId));
+      current = await observe(step.op);
+      frames.push(await capture(current, step.op, i + 1, start, saveAll || i + 1 === steps.length, jobId));
     }
     return frames;
   };
@@ -221,7 +247,7 @@ export async function openPreviewer(file: string, args: string[],
       await send("KeyPress", data);
       await until(() => ready, "component data acknowledgement");
     }
-    return { run, close: dispose, failure: failure.signal };
+    return { run, lastImage, close: dispose, failure: failure.signal };
   } catch (error) {
     const cause = stop.aborted ? stop.reason : error;
     await dispose();

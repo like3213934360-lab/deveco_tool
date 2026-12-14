@@ -7,7 +7,10 @@ import { importFixture } from "../support/bundle.mjs";
 
 const root = path.resolve(import.meta.dirname, "../.."), work = temporaryDirectory("deveco-layout-");
 process.env.DEVECO_STATE_DIR = work;
-const fixture = globalThis.__devecoLayoutFixture = { instances: [{ name: "deveco_layout_foldable", running: true }], mutations: [], rejectFold: false };
+const existing = { name: "deveco_layout_foldable", uuid: "ddfc32b1-685d-4eeb-ae80-4ec6991bef22",
+  instancePath: path.join(work, "sdk", "deveco_layout_foldable"), running: true };
+const owned = { owner: "j_card_owned", purpose: "card_0", device_type: "foldable", os_version: "HarmonyOS 7.0.0(26)" };
+const fixture = globalThis.__devecoLayoutFixture = { instances: [{ ...existing }], mutations: [], rejectFold: false };
 const bundle = path.join(work, "deveco-layout-harness.mjs");
 const m = await importFixture(bundle, { stdin: { contents: `export { uiTool } from ${JSON.stringify(path.join(root, "src/tools/ui.ts"))}; export { layoutCheck, withOwnedEmulator } from ${JSON.stringify(path.join(root, "src/domains/layout.ts"))};`, resolveDir: root }, plugins: [{ name: "sdk", setup(b) {
     b.onResolve({ filter: /(?:device|project|emulator|ui|ui-media|jobs|flows)\.js$/ }, (a) => {
@@ -24,10 +27,57 @@ const m = await importFixture(bundle, { stdin: { contents: `export { uiTool } fr
         return {passed:false,steps:1,error:{code:"ASSERT_FAILED"}}
       };`,
       project: `export function inspectProject(root,product){globalThis.__devecoLayoutFixture.product=product;return {root,product,bundleName:'com.test.layout',modules:[{name:'entry',type:'entry',deviceTypes:globalThis.__devecoLayoutFixture.supported??['phone']}]}};export function mainAbility(){return {ability:'EntryAbility',module:'entry'}};export async function buildOutputs(_p,task){return task==='assembleHap'?[{path:'/fake.hap'}]:[]};`,
-      emulator: `const f=()=>globalThis.__devecoLayoutFixture;export async function requireScopedStop(){if(f().unsupportedStop)throw Object.assign(new Error("no scoped stop"),{code:"CAPABILITY_UNAVAILABLE"})};export async function images(){return {images:['foldable','phone','tablet'].map(device_type => ({downloaded:true,device_type,os_version:'HarmonyOS 7.0.0(26)'}))}};export async function listEmulators(){return f().instances};
-        export async function createEmulator(input){f().mutations.push(['create',input]);f().instances.push({name:input.name,running:false})};export async function startEmulator(name,options){f().mutations.push(['start',name,options]);f().instances.find(e=>e.name===name).running=true;return {target:'owned-target'}};
-        export async function stopEmulator(name,signal){if(signal.aborted)throw new Error('cleanup signal aborted');f().mutations.push(['stop',name]);f().instances.find(e=>e.name===name).running=false};export async function deleteEmulator(name){f().mutations.push(['delete',name]);if(f().rejectDelete)throw new Error('delete blocked');f().instances=f().instances.filter(e=>e.name!==name)};
-        export async function scenario(_name,s){if(!/foldable/.test(_name))throw new Error('fixed form folded'); if(f().rejectFold&&s.state==='close')throw new Error('unsupported fold')};`,
+      emulator: `import { randomUUID } from 'node:crypto';
+        import path from 'node:path';
+        const f = globalThis.__devecoLayoutFixture;
+        const instance = name => f.instances.find(row => row.name === name);
+        export async function requireDisposableEmulator(signal) {
+          signal.throwIfAborted();
+          if (f.unsupportedStop) throw Object.assign(new Error("missing disposable controls"), {code:"CAPABILITY_UNAVAILABLE"});
+        }
+        export async function images() {
+          return {images:['foldable','phone','tablet'].map(device_type => ({downloaded:true,device_type,os_version:'HarmonyOS 7.0.0(26)'}))};
+        }
+        export async function listEmulators(signal, details, directory) {
+          signal.throwIfAborted();
+          if (!details || directory !== undefined) throw new Error("expected SDK default-directory details");
+          if (f.failIdentity) throw new Error("details unavailable");
+          return f.instances.map(row => ({...row, isRunning:String(row.running)}));
+        }
+        export async function createEmulator(input) {
+          f.mutations.push(['create', input]);
+          if (instance(input.name)) throw new Error("existing name");
+          const instancePath = path.join(process.env.DEVECO_STATE_DIR, 'sdk', input.name);
+          f.instances.push({name:input.name, uuid:randomUUID(), instancePath, deviceType:input.device_type, running:false});
+          return {created:input.name};
+        }
+        export async function startEmulator(name, options, signal) {
+          signal.throwIfAborted();
+          f.mutations.push(['start', name, options]);
+          instance(name).running = true;
+          f.onStart?.(instance(name));
+          return {started:name, target:'owned-target', boot_completed:true};
+        }
+        export async function stopEmulator(name, signal, directory) {
+          signal.throwIfAborted();
+          if (directory !== undefined) throw new Error("SDK stop only accepts a name");
+          f.mutations.push(['stop', name]);
+          instance(name).running = false;
+          f.onStop?.(instance(name));
+          return {stopped:name};
+        }
+        export async function deleteEmulator(name, signal, directory) {
+          signal.throwIfAborted();
+          if (directory !== undefined) throw new Error("expected SDK default-directory delete");
+          f.mutations.push(['delete', name]);
+          if (f.rejectDelete) throw new Error('delete blocked');
+          if (!f.keepAfterDelete) f.instances = f.instances.filter(row => row.name !== name);
+          return {deleted:name};
+        }
+        export async function scenario(name, s) {
+          if (instance(name).deviceType !== 'foldable') throw new Error('fixed form folded');
+          if (f.rejectFold && s.state === 'close') throw new Error('unsupported fold');
+        }`,
       device: `export async function install(){};export async function forceStop(){};export async function launch(){};export async function deviceScreen(){
         const f = globalThis.__devecoLayoutFixture;
         if(f.pages) f.nodes = [{i:0,parent:null,type:"Text",text:f.pages.shift(),bundle:"com.test.layout",rect:{x1:0,y1:0,x2:300,y2:100}}];
@@ -58,14 +108,16 @@ test("forms use only their owned instance and an unapplied fold cannot pass", as
   } finally { delete fixture.nodes; delete fixture.windows; }
   assert.equal(r.forms[0].results[0].window, "300x150");
   assert.equal(r.passed, false); assert.deepEqual(r.failed, ["foldable/close"]); assert.equal(r.checked_states, 1);
-  assert.deepEqual(fixture.instances, [{ name: "deveco_layout_foldable", running: true }]);
+  assert.deepEqual(fixture.instances, [existing]);
   assert.ok(fixture.mutations.every((entry) => (typeof entry[1] === "string" ? entry[1] : entry[1].name) !== "deveco_layout_foldable"));
   const created = fixture.mutations.find((e) => e[0] === "create")[1];
-  assert.ok(created.instance_path.startsWith(work)); assert.equal(fs.existsSync(created.instance_path), false);
+  assert.equal(created.instance_path, undefined);
+  assert.equal(created.auto_accept_license, false);
+  assert.deepEqual(fixture.mutations.find(e => e[0] === "start"), ["start", created.name, { boot_mode: "coldboot", window: false, auto_accept_license: false }]);
 });
 
 test('disposable targets require the installed image and clean after failed/cancelled work', async () => {
-  const input = { owner: 'j_card_owned', purpose: 'card_0', device_type: 'foldable', os_version: 'HarmonyOS 7.0.0(26)' };
+  const input = owned;
   let count = fixture.mutations.length;
   await assert.rejects(m.withOwnedEmulator({ ...input, os_version: 'unavailable' }, new AbortController().signal, async () => {}), { code: 'CAPABILITY_UNAVAILABLE' });
   assert.equal(fixture.mutations.length, count);
@@ -76,17 +128,62 @@ test('disposable targets require the installed image and clean after failed/canc
       if (cancel) controller.abort(new Error('cancelled'));
       else throw new Error('application failed');
     }), cancel ? /cancelled/ : /application failed/);
-    assert.deepEqual(fixture.instances, [{ name: 'deveco_layout_foldable', running: true }]);
-    assert.equal(fs.existsSync(path.join(work, 'emulators', input.owner)), false);
+    assert.deepEqual(fixture.instances, [existing]);
+    assert.deepEqual(fixture.mutations.slice(-4).map(row => row[0]), ["create", "start", "stop", "delete"]);
   }
   fixture.rejectDelete = true;
   count = fixture.mutations.length;
-  await assert.rejects(m.withOwnedEmulator(input, new AbortController().signal, async () => { throw new Error('primary failure'); }), e =>
-    e.code === 'EMULATOR_CLEANUP_FAILED' && e.details.original.message === 'primary failure' && e.details.cleanup.message === 'delete blocked');
-  assert.equal(fixture.mutations.slice(count).filter((v) => v[0] === 'delete').length, 1);
-  assert.equal(fs.existsSync(path.join(work, 'emulators', input.owner, input.purpose, '.owner')), true);
-  fixture.rejectDelete = false;
-  fixture.instances = [{ name: 'deveco_layout_foldable', running: true }];
+  try {
+    await assert.rejects(m.withOwnedEmulator(input, new AbortController().signal, async () => { throw new Error('primary failure'); }), e =>
+      e.code === 'EMULATOR_CLEANUP_FAILED' && e.details.original.message === 'primary failure' && e.details.cleanup.message === 'delete blocked');
+    assert.equal(fixture.mutations.slice(count).filter((v) => v[0] === 'delete').length, 1);
+    assert.equal(fixture.instances.length, 2);
+    assert.equal(fixture.instances[1].running, false);
+  } finally { delete fixture.rejectDelete; fixture.instances = [{ ...existing }]; }
+});
+
+test("unknown emulator ownership stops the matrix and preserves the name and original cause", async () => {
+  const before = fixture.mutations.length;
+  fixture.failIdentity = true;
+  try {
+    await assert.rejects(m.layoutCheck({ project: "/p", forms: ["phone", "tablet"] }, new AbortController().signal, () => {}),
+      e => e.code === "EMULATOR_CLEANUP_FAILED" && e.details.name === fixture.instances[1].name && e.details.cleanup.message === "details unavailable");
+    assert.deepEqual(fixture.mutations.slice(before).map(row => row[0]), ["create"]);
+  } finally { delete fixture.failIdentity; fixture.instances = [{ ...existing }]; }
+});
+
+test("a same-name replacement cannot be used, stopped or deleted by the matrix", async t => {
+  for (const stage of ["after start", "during work", "path changed", "after stop"]) await t.test(stage, async () => {
+    const before = fixture.mutations.length;
+    const replace = row => { row.uuid = "b865ba2c-a505-405f-a98e-a25fb8f0732d"; };
+    if (stage === "after start") fixture.onStart = replace;
+    if (stage === "after stop") fixture.onStop = replace;
+    let visited = false;
+    try {
+      await assert.rejects(m.withOwnedEmulator(owned, new AbortController().signal, async ({ name }) => {
+        visited = true;
+        const live = fixture.instances.find(row => row.name === name);
+        if (stage === "during work") replace(live);
+        if (stage === "path changed") live.instancePath += "-moved";
+      }), e => e.code === "EMULATOR_CLEANUP_FAILED" && e.details.cleanup.code === "CONFLICT");
+      assert.equal(visited, stage !== "after start");
+      assert.deepEqual(fixture.mutations.slice(before).map(row => row[0]),
+        stage === "after stop" ? ["create", "start", "stop"] : ["create", "start"]);
+      assert.deepEqual(fixture.instances[0], existing);
+      assert.equal(fixture.instances[1].running, stage !== "after stop");
+    } finally { delete fixture.onStart; delete fixture.onStop; fixture.instances = [{ ...existing }]; }
+  });
+});
+
+test("cleanup verifies the SDK listing after delete, without retrying a reported success", async () => {
+  const before = fixture.mutations.length;
+  fixture.keepAfterDelete = true;
+  try {
+    await assert.rejects(m.withOwnedEmulator(owned, new AbortController().signal, async () => {}),
+      e => e.code === "EMULATOR_CLEANUP_FAILED" && e.details.cleanup.code === "EFFECT_UNCERTAIN");
+    assert.deepEqual(fixture.mutations.slice(before).map(row => row[0]), ["create", "start", "stop", "delete"]);
+    assert.equal(fixture.instances.length, 2);
+  } finally { delete fixture.keepAfterDelete; fixture.instances = [{ ...existing }]; }
 });
 
 test("a required navigation flow failure makes the whole layout check fail", async () => {

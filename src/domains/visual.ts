@@ -75,7 +75,13 @@ export function compareGray(a: Gray, b: Gray, options: { block?: number; thresho
       for (let x = c * block; x < Math.min(a.width, (c + 1) * block); x++) { const i = y * a.width + x; sum += Math.abs(b.gray[i]! - a.gray[i]! - globalShift); n++; }
     if (n && sum / n > threshold) { diff[r * cols + c] = 1; changed++; }
   }
-  // Merge 8-connected differing blocks into bounding boxes (flood fill).
+  const regions = blockRegions(diff, block, a.width, bottom, top);
+  return { changed_ratio: +(changed / (cols * rows)).toFixed(4), regions, ...(globalShift ? { global_shift: true, brightness_delta: globalShift } : {}) };
+}
+
+// Merge 8-connected differing blocks into bounding boxes (flood fill).
+export function blockRegions(diff: Uint8Array, block: number, width: number, bottom: number, top = 0) {
+  const cols = Math.ceil(width / block), rows = diff.length / cols;
   const seen = new Uint8Array(cols * rows);
   const regions: Region[] = [];
   for (let i = 0; i < diff.length; i++) {
@@ -90,10 +96,9 @@ export function compareGray(a: Gray, b: Gray, options: { block?: number; thresho
         if (rr >= 0 && rr < rows && cc >= 0 && cc < cols && diff[kk] && !seen[kk]) { seen[kk] = 1; stack.push(kk); }
       }
     }
-    regions.push({ x: minC * block, y: top + minR * block, w: Math.min(a.width, (maxC + 1) * block) - minC * block, h: Math.min(bottom, top + (maxR + 1) * block) - (top + minR * block) });
+    regions.push({ x: minC * block, y: top + minR * block, w: Math.min(width, (maxC + 1) * block) - minC * block, h: Math.min(bottom, top + (maxR + 1) * block) - (top + minR * block) });
   }
-  regions.sort((p, q) => q.w * q.h - p.w * p.h);
-  return { changed_ratio: +(changed / (cols * rows)).toFixed(4), regions, ...(globalShift ? { global_shift: true, brightness_delta: globalShift } : {}) };
+  return regions.sort((p, q) => q.w * q.h - p.w * p.h);
 }
 
 /** The new shot in gray with the changed regions outlined in red (RGB PNG). Pure. */
@@ -231,8 +236,8 @@ export async function visualCheck(target: string, input: { project: string; name
   }
   const current = await visualFrame(target, device.size, signal, device.display);
   if (input.update || !fs.existsSync(file)) {
-    atomicWrite(file, encodePng(current.width, current.height, current.gray));
-    atomicWrite(metadata, JSON.stringify({ schema: 1, identity, context, image_sha256: sha256(fs.readFileSync(file)) }, null, 2));
+    await atomicWrite(file, encodePng(current.width, current.height, current.gray));
+    await atomicWrite(metadata, JSON.stringify({ schema: 1, identity, context, image_sha256: sha256(fs.readFileSync(file)) }, null, 2));
     return { baseline: input.update ? "updated" : "created", file, baseline_artifact: (await saveArtifact(fs.readFileSync(file), "image/png")).artifact_id, context, note: "Later calls with this name compare the screen against it" };
   }
   const base = pngGray(fs.readFileSync(file));

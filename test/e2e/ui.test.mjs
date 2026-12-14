@@ -852,3 +852,61 @@ test("UI failure boundaries and stability", async (t) => {
     assert.ok(performance.now() - before < 3000);
   });
 });
+
+test("UI checkpoints batch a changing page, reuse saved evidence and crop without replay", async (t) => {
+  const { call, raw, job, ui, target, project, bundle, installed, defer } = await app(t);
+  assert.equal(await installed(), false, "Select an uninstalled dedicated UI gesture fixture");
+  defer(async () => {
+    if (await installed()) await call("device", { action: "app", operation: "uninstall", target, bundle, allow_data_reset: true });
+    assert.equal(await installed(), false);
+  });
+  await job("run", { action: "build_run", project, target, run_mode: "full", debug_line: true, wait: 0 });
+  const visible = text => ({ text, text_match: "exact", bundle });
+  const tap = { op: "click", selector: { key: "TapBox", bundle } };
+  assert.ok((await ui({ action: "assert", bundle, visible: visible("taps:0") })).passed);
+  const response = await raw("ui", { action: "act", target, steps: [tap, { op: "wait", selector: visible("taps:1") },
+    tap, { op: "wait", selector: visible("taps:2") }], assert: { visible: visible("taps:2") }, checkpoints: [1,3], screenshots: "all" });
+  assert.equal(response.isError, false, JSON.stringify(response.data));
+  const result = response.data;
+  assert.equal(result.passed, true, JSON.stringify(result));
+  assert.equal(response.images.length, 1);
+  assert.match(result.read_full, /artifact_ids=.*overview/);
+  assert.deepEqual(result.frames.map(frame => frame.step), [1, 3]);
+  assert.ok(result.frames.every(frame => frame.layout.checked > 0 && frame.bundle === bundle));
+  assert.deepEqual(result.gallery.map(frame => frame.tile), [1,2]);
+  const ids = result.frames.map(frame => frame.artifact_id);
+  assert.deepEqual(result.gallery.map(item => [item.width, item.height]), result.frames.map(f => [f.screen.width, f.screen.height]));
+  const diff = await raw("job", { action: "read", artifact_ids: ids, images: "changes" });
+  assert.equal(diff.isError, false, JSON.stringify(diff.data));
+  assert.deepEqual(diff.data.comparison.artifact_ids, ids);
+  assert.ok(diff.data.comparison.regions.length, "Counter change should be visible");
+  assert.equal(diff.images.length, 1);
+  const originals = await raw("job", { action: "read", artifact_ids: ids, images: "originals" });
+  assert.equal(originals.images.length, 2, JSON.stringify(originals.data));
+  const part = await raw("job", { action: "read", artifact_id: ids[1], crop: { x: 0, y: 0, width: 240, height: 240 } });
+  assert.equal(part.images.length, 1, JSON.stringify(part.data));
+  const idle = await ui({ action: "act", steps: [{ op: "wait", idle_ms: 150, timeout_ms: 5000 }], assert: { visible: visible("taps:2") } });
+  assert.equal(idle.passed, true, JSON.stringify(idle));
+  const layout = await ui({ action: "layout", bundle, source_lines: true });
+  assert.equal(layout.reader, "inspector");
+  assert.equal(layout.has_debug_line, true, "debug_line build must expose structured source positions");
+  assert.ok(layout.checked > 0, JSON.stringify(layout));
+  t.diagnostic(JSON.stringify({ checked: layout.checked, has_debug_line: layout.has_debug_line, unmeasured: layout.unmeasured }));
+  const { test_id } = await ui({ action: "test_start", plan: "Counter increments", bundle });
+  const step = await ui({ action: "test_step", test_id, ...tap, visible: visible("taps:3") });
+  assert.equal(step.passed, true, JSON.stringify(step));
+  const saved = await raw("ui", { action: "review", test_id, requirement: "Counter appearance", step: step.step });
+  assert.equal(saved.data.artifact_id, step.after_screenshot);
+  assert.equal(saved.data.read_full, undefined);
+  assert.equal(saved.images.length, 1);
+  const metrics = (await call("job", { action: "metrics" })).operations;
+  for (const operation of ["ui.act", "ui.test_step", "ui.review", "job.read"]) {
+    const row = metrics.find(item => item.operation === operation);
+    t.diagnostic(JSON.stringify(row));
+    if (operation === "ui.act") assert.equal(row.screenshot_captures, 2);
+    if (operation === "ui.test_step") assert.equal(row.screenshot_captures, 1);
+    if (operation === "ui.review" || operation === "job.read") assert.equal(row.hdc_calls, 0);
+  }
+  assert.equal((await ui({ action: "test_finish", test_id })).status, "inconclusive", "Image collection alone cannot complete a visual review");
+  assert.equal((await ui({ action: "assert", bundle, visible: visible("taps:3") })).passed, true);
+});

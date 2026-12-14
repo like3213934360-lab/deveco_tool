@@ -29,7 +29,7 @@ export async function capabilities(projectPath: string | undefined, targets: str
     testing = testingRuntime();
     add("runtime.deveco_testing", testing ? "unprobed" : "blocked", testing ? `CLI and bundled Java found; capability manifest ${testing.manifest}` : "DevEco Testing CLI and its bundled Java were not found", "Set DEVECO_TESTING_HOME to a DevEco Testing CLI installation");
   } catch (e) { add("runtime.deveco_testing", "blocked", errorResult(e).message); }
-  add("project.verify", project ? "ready_for_attempt" : "blocked", "Requires a valid plan and new permanent output directory", "Pass project, plan and output");
+  add("project.verify", project ? "ready_for_attempt" : "blocked", "Local checks by default. A custom plan defines required evidence", "Pass project, optionally plan and output");
   for (const [kind, directory] of [["local", "test"], ["instrument", "ohosTest"]]) {
     const sources = project?.modules.some((m) => fs.existsSync(path.join(m.root, `src/${directory}`)));
     const ready = !!components?.hvigor && sources && project?.product === "default" && (kind === "local" ? process.platform !== "linux" : target ? targets.includes(target) : targets.length === 1);

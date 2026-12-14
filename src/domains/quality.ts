@@ -30,12 +30,12 @@ function compareMeasurement(previous: Measurement, current: Measurement, toleran
 }
 
 /** Recording is explicit and never reported as a passing comparison. */
-export function qualityBaseline(project: string, name: string, context: unknown, measurement: Measurement, mode: "compare" | "record", tolerancePercent = 0) {
+export async function qualityBaseline(project: string, name: string, context: unknown, measurement: Measurement, mode: "compare" | "record", tolerancePercent = 0) {
   invariant(baselineName.test(name), "INVALID_INPUT", "Invalid quality baseline name");
   invariant(Object.keys(measurement.metrics).length || measurement.diagnostics, "EVIDENCE_MISSING", "No measured data to baseline");
   const file = path.join(project, ".arkpilot", "quality-baselines", `${name}.json`), identity = sha256(JSON.stringify(context));
   if (mode === "record") {
-    atomicWrite(file, JSON.stringify({ schema: 1, identity, context, measurement, recorded_at: new Date().toISOString() }, null, 2));
+    await atomicWrite(file, JSON.stringify({ schema: 1, identity, context, measurement, recorded_at: new Date().toISOString() }, null, 2));
     return { verdict: "recorded" as Verdict, file, identity };
   }
   invariant(fs.existsSync(file), "BASELINE_MISSING", `Missing baseline ${name}`, { file }, "Review a dedicated baseline recording run before comparing");

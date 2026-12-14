@@ -21,7 +21,8 @@ const m = await importFixture(output, { stdin: { contents: 'export * from "./src
     toolchain: `export const toolCommand=()=>({});`,
     proc: `import fs from 'node:fs';import path from 'node:path';export async function run(){const f=globalThis.__devecoHot;f.compile++;if(f.patchOutput){const base=f.patchOutput;fs.mkdirSync(path.dirname(base.hqf),{recursive:true});fs.writeFileSync(base.hqf,base.bytes());fs.mkdirSync(path.dirname(base.abc),{recursive:true});fs.writeFileSync(base.abc,'abc');f.onCompile?.()}return {code:0,stdout:'',stderr:'',elapsedMs:1}}`,
     device: `import fs from 'node:fs';const f=()=>globalThis.__devecoHot;
-      export const launchAndCheck=async(target,bundle,ability,module)=>{
+      export const launchAndCheck=async(target,bundle,ability,module,signal,ms,want,prior)=>{
+        if(ms!==1500||prior?.names[0]!=="existing")throw Error("missing pre-patch crash inventory or shortened observation");
         if(!f().expectRestart)throw Error('unexpected restart');
         f().calls.push({target,bundle,ability,module});
         return {started:true,pid:124};
@@ -32,7 +33,7 @@ const m = await importFixture(output, { stdin: { contents: 'export * from "./src
       export const installStamp=async()=>f().stamp;
       export { processId } from "./src/domains/device.ts";
       export async function installedProcess(){f().reads++;return {install:f().stamp,pid:123}}
-      export async function patchBase(){return {install:f().stamp,status:status()}}
+      export async function patchBase(target,bundle,signal,restarting){return {install:f().stamp,status:status(),before:restarting?{names:["existing"],source:"directory"}:undefined}}
       export async function hdc(){
         f().calls.push({transfer:true});
         return {code:0,stdout:f().transfer??'FileTransfer finish',stderr:'',elapsedMs:1};

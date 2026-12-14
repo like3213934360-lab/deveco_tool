@@ -1,6 +1,23 @@
 # 工程验收与证据
 
-`project action=verify` 和 `deveco-mcp verify` 执行同一份有限 JSON 计划。job 的 `succeeded` 只表示执行器完成；验收看 `result.verdict`。必选检查的 failed、blocked、inconclusive、not_run 或 recorded 均不能合成 passed。计划至少包含一个必选检查；可选检查的失败保留在报告中。
+`project action=verify` 和 `deveco-mcp verify` 默认在本地检查可信工程。`status:"succeeded"` 表示任务执行完毕，验收结论看 `result.verdict`。CLI 仅在 `passed` 时返回 0。MCP 调用可传 `wait:0`，再用 `job wait` 等到终态。
+
+## 默认本地检查
+
+```sh
+deveco-mcp verify --project /absolute/project
+deveco-mcp verify --project /absolute/project --changed-only --base HEAD
+```
+
+不传 `plan` 时会先做源码诊断，再用 SDK Previewer 预览所选产品中 `entry` 和 `feature` 模块的已注册页面。工程的构建脚本和页面代码会在电脑上执行。需要可读的工程内模块和已就绪的生产依赖，缺依赖时报 `DEPENDENCIES_MISSING`，不会自动安装。此模式无需手机，仅按 Git 变更选页时需要 Git。
+
+- **范围**　默认 `scope:"local"`。MCP 可传 `{"action":"verify","project":"/absolute/project","files":["entry/src/main/ets/pages/Index.ets"]}`。也可用 `changed_only:true, base:"HEAD"`，等同于第二条 CLI 命令，包含相对基准的工作区变更和未被忽略的未跟踪文件。两种筛选互斥，返回 `local-changes`，检查直接改动及静态导入链关联的注册页面。空变更、已删除或重定向的文件不能据此通过。显式 `files` 最多 200 个路径，变更诊断最多 200 个源码文件，其中原生文件最多 20 个。
+- **分批**　每个模块选择声明中首个支持的设备类型，每批最多 12 页并共用一次编译。诊断与预览批次合计最多 100 项，超限须缩小范围。排队期间选页结果变化或各批次预览输入指纹不一致会报错。检查失败或受阻后停止，后续项标为 `not_run`。
+- **覆盖**　`coverage.registered` 是注册页数，`planned` 是本次选中页数，`measured` 是已取得预览结果的页数，`remaining` 是计划内剩余页数。`unmeasured` 列出无法确认的范围。无匹配页、未能关联的变更或未完成的批次均不能通过。结论仅覆盖已选页面和已测规则，动态路由、未解析依赖、业务行为和其他设备仍需单独检查。
+
+## 自定义计划
+
+传 `plan` 指定 JSON 文件，可选择设备检查、测试、基线或授权命令，也可指定 `module@target` 消除目标歧义。入口参数 `files` 仅用于默认本地模式。计划至少包含一个必选检查，必选项的 `failed`、`blocked`、`inconclusive`、`not_run` 或 `recorded` 均不能合成 `passed`。可选项的失败也会保留。
 
 ```json
 {
@@ -8,6 +25,7 @@
   "checks": [
     {"id":"lint","type":"lint"},
     {"id":"api","type":"api_scan","required":false},
+    {"id":"pages","type":"preview","affects":["entry/src/main/ets/pages"],"options":{"page":"pages/Index","variants":[{"id":"light"},{"id":"dark","theme":"dark"}]}},
     {"id":"build","type":"build","options":{"clean":true},"affects":["*"]},
     {"id":"local","type":"test","options":{"kind":"local","scope":["Acceptance#addition"],"expected_tests":1}},
     {"id":"deploy","type":"deploy"},
@@ -21,9 +39,9 @@
 deveco-mcp verify --project /absolute/project --plan verify.json --target SERIAL --out /absolute/new-evidence
 ```
 
-CLI 仅 passed 返回 0，包括基线录制在内的其他结果均非零。MCP 用 `project {action:"verify",project,plan,output,target,wait:0}`，持续 `job wait` 到终态，再读 verdict。`output` 必须是新目录，位于工程源码外或 `.arkpilot/` 下，并在 `DEVECO_STATE_DIR` 外；不会覆盖原报告。JSON、JUnit、离线 HTML、原始 artifact 和 SHA-256 manifest 不参与短期 retention。请自行保管证据目录，其中可含工程路径、设备标识、截图和应用日志。
+两种模式都可省略 `output`（CLI `--out`），用 `job read` 读取 `report_artifact` 和临时截图。结果超长时仍返回 `verdict`、`scope` 和 `report_artifact`，用 `result_artifact` 读取完整结果。需要永久证据时，指定全新的绝对目录，位于工程源码外或 `.arkpilot/` 下，并在 `DEVECO_STATE_DIR` 外。导出的 JSON、JUnit、离线 HTML、原始制品和 SHA-256 清单不参与短期回收。请妥善保管其中的工程路径、设备标识、截图和应用日志。
 
-计划支持 build、deploy、test、flow、assert、visual、layout、perf、profile、crash、diagnostics、lint、api_scan、launch、command、entries、form、appanalyzer、deeplink。`options` 使用对应动作的参数，工程、产品和设备由计划入口统一指定。准备动作执行前会校验检查参数。`source-integrity` 覆盖未提交和未跟踪的源码。
+计划支持 build、preview、deploy、test、flow、assert、visual、layout、perf、profile、crash、diagnostics、lint、api_scan、launch、command、entries、form、appanalyzer、deeplink。`options` 使用对应动作的参数，工程、产品和设备由计划入口统一指定。准备动作执行前会校验检查参数。`source-integrity` 覆盖未提交和未跟踪的源码。
 
 `profile` 在所选设备上停止并重新启动应用，采集冷启动数据。用 `max.cold_start_ms` 指定毫秒上限，或用 `baseline` 比较启动耗时。单独分析已有 trace 时，用 `device action=profile local=<绝对路径>`。
 
@@ -33,7 +51,8 @@ CLI 仅 passed 返回 0，包括基线录制在内的其他结果均非零。MCP
 
 - `project test kind=local|instrument`：模块、suite 或 suite#method、coverage、expected_tests、timeout_ms。timeout_ms 是后台任务期限（默认 10 分钟，最长 30 分钟），独立于单次调用的 wait；长任务通过 job wait 继续等待。启用 coverage 时串行执行构建，避免多个插桩阶段同时改写覆盖率文件；不会自动清缓存或修补 SDK 产物，SDK 报告生成错误返回 SDK_COVERAGE_FAILED。SDK 原始逐用例结果与汇总交叉核对；退出 0、BUILD SUCCESSFUL 不代表用例通过。零用例、Ignore、数量/范围不符、缺失/旧报告不能通过。当前 SDK 只支持 default product；Local Test 在 macOS/Windows，Linux 明确不可用。
 - Instrument Test 会卸载应用并清数据，必须 `allow_data_reset:true`。多设备并存时必须传 `target`；单设备可自动解析。MCP 将 SDK 子进程的 HDC 通道绑定到解析后的目标，不断开其他设备、不改 SDK 或全局环境。目标不可用、握手不兼容或 SDK 请求全局设备操作时失败，不切换目标。使用专用调试应用；原始测试与覆盖率报告仍须完整、新鲜且核算一致。
-- `--changed-only --base <ref>` 按每项 affects 的相对文件/目录前缀选检查，`*` 覆盖全工程。先筛选再申请设备。仅选中本地检查时无需手机。排队期间计划或变更路径发生变化会阻止执行。未覆盖变更阻塞，结果 scope 为 changed-only。共享配置/依赖应映射到必选的全量检查；没有映射不会被跳过。这是工程声明的影响映射，不声称自动证明依赖闭包。
+- 自定义计划的 `--changed-only --base <ref>` 按每项 affects 的相对文件/目录前缀选检查，`*` 覆盖全工程。先筛选再申请设备。仅选中本地检查时无需手机。排队期间计划或变更路径发生变化会阻止执行。未覆盖变更阻塞，结果 scope 为 changed-only。共享配置/依赖应映射到必选的全量检查；没有映射不会被跳过。直接覆盖成立后，静态导入关系还可以追加 `affects` 匹配导入方的本地 `preview` 检查。它不会代替必选检查，也不保证发现动态依赖。
+- `preview` 使用普通 `project preview` 的页面或组件参数，沿用计划产品，无需手机。不能传 `session`、`session_id` 或 `images`。`layout.geometry_count` 统计全部实测几何违规，有违规即判 `failed`，与每帧最多 8 条的示例上限无关。无法测量或只有待复核异常时为 `inconclusive`。通过只覆盖已测量的几何规则。可设置 `max.build_count`、`max.build_ms`、`max.preview_ms`。报告的 `previews[].locations` 按源码位置和规则归并不同场景的发现，`screenshots` 列出可供 `job read` 批量读取的截图 ID。对照同尺寸的两帧可传 `artifact_ids:["前图ID","后图ID"]` 和 `images:"changes"`，差异提示仅供复核。
 - 每项可设 baseline、tolerance_percent、max、repeats。数值取重复样本中位数；原样本完整保留。build 提供 build_ms、warnings、package_bytes；diagnostics 比较完整诊断集合；perf 提供 p95_ms、jank_rate、fps；launch 提供 launch_check_ms；command 可返回数值 metrics（默认越低越好）。max 是上界，不适合最低 FPS，应使用 higher 方向的 FPS 基线。
 - `--baseline-mode record` 显式写 `.arkpilot/quality-baselines/`；结果 recorded，不能冒充回归通过。compare 是默认；缺失或 SDK/设备/方法/场景不匹配的基线阻塞。质量基线记录和比较没有自动容差重试；review 后由项目设容差。构建请显式 clean；性能和 launch 建议 repeats≥3，并固定工程、设备、电源、UI 起点及温控条件。
 - perf 与 launch 若既未指定 baseline，也没有任何 max 阈值，返回 inconclusive；测得数值本身不是质量通过条件。
@@ -85,7 +104,7 @@ CLI 仅 passed 返回 0，包括基线录制在内的其他结果均非零。MCP
 - 卡片仅按 `form_index` 选择系统预览，不提供独立尺寸选择。预览边界不推导声明尺寸；日志中的尺寸字段仅作为平台报告值返回。
 - `then_flow` 可运行工程定义的交互、配置页和内容断言；flow 必须 start.mode=attach、无必填变量，且至少包含一个显式 visible/hidden 断言。MCP 不内置这些业务预期。verify 的 form check 使用同一 exercise，只有新增实例、旧实例保护、清理和工程断言都有证据时该检查才能 passed；未提供 then_flow 为 inconclusive。这个判定只覆盖该工程声明的断言。
 - `matrix` 接受 form_cases，每项显式给 target 或 emulator={device_type,os_version}（二选一）以及 form_index。真机/已有模拟器仅使用所选目标；一次性模拟器要求 project，并复用构建部署流程，仅使用已安装的匹配镜像，不下载或自动接受许可。按 case 查看 status/result/error；编排 job 完成不代表全部 case 通过。
-- 清理只处理本次新增卡片或创建的模拟器，不删除已有实例。失败/取消使用独立限时信号清理一次，失败保留错误和定位信息，不无限重试。进程中断产生的不确定副作用不能强制重放。资源占用返回 RESOURCE_BUSY。
+- 清理只处理本次新增卡片或创建的模拟器，不删除已有实例。确认归属后，失败或取消使用独立限时信号清理一次。临时模拟器使用 SDK 默认目录、随机名称和冷启动。创建后无法确认 UUID 或路径、清理时身份变化或删除失败，停止后续实例操作并返回名称及可用的错误信息，需先核对现场。进程中断产生的不确定副作用不能强制重放。资源占用返回 RESOURCE_BUSY。
 
 `device log` 先按查询条件过滤，再应用返回条数限制；普通、时间窗口与 follow 均有扫描上限并返回 scan。follow 游标包含同毫秒内的序号，消费未匹配行以避免重复轮询；它只覆盖仍存在于设备日志缓冲区且在扫描范围内的记录，possibly_truncated=true 时不能声称完整。
 

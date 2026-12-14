@@ -15,6 +15,7 @@
 | `npm run typecheck` | 产品及公共模块静态检查 |
 | `npm test` | 构建 + 全部离线 unit/integration（含 LSP 协议夹具、并发恢复、ZIP/知识包校验、热更新身份及构建代租约/打包）；并发 4，不连 SDK、设备或模型，不含外部 FFmpeg 套件 |
 | `npm run test:fonts` | 真实字体读取/安装/卸载；E2E_DIR、E2E_TARGET、E2E_FONT_FILE、E2E_FONT_NAME，必须是独占可卸载字体；缺少系统服务明确失败 |
+| `npm run test:ui-checkpoints` | E2E_DIR、E2E_TARGET、E2E_DEVICE_KIND（usb 或 tcp）和已签名的专用 E2E_PROJECT。使用含 TapBox 计数器的 FullProbe 工程和支持 Inspector、UiTest 空闲等待的设备。应用须未安装。验证多帧总览、原图、裁剪、调试位置可用性、历史复核和设备调用计数，结束时卸载测试应用。 |
 | `npm run test:ui-selectors` | 指定应用上的 XPath/正则查找、断言和批量等待；E2E_DIR、E2E_TARGET、E2E_BUNDLE、E2E_ABILITY，可选 E2E_MODULE |
 | `npm run test:ui-displays` | 指定设备显示器的基础及扩展清单，对照设备的主屏尺寸；E2E_DIR、E2E_TARGET |
 | `npm run test:design-layout` | 检查 HTML 首次生成的 ArkUI（`E2E_DESIGN_CANDIDATE=reviewed` 可测固定样例）。每个主题的首帧使用同密度浏览器原图和未裁切的真机整屏 PNG，按 [DevEco Code HTML 完整模式](https://gitcode.com/openharmony-sig/deveco-code/blob/d93b90ebeac05d35a3bf607ae692d5f5c28c1a60/packages/opencode/resources/skills/hmos-design-to-arkts/references/others-html/full/stages/05-visual-calibration.md)的默认门槛 80/100 判定。设置 `E2E_DESIGN_REFERENCE=window` 可对局部页面额外按真机窗口验收。部署前从系统窗口读取状态栏和手势区，由 Chromium 在实际内容区渲染原 HTML。两组分数使用同一张未裁切真机截图和同一评分脚本；此模式对窗口参考图应用 80 分线，同时报告原稿分数。滚动帧检查内容与控件状态。缺失控件、错误状态和构建失败会使对应测试失败。分辨率媒体查询夹具单独检查设备密度的颜色。需要 Chrome、Python 3 + Pillow、绝对路径 `E2E_SCORE_SCRIPT`（[固定版本 ui_score.py](https://gitcode.com/openharmony-sig/deveco-code/blob/d93b90ebeac05d35a3bf607ae692d5f5c28c1a60/packages/opencode/resources/skills/hmos-design-to-arkts/references/capabilities/hmos-d2a-ui-reconstruction-score/scripts/ui_score.py)）、`E2E_DIR`、`E2E_TARGET`、已签名且未安装的专用 `E2E_PROJECT`，入口 pages/Index，主屏可用区域至少 360 × 650 vp。结束后恢复主题、入口和路由，移除测试媒体并卸载测试包。 |
@@ -23,14 +24,15 @@
 | `npm run test:build-signing` | 真实 SDK 单次签名选择、签名包校验、失败恢复；E2E_DIR、E2E_PROJECT（专用单入口工程）、E2E_SIGNING_CONFIG、E2E_BUNDLE，可选 E2E_BUILD_MODE |
 | `npm run test:release-signing` | 云端 Release 自动签名及独立 Profile 检查；E2E_DIR、E2E_PROJECT（专用工程，无已有 product_release）、E2E_TEAM、E2E_BUNDLE、E2E_ALLOW_SIGN_AUTO=1，可选 E2E_PRODUCT；需要空闲配额和发行权限，只清理本轮对象 |
 | `npm run test:unit` | 独立规则及纯逻辑；某些规则夹具包含临时文件 |
-| `npm run test:integration` | MCP、进程、数据库、打包、模型采集/评分的离线回归。内存分析使用受控原生进程夹具验证三种模式的参数和报告交接，真实报告仍需含 mem-analyzer 的 CLT 及相应采集文件。[知识包安装与回滚](integration/kb-source.test.mjs) 同时覆盖归档归属、下载断连和取消。 |
+| `npm run test:integration` | MCP、进程、数据库、原子替换、知识包并发切换、验收大结果、离线截图对比、打包、模型采集/评分的离线回归。内存分析使用受控原生进程夹具验证三种模式的参数和报告交接，真实报告仍需含 mem-analyzer 的 CLT 及相应采集文件。[知识包安装与回滚](integration/kb-source.test.mjs) 同时覆盖归档归属、下载断连和取消。 |
 | `npm run test:media` | 已安装 ffmpeg/ffprobe 的真实生成与严格解码；缺少命令直接失败 |
 | `npm run test:cli-local` | 本地 init 模式/范围/保护、SQLite + ZIP 知识包构建及本地安装、缺工程的 serve-lsp 拒绝；Node >=22.18、tar、POSIX zip，无 SDK/账号/远程 registry |
 | `npm run test:lsp` | 真实 SDK 的编辑器 stdio：initialize、ArkTS hover / C++ 符号、shutdown/exit、独立 EOF/SIGTERM、ArkTS 分块 exit；POSIX、E2E_DIR、含 leaf/Add 与 compile_commands.json 的完整 E2E_PROJECT，无设备 |
 | `npm run test:device-controls` | 专用应用安装/启停/清缓存/清数据/卸载、独占文件、私有剪贴板恢复、屏幕/时间只读查询；E2E_DIR/PROJECT/TARGET 和明确设备类型；不写真机系统设置 |
 | `npm run test:device-simulation` | 在明确授权的设备上验证预置与自定义弱网、坐标和 GPX 定位及恢复；E2E_DIR、E2E_TARGET、E2E_NET_ID（选该设备网络支持的预置场景）、E2E_ALLOW_SYSTEM_WRITE=1；设备初始弱网须关闭、未开启模拟定位 |
 | `npm run test:emulator-controls` | 仅本轮新建可销毁模拟器；E2E_DIR/TARGET、E2E_DEVICE_KIND=emulator、E2E_ALLOW_SYSTEM_WRITE=1；休眠、旋转、主题、系统面板、时间/时区写入与恢复，禁止用于真机 |
-| `npm run test:e2e` | 现有 SDK 的模板、SDK Previewer 多模块分组、设备资源、页面点击与横屏、布局异常留图和独立解码、短会话隔离与改码失效、独立组件及临时样例隔离、Chrome 采集静态 HTML 深浅色设计数据、浏览器复用时的请求与存储隔离、取消、崩溃和回收、直接生成的首版 ArkTS 编译、宿主候选 ArkTS 页面导出、ArkUI 页面与资源审查导入、HDS 候选修订、离线 PNG 比对、Native C++ HAP、混合诊断、语言服务重同步、ELF 符号化、外部 HAR、编译失败后修复并恢复任务、Kit、增量 HAR/HSP 构建；仅在专用证据目录创建工程 |
+| `npm run test:e2e` | 现有 SDK 的模板、SDK Previewer 多模块分组、同组多页面共编、设备资源、页面点击与横屏、布局异常留图和独立解码、短会话隔离、改码失效、按 Button ID 重放和重名或缺失时停止、独立组件及临时样例隔离、Chrome 采集静态 HTML 深浅色设计数据、浏览器复用时的请求与存储隔离、取消、崩溃和回收、直接生成的首版 ArkTS 编译、宿主候选 ArkTS 页面导出、ArkUI 页面与资源审查导入、HDS 候选修订、离线 PNG 比对、Native C++ HAP、混合诊断、语言服务重同步、ELF 符号化、外部 HAR、编译失败后修复并恢复任务、Kit、增量 HAR/HSP 构建；仅在专用证据目录创建工程 |
+| SDK 本地验收（命令见表下） | 构建 MCP 后指定 `E2E_DIR`，需要 Git 和 SDK Previewer。覆盖静态导入选页、预览证据、布局判定、13 页分批、显式变更和诊断失败时停止，无需设备 |
 | `npm run test:sdk` | 指定现有专用工程的 ArkTS/C++、编译、lint、API 扫描、30 模块 × 6 设备类型解析；独立知识示例编译仅需 SDK 与 E2E_DIR |
 | `npm run test:device` | 显式设备及专用应用（默认 USB，网络真机须 E2E_DEVICE_KIND=tcp，模拟器须 E2E_DEVICE_KIND=emulator）：设备、手势、文本替换与清空、变量回放、任务、引导、崩溃、生命周期；手势端点用例临时部署 `test/fixtures/gesture-page.ets`，结束后恢复原入口并重新部署，等价性场景会重新安装 |
 | `npm run test:resource-patch` | E2E_DIR、E2E_TARGET（临时模拟器）、E2E_PROJECT（默认产品的单入口专用工程）。验证功能模块和 HSP、同批 HQF、连续补丁、安装时间、包摘要与恢复，并通过页面内容核验间接外部 HAR 的等长编辑触发完整部署。 |
@@ -44,6 +46,12 @@
 | `npm run test:models -- --out /absolute/new-matrix --rounds 2 --models provider/id,...` | 明确授权后才运行所选 OpenCode 免费模型矩阵；先核对当前目录中的工具调用、模态和费用，不自动降级/替换模型 |
 | `npm run test:model-skills -- --list` 和 `npm run test:model-skills -- --events /absolute/redacted.json` | 列出 7 组正反例，或对已脱敏、按顺序记录的 Skill 加载及 MCP 调用评分。无需模型密钥，不启动宿主 |
 | `npm run test:model-report -- /absolute/private-run /absolute/new-summary.json` | 从真实证据生成脱敏摘要 |
+
+只运行本地 SDK 验收用例可用以下命令。
+
+```sh
+node --test --test-name-pattern='^verification adds previews|^local verification' test/e2e/verification.test.mjs
+```
 
 模型 `live-cases.mjs`、`workflow-cases.mjs` 是场景生成器，`proxy.mjs` 和 `capture.mjs` 由评测器加载。分别运行 `node test/model/live-cases.mjs <existing-project> <target> <new-cases.json>` 或 `node test/model/workflow-cases.mjs project|ui|ui-text <dedicated-project> <explicit-target> <new-artifacts-directory> <new-cases.json>` 生成输入；这些操作本身不算模型验收。保留拟调用、实际请求/响应、任务终态、模型模态和宿主版本的区别。每次有写入的试验独占新的制品目录，前一轮结束并清理本轮对象后才能继续；模型能力目录不能代替服务端实际可用性验证。
 

@@ -31,7 +31,10 @@ async function compilePackage(root, dist) {
         registry: path.join(root, "src/tools/index.ts"),
       }, outdir: staging,
       bundle: true, splitting: true, format: "esm", platform: "node", target: "node22",
-      packages: "external", sourcemap: "linked", chunkNames: "chunks/[name]-[hash]", logLevel: "warning",
+      // Keep stack locations with the code they describe. Verification reads one file
+      // per chunk and the distribution need not include a second copy of the sources.
+      packages: "external", sourcemap: "inline", sourcesContent: false,
+      chunkNames: "chunks/[name]-[hash]", logLevel: "warning",
       define: { __DEVECO_BUILD__: JSON.stringify({ version, input_hash, generation }) },
     });
     // tools/list is on every connection's critical path. Keep schemas inside the same hashed

@@ -114,8 +114,8 @@ export function readFlow(project: string, id: string): Flow {
       "Fix the reported JSON or field. Flow selectors use the ui schema, including text_match, id, bundle and clickable. You can also record a new flow.");
   }
 }
-export function writeFlow(project: string, flow: Flow) {
-  atomicWrite(flowFile(project, flow.id), JSON.stringify(flowSchema.parse(flow), null, 2) + "\n");
+export async function writeFlow(project: string, flow: Flow) {
+  await atomicWrite(flowFile(project, flow.id), JSON.stringify(flowSchema.parse(flow), null, 2) + "\n");
 }
 interface FlowSummary {
   id: string; name?: string; bundle?: string; steps?: number; variables?: string[]; has_assert?: boolean;
@@ -334,13 +334,13 @@ export async function recordActions(current: Draft | undefined, executed: Execut
 }
 
 type FinalAssertion = { visible?: Selector; hidden?: Selector; timeout_ms?: number };
-function finishFlow(project: string, flow: Flow, assertion: FinalAssertion) {
+async function finishFlow(project: string, flow: Flow, assertion: FinalAssertion) {
   flow.assert = { visible: assertion.visible, hidden: assertion.hidden, timeoutMs: assertion.timeout_ms ?? 5000 };
-  writeFlow(project, flow);
+  await writeFlow(project, flow);
   return { saved: flow.id, steps: flow.steps.length, variables: Object.keys(flow.variables), file: flowFile(project, flow.id) };
 }
 
-export function saveExecutedFlow(project: string, id: string, name: string, app: Flow["app"], executed: ExecutedStep[],
+export async function saveExecutedFlow(project: string, id: string, name: string, app: Flow["app"], executed: ExecutedStep[],
   assertion: FinalAssertion, screen: { w: number; h: number } | undefined) {
   flowFile(project, id);
   invariant(executed.length, "INVALID_INPUT", "Recording has no steps");
@@ -368,7 +368,7 @@ export async function stopRecording(target: string, options: { project: string; 
   const verdict = await waitFor(target, selector, options.assert.visible ? "visible" : "hidden", options.assert.timeout_ms ?? 5000, signal);
   invariant(verdict.passed, "ASSERTION_FAILED", "Final assert failed on the current screen; the flow was not saved", { matches: verdict.matches },
     "Reach the goal state first, or fix the assert selector");
-  const saved = finishFlow(current.project, flow, options.assert);
+  const saved = await finishFlow(current.project, flow, options.assert);
   await kvDelete(`recording:${target}`);
   return saved;
 }
@@ -496,7 +496,7 @@ export async function replayFlow(project: string, id: string, target: string, va
       assertion = verdict;
       invariant(verdict.passed, "ASSERTION_FAILED", `Flow ${id} final assert failed`, { results, matches: verdict.matches });
     }
-    if (repaired) writeFlow(project, flow);
+    if (repaired) await writeFlow(project, flow);
     const remaining = captureAfter - performance.now();
     if (remaining > 0) await delay(remaining, undefined, { signal });
     return { flow: id, passed: true, steps: results.length, repaired, assertion, ...automaticResult(accepted) };
