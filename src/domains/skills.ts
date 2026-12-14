@@ -151,9 +151,12 @@ export function exportSkills(host: string | undefined, scope: "user" | "project"
     const target = path.join(directory, name);
     fs.mkdirSync(directory, { recursive: true });
     protectBundledSkill(target);
-    // Claim the name exclusively, even if another host writes after the comparison.
+    // Claim the directory exclusively. Node 24 also applies errorOnExist to the root of a copy.
     fs.mkdirSync(target);
-    fs.cpSync(path.join(skillsRoot(), name), target, { recursive: true, force: false, errorOnExist: true });
+    const source = path.join(skillsRoot(), name);
+    for (const entry of fs.readdirSync(source)) {
+      fs.cpSync(path.join(source, entry), path.join(target, entry), { recursive: true, force: false, errorOnExist: true });
+    }
     exported.push(name);
   }
   return { host, directory, exported, unchanged };

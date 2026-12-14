@@ -33,9 +33,12 @@ test("all eleven hosts export real skills in both scopes; eight MCP writers pres
     const first = await m.initHost(host, { scope, project });
     assert.equal(first.skills.exported.length, count, `${host}/${scope}`); assert.ok(first.skills.directory.startsWith(work));
     for (const name of first.skills.exported) assert.ok(fs.readFileSync(path.join(first.skills.directory, name, "SKILL.md"), "utf8").length > 100);
+    const before = file && fs.readFileSync(file, "utf8");
+    const second = await m.initHost(host, { scope, project });
+    assert.deepEqual(second.skills.unchanged, first.skills.exported);
+    assert.deepEqual(second.skills.exported, []);
     if (!entry) { assert.ok(first.mcp.skipped); continue; }
     assert.equal(first.mcp.written, true);
-    const before = fs.readFileSync(file, "utf8"), second = await m.initHost(host, { scope, project });
     assert.equal(second.mcp.written, false); assert.equal(fs.readFileSync(file, "utf8"), before);
     assert.equal((await m.installMcp(host, { scope, project, force: true })).written, true);
     const final = fs.readFileSync(file, "utf8"); assert.match(final, /keep-me/); assert.match(final, /peer/); assert.match(final, /deveco/);
