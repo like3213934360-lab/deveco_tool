@@ -257,7 +257,28 @@ export async function serve(generation?: URL) {
       const parsed = tool.schema.safeParse(args);
       if (!parsed.success) throw new ToolError("INVALID_INPUT", z.prettifyError(parsed.error), undefined, "Fix the listed fields and call again");
       const { withOperation } = await import("./core/operations.js");
-      const result = await metrics.measured.run(activity, () => withOperation(name, parsed.data as Record<string, unknown>, signal, () => tool.handler(parsed.data, { signal })));
+      const result = await metrics.measured.run(activity, async () => {
+        const input = parsed.data as Record<string, unknown>;
+        const value = await withOperation(name, input, signal, () => tool.handler(parsed.data, { signal }));
+        // Start the independent observation only after the input operation releases the device.
+        if (name !== "ui" || !isRecord(value) || !value.prepare_frame) return value;
+        const { prepare_frame: _, ...receipt } = value;
+        try {
+          const { startAndWait } = await import("./tools/jobs.js");
+          const read = input.action === "observe";
+          const wait = read && typeof input.wait === "number" ? input.wait : 6000;
+          const observation = await startAndWait("ui_frame", {
+            target: input.target, session_id: receipt.session_id, epoch: receipt.epoch,
+            ...(read && { bundle: input.bundle, depth: input.depth, limit: input.limit, interactive: input.interactive, refs: input.refs }),
+          }, read && typeof input.request_key === "string" ? input.request_key : undefined,
+          Math.max(0, Math.min(wait, Math.floor(52000 - (performance.now() - started)))), signal);
+          return { ...receipt, ...observation, ...("error" in observation && observation.error && {
+            observation_error: observation.error, hint: "Keep the action receipt. Repeat only observation."
+          }) };
+        } catch (e) {
+          return { ...receipt, observation_error: errorResult(e), hint: "Inspect the action receipt. Do not repeat input." };
+        }
+      });
       const read = artifactHint(name, result, (params.arguments as Record<string, unknown> | undefined)?.action);
       const extra = { ...(notes.length ? { notes } : {}), ...(read ? { read_full: read } : {}) };
       const payload = view === "summary" && !(name === "job" && raw.action === "read") ? summarize(result) : result;
@@ -300,8 +321,11 @@ export async function serve(generation?: URL) {
     const [{ shutdownJobs }, { closeAllSessions }, { killAll }, { closeDatabase }, { closeCoordination }, { stopCleanup }] = await Promise.all([
       import("./core/jobs.js"), import("./core/sessions.js"), import("./core/proc.js"), import("./core/db.js"), import("./core/coordination.js"), import("./core/artifacts.js"),
     ]);
-    await Promise.race([Promise.all([shutdownJobs(), closeAllSessions()]), new Promise((r) => setTimeout(r, 3000))])
-      .catch((error) => process.stderr.write(`[shutdown] Cleanup failed: ${error.message}\n`));
+    const draining = Promise.allSettled([shutdownJobs(), closeAllSessions()]);
+    const settled = await Promise.race([draining, new Promise<undefined>(r => setTimeout(() => r(undefined), 15000))]);
+    if (!settled) process.stderr.write("[shutdown] Cleanup deadline exceeded, inspect outstanding reservations.\n");
+    else for (const result of settled) if (result.status === "rejected")
+      process.stderr.write(`[shutdown] Cleanup failed: ${result.reason.message}\n`);
     killAll();
     await stopCleanup().catch((error) => process.stderr.write(`[retention] Shutdown: ${error.message}\n`));
     await closeCoordination();

@@ -33,6 +33,7 @@ function coordination() {
       await waitForSqlite(() => {
         db.exec("PRAGMA busy_timeout=0; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;");
         db.exec("CREATE TABLE IF NOT EXISTS locks(resource TEXT PRIMARY KEY, token TEXT NOT NULL, pid INTEGER NOT NULL, operation TEXT NOT NULL, acquired INTEGER NOT NULL)");
+        db.exec("CREATE TABLE IF NOT EXISTS ui_parts(token TEXT, part TEXT, name TEXT, local INTEGER, endpoint TEXT, PRIMARY KEY(token,part))");
       });
       return db;
     } catch (error) { db.close(); throw error; }
@@ -84,9 +85,11 @@ export async function withResources<T>(keys: string[], operation: string, fn: ()
           const previous = db.prepare("SELECT pid,operation,acquired FROM locks WHERE resource=?").get(key);
           if (previous) {
             const ownerAlive = !processIsGone(Number(previous.pid));
+            const hint = ownerAlive
+              ? `Wait for ${previous.operation} to finish. Check job resources for the current owner.`
+              : "The owner exited. Inspect effects first, then use job release_resource with the exact resource and owner_pid.";
             throw new ToolError("RESOURCE_BUSY", `Resource is reserved: ${key}`, { resource: key, ...previous, owner_alive: ownerAlive },
-              "Wait for the owning operation. For a dead owner inspect effects, then job release_resource with the exact resource and owner_pid; resources are never stolen automatically",
-              waitMs > 0 && ownerAlive);
+              hint, waitMs > 0 && ownerAlive);
           }
           db.prepare("INSERT INTO locks VALUES(?,?,?,?,?)").run(key, owner.token, process.pid, operation, Date.now());
         }
@@ -109,10 +112,90 @@ export async function withResources<T>(keys: string[], operation: string, fn: ()
   }
 }
 
+export interface ControlPart {
+  part: "agent" | "screen" | "press";
+  name: string | null;
+  local: number | null;
+  endpoint: string | null;
+}
+function controlParts(db: DatabaseSync, token: string) {
+  return db.prepare("SELECT part,name,local,endpoint FROM ui_parts WHERE token=?").all(token) as unknown as ControlPart[];
+}
+
+const custody = new AsyncLocalStorage<string>();
+const markerId = (token: string) => crypto.hash("sha256", token).slice(0, 32);
+
+/** Only private resource names and confirmed forwards survive a crash. No
+ * controller ID, URL, driver handle or action can be restored from these. */
+export async function recordPart(part: ControlPart["part"], name?: string, port?: { local: number; endpoint: string }) {
+  const token = custody.getStore();
+  if (!token) return;
+  await coordinatorWrite(db => {
+    if (!name && !port) db.prepare("DELETE FROM ui_parts WHERE token=? AND part=?").run(token, part);
+    else db.prepare("INSERT OR REPLACE INTO ui_parts VALUES(?,?,?,?,?)")
+      .run(token, part, name ?? null, port?.local ?? null, port?.endpoint ?? null);
+  });
+}
+
+/** Reserve control past an RPC without keeping its project or device lock. A second
+ * transport can be an alias, so do not start ownership during a foreign device operation. */
+export async function reserveControl(target: string) {
+  const key = "ui-control:" + target, token = crypto.randomUUID(), owner = currentOwner();
+  invariant(owner && owner.keys.has("device:" + target), "CONFLICT", "Control requires the device reservation");
+  await coordinatorWrite(db => {
+    const busy = db.prepare("SELECT resource FROM locks WHERE resource=? OR (resource LIKE 'device:%' AND token<>?) LIMIT 1")
+      .get(key, owner.token);
+    invariant(!busy, "RESOURCE_BUSY", "Cannot establish exclusive device control during another operation", { resource: busy?.resource });
+    db.prepare("INSERT INTO locks VALUES(?,?,?,?,?)").run(key, token, process.pid, "ui.claim", Date.now());
+  });
+  const ready = () => coordinatorWrite(db => {
+    const result = db.prepare("UPDATE locks SET operation='ui.session' WHERE resource=? AND token=?").run(key, token);
+    invariant(result.changes === 1, "CONFLICT", "Device control reservation changed");
+  });
+  const release = () => coordinatorWrite(db => {
+    db.prepare("DELETE FROM ui_parts WHERE token=?").run(token);
+    const result = db.prepare("DELETE FROM locks WHERE resource=? AND token=?").run(key, token);
+    invariant(result.changes === 1, "CONFLICT", "Device control reservation changed");
+  });
+  const parts = async () => {
+    const db = await coordination();
+    return waitForSqlite(() => controlParts(db, token));
+  };
+  return { ready, release, parts, marker: markerId(token), run: <T>(work: () => Promise<T>) => custody.run(token, work) };
+}
+
+export async function activeControls() {
+  const db = await coordination();
+  return waitForSqlite(() => db.prepare("SELECT resource,pid,operation FROM locks WHERE resource LIKE 'ui-control:%'").all());
+}
+
 /** Release only a verified dead owner after explicit reconciliation by the caller. */
 export async function releaseResource(resource: string, ownerPid: number) {
   const db = await coordination();
   invariant(processIsGone(ownerPid), "RESOURCE_BUSY", "The owner is still alive; cancel its job instead");
+  if (resource.startsWith("ui-control:")) {
+    // Keep the reservation throughout cleanup. Claiming the exact dead row
+    // also serializes two hosts trying to reconcile it at the same time.
+    const target = resource.slice("ui-control:".length);
+    const { token, parts } = await coordinatorWrite(db => {
+      const row = db.prepare("UPDATE locks SET pid=? WHERE resource=? AND pid=? RETURNING token").get(process.pid, resource, ownerPid);
+      invariant(row && typeof row.token === "string", "CONFLICT", "Control ownership changed");
+      return { token: row.token, parts: controlParts(db, row.token) };
+    });
+    try {
+      await (await import("../domains/ui-control.js")).reconcileControl(target, markerId(token), parts);
+      await coordinatorWrite(db => {
+        db.prepare("DELETE FROM ui_parts WHERE token=?").run(token);
+        const result = db.prepare("DELETE FROM locks WHERE resource=? AND token=? AND pid=?").run(resource, token, process.pid);
+        invariant(result.changes === 1, "CONFLICT", "Control ownership changed");
+      });
+      return { released: resource, owner_pid: ownerPid, effects_replayed: false, reconciled: parts.map(p => p.part) };
+    } catch (e) {
+      await coordinatorWrite(db => db.prepare("UPDATE locks SET pid=? WHERE resource=? AND token=? AND pid=?")
+        .run(ownerPid, resource, token, process.pid));
+      throw e;
+    }
+  }
   const result = await waitForSqlite(() => db.prepare("DELETE FROM locks WHERE resource=? AND pid=?").run(resource, ownerPid));
   invariant(result.changes === 1, "CONFLICT", "Resource ownership changed or the resource was already released");
   return { released: resource, owner_pid: ownerPid, effects_replayed: false };

@@ -7,7 +7,7 @@
     "  '<tool> [param] [param=value] ...'  checked against the live tools/list schema. Dotted paths name nested fields. A nested field=value must advertise that enum value or constant.",
     "  'cli:<text>'  src/cli.ts must contain the text;  'prompt:<name>' / 'skill:<name>'  must be served by the MCP server"
   ],
-  "upstream_rev": {"deveco-code":"11700bebb1ae0be9760e5bd7522a785c18f9c024","deveco-cli":"80f773133ebfda268832a14913268f6d1cb96aba"},
+  "upstream_rev": {"deveco-code":"7792749fb784157cb37719093e933a475cecc3f6","deveco-cli":"a7f0d3186f9e9c356af605e3c8b98795ba759313"},
   "items": {
     "cli:cmd:device connect": {"status":"skip","reason":"Wireless HDC connection management stays with the host. MCP uses already connected targets."},
     "cli:cmd:device connect:arg:address": {"status":"skip","reason":"Wireless HDC connection management stays with the host. MCP uses already connected targets."},

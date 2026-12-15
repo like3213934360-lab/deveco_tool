@@ -1,10 +1,12 @@
 import crypto from "node:crypto";
+import { recordPart } from "../core/coordination.js";
+import { checkPrompt, preflightPoints, sending, task } from "./ui-task.js";
 import { setupCandidate } from "./agreements.js";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { captureDeviceFile, type LayoutInput } from "./device-resources.js";
 import { screenshot } from "./ui-media.js";
-import { withAgent, withGestureAgent } from "./ui-agent.js";
+import { hasDriver, withAgent, withGestureAgent } from "./ui-agent.js";
 import { setImmediate as yieldToLoop, setTimeout as delay } from "node:timers/promises";
 import { saveArtifact } from "../core/artifacts.js";
 import { config, assetRoot } from "../core/config.js";
@@ -474,6 +476,18 @@ function uiInput(a: Action): string[] {
   }
 }
 
+/** Use the existing native driver for common actions in a warm smart task. */
+function driverInput(a: Action) {
+  switch (a.action) {
+    case "click": return { api: "Driver.click", args: [a.x, a.y] };
+    case "double_click": return { api: "Driver.doubleClick", args: [a.x, a.y] };
+    case "long_click": return { api: "Driver.longClick", args: [a.x, a.y] };
+    case "drag":
+    case "swipe": return { api: "Driver." + a.action, args: [a.x, a.y, a.x2, a.y2, a.speed ?? 600], timeout: 30000 };
+    case "key": if (singleKey(a.key) === "Back") return { api: "Driver.pressBack", args: [] };
+  }
+}
+
 /** Mouse actions go through the uitest agent (Driver.mouse*), as uiInput has no mouse commands. */
 function mouseRequest(a: Extract<Action, { action: `mouse_${string}` }>): { api: string; args: unknown[] } {
   const point = (x: number, y: number) => ({ x, y });
@@ -572,10 +586,14 @@ trap 'if [ -n "$sleeper" ]; then kill "$sleeper" 2>/dev/null; fi; exit 1' TERM
 uinput -T -d ${x} ${y} || exit 1
 sleep ${(duration / 1000).toFixed(3)} &
 sleeper=$!
-wait "$sleeper" && uinput -T -u ${x} ${y}`;
+wait "$sleeper" || exit 1
+up=$(uinput -T -u ${x} ${y}) || exit 1
+printf '%s\\n' "$up"
+[ "$up" = "touch up ${x} ${y}" ] && echo UP > ${dir}/released`;
   let active = false;
   let preserveReceipt = false;
   try {
+    await recordPart("press", path.basename(dir));
     const setup = await shell(target, [`mkdir ${dir} && printf 'ready\\n'`], signal, 5000);
     invariant(setup.code === 0 && setup.stdout.trim() === "ready", "UI_ACTION_FAILED", "Could not reserve the remote press process");
     active = true;
@@ -602,6 +620,8 @@ uinput -T -u ${x} ${y}`;
         invariant(release.code === 0 && release.stdout.split(/\r?\n/).includes(`touch up ${x} ${y}`),
           "UI_ACTION_FAILED", "Could not stop the remote press and confirm touch release", { output: clip(release.stdout + release.stderr, 250) });
       } catch (cleanup) {
+        const activeTask = task();
+        if (activeTask) activeTask.touchInFlight = true;
         preserveReceipt = true;
         throw new ToolError("EFFECT_UNCERTAIN", "Interrupted press could still be active", { path: dir, cause: errorResult(error), cleanup: errorResult(cleanup) });
       }
@@ -611,12 +631,34 @@ uinput -T -u ${x} ${y}`;
     if (!preserveReceipt) {
       const cleaned = await shell(target, [`rm -rf ${dir} && printf 'removed\\n'`], undefined, 4000);
       invariant(cleaned.code === 0 && cleaned.stdout.trim() === "removed", "DEVICE_CLEANUP_FAILED", "Could not remove the remote press receipt", { path: dir });
+      await recordPart("press");
     }
   }
 }
 
 /** Shared by actions, batches and flows; observation alone stays read-only. */
 export async function acceptAgreements(target: string, signal?: AbortSignal, initial?: UiNode[], settleMs = 0, display?: number, ready?: (nodes: UiNode[]) => boolean) {
+  const current = task();
+  if (current) {
+    const nodes = initial ?? await dumpTree(target, signal, { display });
+    const decision = checkPrompt(nodes);
+    if (!decision) return { nodes, accepted: [] };
+    const point = center(decision);
+    await sending(target, false, async () => {
+      // A second prompt may have replaced the first during device verification.
+      // Recheck the requester and scope as well as the window and button location.
+      const fresh = await dumpTree(target, current.signal, { display });
+      const button = checkPrompt(fresh);
+      invariant(button && button.i === decision.i && treeSignature(fresh) === treeSignature(nodes),
+        "UI_PERMISSION_BLOCKED", "Consent prompt changed before dispatch", { action_sent: false });
+    });
+    requireInput(await shell(target, ["uitest", "uiInput", "click", String(point.x), String(point.y)], signal, 15000));
+    current.grantStage = "acknowledged";
+    invalidate(target);
+    const next = await dumpTree(target, signal, { display });
+    checkPrompt(next);
+    return { nodes: next, accepted: [{ text: decision.text.slice(0, 80), kind: "permission" }] };
+  }
   const { auto_accept_ui_agreements: agreements, auto_complete_ui_onboarding: onboarding } = config();
   if (!agreements && !onboarding) return { nodes: initial, accepted: [] as { text: string; kind: string }[] };
   const { resolveAgreements } = await import("./agreements.js");
@@ -691,7 +733,16 @@ function focusedEditor(nodes: UiNode[] | undefined, field: TextAction, before?: 
 export interface ActionObservation { window?: number; display?: number; nodes?: UiNode[]; manualSetup?: boolean; captureAfter?: boolean }
 
 export async function act(target: string, a: Action, signal?: AbortSignal, exactSnapshot = false, observation?: ActionObservation, untilVisible?: Selector) {
-  const prepared = observation?.nodes;
+  const current = task();
+  const prepared = observation?.nodes ?? (current ? await dumpTree(target, signal) : undefined);
+  if (current && prepared) {
+    current.check();
+    await current.checkFrame(prepared);
+    preflightPoints(prepared, a);
+    current.before ??= prepared;
+    current.touchInFlight = a.action === "long_click" ? a.durationMs === undefined :
+      ["drag", "swipe", "scroll", "fling", "pinch", "rotate", "mouse_drag", "mouse_long_click"].includes(a.action);
+  }
   if (observation) delete observation.nodes;
   invariant(a.window === undefined || windowActions.has(a.action), "INVALID_INPUT", `${a.action} cannot be scoped to a window`);
   invariant(a.display === undefined || a.window !== undefined, "INVALID_INPUT", "A display-scoped action requires a window");
@@ -704,7 +755,7 @@ export async function act(target: string, a: Action, signal?: AbortSignal, exact
   invariant(!inputWindow?.display || a.action !== "long_click" || a.durationMs === undefined, "CAPABILITY_UNAVAILABLE",
     "Custom press duration is unavailable on a secondary display; omit duration_ms to use its default");
   // Only the current caller can supply a display it already checked. Refs authorize one exact interaction.
-  const manualSetup = exactSnapshot || observation?.manualSetup;
+  const manualSetup = !!current || exactSnapshot || observation?.manualSetup;
   const consent = manualSetup || prepared ? { nodes: prepared, accepted: [] as { text: string; kind: string }[] }
     : await acceptAgreements(target, signal, undefined, 0, displayScope);
   const initial = scoped === undefined ? consent.nodes : undefined;
@@ -736,7 +787,11 @@ export async function act(target: string, a: Action, signal?: AbortSignal, exact
       invalidate(target);
       // UiTest waits for idle on dump. Count that read towards the setup window.
       const start = performance.now();
-      const next = input ? await dumpRaw(target, [], signal, input) : captured;
+      const next = input ? await dumpRaw(target, [], signal, input) : captured ?? (current ? await dumpTree(target, signal) : undefined);
+      if (current) {
+        current.stage = "acknowledged";
+        current.nodes = next;
+      }
       // A newly visible explicit goal ends speculative polling. Still process prompts on that
       // frame and evaluate the caller's actual wait/assert on the resulting observation.
       const arrived = initial && next && untilVisible && !untilVisible.xpath && !untilVisible.regex
@@ -756,12 +811,14 @@ export async function act(target: string, a: Action, signal?: AbortSignal, exact
       }
       signal?.throwIfAborted();
       if (nodes && observation && !exactSnapshot && scoped === observation.window && displayScope === observation.display) observation.nodes = nodes;
+      if (current && nodes) current.nodes = nodes;
       const editor = a.action === "input" && !a.append ? selectedEditor(nodes, a) : undefined;
       const inputState = editor && a.action === "input" ?
         { text_observation: editor.attributes?.text === a.text ? "matches" : "different_or_masked" } : {};
       return { ...result, ...inputState, ...(editorMoved && { editor_relocated: true }), ...(restoredFocus && { focus_restored: true }), ...(scroll ? { performed: "scroll", method: "bounded-swipe", motion } : {}), ...automaticResult(consent.accepted) };
     } catch (error) {
       if (input && !input.confirmed) throw error;
+      if (current) current.stage = "acknowledged";
       throw new ToolError("UI_OBSERVATION_FAILED", "Action completed but its subsequent UI observation failed", {
         action_completed: true, performed: scroll ? "scroll" : result.performed, ...automaticResult(consent.accepted), observation_error: errorResult(error),
       }, "Inspect the UI before repeating this action");
@@ -772,9 +829,19 @@ export async function act(target: string, a: Action, signal?: AbortSignal, exact
     const clear = a.action === "clear_text" || !a.append;
     invariant((a.x === undefined) === (a.y === undefined), "INVALID_INPUT", "Clearing needs both x,y or neither");
     const original = scoped === undefined ? initial : observation?.window === scoped ? prepared : undefined;
+    if (current && a.x !== undefined && !a.selector) {
+      const { x, y } = a;
+      const matches = original?.filter(n => usable(n) && isEditor(n) && n.rect && n.rect.x1 <= x && n.rect.x2 > x &&
+        n.rect.y1 <= y! && n.rect.y2 > y!);
+      const hit = matches?.[0];
+      invariant(matches?.length === 1 && hit?.key && hit.bundle, "UI_NOT_ACTIONABLE", "Point must identify one named editor");
+      a = { ...a, selector: { key: hit.key, bundle: hit.bundle } };
+    }
     const editor = selectedEditor(original, a);
+    let focused = editor?.focused ? editor : undefined;
     if (a.x !== undefined && !(inputWindow?.focused !== false && focusedEditor(original, a))) {
       const focus = ["uitest", "uiInput", "click", String(a.x), String(a.y), ...(inputWindow ? [String(inputWindow.display)] : [])];
+      await sending(target, true);
       requireInput(await shell(target, focus, signal, 15000));
       const setup = manualSetup ? { nodes: undefined, accepted: [] } : await acceptAgreements(target, signal, undefined, 1000, displayScope,
         editor ? nodes => nodes.some(n => isEditor(n) && n.focused) : undefined);
@@ -783,7 +850,7 @@ export async function act(target: string, a: Action, signal?: AbortSignal, exact
         const current = await requireActionWindow(target, scoped, signal, { display: displayScope });
         invariant(inputWindow?.pid === current.pid, "CONFLICT", "Window owner changed before keyboard input", { text_sent: false });
       }
-      if (setup.accepted.length || editor || (scoped !== undefined && a.selector)) {
+      if (current || setup.accepted.length || editor || (scoped !== undefined && a.selector)) {
         let nodes = scoped === undefined && setup.nodes ? setup.nodes : await dumpTree(target, signal, { window: scoped, display: displayScope });
         const returned = selectedEditor(nodes, a);
         // A completed IME guide can return to the app with focus on the root.
@@ -798,6 +865,8 @@ export async function act(target: string, a: Action, signal?: AbortSignal, exact
           nodes = await dumpTree(target, signal, { display: displayScope });
           restoredFocus = true;
         }
+        if (current) preflightPoints(nodes, { action: "type", text: "" });
+        focused = selectedEditor(nodes, a);
         const point = focusedEditor(nodes, a, editor);
         invariant(point, "UI_OBSERVATION_FAILED", "Cannot confirm the same focused editor after the keyboard appeared",
           { action_completed: false, focus_clicked: true, text_sent: false, focused_editors: nodes.filter(n => isEditor(n) && n.focused).length,
@@ -807,11 +876,22 @@ export async function act(target: string, a: Action, signal?: AbortSignal, exact
         if (editorMoved) a = { ...a, ...point };
       } else if (!setup.nodes) await delay(250, undefined, { signal });
     }
-    if (clear) await clearFocusedText(target, displayScope, signal);
+    const empty = current && a.action === "input" && focused?.focused && !focused.text &&
+      focused.attributes?.text === "" && focused.attributes?.originalText === "";
+    if (clear && !empty) {
+      await sending(target, !displayScope);
+      await clearFocusedText(target, displayScope, signal);
+      if (current && a.action === "input") {
+        const refreshed = await dumpTree(target, signal);
+        preflightPoints(refreshed, { action: "type", text: "" });
+        invariant(focusedEditor(refreshed, a, editor), "UI_STALE_REF", "Focused editor changed after clearing", { text_sent: false });
+      }
+    }
   }
   if (a.action === "clear_text") return completed({ performed: a.action });
   if (a.action === "long_click" && a.durationMs !== undefined) {
-    await timedLongClick(target, a.x, a.y, a.durationMs, signal);
+    await sending(target);
+    await timedLongClick(target, a.x, a.y, a.durationMs, current?.signal ?? signal);
     return { ...await completed({ performed: a.action, method: "uinput" }), duration_ms: a.durationMs };
   }
   if (a.action === "pinch" || a.action === "rotate") {
@@ -823,17 +903,46 @@ export async function act(target: string, a: Action, signal?: AbortSignal, exact
     const { tree, ...evidence } = await layoutScroll(target, a, signal, initial);
     return { ...await completed({ performed: a.action, method: "uitest-layout" }, undefined, tree), ...evidence };
   }
+  if (current && a.action === "type" && /[^\x20-\x7e]|['"`]/.test(a.text)) {
+    const editor = prepared?.find(n => isEditor(n) && n.focused && usable(n));
+    invariant(editor, "UI_NOT_ACTIONABLE", "A focused editor is required to paste exact text");
+    a = { action: "input", ...center(editor), text: a.text, append: true };
+  }
   if (a.action === "input" && /[^\x20-\x7e]|['"`]/.test(a.text)) {
     // uitest inputText drops non-ASCII (Chinese) text, and typed quotes go through the IME's smart
     // punctuation (' -> ‘’); the hypium agent pastes the exact text instead.
     const text = a.text, point = { x: a.x, y: a.y, ...(displayScope !== undefined ? { displayId: displayScope } : {}) };
-    await withAgent(target, signal, async (call, driver) => { await call("Driver.inputText", driver, [point, text, { paste: true }]); });
+    await withAgent(target, signal, async (call, driver) => {
+      if (current) {
+        const nodes = await dumpTree(target, signal);
+        preflightPoints(nodes, { action: "type", text: "" });
+        const editor = nodes.find(n => isEditor(n) && n.focused && usable(n));
+        invariant(editor?.rect && point.x >= editor.rect.x1 && point.x < editor.rect.x2 &&
+          point.y >= editor.rect.y1 && point.y < editor.rect.y2,
+          "UI_STALE_REF", "Focused editor moved before text input", { text_sent: false });
+      }
+      await sending(target);
+      await call("Driver.inputText", driver, [point, text, { paste: true }]);
+    });
     return completed({ performed: a.action, method: "uitest-agent-paste" });
   }
   if (a.action.startsWith("mouse_")) {
     const request = mouseRequest(a as Extract<Action, { action: `mouse_${string}` }>);
-    await withAgent(target, signal, async (call, driver) => { await call(request.api, driver, request.args); });
+    await withAgent(target, signal, async (call, driver) => { await sending(target); await call(request.api, driver, request.args); });
     return completed({ performed: a.action, method: "uitest-agent" });
+  }
+  if (current && scoped === undefined && hasDriver(target)) {
+    // The active driver already owns the connection. Reuse its native
+    // gesture calls and require a receipt before observing or continuing.
+    const request = driverInput(a);
+    if (request) {
+      await withAgent(target, signal, async (call, driver) => {
+        await sending(target);
+        const reply = await call(request.api, driver, request.args);
+        invariant(reply === null || reply === true, "UI_ACTION_FAILED", "UITest did not confirm input", { outcome: "unknown" });
+      }, request.timeout);
+      return completed({ performed: a.action, method: "uitest-agent" });
+    }
   }
   // One command string: hdc passes it to the device shell as-is, so deviceText()'s $(...) expands there.
   const args = uiInput(a);
@@ -852,14 +961,21 @@ export async function act(target: string, a: Action, signal?: AbortSignal, exact
   // tree, send the input and collect that tree in one request, just as for setup.
   const captureAfter = manualSetup ? observation?.captureAfter || scroll :
     config().auto_accept_ui_agreements || config().auto_complete_ui_onboarding;
+  await sending(target, true);
   if (!exactSnapshot && scoped === undefined && captureAfter) return completed({ performed: a.action }, command);
   requireInput(await shell(target, [command], signal, 30000));
   return completed({ performed: a.action });
 }
 
-/** Stable signature of what is on screen (type, text, bounds of labelled/interactive nodes). */
+export function stateful(n: UiNode) {
+  return !!(n.text || n.clickable || n.key || n.checkable || n.scrollable || n.long_clickable ||
+    n.checked != null || n.selected != null || n.focused != null || n.enabled != null);
+}
+
+/** Keep window identity, focus, usability and controls without labels in change evidence. */
 export function treeSignature(nodes: UiNode[]) {
-  const parts = nodes.filter((n) => n.text || n.clickable || n.key).map((n) => `${n.type}|${n.text}|${n.rect ? Object.values(n.rect).join(",") : ""}|${n.checked ?? ""}|${n.selected ?? ""}`);
+  const parts = nodes.filter(stateful).map(n => JSON.stringify([n.bundle, n.window, n.page, n.type, n.key, n.text, n.rect,
+    n.id, n.description, n.enabled, n.focused, n.checked, n.selected, n.visible, n.clickable, n.covered_by?.extent]));
   return crypto.createHash("sha1").update(parts.join("\n")).digest("hex").slice(0, 16);
 }
 
@@ -935,7 +1051,12 @@ async function layoutScroll(target: string, action: ContainerScroll, signal?: Ab
       invariant(!overlap, "UI_OCCLUDED", "Another control overlaps the gesture start", { gestures: sent, covered_by: overlap && describe(overlap) });
       const speed = action.speed ?? (action.to ? 1200 : 3000);
       pending = { command: ["uitest", "uiInput", "swipe", ...points.map(Math.round), speed].join(" "), confirmed: false };
-      tree = await dumpRaw(target, [], budget, pending);
+      preflightPoints(tree, { action: "swipe", x: points[0]!, y: points[1]!, x2: points[2]!, y2: points[3]! });
+      await sending(target);
+      const active = task();
+      if (active) active.touchInFlight = true;
+      try { tree = await dumpRaw(target, [], budget, pending); }
+      finally { if (active && pending.confirmed) active.touchInFlight = false; }
       sent++;
       pending = undefined;
     }
@@ -991,6 +1112,7 @@ async function twoFingerGesture(target: string, action: Extract<Action, { action
     for (const finger of [0, 1]) for (let step = 0; step < steps; step++) {
       await call("PointerMatrix.setPoint", matrix, [finger, step, points[finger]![step]]);
     }
+    await sending(target);
     invariant(await call("Driver.injectMultiPointerAction", driver, [matrix, speed]) === true,
       "UI_ACTION_FAILED", "UITest did not confirm multi-pointer injection");
     mark();
@@ -1037,6 +1159,7 @@ async function observeUntil<T>(target: string, timeoutMs: number, caller: AbortS
     scope?: UiScope; autoAccept?: boolean; observation?: ActionObservation; visible?: Selector; accepted?: AutomaticActions;
   }) {
   let initial = observation?.nodes;
+  if (task()) caller = caller ? AbortSignal.any([caller, task()!.signal]) : task()!.signal;
   const deadline = performance.now() + timeoutMs;
   const budget = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined;
   const signal = caller && budget ? AbortSignal.any([caller, budget]) : caller ?? budget;
@@ -1052,7 +1175,7 @@ async function observeUntil<T>(target: string, timeoutMs: number, caller: AbortS
       let nodes = initial ?? await (inspect ? inspect() : dumpTree(target, signal, scope));
       initial = undefined;
       signal?.throwIfAborted();
-      if (autoAccept && !observation?.manualSetup) {
+      if (autoAccept && (task() || !observation?.manualSetup)) {
         const consent = await acceptAgreements(target, signal, nodes, 0, scope.display);
         nodes = consent.nodes ?? nodes;
         accepted.push(...consent.accepted);
@@ -1109,12 +1232,18 @@ export async function resolveActionTargets(target: string, frame: ActionObservat
   selectors: Selector[], to: Selector | undefined, timeoutMs: number, signal: AbortSignal) {
   const { value } = await observeUntil(target, timeoutMs, signal, (nodes) => {
     const { matches, index } = firstMatches(nodes, selectors, true);
-    const hit = matches.length ? requireMatch(matches, selectors[index]!) : undefined;
+    const unique = (items: UiNode[], selector: Selector) =>
+      task() && (items.length !== 1 || !usable(items[0]!)) ? undefined : items.length ? requireMatch(items, selector) : undefined;
+    const hit = matches.length ? unique(matches, selectors[index]!) : undefined;
     const ends = to && select(nodes, to, true);
-    const end = to && ends?.length ? requireMatch(ends, to) : undefined;
+    const end = to && ends?.length ? unique(ends, to) : undefined;
     return { done: (!selectors.length || !!hit) && (!to || !!end), value: { hit, index, end } };
   }, { autoAccept: true, observation: frame, accepted });
   const missing = !value.hit && selectors.length ? selectors[0] : !value.end ? to : undefined;
+  if (missing && task() && frame.nodes) {
+    const candidates = select(frame.nodes, missing, true);
+    if (candidates.length) requireUsable(requireMatch(candidates, missing));
+  }
   if (missing) throw new ToolError("UI_NOT_FOUND", "No element matches the selector",
     { selector: missing, evidence: selectorEvidence(frame.nodes, missing), action_sent: false });
   return value;

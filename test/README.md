@@ -15,6 +15,7 @@
 | `npm run typecheck` | 产品及公共模块静态检查 |
 | `npm test` | 构建 + 全部离线 unit/integration（含 LSP 协议夹具、并发恢复、ZIP/知识包校验、热更新身份及构建代租约/打包）；并发 4，不连 SDK、设备或模型，不含外部 FFmpeg 套件 |
 | `npm run test:fonts` | 真实字体读取/安装/卸载；E2E_DIR、E2E_TARGET、E2E_FONT_FILE、E2E_FONT_NAME，必须是独占可卸载字体；缺少系统服务明确失败 |
+| `npm run test:ui-smart` | E2E_DIR、E2E_PROJECT、E2E_TARGET、E2E_DEVICE_KIND（usb 或 tcp）、E2E_ALIAS（同一台手机的另一条连接）、E2E_HDC 和 E2E_ABILITY。用专用签名工程 `com.devecomcp.*`，将 `test/fixtures/smart-page.ets` 作为 `entry/src/main/ets/pages/Index.ets` 构建并安装。需已解锁的主屏、Studio HOScrcpy 和本机 Chrome（可用 DEVECO_CHROME 指定 Chromium）。重启该测试应用，检查计数、表单、模拟授权提示、会话隔离、浏览器接管、随机图标和退出清理。会临时创建并删除回放流程，强制退出独立测试 MCP 并核实其资源回收。macOS 和 Linux 还用 `ps` 和 Chromium 的 `SingletonLock` 确认独立解码进程归属，强制结束它并核验只读重连。不会申请真实系统权限。 |
 | `npm run test:ui-checkpoints` | E2E_DIR、E2E_TARGET、E2E_DEVICE_KIND（usb 或 tcp）和已签名的专用 E2E_PROJECT。使用含 TapBox 计数器的 FullProbe 工程和支持 Inspector、UiTest 空闲等待的设备。应用须未安装。验证多帧总览、原图、裁剪、调试位置可用性、历史复核和设备调用计数，结束时卸载测试应用。 |
 | `npm run test:ui-selectors` | 指定应用上的 XPath/正则查找、断言和批量等待；E2E_DIR、E2E_TARGET、E2E_BUNDLE、E2E_ABILITY，可选 E2E_MODULE |
 | `npm run test:ui-displays` | 指定设备显示器的基础及扩展清单，对照设备的主屏尺寸；E2E_DIR、E2E_TARGET |

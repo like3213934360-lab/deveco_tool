@@ -32,5 +32,5 @@ description: 将本地 HTML 设计稿还原为鸿蒙 ArkUI，审查候选页面�
 ## 按验收目标取图
 
 - 检查已导入页面的主题和尺寸时，用 `project preview` 合并 `variants` 并传 `images=overview`。复查已存同尺寸画面用 `job read artifact_ids=[...] images=changes`。
-- 需真机还原度时用 `run build_run` 进入目标页。按主题、状态、密度和裁切范围对齐后，用 `ui visual` 传原稿与候选的 PNG 绝对路径 `reference_image`、`candidate_image`。默认比较灰度，颜色看原图。首帧评分用指定的 `score_script` 和对应主题 `score_layout`。未经授权勿覆盖基线。
+- 需真机还原度时用 `run build_run` 进入目标页。已知路径用 `ui act smart=auto` 和 `assert` 定位，陌生图标可用 `ui observe smart=frame` 看图，结束用原 `session_id` 调 `ui session session_op=stop`。投屏帧有缩放与压缩，像素比对另取原尺寸 PNG。按主题、状态、密度和裁切范围对齐后，用 `ui visual` 传原稿与候选的 PNG 绝对路径 `reference_image`、`candidate_image`。默认比较灰度，颜色看原图。首帧评分用指定的 `score_script` 和对应主题 `score_layout`。未经授权勿覆盖基线。
 - 需检查实际折叠形态时用 `ui layout` 传 `project` 和 `forms`，不传 `target/bundle/window/display`。内页用 `then_flow` 选无需必填变量的路径。对照 `viewport_vp`、控件树和截图，检查换行、折痕遮挡和可用宽度。分开报告预览、模拟器和真机结果。

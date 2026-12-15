@@ -9,6 +9,18 @@ function ensureJobs() {
 }
 async function waitResult(id: string, ms: number, signal: AbortSignal) {
   const status = await (await import("../core/jobs.js")).waitJob(id, ms, signal);
+  if (status.status === "succeeded" && (status.kind === "ui_frame" || status.kind === "flow_replay" && status.result?.frame)) {
+    const { session_id } = status.result;
+    try {
+      const picture = await (await import("../domains/ui-session.js")).presentJobFrame(session_id, id);
+      return { ...status, session_id, phase: status.result.phase, epoch: status.result.epoch, ...picture };
+    } catch (e) {
+      throw new ToolError("UI_FRAME_STALE", "Video evidence is no longer valid in this process",
+        { job_id: id, session_id, cause: errorResult(e),
+          ...(status.kind === "flow_replay" && { progress: status.result.progress, effect_verified: status.result.effect_verified }) },
+        "Request a new observation only. Do not replay any action.");
+    }
+  }
   if (status.kind !== "preview" || status.status !== "succeeded" || status.result?.closed === true) return status;
   const frames: { artifact_id?: string }[] = status.result?.frames ?? [];
   if (!frames.length && status.result?.complete === false && status.result.failures?.length) return status;
@@ -44,7 +56,7 @@ export async function startAndWait(kind: string, input: unknown, key: string | u
 
 export const jobTool = tool({
   name: "job",
-  focused: "wait(job_id) while running, never resubmit. Inspect needs_input and uncertain effects before resume. read: artifact_id or artifact_ids, line/limit, grep, images=changes. Local exports expire after 24h. metrics: time/bytes/RSS. release_idle: close idle workers. release_resource only for a confirmed dead owner.",
+  focused: "wait(job_id), never resubmit. Inspect needs_input and effects before resume. read artifact_id(s), line/limit, grep, images=changes. Exports expire in 24h. metrics, release_idle. release_resource only for confirmed dead owner.",
   title: "Jobs",
   description: `read: reuse saved artifacts offline. artifact_ids for one overview (≤12), images=changes for [before,after] of equal size. Single artifact_id + crop or line/limit, grep. Artifacts and tracked local exports expire after 24h. wait: 20000 ms (max ${MAX_WAIT_MS}), repeat while running. status/list/cancel. resume failed/interrupted/needs_input only after inspection (force=true retries uncertain steps). metrics: RPC time/bytes, HDC, captures/images, RSS and workers. release_idle: close idle workers only. resources: reservations. release_resource(resource,owner_pid): confirmed dead owner only, reconcile effects first.`,
   schema: z.object({

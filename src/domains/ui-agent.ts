@@ -1,3 +1,4 @@
+import { recordPart } from "../core/coordination.js";
 import { count } from "../core/metrics.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import crypto from "node:crypto";
@@ -46,21 +47,43 @@ export async function withAgentSession<T extends void | BatchStatus>(target: str
     }
     return result;
   } catch (error) { failure = error; throw error; }
-  finally {
-    const { socket, driver, remote, port, agent, completed } = session;
-    // The private process exits below. For a borrowed service, release only our own driver.
-    let release;
-    if (!agent && socket && !socket.destroyed && driver) {
-      try { await agentRpc(socket, "BackendObjectsCleaner", "", [driver], undefined, 3000); }
-      catch (error) {
-        release = new ToolError("DEVICE_CLEANUP_FAILED", "Could not release the UITest driver",
-          { completed, cleanup: errorResult(error), ...(failure ? { original: errorResult(failure) } : { action_completed: completed > 0 }) });
-      }
+  finally { await releaseSession(session, failure); }
+}
+
+async function releaseSession(session: Session, failure?: unknown) {
+  const { target } = session;
+  const { socket, driver, remote, port, agent, completed } = session;
+  // The private process exits below. For a borrowed service, release only our own driver.
+  let release;
+  if (!agent && socket && !socket.destroyed && driver) {
+    try { await agentRpc(socket, "BackendObjectsCleaner", "", [driver], undefined, 3000); }
+    catch (error) {
+      release = new ToolError("DEVICE_CLEANUP_FAILED", "Could not release the UITest driver",
+        { completed, cleanup: errorResult(error), ...(failure ? { original: errorResult(failure) } : { action_completed: completed > 0 }) });
     }
-    socket?.destroy();
-    if (remote || port || agent) await cleanupDevice(target, { files: remote ? [remote] : undefined, port, agent, completed }, release ?? failure);
-    if (release) throw release;
   }
+  socket?.destroy();
+  if (remote || port || agent) await cleanupDevice(target, {
+    files: remote ? [remote] : undefined, port, agent, completed,
+    released: key => { session[key === "files" ? "remote" : key] = undefined; },
+  }, release ?? failure);
+  if (remote || port || agent) await recordPart("agent");
+  if (release) throw release;
+}
+
+/** A video session has a single owner and at most one in-flight gesture.
+ * Keep its native driver across decisions, never across a disconnect. */
+export function liveDriver(target: string) {
+  const session: Session = { target, completed: 0 };
+  return {
+    async run<T>(signal: AbortSignal, work: () => Promise<T>) {
+      return sessions.run(session, async () => {
+        await prepareDriver(session, signal);
+        return work();
+      });
+    },
+    close: () => releaseSession(session),
+  };
 }
 
 const socketProbe = "grep -E '@uitest_socket[[:space:]]*$' /proc/net/unix";
@@ -80,11 +103,13 @@ async function connect(session: Session, signal?: AbortSignal) {
   const port = await localPort();
   await installForward(target, port, endpoint, signal, "UI_AGENT_CONNECTION");
   session.port = { local: port, endpoint };
+  await recordPart("agent", undefined, session.port);
   signal?.throwIfAborted();
   if (match[2] === "1") {
     const asset = unix ? "uitest_agent_v1.2.2.so" : "uitest_agent_v1.1.9.x86_64.so";
     const name = `deveco-agent-${crypto.randomBytes(8).toString("hex")}.so`;
     session.remote = "/data/local/tmp/" + name;
+    await recordPart("agent", name, session.port);
     const sent = await hdc(["-t", target, "file", "send", path.join(assetRoot, "resources/native/hypium", asset), session.remote], signal, 30000);
     invariant(fileTransferCompleted(sent), "UI_AGENT_START", "Cannot confirm UITest extension transfer");
     session.agent = name;
@@ -120,6 +145,21 @@ async function driverFor(session: Session, signal?: AbortSignal, rpcMs?: number)
     session.driver = driver;
   }
   return { call, driver: session.driver };
+}
+
+/** Warm a driver only where multiple reads amortize the daemon startup. */
+export function shouldWarmDriver(target: string, steps: number) {
+  // A network upload costs more than the two reads it can save on a short sequence.
+  return steps >= (target.includes(":") ? 3 : 2);
+}
+
+export async function prepareDriver(session: Session, signal: AbortSignal) {
+  await driverFor(session, signal);
+}
+
+export function hasDriver(target: string) {
+  const session = sessions.getStore();
+  return session?.target === target && !!session.driver;
 }
 
 export function withAgent(target: string, signal: AbortSignal | undefined, fn: (call: AgentCall, driver: string) => Promise<void>, rpcMs?: number) {

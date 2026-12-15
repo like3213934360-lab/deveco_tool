@@ -83,7 +83,11 @@ export async function startJob<I>(kind: string, input: I, key?: string, signal?:
   // Snapshot before awaiting the database. Preview samples are execution-only, including
   // per-variant samples. Their canonical digest still binds a request_key to one intent.
   const snapshot = JSON.stringify(input);
-  const payload = kind === "preview" ? JSON.stringify(input, (name, value) =>
+  const smartFlow = kind === "flow_replay" && (input as { smart?: string }).smart;
+  const payload = smartFlow ? JSON.stringify(input, (name, value) =>
+    (name === "variables" || name === "grant") && value !== undefined
+      ? { sha256: crypto.createHash("sha256").update(canonicalJson(value)).digest("hex") } : value)
+    : kind === "preview" ? JSON.stringify(input, (name, value) =>
     name === "data" && value !== undefined
       ? { sha256: crypto.createHash("sha256").update(canonicalJson(value)).digest("hex") } : value) : snapshot;
   const id = `j_${Date.now().toString(36)}${crypto.randomBytes(3).toString("hex")}`;
@@ -132,11 +136,13 @@ function execute(id: string, temporaryInput?: string) {
   running.set(id, handle);
   const done = (async () => {
     let outputs: Record<string, any> = {};
+    let privateFlow = false;
     try {
       const current = await row(id);
       const definition = definitions.get(current.kind);
       invariant(definition, "INTERNAL", `Job kind ${current.kind} is not registered`);
       const input = JSON.parse(temporaryInput ?? current.input);
+      privateFlow = current.kind === "flow_replay" && !!input.smart;
       outputs = JSON.parse(current.outputs);
       // A resume claims the job and clears the previous attempt's visible state atomically.
       if (current.status === "queued") await update(id, { status: "running" });
@@ -190,6 +196,11 @@ function execute(id: string, temporaryInput?: string) {
       });
     } catch (error) {
       const failure = errorResult(error);
+      if (privateFlow && failure.details) {
+        const { session_id, progress, failed_step, stopped_at, completed_steps, action_completed, cause } = failure.details;
+        failure.details = { session_id, progress, failed_step, stopped_at, completed_steps, action_completed,
+          ...(!!cause && { reason: (cause as { code?: string }).code }) };
+      }
       const shutdown = (controller.signal.reason as ToolError | undefined)?.code === "SHUTDOWN";
       const status: JobStatus = shutdown ? "interrupted" : failure.code === "EFFECT_UNCERTAIN" ? "needs_input" : controller.signal.aborted ? "cancelled" : "failed";
       await update(id, { status, error: JSON.stringify(failure), outputs: JSON.stringify(outputs) });
@@ -369,6 +380,7 @@ export async function jobStatus(id: string, detail = false) {
     recent_events: events.reverse().map((e) => e.message),
     ...("outputs" in current ? publicDetail(current, result) : {}),
   };
+  if (!live && current.status !== "succeeded" && await liveInput(current)) return { ...base, resume_blocked: liveReason };
   if (current.status === "needs_input" || current.status === "interrupted") {
     if (await transientPreview(current)) return { ...base, resume_blocked: transientReason };
     return { ...base, next: { tool: "job", action: "resume", job_id: id } };
@@ -412,6 +424,14 @@ export async function cancelJob(id: string) {
   return jobStatus(id);
 }
 
+const liveReason = "Observation and smart flow jobs cannot replay inputs. Inspect the original session and resume only verified progress.";
+async function liveInput(current: JobState) {
+  if (current.kind === "ui_frame") return true;
+  if (current.kind !== "flow_replay") return false;
+  const row = (await database()).prepare("SELECT input FROM jobs WHERE id=?").get(current.id) as { input: string };
+  return !!JSON.parse(row.input).smart;
+}
+
 const transientReason = "Preview samples and live sessions cannot be resumed. Submit a new preview with its original inputs.";
 async function transientPreview(current: JobState) {
   if (current.kind !== "preview") return false;
@@ -425,6 +445,7 @@ export async function resumeJob(id: string, force = false) {
   invariant(!running.has(id) && !launching.has(id), "CONFLICT", "Job is already running");
   invariant(["interrupted", "needs_input", "failed"].includes(current.status), "INVALID_INPUT", `Job is ${current.status}; only interrupted, needs_input or failed jobs can resume`);
   invariant(definitions.has(current.kind), "INVALID_INPUT", `Job kind ${current.kind} is not registered`);
+  invariant(!await liveInput(current), "INVALID_INPUT", liveReason);
   invariant(!await transientPreview(current), "INVALID_INPUT", transientReason);
   launching.add(id);
   try {

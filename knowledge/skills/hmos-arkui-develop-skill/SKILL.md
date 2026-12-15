@@ -18,6 +18,7 @@ description: 编写或修改鸿蒙 ArkTS 与 ArkUI 页面、组件、布局和�
 - 单页连续调整用 `session=open`，同一实例、工程和产品下用 `session_id` 继续。未改码用 `session=continue` 和 `preview_steps`。改码后直接 `session=refresh images=overview`，对照前后画面并换用返回的新 ID。刷新重编并重放累计成功的点击、尺寸调整，最多 10 步，不恢复内存。结束用 `session=close` 和最新 ID。
 - 点击唯一可见、启用且默认命中区的 Button 优先用 `{op:"tap",id:"save"}` 对应 `.id("save")`，重放时重新定位。坐标点击只用于明确的固定点。核对 `frames[].layout` 的 `geometry_count`、`review`、`unverified` 并看图。预览默认保存末帧和异常帧。用 `job read` 加 `artifact_id` 和 `crop` 放大细节，无需重编。
 - 改公共组件后要检查受影响的注册页面，用 `project action=verify files=[...]`，看 `result.verdict` 和 `result.coverage`。只检查源码用 `code action=check files=[...]`。仅构建用 `project action=build`。需验证设备交互或系统能力用 `run action=build_run` 复现。构建和部署已含改动文件预检，无需重复。按需选用，预览不能证明业务结果。
+- 真机交互用 `ui act smart=auto`，把 `.id("save")` 写成 `selector:{key:"save"}`，等待 `state=actionable` 后点击。核对 `after.states` 里的焦点、启用或选中变化，再用 `assert` 验证目标。无标签入口按 `hmos-ui-verification` 取图。
 
 ## 查 API 和编译约束
 

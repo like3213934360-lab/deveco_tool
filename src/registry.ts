@@ -27,7 +27,7 @@ export interface ToolDef<S extends z.ZodType = z.ZodType> {
 
 export function tool<S extends z.ZodType>(def: ToolDef<S>): ToolDef<S> {
   const prefix = def.params ? "Required: action=<operation>. " : "";
-  return { ...def, description: prefix + def.description, focused: def.focused && prefix + def.focused };
+  return { ...def, description: prefix + def.description, focused: def.focused && (def.params ? "action required. " : "") + def.focused };
 }
 
 /** Shared field helpers keep descriptions consistent across tools. */

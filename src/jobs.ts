@@ -36,6 +36,12 @@ singleStepJob<{ target: string; files?: string[]; replace?: boolean; user?: numb
   return (await import("./domains/device.js")).install(ctx.input.target, ctx.input.files ?? [], ctx.signal, ctx.input.replace ?? true, ctx.input);
 }, once);
 
+// Only identifiers and timings are durable. JPEG and UI content live in the owning session.
+singleStepJob<import("./domains/ui-video.js").FrameRequest>("ui_frame", "observe", async ({ input, signal, job_id }) => {
+  const { session_id, frame, video, phase, epoch, reconnects } = await (await import("./domains/ui-session.js")).observeLive(input, signal, job_id);
+  return { session_id, frame, video, phase, epoch, reconnects };
+}, once);
+
 const formDomain = () => import("./domains/forms.js");
 type UiActInput = Parameters<(typeof import("./tools/ui.js"))["uiTool"]["handler"]>[0];
 for (const [kind, id] of [["ui_long_press", "press"], ["ui_scroll", "scroll"]] as const) singleStepJob<UiActInput>(kind, id, async ({ input, signal }) =>
@@ -520,13 +526,28 @@ defineJob<RunInput>({ kind: "deploy", steps: runSteps(false), summarize: runSumm
 singleStepJob<Parameters<typeof import("./domains/ark-debug.js").startArkDebug>[0]>("ark_debug_start", "start", async (ctx) =>
   (await import("./domains/ark-debug.js")).startArkDebug(ctx.input, ctx.signal, ctx.job_id), once);
 
-singleStepJob<{ project: string; target?: string; id: string; variables: Record<string, string>; manual_setup?: boolean; repair: boolean; snapshot?: boolean }>("flow_replay", "replay", async (ctx) => {
+singleStepJob<import("./domains/ui-task.js").TaskInput & { project: string; target?: string; id: string; variables: Record<string, string>; manual_setup?: boolean; repair: boolean; snapshot?: boolean }>("flow_replay", "replay", async (ctx) => {
   const { resolveTarget, deviceInfo } = await import("./domains/device.js");
   const { replayFlow } = await import("./domains/flows.js");
   const target = await resolveTarget(ctx.input.target, ctx.signal);
   const info = ctx.input.snapshot ? await deviceInfo(target, ctx.signal) : undefined;
   const screen = info && { w: info.screen.width, h: info.screen.height };
-  const result = await replayFlow(ctx.input.project, ctx.input.id, target, ctx.input.variables, { manualSetup: ctx.input.manual_setup, repair: ctx.input.repair, snapshot: ctx.input.snapshot, screen }, ctx.signal, ctx.log);
+  const replay = () => replayFlow(ctx.input.project, ctx.input.id, target, ctx.input.variables,
+    { manualSetup: ctx.input.manual_setup, repair: ctx.input.repair, snapshot: ctx.input.snapshot, screen }, ctx.signal, ctx.log);
+  const smart = async () => {
+    const { smartRun, observeLive } = await import("./domains/ui-session.js");
+    const result = await smartRun(target, ctx.input, [], ctx.signal, replay);
+    // Only the caller's checks and progress belong in the journal. Never persist matched UI content.
+    const receipt = { flow: result.flow, passed: result.passed, effect_verified: result.effect_verified, steps: result.steps,
+      repaired: result.repaired, progress: result.progress, assertion: result.assertion ? { passed: result.effect_verified } : null,
+      ...("session_id" in result && { session_id: result.session_id }) };
+    if (!("prepare_frame" in result && result.prepare_frame)) return receipt;
+    try {
+      const { frame, phase, epoch, video, reconnects } = await observeLive({ target, session_id: result.session_id, epoch: result.epoch }, ctx.signal, ctx.job_id);
+      return { ...receipt, frame, phase, epoch, video, reconnects };
+    } catch (e) { return { ...receipt, observation_error: errorResult(e) }; }
+  };
+  const result = ctx.input.smart ? await smart() : await replay();
   if (!info) return result;
   try {
     const { visualCheck } = await import("./domains/visual.js");

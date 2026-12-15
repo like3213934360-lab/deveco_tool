@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { EventEmitter, once, on } from "node:events";
+import { WebSocket } from "ws";
 import path from "node:path";
 import { after, test } from "node:test";
 import { importFixture } from "../support/bundle.mjs";
 import { temporaryDirectory } from "../support/workspace.mjs";
 
 const work = temporaryDirectory("deveco-sessions-"), bundle = path.join(work, "sessions.mjs");
-const { SessionPool, PreviewSessions, closeAllSessions, operationResources, projectResource } = await importFixture(bundle, { stdin: {
-  contents: 'export * from "./src/core/sessions.ts"; export * from "./src/domains/preview-session.ts"; export { operationResources, projectResource } from "./src/core/operations.ts";',
+const { MirrorView, SessionPool, PreviewSessions, closeAllSessions, operationResources, projectResource } = await importFixture(bundle, { stdin: {
+  contents: 'export { MirrorView } from "./src/domains/mirror-view.ts"; export * from "./src/core/sessions.ts"; export * from "./src/domains/preview-session.ts"; export { operationResources, projectResource } from "./src/core/operations.ts";',
   resolveDir: process.cwd(),
 } });
 after(() => fs.rmSync(work, { recursive: true, force: true }));
@@ -169,4 +171,105 @@ test("preview reserves external modules across all products, closing still works
   assert.deepEqual(keys.sort(), [project, path.join(work, "phone"), path.join(work, "pad")].map(projectResource).sort());
   fs.writeFileSync(profile, "{");
   assert.deepEqual((await reserve({ session: "close" })).keys, [projectResource(project)]);
+});
+
+test("loopback viewer rejects foreign origins, reused and stale tickets, and read-only commands", async t => {
+  let epoch = 1, commands = 0, lost = 0;
+  const events = new EventEmitter();
+  const view = new MirrorView({ state: () => ({ epoch, owner: "mcp", busy: false }),
+    handle: async () => { commands++; }, lost: () => { lost++; events.emit("lost"); } }, async () => 0, assert.fail);
+  await view.listen();
+  t.after(() => view.close());
+  const endpoint = ticket => "ws://" + new URL(ticket).host + "/video";
+  const open = async (ticket, accepted) => {
+    const socket = new WebSocket(endpoint(ticket), { origin: new URL(ticket).origin });
+    const limit = AbortSignal.timeout(3000);
+    await once(socket, "open", { signal: limit });
+    const ready = once(socket, accepted ? "message" : "close", { signal: limit });
+    socket.send(JSON.stringify({ token: new URL(ticket).hash.slice(1) }));
+    const [reply] = await ready;
+    if (accepted) assert.equal(JSON.parse(reply).interactive, accepted === "interactive");
+    return socket;
+  };
+  const ticket = view.ticket("viewer");
+  const denied = new WebSocket(endpoint(ticket), { origin: "https://example.invalid" });
+  await once(denied, "error", { signal: AbortSignal.timeout(3000) });
+  const reader = await open(ticket, "viewer");
+  await open(ticket, false);
+  const removed = once(reader, "close", { signal: AbortSignal.timeout(3000) });
+  reader.send(JSON.stringify({ event: "takeover", epoch }));
+  await removed;
+  assert.equal(commands, 0);
+  const stale = view.ticket("interactive");
+  epoch++;
+  await open(stale, false);
+  const control = await open(view.ticket("interactive"), "interactive");
+  const signal = AbortSignal.timeout(3000);
+  const closed = once(control, "close", { signal });
+  const disconnected = once(events, "lost", { signal });
+  control.send(JSON.stringify({ event: "act", epoch: epoch - 1, seq: 1, step: { op: "click", x: 1, y: 1 } }));
+  await Promise.all([closed, disconnected]);
+  assert.equal(commands, 0);
+  assert.equal(lost, 1);
+});
+
+test("a late viewer catches up on a static 25-frame sequence without overflowing the decoder or asking the phone to redraw", async t => {
+  const view = new MirrorView({ state: () => ({ epoch: 1, owner: "mcp", busy: false }) }, async () => 0, assert.fail);
+  await view.listen();
+  t.after(() => view.close());
+  view.push({ type: 7, pts: 1, data: Buffer.alloc(10) });
+  for (let i = 1; i <= 25; i++) view.push({ type: i === 1 ? 5 : 1, pts: 1000 + i, data: Buffer.alloc(100) });
+  const ticket = new URL(view.ticket("viewer"));
+  const socket = new WebSocket("ws://" + ticket.host + "/video", { origin: ticket.origin });
+  const limit = AbortSignal.timeout(4000);
+  await once(socket, "open", { signal: limit });
+  const messages = on(socket, "message", { signal: limit });
+  socket.send(JSON.stringify({ token: ticket.hash.slice(1) }));
+  assert.equal(JSON.parse((await messages.next()).value[0]).interactive, false);
+  for (let i = 1; i <= 25; i++) {
+    const [data, binary] = (await messages.next()).value;
+    assert.ok(binary);
+    assert.equal(data.readUInt32BE(), i);
+    // Limit the consumer, as a real decoder does when opening a sleeping tab.
+    if (i % 4 === 0 || i === 25) socket.send(JSON.stringify({ event: "draw", seq: i }));
+  }
+  const closed = once(socket, "close", { signal: limit });
+  socket.close();
+  await closed;
+  await messages.return();
+  assert.equal(view.stats.key_requests, 0);
+  assert.equal(view.stats.dropped, 0);
+  assert.equal(view.stats.visible_draws, 7);
+  assert.ok(view.stats.max_queue_bytes <= 2 * 1024 * 1024);
+});
+
+test("a delayed video packet invalidates old bindings and a slow decoder needs a fresh key frame", async t => {
+  const view = new MirrorView({ state: () => ({ epoch: 1, owner: "mcp", busy: false }) }, async () => 0, assert.fail);
+  await view.listen();
+  t.after(() => view.close());
+  const ticket = new URL(view.ticket("decoder"));
+  const socket = new WebSocket("ws://" + ticket.host + "/video", { origin: ticket.origin });
+  const limit = AbortSignal.timeout(4000);
+  await once(socket, "open", { signal: limit });
+  const messages = on(socket, "message", { signal: limit });
+  t.after(() => messages.return());
+  socket.send(JSON.stringify({ token: ticket.hash.slice(1) }));
+  await messages.next();
+  const send = (type, pts) => view.push({ type, pts, data: Buffer.alloc(32000) });
+  view.push({ type: 7, pts: 2, data: Buffer.alloc(20) });
+  send(5, 50);
+  assert.equal((await messages.next()).value[0].readUInt32BE(), 1);
+  assert.equal(view.metadata(1).pts, 50);
+  send(1, 25);
+  assert.equal(view.stats.stale_packets, 1);
+  assert.equal(view.metadata(1), undefined);
+  send(1, 60);
+  send(5, 80);
+  assert.equal((await messages.next()).value[0].readUInt32BE(), 3);
+  for (let i = 1; i <= 150; i++) send(1, 80 + i);
+  assert.ok(view.stats.dropped > 0);
+  assert.ok(view.stats.max_queue_bytes <= 2 * 1024 * 1024);
+  assert.ok(view.queueBytes <= 2 * 1024 * 1024);
+  assert.equal(view.metadata(3), undefined);
+  assert.equal(view.stats.drawn, 0);
 });

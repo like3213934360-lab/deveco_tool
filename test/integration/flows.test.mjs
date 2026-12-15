@@ -8,9 +8,26 @@ import { workspace } from "../support/workspace.mjs";
 
 const temporary = workspace("flows"), out = temporary.directory;
 process.env.DEVECO_STATE_DIR = out;
+process.env.DEVECO_COORDINATION_DIR = path.join(out, "coordination");
 const bundle = path.join(out, "flows.mjs");
-const flows = await importFixture(bundle, { stdin: { contents: `export * from ${JSON.stringify(path.resolve("src/domains/flows.ts"))};export {closeDatabase,kvGet,kvSet} from ${JSON.stringify(path.resolve("src/core/db.ts"))};export {stopCleanup} from ${JSON.stringify(path.resolve("src/core/artifacts.ts"))};`, resolveDir: process.cwd() } });
-after(async () => { await flows.stopCleanup(); flows.closeDatabase(); temporary.remove(); });
+const flows = await importFixture(bundle, {
+  stdin: { contents: `
+    export * from "./src/domains/flows.ts";
+    export { closeDatabase, kvGet, kvSet } from "./src/core/db.ts";
+    export { stopCleanup } from "./src/core/artifacts.ts";
+    export { closeCoordination, resourceStatus } from "./src/core/coordination.ts";
+    export { withOperation } from "./src/core/operations.ts";
+    export { invokeTool } from "./src/server.ts";
+  `, resolveDir: process.cwd() },
+  plugins: [{ name: "offline-target", setup(build) {
+    build.onResolve({ filter: /\/device\.js$/ }, ({ importer }) =>
+      path.basename(importer) === "operations.ts" ? { path: "target", namespace: "offline" } : undefined);
+    build.onLoad({ filter: /.*/, namespace: "offline" }, () => ({
+      contents: 'export function resolveTarget(target) { if (!target) throw Error("Unexpected device lookup"); return target; }',
+    }));
+  } }],
+});
+after(async () => { await flows.stopCleanup(); await flows.closeCoordination(); flows.closeDatabase(); temporary.remove(); });
 
 const loginFlow = {
   version: 2,
@@ -28,6 +45,55 @@ const loginFlow = {
   ],
   assert: { visible: { text: "首页", text_match: "contains" }, timeoutMs: 5000 },
 };
+
+test("a live build permits flow inspection but excludes writers before any device action", async () => {
+  const project = fs.mkdtempSync(path.join(out, "building-"));
+  const { id } = loginFlow, target = "offline-target", signal = AbortSignal.timeout(5000);
+  await flows.writeFlow(project, loginFlow);
+  const flow = input => flows.invokeTool("ui_flow", { project, ...input }, signal);
+  const acquired = Promise.withResolvers(), release = Promise.withResolvers();
+  const build = flows.withOperation("job:build", { project }, signal, async () => {
+    acquired.resolve();
+    await release.promise;
+  });
+  try {
+    await Promise.race([acquired.promise, build]);
+    const held = await flows.resourceStatus();
+    assert.ok(held.some(r => r.operation === "job:build" && r.owner_alive && r.resource.startsWith("project:")));
+    assert.deepEqual((await flow({ action: "list" })).flows.map(f => f.id), [id]);
+    assert.deepEqual(await flow({ action: "show", id }), loginFlow);
+    assert.equal((await flow({ action: "check", id })).flows[0].valid, true);
+    await flows.withOperation("ui_flow", { action: "check", project, id, target }, signal, async () => {
+      assert.ok((await flows.resourceStatus()).some(r => r.resource === "device:" + target));
+    });
+    const busy = e => {
+      assert.equal(e.code, "RESOURCE_BUSY");
+      assert.equal(e.details.operation, "job:build");
+      assert.equal(e.details.owner_alive, true);
+      assert.match(e.hint, /job:build/);
+      assert.doesNotMatch(e.hint, /release_resource/);
+      return true;
+    };
+    await assert.rejects(flow({ action: "delete", id }), busy);
+    for (const [name, input] of [
+      ["ui_flow", { action: "record", project, id }],
+      ["ui_flow", { action: "stop", project, discard: true }],
+      ["job:flow_replay", { project, id, repair: false }],
+      ["job:flow_replay", { project, id, repair: true }],
+      ["ui", { action: "act", steps: [{ op: "click", selector: { key: "Login" } }], assert: loginFlow.assert, save_flow: { project, id } }],
+    ]) {
+      await assert.rejects(flows.withOperation(name, { target, ...input }, signal,
+        () => assert.fail("The device handler must not run while the project is reserved")), busy);
+    }
+    assert.deepEqual(await flows.resourceStatus(), held);
+    assert.deepEqual(flows.readFlow(project, id), loginFlow);
+  } finally {
+    release.resolve();
+    await build;
+  }
+  assert.deepEqual(await flow({ action: "delete", id }), { deleted: id });
+  assert.deepEqual(await flows.resourceStatus(), []);
+});
 
 test("native flow files load, list and preserve selectors and step metadata", async (t) => {
   const project = fs.mkdtempSync(path.join(out, "proj-"));

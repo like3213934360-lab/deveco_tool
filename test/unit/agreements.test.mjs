@@ -5,7 +5,7 @@ import { after, test } from "node:test";
 import { importFixture } from "../support/bundle.mjs";
 import { temporaryDirectory } from "../support/workspace.mjs";
 const work = temporaryDirectory("agreements"), bundle = path.join(work, "agreements.mjs");
-const { agreementAction, onboardingAction, automaticResult, resolveAgreements } = await importFixture(bundle, { entryPoints: [path.resolve("src/domains/agreements.ts")] });
+const { agreementAction, onboardingAction, automaticResult, resolveAgreements, permissionDecision } = await importFixture(bundle, { entryPoints: [path.resolve("src/domains/agreements.ts")] });
 after(() => fs.rmSync(work, { recursive: true, force: true }));
 const n = (i, text, type = "Text", extra = {}) => ({ i, parent: null, text, type, rect: { x1: 0, y1: i * 50, x2: 400, y2: i * 50 + 40 }, window: "front", bundle: "arbitrary.app", visible: true, checked: null, ...extra });
 const dialog = (body, accept, extra = {}) => [n(0, body), n(1, "不同意", "Button"), n(2, accept, "Button", extra)];
@@ -126,4 +126,41 @@ test("guide chains are bounded and configuration independently controls consent 
     const result = await resolveAgreements(nodes, { ...options, read: async () => [], click: async () => assert.fail("disabled handler clicked") });
     assert.deepEqual(result.accepted, []);
   }
+});
+
+test("smart grants are explicit, one app and one exact permission and duration", () => {
+  const app = "arbitrary.app", system = "com.ohos.permissionmanager";
+  const grant = { source: "user", bundle: app, permission: "ohos.permission.CAMERA", scope: "once", expires_at: 6000 };
+  const decide = (nodes, fields) => permissionDecision(nodes, { ...grant, ...fields }, 5000);
+  const prompt = (body = "允许访问相机吗？", button = "仅本次允许") =>
+    [n(1, body), n(2, "不允许", "Button"), n(3, button, "Button", { clickable: true })];
+  const nodes = prompt();
+  assert.equal(decide(nodes).node, nodes[2]);
+  assert.equal(permissionDecision(nodes).allowed, false);
+  for (const invalid of [{ bundle: "other" }, { scope: "always" }, { permission: "ohos.permission.LOCATION" },
+      { source: "recording" }, { expires_at: 5000 }, { expires_at: 605001 }])
+    assert.equal(decide(nodes, invalid).allowed, false);
+  for (const button of ["使用时允许", "始终允许", "允许", "Allow all"])
+    assert.equal(decide(prompt(undefined, button)).allowed, false, button);
+  for (const body of ["允许访问相机和麦克风", "是否允许获取位置", "允许访问相机及其他权限", "允许访问相机并付款",
+      "Allow camera and files", "Allow camera, notifications", "Camera permission and privacy agreement"])
+    assert.equal(decide(prompt(body)).allowed, false, body);
+  const native = nodes.map(node => ({ ...node, bundle: system }));
+  assert.equal(decide(native).reason, "requester_unverified");
+  native[0].attributes = { requestingBundle: app, permissionName: grant.permission };
+  assert.equal(decide(native).node, native[2]);
+  for (const bundle of ["another.permissionmanager", "com.ohos.permissionmanager.other", "example.grantpermission"]) {
+    const imitation = native.map(node => ({ ...node, bundle }));
+    assert.equal(decide(imitation).reason, "requester_unverified");
+  }
+  native[1].attributes = { requestBundleName: "different.app" };
+  assert.equal(decide(native).allowed, false);
+  for (const extra of [{ checked: true }, { selected: true }])
+    assert.equal(decide([nodes[0], { ...nodes[1], ...extra }, nodes[2]]).allowed, false);
+  for (const extra of [{ enabled: false }, { covered_by: { node: 9 } }, { window: "behind" }])
+    assert.equal(decide([...nodes.slice(0, 2), { ...nodes[2], ...extra }])?.allowed ?? false, false);
+  assert.equal(decide([...nodes, { ...nodes[2], i: 4 }]).allowed, false);
+  assert.equal(decide([...nodes, ...nodes.map(node => ({ ...node, window: "other" }))]).allowed, false);
+  assert.equal(decide(dialog("用户协议及隐私政策", "同意")).allowed, false);
+  assert.equal(decide([n(1, "ordinary screen")]), undefined);
 });

@@ -14,7 +14,9 @@ process.env.DEVECO_STATE_DIR = path.join(out, "state");
 const src = (f) => JSON.stringify(path.join(root, "src", f));
 const entry = path.join(out, "entry.ts");
 fs.writeFileSync(entry, [
-  `export { screenDiff, stepAction, visibleLabels } from ${src("domains/uibatch.ts")};`,
+  `export { progressSignature } from ${src("domains/ui-session.ts")};`,
+  `export { treeSignature } from ${src("domains/ui.ts")};`,
+  `export { screenDiff, stepAction, visibleLabels, nextControls } from ${src("domains/uibatch.ts")};`,
   `export { diffSources, importersOf, sourceIdentity, analysisInputs, changedSources, comparePreflight, rememberSources } from ${src("domains/preflight.ts")};`,
   `export { closeDatabase } from ${src("core/db.ts")};`,
   `export { closeAllSessions } from ${src("core/sessions.ts")};`,
@@ -114,6 +116,25 @@ test("screenDiff: a dialog over the page is an update, a toggle is a state chang
   assert.equal(s.kind, "state");
   assert.deepEqual([s.added, s.removed], [[], []]);
   assert.deepEqual(m.screenDiff(page, page), { changed: false, added: [], removed: [], kind: "none" });
+});
+
+test("continuing a task ignores only a passive status clock tick and never relaxes frame validation", () => {
+  const node = { bundle: "com.ohos.sceneboard", window: "bar", focused: false, clickable: false };
+  const time = minute => [
+    { ...node, i: 0, parent: null, key: "StatusBarBridgeView", text: "" },
+    { ...node, i: 1, parent: 0, type: "Row", text: "14, :, " + minute },
+    { ...node, i: 2, parent: 1, type: "Text", text: minute },
+  ];
+  const before = time("58"), after = time("59");
+  assert.equal(m.progressSignature(before), m.progressSignature(after));
+  assert.notEqual(m.treeSignature(before), m.treeSignature(after));
+  for (const attrs of [{ bundle: "example.app" }, { focused: true }, { clickable: true }]) {
+    const change = nodes => nodes.map(n => ({ ...n, ...attrs }));
+    assert.notEqual(m.progressSignature(change(before)), m.progressSignature(change(after)));
+  }
+  for (const change of [{ window: "other" }, { text: "Allow once" }, { enabled: false }, { covered_by: { extent: "full" } }])
+    assert.notEqual(m.progressSignature(before), m.progressSignature([...after.slice(0, 2), { ...after[2], ...change }]));
+  assert.notEqual(m.progressSignature(before.slice(1)), m.progressSignature(after.slice(1)));
 });
 
 test("screenDiff: output is bounded (10 per side + counts)", () => {
@@ -1035,4 +1056,40 @@ test("ArkUI synthesis preserves the DOM reading order of text around hidden and 
     const actual = [...code.matchAll(/Text\("(\w+)"\)/g)].map(hit => hit[1]);
     assert.deepEqual(actual, [...expected, ...expected], `hidden mask ${hidden}`);
   }
+});
+
+test("smart UI distinguishes four state changes, unlabeled controls, duplicate names and foreground loss", () => {
+  const rect = [0, 0, 50, 40];
+  const base = node("Button", "", rect, { key: "submit", clickable: true });
+  for (const attribute of ["enabled", "focused", "checked", "selected"]) {
+    const previous = { ...base, [attribute]: false };
+    const result = m.screenDiff([previous], [{ ...previous, [attribute]: true }]);
+    assert.equal(result.changed, true);
+    assert.deepEqual(result.states, [{ type: "Button", key: "submit", attribute, from: false, to: true }]);
+    assert.equal(result.kind, "state");
+  }
+  const duplicate = { ...base, key: null, text: "Settings" };
+  const next = { ...duplicate, enabled: false };
+  const changes = m.screenDiff([duplicate, duplicate], [next, duplicate]);
+  assert.equal(changes.states, undefined);
+  assert.equal(changes.ambiguous[0].before, 2);
+  const root = { ...node("root", "", rect), window: "main", focused: true };
+  const dialog = { ...root, bundle: "com.ohos.permissionmanager", window: "modal" };
+  assert.equal(m.screenDiff([root, dialog], [root]).foreground.from.length, 2);
+  assert.equal(m.screenDiff([root, dialog], [root]).foreground.to.length, 1);
+  const icon = { ...duplicate, window: "main", text: "" };
+  const bar = { ...icon, window: "system", bundle: "com.ohos.sceneboard" };
+  assert.equal(m.nextControls([root, bar, { ...base, window: "main" }]).some(n => n.needs_frame), false);
+  assert.equal(m.nextControls([root, bar, icon])[0].needs_frame, true);
+  assert.equal(m.nextControls([root, { ...icon, description: "settings" }])[0].needs_frame, undefined);
+  const entries = Array.from({ length: 12 }, (_, i) => ({ ...icon, key: "item" + i }));
+  const controls = m.nextControls([root, ...entries, icon]);
+  assert.equal(controls.length, 10);
+  assert.ok(controls.some(n => n.needs_frame));
+  assert.equal(m.screenDiff([duplicate], [duplicate, next]).ambiguous[0].after, 2);
+  assert.deepEqual(m.screenDiff([icon], [{ ...icon, selected: true }]).states[0].bounds, icon.rect);
+  const usb = { ...root, bundle: "com.huawei.hmos.usbdialog", window: "usb" };
+  const change = m.screenDiff([root, usb], [root]);
+  assert.ok(change.changed && change.foreground);
+  assert.equal(change.effect_verified, undefined);
 });

@@ -1,6 +1,6 @@
 {
   "name": "deveco-mcp",
-  "version": "6.4.0",
+  "version": "6.5.0",
   "description": "Lean HarmonyOS MCP server: build, deploy, device UI, code intelligence and updatable knowledge packs for any MCP host.",
   "type": "module",
   "license": "MIT",
@@ -60,6 +60,7 @@
     "test:ui-multidisplay": "node tools/build.mjs && node --test --test-name-pattern=\"^UI extended display\" test/e2e/ui.test.mjs",
     "test:build-signing": "node tools/build.mjs && node --test test/e2e/build-signing.test.mjs",
     "test:release-signing": "node tools/build.mjs && node --test --test-name-pattern=\"^release automatic signing$\" test/e2e/sign-cloud.test.mjs",
+    "test:ui-smart": "node tools/build.mjs && node --test --test-concurrency=1 test/e2e/ui-smart.test.mjs",
     "test:ui-checkpoints": "node tools/build.mjs && node --test --test-name-pattern=\"^UI checkpoints\" test/e2e/ui.test.mjs"
   },
   "dependencies": {

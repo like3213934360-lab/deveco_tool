@@ -3,20 +3,42 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { appendAudit, readAudit } from "./audit.js";
-import { buildInfo } from "./config.js";
-import { currentOwner, withResources } from "./coordination.js";
+import { buildInfo, flowDir } from "./config.js";
+import { activeControls, currentOwner, withResources } from "./coordination.js";
 import { invariant } from "./errors.js";
 
 const deviceSelection = new AsyncLocalStorage<string>();
 const session = crypto.randomUUID();
 
-/** Canonical paths prevent symlink aliases from bypassing project ownership. */
-export function projectResource(project: string) {
+/** Canonical paths prevent symlink aliases from bypassing ownership. */
+function resourcePath(project: string) {
   const full = path.resolve(project);
   let parent = full;
   while (!fs.existsSync(parent)) parent = path.dirname(parent);
   const canonical = path.join(fs.realpathSync.native(parent), path.relative(parent, full));
-  return `project:${process.platform === "win32" ? canonical.toLowerCase() : canonical}`;
+  return process.platform === "win32" ? canonical.toLowerCase() : canonical;
+}
+
+export function projectResource(project: string) {
+  return `project:${resourcePath(project)}`;
+}
+
+const flowQueries = new Set(["list", "show", "check"]);
+
+// Flow queries read saved files and recording drafts, never build outputs.
+// Writers reserve both scopes up front, before any input can reach a device.
+function projectKeys(name: string, action: string, job: string | undefined, input: Record<string, any>) {
+  const save = name === "ui" && action === "act" && input.save_flow;
+  const project = save ? save.project : input.project;
+  if (!project || job === "form_matrix") return [];
+  if (name === "ui_flow" || save || job === "flow_replay" && input.repair) {
+    const flows = `flows:${resourcePath(flowDir(project))}`;
+    if (name === "ui_flow" && flowQueries.has(action)) return [flows];
+    return [projectResource(project), flows];
+  }
+  if (job || ["project", "run", "code", "sign"].includes(name) ||
+      name === "ui" && ["visual", "test_start", "test_export"].includes(action)) return [projectResource(project)];
+  return [];
 }
 
 const asynchronous = new Set(["project.clean", "project.preview", "project.sync", "project.build", "project.test", "project.verify", "project.export_page", "run.build_run", "run.deploy", "ui_flow.replay", "sign.auto", "knowledge.update", "ui.form", "device.profile"]);
@@ -24,6 +46,7 @@ const asynchronous = new Set(["project.clean", "project.preview", "project.sync"
 /** Resolve aliases before locking and before executing; the caller then uses this exact device. */
 export async function operationResources(name: string, input: Record<string, any>, signal: AbortSignal): Promise<{ keys: string[]; target?: string }> {
   const action = String(input.action ?? "");
+  if (name === "ui" && (action === "session" || action === "observe" && input.smart && !input.session_id)) return { keys: [] };
   if (name === "device" && ["app", "file", "clipboard", "screen", "system", "font", "location", "network_sim", "playback"].includes(action)) {
     (await import("../domains/device-controls.js")).validateControl(input);
     if (action === "app" && input.operation === "install") return { keys: [] };
@@ -44,13 +67,12 @@ export async function operationResources(name: string, input: Record<string, any
   let target: string | undefined = hot && input.target ? hot.target : undefined;
   if (hot) { input.module = hot.module; input.target = hot.target; }
   const job = name.startsWith("job:") ? name.slice(4) : undefined;
-  const device = job ? ["device_install", "device_profile", "testing_run", "build_run", "deploy", "flow_replay", "form_check", "form_inventory", "ui_long_press", "ui_scroll", "ark_debug_start"].includes(job) || (job === "project_test" && input.kind === "instrument") || (job === "verify" && !!input.target)
-    : (name === "run" && !hot) || (name === "code" && action === "debug" && input.op === "attach") || (name === "device" && ["app", "file", "clipboard", "screen", "system", "font", "location", "network_sim", "playback", "sqlite", "send", "recv", "scenario", "databases", "fixture", "trace", "capabilities"].includes(action))
+  const device = job ? ["device_install", "device_profile", "testing_run", "build_run", "deploy", "flow_replay", "form_check", "form_inventory", "ui_frame", "ui_long_press", "ui_scroll", "ark_debug_start"].includes(job) || (job === "project_test" && input.kind === "instrument") || (job === "verify" && !!input.target)
+    : name === "browser" || (name === "run" && !hot) || (name === "code" && action === "debug" && input.op === "attach") || (name === "device" && ["app", "file", "clipboard", "screen", "system", "font", "location", "network_sim", "playback", "sqlite", "send", "recv", "scenario", "databases", "fixture", "trace", "capabilities"].includes(action))
       || (name === "ui" && !(action === "review" && (input.step !== undefined || input.outcome !== undefined)) && !["test_finish", "test_export", "test_log", "record_receipts", "record_archive", "record_restore"].includes(action))
       || (name === "ui_flow" && (["record", "stop"].includes(action) || action === "check" && !!input.target));
-  const keys: string[] = [];
+  const keys = projectKeys(name, action, job, input);
   if (job === "testing_service" || job === "testing_run") keys.push("testing:services");
-  if (input.project && job !== "form_matrix" && (job || (["project", "run", "code", "ui_flow", "sign"].includes(name) || name === "ui" && ["visual", "test_start", "test_export"].includes(action)))) keys.push(projectResource(input.project));
   if (input.project && (job === "preview" && input.session !== "close"
     || ["sync", "build", "build_run", "deploy", "project_clean", "project_test", "verify", "lsp_resync", "ark_debug_start"].includes(job ?? "")
     || hot || name === "project" && action === "stop_daemon" || name === "code" && action === "check" && input.fix)) {
@@ -77,7 +99,10 @@ export async function operationResources(name: string, input: Record<string, any
     const { resolveTarget } = await import("../domains/device.js");
     const sessionTarget = name === "ui" && input.test_id ? await (await import("../domains/uitest.js")).testTarget(input.test_id) : undefined;
     // Verification already pinned the serial at submission. Never reinterpret it as a name.
-    target = job === "verify" ? input.target : await resolveTarget(input.target ?? sessionTarget, signal);
+    const controlled = input.session_id && (name === "browser" || job === "ui_frame" ||
+      input.smart && (name === "ui" || job === "flow_replay"));
+    target = controlled ? (await import("../domains/ui-control.js")).controlTarget(input.session_id, input.target)
+      : job === "verify" ? input.target : await resolveTarget(input.target ?? sessionTarget, signal);
     invariant(!sessionTarget || target === sessionTarget, "CONFLICT", "UI test belongs to a different target", { target: sessionTarget });
     input.target = target;
     keys.push(`device:${target}`);
@@ -102,11 +127,16 @@ export async function withOperation<T>(name: string, input: Record<string, any>,
     await appendAudit({ ...base, owner_id, job_id: input._job_id, at: new Date().toISOString(), phase, code }, phase === "intent" ? signal : undefined);
   };
   const invoke = async () => {
-    signal.throwIfAborted(); await record("intent");
+    signal.throwIfAborted();
+    const device = target ?? keys.find(key => key.startsWith("device:"))?.slice(7);
+    if (device && (await activeControls()).length)
+      await (await import("../domains/ui-control.js")).guardControl(device, name, input, signal);
+    await record("intent");
     try { signal.throwIfAborted(); const result = await fn(); await record("returned"); return result; }
     catch (error) { await record("error", (error as { code?: string }).code ?? "INTERNAL"); throw error; }
   };
-  const metadata = name === "ui" && (input.action === "windows" || input.action === "displays");
+  const metadata = name === "ui" && (input.action === "windows" || input.action === "displays") ||
+    name === "ui_flow" && flowQueries.has(input.action) && !target;
   return withResources(keys, name, () => target ? deviceSelection.run(target, invoke) : invoke(), signal, metadata ? 3000 : 0);
 }
 

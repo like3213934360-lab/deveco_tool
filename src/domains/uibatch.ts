@@ -1,8 +1,10 @@
-import { waitForIdle, withAgentSession, type BatchStatus } from "./ui-agent.js";
+import { prepareDriver, shouldWarmDriver, waitForIdle, withAgentSession, type BatchStatus } from "./ui-agent.js";
 import { setTimeout as delay } from "node:timers/promises";
 import type { BatchStep } from "./ui-input.js";
+import { completedStep, nextStep, task } from "./ui-task.js";
+import { foregroundLayers, usable } from "./ui-visibility.js";
 import { errorResult, ToolError } from "../core/errors.js";
-import { chordCodes, singleKey, automaticActions, automaticResult, acceptAgreements, act, center, describe, dumpTree, findOnNodes, invalidate, scrollBudget, validateScrollTarget, requireMatch, resolveActionTargets, select, treeSignature, waitFor, type Action, type ActionObservation, type AutomaticResult, type Selector, type UiNode } from "./ui.js";
+import { chordCodes, singleKey, automaticActions, automaticResult, acceptAgreements, act, center, describe, dumpTree, findOnNodes, invalidate, scrollBudget, validateScrollTarget, requireMatch, resolveActionTargets, select, stateful, treeSignature, waitFor, type Action, type ActionObservation, type AutomaticResult, type Selector, type UiNode } from "./ui.js";
 
 /* ------------------------------ screen diff ------------------------------ */
 
@@ -69,6 +71,26 @@ export function visibleLabels(nodes: UiNode[], bundle?: string, limit = 25) {
   return (shown.length ? shown : [...labels(nodes).values()]).slice(0, limit).map(label);
 }
 
+export function nextControls(nodes: UiNode[], limit = 10) {
+  const candidates = nodes.filter(n => usable(n) && (n.clickable || n.scrollable || n.checkable || n.long_clickable || /^Text(Input|Area)$/.test(n.type)));
+  const overlay = new Set(foregroundLayers(nodes).filter(n => /permission|dialog|usb/i.test(n.bundle ?? "")).map(n => n.window));
+  const front = nodes.find(n => n.focused && n.visible !== false && !n.covered_by && n.window)?.window;
+  const app = !front && appBundle(nodes);
+  const visible = candidates.filter(n => overlay.size ? overlay.has(n.window) :
+    front ? n.window === front : !app || n.bundle === app);
+  const unlabelled = (n: UiNode) => !n.key && !n.text && !n.description && (n.clickable || n.long_clickable || n.checkable);
+  const sample = visible.slice(0, limit);
+  // The return limit must not hide a visual target lower in the same window.
+  if (sample.length && visible.length > limit && !sample.some(unlabelled)) {
+    const icon = visible.find(unlabelled);
+    if (icon) sample[sample.length - 1] = icon;
+  }
+  return sample.map(n => ({ type: n.type, ...(n.key && { key: n.key }),
+    ...(n.text && !/Input|Area/.test(n.type) && { text: n.text.slice(0, 40) }), ...(n.window && { window: n.window }),
+    ...(n.description && { description: n.description.slice(0, 40) }), ...(n.scrollable && { scrollable: true }),
+    ...(unlabelled(n) && { needs_frame: true }) }));
+}
+
 const label = (n: UiNode) => {
   const text = n.text ? `"${n.text.slice(0, 40)}"` : `key=${n.key}`;
   return `${n.type} ${text}${n.clickable ? " clickable" : ""}`;
@@ -90,6 +112,40 @@ function navigated(before: UiNode[], after: UiNode[], bundle: string | undefined
   return !!bundle && !!win(before) && !!win(after) && win(before) !== win(after);
 }
 
+const attributes = ["enabled", "focused", "checked", "selected"] as const;
+function stateChanges(before: UiNode[], after: UiNode[], limit: number) {
+  const identity = (n: UiNode) => JSON.stringify([n.bundle, n.window, n.page, n.type,
+    n.key ? ["key", n.key] : n.id ? ["id", n.id] : n.text ? ["text", n.text] : ["anonymous"]]);
+  const group = (nodes: UiNode[]) => Map.groupBy(nodes.filter(n => n.visible !== false && n.rect && stateful(n)), identity);
+  const a = group(before), b = group(after);
+  const states = [], ambiguous = [];
+  let count = 0;
+  for (const [key, current] of b) {
+    const previous = a.get(key);
+    if (!previous) continue;
+    const from = previous[0]!, to = current[0]!;
+    const node = { type: to.type, ...(to.key ? { key: to.key } : to.id ? { id: to.id } : to.text ? { text: to.text.slice(0, 40) } : {}),
+      ...(to.window && { window: to.window }) };
+    if (previous.length !== 1 || current.length !== 1 ||
+        !to.key && !to.id && !to.text && JSON.stringify(from.rect) !== JSON.stringify(to.rect)) {
+      if (ambiguous.length < limit && (previous.length !== current.length || attributes.some(k => previous.some((n, i) => n[k] !== current[i]?.[k]))))
+        ambiguous.push({ ...node, before: previous.length, after: current.length });
+      continue;
+    }
+    for (const field of attributes) {
+      if (from[field] === to[field]) continue;
+      if (++count <= limit) states.push({ ...node, ...(!to.text && !to.id && !to.key && { bounds: to.rect }),
+        attribute: field, from: from[field], to: to[field] });
+    }
+  }
+  return { ...(states.length && { states }), ...(count > limit && { more_states: count - limit }),
+    ...(ambiguous.length && { ambiguous }) };
+}
+
+function layers(nodes: UiNode[]) {
+  return foregroundLayers(nodes).map(n => ({ window: n.window, bundle: n.bundle, type: n.type }));
+}
+
 /**
  * What changed on screen after an action, in a few hundred bytes: added/removed labelled elements
  * of the app (system UI such as the status bar is left out; so are elements scrolled off screen),
@@ -103,12 +159,14 @@ export function screenDiff(before: UiNode[], after: UiNode[], limit = 10, bundle
   // Stable order: top-to-bottom, left-to-right, the way a person reads the page.
   const order = (x: UiNode, y: UiNode) => x.rect!.y1 - y.rect!.y1 || x.rect!.x1 - y.rect!.x1;
   added.sort(order); removed.sort(order);
-  // Same labels can still change state or position (toggle checked, list scrolled): the full tree
-  // signature (type, text, bounds, checked, selected) catches those.
+  const from = layers(before), to = layers(after);
+  const windowsChanged = JSON.stringify(from) !== JSON.stringify(to);
   const own = (nodes: UiNode[]) => (app ? nodes.filter((n) => n.bundle === app) : nodes);
-  const changed = added.length > 0 || removed.length > 0 || treeSignature(own(before)) !== treeSignature(own(after));
+  const oldNodes = own(before), newNodes = own(after);
+  const changed = windowsChanged || added.length > 0 || removed.length > 0 || treeSignature(oldNodes) !== treeSignature(newNodes);
   return {
-    changed,
+    changed, ...(changed && stateChanges(oldNodes, newNodes, limit)),
+    ...(windowsChanged && { foreground: { from: from.slice(0, limit), to: to.slice(0, limit) } }),
     added: added.slice(0, limit).map(label),
     removed: removed.slice(0, limit).map(label),
     ...(added.length > limit ? { more_added: added.length - limit } : {}),
@@ -281,7 +339,7 @@ export async function runBatch(target: string, steps: BatchStep[], options: { ma
     throw new ToolError("INVALID_INPUT", "Use a single ui act for a long press exceeding 30000 ms");
   if (steps.some((step) => scrollBudget(step.op) !== undefined && (step.timeout_ms ?? 0) > 38000))
     throw new ToolError("INVALID_INPUT", "Use a single ui act for scroll deadlines exceeding 38000 ms");
-  return withAgentSession<BatchResult>(target, async () => {
+  return withAgentSession<BatchResult>(target, async session => {
     const results: BatchResult["steps"] = [];
     const executed: BatchResult["executed"] = [];
     const accepted: { text: string; kind: string }[] = [];
@@ -290,8 +348,13 @@ export async function runBatch(target: string, steps: BatchStep[], options: { ma
     // One call must answer before the host's request timeout: every wait is bounded by what is left.
     const callDeadline = Date.now() + (options.budgetMs ?? 52000);
     const left = () => callDeadline - Date.now();
-    const nodes = await dumpTree(target, signal);
-    const consent = options.manualSetup ? { nodes, accepted: [] } : await acceptAgreements(target, signal, nodes);
+    const current = task();
+    const actions = current && !current.referenced ? steps.slice(current.resumeAt).filter(s => s.op !== "wait") : [];
+    if (current && (shouldWarmDriver(target, actions.length) || actions.some(s => s.op === "input"))) {
+      await prepareDriver(session, current.signal);
+    }
+    const nodes = current?.referenced ?? await dumpTree(target, signal);
+    const consent = options.manualSetup && !current ? { nodes, accepted: [] } : await acceptAgreements(target, signal, nodes);
     accepted.push(...consent.accepted);
     const first = consent.nodes ?? nodes;
     const frame: ActionObservation = { nodes: first, manualSetup: options.manualSetup };
@@ -311,7 +374,7 @@ export async function runBatch(target: string, steps: BatchStep[], options: { ma
       // Device state may move while transferring an image. Never use its old coordinates.
       if (i < steps.length - 1) delete frame.nodes;
     };
-    for (let i = 0; i < steps.length; i++) {
+    for (let i = current?.resumeAt ?? 0; i < steps.length; i++) {
       signal.throwIfAborted();
       const s = steps[i]!;
       const started = Date.now();
@@ -329,6 +392,7 @@ export async function runBatch(target: string, steps: BatchStep[], options: { ma
         };
       }
       try {
+        nextStep(i);
         if (s.op === "wait") {
           if (s.selector) {
             const verdict = await wait(s.selector, "visible", Math.min(s.timeout_ms ?? 10000, left() - 1000));
@@ -337,9 +401,10 @@ export async function runBatch(target: string, steps: BatchStep[], options: { ma
           } else {
             invalidate(target);
             delete frame.nodes;
-            if (s.idle_ms !== undefined) await waitForIdle(target, s.idle_ms, Math.min(s.timeout_ms ?? 5000, left() - 1000), signal);
-            else await delay(fixedWait, undefined, { signal });
+            if (s.idle_ms !== undefined) await waitForIdle(target, s.idle_ms, Math.min(s.timeout_ms ?? 5000, left() - 1000), current?.signal ?? signal);
+            else await delay(fixedWait, undefined, { signal: current?.signal ?? signal });
           }
+          completedStep(frame.nodes, !!s.selector);
           results.push({ i, op: "wait", ok: true, ms: Date.now() - started });
           if (options.checkpoints && i < steps.length - 1) await checkpoint(i);
           continue;
@@ -353,11 +418,17 @@ export async function runBatch(target: string, steps: BatchStep[], options: { ma
           ({ hit, end } = await resolveActionTargets(target, frame, accepted, start ? [start] : [], finish,
             Math.min(s.timeout_ms ?? 10000, remaining), signal));
         }
+        if (current && !start && !finish) {
+          const consent = await acceptAgreements(target, signal, frame.nodes);
+          frame.nodes = consent.nodes;
+          accepted.push(...consent.accepted);
+        }
         action = stepAction(s, hit && center(hit), end && center(end));
         const next = steps[i + 1];
         const untilVisible = !next ? options.assert?.visible : next.op === "wait" ? next.selector : undefined;
-        frame.captureAfter = !next || !!next.selector || !!next.to || !!options.checkpoints?.includes(i);
+        frame.captureAfter = !!current || !next || !!next.selector || !!next.to || !!options.checkpoints?.includes(i);
         const performed = await act(target, action, signal, false, frame, untilVisible);
+        completedStep(frame.nodes);
         accepted.push(...automaticActions(performed));
         executed.push({ action, selector: s.selector, timeoutMs: s.timeout_ms });
         results.push({ i, op: s.op, ok: true, ...(hit ? { target: label(hit) } : {}),
@@ -404,7 +475,16 @@ export async function runBatch(target: string, steps: BatchStep[], options: { ma
         if (remaining <= 0) throw new ToolError("TIMEOUT", "No time remains to check the final assertion");
         assertion = await wait(selector, options.assert.visible ? "visible" : "hidden", remaining);
       }
+      if (current && !assertion) {
+        const checked = await acceptAgreements(target, signal, frame.nodes);
+        accepted.push(...checked.accepted);
+        frame.nodes = checked.nodes;
+      }
       const last = frame.nodes ??= await dumpTree(target, signal);
+      if (current) {
+        current.nodes = last;
+        if (assertion?.passed) current.stage = "verified";
+      }
       if (options.checkpoints) await checkpoint(steps.length - 1, assertion?.passed === false);
       return {
         passed: !assertion || assertion.passed, effect_verified: assertion?.passed === true, steps: results, executed, ...agreements(), after: screenDiff(first, last, 10, options.bundle),

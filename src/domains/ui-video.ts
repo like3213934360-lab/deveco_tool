@@ -1,0 +1,227 @@
+import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
+import { errorResult, invariant, ToolError } from "../core/errors.js";
+import { readDisplays } from "./device.js";
+import { ScreenSource } from "./mirror-device.js";
+import { MirrorView, type ViewControl } from "./mirror-view.js";
+import { compactTree, dumpTree, issueRefs, treeSignature, type UiNode } from "./ui.js";
+import { usable } from "./ui-visibility.js";
+import type { BatchStep } from "./ui-input.js";
+import type { DeviceClaim } from "./ui-control.js";
+
+export interface ObserveOptions {
+  refs?: boolean;
+  limit?: number;
+  depth?: number;
+  interactive?: boolean;
+  bundle?: string;
+}
+export interface FrameRequest extends ObserveOptions {
+  target: string;
+  session_id?: string;
+  after?: number;
+  epoch?: number;
+}
+
+type Display = Awaited<ReturnType<typeof primary>>;
+async function primary(target: string, signal: AbortSignal) {
+  const display = (await readDisplays(target, signal)).find(d => d.id === 0);
+  invariant(display && display.rotation !== null, "UI_SCREEN_UNKNOWN", "Primary display geometry and rotation required");
+  const { width, height, rotation, screen_id } = display;
+  return { width, height, rotation, screen_id };
+}
+
+export function mapPoints(step: BatchStep, image: { width: number; height: number }, screen: { width: number; height: number }) {
+  const scale = (n: number | undefined, size: number, physical: number) => {
+    invariant(n !== undefined && Number.isInteger(n) && n >= 0 && n < size, "INVALID_INPUT", "Coordinates must be within the returned image");
+    return Math.min(physical - 1, Math.floor((n + 0.5) * physical / size));
+  };
+  const result = { ...step };
+  if (step.x !== undefined || step.y !== undefined) {
+    result.x = scale(step.x, image.width, screen.width);
+    result.y = scale(step.y, image.height, screen.height);
+  }
+  if (step.x2 !== undefined || step.y2 !== undefined) {
+    result.x2 = scale(step.x2, image.width, screen.width);
+    result.y2 = scale(step.y2, image.height, screen.height);
+  }
+  return result;
+}
+
+/** A browser tap may address a named button when the same foreground
+ * controls were already verified. Never convert a gesture or an icon to a
+ * guessed target. The command path reads and compares controls again. */
+export function viewerButton(step: BatchStep, nodes: UiNode[], previous?: string): BatchStep | undefined {
+  if (step.op !== "click" || step.x === undefined || step.y === undefined || !previous || previous !== treeSignature(nodes)) return;
+  const focused = nodes.find(n => n.focused && n.window && !n.covered_by && n.visible !== false);
+  if (!focused?.bundle || nodes.some(n => n.visible !== false && /^(?:Dialog|AlertDialog|Popup|Menu|SheetPage|CustomDialog)$/.test(n.type))) return;
+  const { x, y } = step;
+  const hits = nodes.filter(n => n.clickable && usable(n) && n.rect && n.rect.x1 <= x && x < n.rect.x2 && n.rect.y1 <= y && y < n.rect.y2);
+  const button = hits[0];
+  if (hits.length !== 1 || button?.type !== "Button" || !button.key || button.window !== focused.window ||
+    button.bundle !== focused.bundle || nodes.some(n => n !== button && n.bundle === button.bundle && n.key === button.key)) return;
+  return { op: "click", selector: { key: button.key, bundle: button.bundle, type: button.type, state: "actionable" } };
+}
+
+interface Binding {
+  id: string;
+  seq: number;
+  epoch: number;
+  display: Display;
+  width: number;
+  height: number;
+  issued: number;
+  signature: string;
+}
+
+export function freshFrame(seq: number, received: { pts: number; at: number } | undefined,
+  minSeq: number, after: number, now = Date.now()) {
+  return !!received && seq > minSeq && received.pts > after && received.at <= now && now - received.at < 60_000;
+}
+
+export class LiveVideo {
+  readonly source: ScreenSource;
+  readonly view: MirrorView;
+  readonly created = performance.now();
+  readyMs = 0;
+  failure?: unknown;
+  binding?: Binding;
+  private closed = false;
+  private readonly fail: (error: unknown) => void;
+  private opened?: Promise<void>;
+
+  constructor(private readonly claim: DeviceClaim, control: ViewControl, onFailure: () => void) {
+    this.source = new ScreenSource(claim.target);
+    this.fail = error => {
+      if (this.closed || this.failure) return;
+      this.failure = error;
+      this.binding = undefined;
+      this.view.revoke();
+      onFailure();
+    };
+    this.view = new MirrorView(control, () => this.source.key(), this.fail);
+  }
+
+  async open(signal: AbortSignal) {
+    const source = this.source.start(p => this.view.push(p), this.fail, signal).then(() => { this.readyMs = Math.round(performance.now() - this.created); });
+    const both = Promise.allSettled([this.view.open(signal, this.claim.decoderDirectory), source]);
+    this.opened = both.then(() => {});
+    const results = await both;
+    for (const r of results) if (r.status === "rejected") {
+      this.failure = r.reason;
+      throw r.reason;
+    }
+    this.check();
+    signal.throwIfAborted();
+  }
+
+  private check() {
+    if (this.failure) throw this.failure;
+    invariant(!this.closed, "UI_VIDEO_LOST", "Video session closed");
+  }
+
+  async observe(input: ObserveOptions, epoch: number, signal: AbortSignal, options: {
+    after?: number; minSeq?: number; timeout: number; nodes?: UiNode[]; actionSent?: boolean;
+  }) {
+    const start = performance.now(), deadline = start + options.timeout;
+    const after = options.after ?? 0, minSeq = options.minSeq ?? 0;
+    const requests = [0, 550, 1600, 4000, 9000, 19000, 35000, 53000];
+    const view = this.view;
+    while (true) {
+      this.check();
+      signal.throwIfAborted();
+      const now = performance.now();
+      if (freshFrame(view.drawn, view.metadata(view.drawn), minSeq, after)) break;
+      invariant(now < deadline, "UI_FRAME_UNAVAILABLE", "No fresh decoded HOScrcpy frame before the observation deadline",
+        { ...this.stats(), action_sent: !!options.actionSent }, "Inspect the device or request observation only. Never repeat the input.");
+      if (requests.length && now - start >= requests[0]!) { view.requestKey(); requests.shift(); }
+      await delay(Math.min(now - start > 1500 ? 100 : 25, deadline - now), undefined, { signal });
+    }
+    const target = this.claim.target;
+    const [nodes, display, deviceTime] = await this.claim.run(() => Promise.all([
+      options.nodes && performance.now() - start < 250 ? options.nodes : dumpTree(target, signal),
+      primary(target, signal), this.claim.verify(signal),
+    ]));
+    // A drawing burst can outlive the tree read. Wait briefly for the decoder
+    // to catch up. Encode the settled picture only, never an intermediate frame.
+    const settleUntil = performance.now() + 550;
+    while (view.drawn !== view.latest || Date.now() - (view.metadata(view.drawn)?.at ?? Date.now()) < 80) {
+      this.check();
+      invariant(performance.now() < settleUntil, "UI_FRAME_UNAVAILABLE", "No settled frame yet. Observe again without repeating input.",
+        { action_sent: !!options.actionSent });
+      await delay(15, undefined, { signal });
+    }
+    const exportStart = performance.now();
+    const picture = await view.capture();
+    this.check();
+    signal.throwIfAborted();
+    invariant(picture?.image && picture.width && picture.height, "UI_FRAME_UNAVAILABLE", "Decoder did not export a frame");
+    const { seq, width, height, image } = picture;
+    const meta = view.metadata(seq);
+    invariant(meta && seq === view.latest && freshFrame(seq, meta, minSeq, after) && deviceTime - meta.pts < 60_000 && meta.pts - deviceTime < 3000,
+      "UI_FRAME_STALE", "The decoder did not confirm a current image from this device", { action_sent: !!options.actionSent });
+    invariant(Math.abs(width * display.height - height * display.width) <= 4 * Math.max(display.width, display.height),
+      "UI_FRAME_STALE", "Video dimensions do not match the current display");
+    const id = randomUUID();
+    this.binding = { id, seq, epoch, display, width, height, issued: Date.now(), signature: treeSignature(nodes) };
+    const { tree, ...summary } = compactTree(nodes, { refs: input.refs ? issueRefs(target, nodes) : undefined,
+      interactive: input.interactive ?? true, limit: input.limit ?? 48, bundle: input.bundle, depth: input.depth });
+    const frame = { frame_id: id, source: "hoscrcpy", seq, width, height, display, age_ms: Date.now() - meta.at,
+      after_dispatch: options.actionSent ? meta.pts > after : undefined, association: "same_device_and_display", controls_matched: "not_pixel_verified",
+      export_ms: Math.round(performance.now() - exportStart), image_bytes: Buffer.byteLength(image, "base64") };
+    return { frame, elements: tree, nodes: nodes.length, ...summary, _image: { data: image, mime: "image/jpeg" } };
+  }
+
+  /** A viewer already decoded this picture. Bind it without exporting another JPEG. */
+  async bindViewer(seq: number, epoch: number, signal: AbortSignal, after: number, minSeq: number, step: BatchStep, previous?: string) {
+    this.check();
+    const size = this.view.dimensions, meta = this.view.metadata(seq);
+    invariant(size && meta && this.view.latest === seq && this.view.drawn === seq && freshFrame(seq, meta, minSeq, after),
+      "UI_FRAME_STALE", "Viewer picture changed or expired", { action_sent: false });
+    const target = this.claim.target;
+    const [nodes, display, now] = await this.claim.run(() => Promise.all([
+      dumpTree(target, signal), primary(target, signal), this.claim.verify(signal),
+    ]));
+    this.check();
+    invariant(freshFrame(seq, meta, minSeq, after) && now - meta.pts < 60_000 && meta.pts - now < 3000 &&
+      Math.abs(size.width * display.height - size.height * display.width) <= 4 * Math.max(display.width, display.height),
+      "UI_FRAME_STALE", "Viewer picture changed or expired", { action_sent: false });
+    // A caret can blink during the tree read. Focus and named controls
+    // are revalidated as controls. Only an unchanged frame authorizes pixels.
+    if (step.op === "type" || step.op === "key") return { id: undefined, nodes, step };
+    const button = viewerButton(mapPoints(step, size, display), nodes, previous);
+    if (button) return { id: undefined, nodes, step: button };
+    invariant(this.view.latest === seq && this.view.drawn === seq, "UI_FRAME_STALE",
+      "Viewer picture changed during gesture", { action_sent: false });
+    const id = randomUUID();
+    this.binding = { id, seq, epoch, display, ...size, issued: Date.now(), signature: treeSignature(nodes) };
+    return { id, nodes, step };
+  }
+
+  requireFrame(id: string | undefined, epoch: number) {
+    this.check();
+    const binding = this.binding;
+    invariant(binding && binding.id === id && binding.epoch === epoch && binding.seq === this.view.latest &&
+      Date.now() - binding.issued < 60_000 && freshFrame(binding.seq, this.view.metadata(binding.seq), 0, 0),
+      "UI_FRAME_STALE", "Image changed, expired or was already used. Observe again.", { action_sent: false });
+    return binding;
+  }
+
+  async validate(frame: Binding, nodes: UiNode[], signal: AbortSignal) {
+    const display = await primary(this.claim.target, signal);
+    this.requireFrame(frame.id, frame.epoch);
+    invariant(JSON.stringify(display) === JSON.stringify(frame.display) && treeSignature(nodes) === frame.signature,
+      "UI_FRAME_STALE", "Window, orientation or controls changed", { action_sent: false });
+  }
+
+  stats() { return { ready_ms: this.readyMs, ...this.view.stats, retained_bytes: this.view.queueBytes, viewers: this.view.viewers }; }
+
+  async close() {
+    this.closed = true;
+    this.binding = undefined;
+    await this.opened;
+    const results = await Promise.allSettled([this.claim.run(() => this.source.close()), this.view.close()]);
+    const errors = results.flatMap(r => r.status === "rejected" ? [errorResult(r.reason)] : []);
+    if (errors.length) throw new ToolError("DEVICE_CLEANUP_FAILED", "Video cleanup incomplete", { errors });
+  }
+}

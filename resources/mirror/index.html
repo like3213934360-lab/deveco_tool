@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DevEco MCP · 本机投屏</title>
+<style>
+  * { box-sizing:border-box }
+  :root { color-scheme:dark; font:14px/1.5 system-ui,sans-serif; color:#eef0f6; background:#101216 }
+  body { height:100dvh; margin:0; display:grid; grid-template-rows:auto minmax(0,1fr) auto; user-select:none }
+  header,footer,form { display:flex; align-items:center; gap:12px }
+  header { padding:14px clamp(14px,3.5vw,48px); border-bottom:1px solid #2a2f35 }
+  header svg { color:#8ce2c2; flex:none }
+  strong { letter-spacing:.25px }
+  small,#note { color:#abb4c2; font-size:13px }
+  #state { margin-left:auto; color:#9ee3cb; background:#1d332f; border-radius:22px; padding:4px 12px; font-size:13px }
+  #state[data-error] { background:#452d24; color:#ffc092 }
+  main { min-height:0; display:flex; align-items:center; justify-content:center; position:relative; background:radial-gradient(ellipse at 50% 40%,#212933,transparent 70%) }
+  canvas { box-shadow:0 8px 30px #0006; max-width:100%; max-height:100%; touch-action:none; pointer-events:none }
+  canvas.control { pointer-events:auto; cursor:crosshair }
+  footer { justify-content:center; flex-wrap:wrap; padding:12px 14px 16px; border-top:1px solid #2a2f35; gap:8px }
+  #note { margin:0; text-align:center; flex-basis:100%; overflow-wrap:anywhere }
+  input,button { padding:8px 16px; font:inherit; border-radius:8px; border:1px solid #424854; background:#252932; color:inherit }
+  button { cursor:pointer; font-weight:550 }
+  button:hover { filter:brightness(1.15) }
+  button:disabled { opacity:.5; cursor:wait }
+  #own { color:#10211a; background:#8ce2c2; border-color:transparent }
+  input { width:min(40vw,260px); background:#15191e; user-select:text }
+  [hidden] { display:none!important }
+  @media(max-width:520px) { header small { display:none } header { gap:8px } footer { padding:8px } button { padding:7px 12px } }
+</style>
+</head>
+<body>
+<header>
+  <svg aria-hidden="true" width="22" height="24" viewBox="0 0 22 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><rect x="4" y="2" width="14" height="20" rx="3.5"/><path d="M10 18.5h2"/></svg>
+  <strong>DevEco MCP</strong><small>本机投屏</small><small id="size"></small><span id="state" role="status">正在连接</span>
+</header>
+<main><canvas hidden aria-label="手机实时画面"></canvas></main>
+<footer>
+  <p id="note" aria-live="polite">正在等待手机画面…</p>
+  <button hidden id="own">接管手机</button>
+  <button hidden id="back">返回</button>
+  <form hidden><input placeholder="向已聚焦的输入框输入" maxlength="500" autocomplete="off" aria-label="输入文字"><button>发送</button></form>
+  <button hidden id="pause">暂停自动操作</button>
+  <button hidden id="stop">结束投屏</button>
+</footer>
+<script src="/player.js"></script>
+</body>
+</html>

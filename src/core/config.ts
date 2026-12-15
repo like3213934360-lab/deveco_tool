@@ -62,6 +62,10 @@ export function resetConfig() {
   cached = undefined;
 }
 
+export function flowDir(project: string) {
+  return path.resolve(project, ".arkpilot", "flows");
+}
+
 export function stateDir(): string {
   const dir = path.resolve(
     process.env.DEVECO_STATE_DIR || config().state_dir || path.join(os.homedir(), ".deveco-mcp"),

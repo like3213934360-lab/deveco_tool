@@ -1,4 +1,5 @@
-import { withAgentSession } from "./ui-agent.js";
+import { completedStep, nextStep, sending, task } from "./ui-task.js";
+import { prepareDriver, shouldWarmDriver, withAgentSession } from "./ui-agent.js";
 import type { BatchStep } from "./ui-input.js";
 import { stepAction, type ExecutedStep } from "./uibatch.js";
 import fs from "node:fs";
@@ -8,11 +9,12 @@ import { setTimeout as delay } from "node:timers/promises";
 import { isRecord } from "../mcp.js";
 import { validateSelector } from "./ui-query.js";
 import { flowId, selectorSchema } from "./selectors.js";
+import { flowDir } from "../core/config.js";
 import { kvDelete, kvGet, kvSet } from "../core/db.js";
 import { errorResult, invariant, ToolError } from "../core/errors.js";
 import { atomicWrite, sha256 } from "../core/files.js";
 import { deviceScreen, launch } from "./device.js";
-import { automaticActions, automaticResult, act, center, describe, dumpTree, select, selectorEvidence, resolveActionTargets, singleKey, waitFor, type Action, type ActionObservation, type Selector } from "./ui.js";
+import { acceptAgreements, automaticActions, automaticResult, act, center, describe, dumpTree, select, selectorEvidence, resolveActionTargets, singleKey, waitFor, type Action, type ActionObservation, type Selector } from "./ui.js";
 
 const percent = z.number().min(0).max(100);
 const pct = z.strictObject({ xPercent: percent, yPercent: percent });
@@ -99,9 +101,6 @@ export function requireFlowVariables(flow: Flow, values: Record<string, string> 
     `Flow ${flow.id} variables do not match its inputs`, { missing, unknown, variables: Object.keys(flow.variables) });
 }
 
-function flowDir(project: string) {
-  return path.join(path.resolve(project), ".arkpilot", "flows");
-}
 function flowFile(project: string, id: string) {
   invariant(flowId.test(id), "INVALID_INPUT", "Flow id must be lowercase letters, digits, - or _");
   return path.join(flowDir(project), `${id}.json`);
@@ -151,6 +150,12 @@ function loadFlow(project: string, id: string) {
 }
 export function readFlow(project: string, id: string): Flow {
   return loadFlow(project, id).flow;
+}
+
+export function deleteFlow(project: string, id: string) {
+  readFlow(project, id);
+  fs.rmSync(flowFile(project, id));
+  return { deleted: id };
 }
 
 function variableNames(flow: Flow) {
@@ -475,9 +480,15 @@ function promote(selector: Selector, alternates: Selector[], index: number) {
 
 export async function replayFlow(project: string, id: string, target: string, variables: Record<string, string>, options: { manualSetup?: boolean; repair?: boolean; snapshot?: boolean; screen?: { w: number; h: number }; attach?: boolean }, signal: AbortSignal, log: (m: string) => void) {
   const { flow, sha256: original, converted } = loadFlow(project, id);
-  return withAgentSession(target, async () => {
+  return withAgentSession(target, async session => {
     const accepted: { text: string; kind: string }[] = [];
-    const frame: ActionObservation = { manualSetup: options.manualSetup };
+    const current = task();
+    if (current) {
+      invariant(!current.resumeHash || current.resumeHash === original, "CONFLICT", "Flow changed since interruption");
+      current.flowHash = original;
+      current.recordedPoints = flow.steps.some(s => !s.selector && !!s.point || !!s.gesture && (!s.selector || !s.endSelector));
+    }
+    const frame: ActionObservation = { manualSetup: options.manualSetup, captureAfter: !!current };
     const wait = async (selector: Selector, state: "visible" | "hidden", timeout: number, alternates?: Selector[]) => {
       const verdict = await waitFor(target, selector, state, timeout, signal,
         { autoAccept: true, observation: frame, alternates: options.repair ? alternates : undefined });
@@ -485,6 +496,13 @@ export async function replayFlow(project: string, id: string, target: string, va
       return verdict;
     };
     requireFlowVariables(flow, variables);
+    const restart = flow.start.mode === "restart" && !options.attach && !current?.resumeHash;
+    if (current) current.readOnly = !restart && flow.steps.slice(current.resumeAt)
+      .every(step => ["waitVisible", "assertVisible", "waitHidden", "assertHidden"].includes(step.action));
+    // A restart also checks the outgoing window and waits for the new app.
+    if (current && shouldWarmDriver(target, flow.steps.length - current.resumeAt + Number(restart))) {
+      await prepareDriver(session, current.signal);
+    }
     let screen = options.screen;
     if (!screen && flow.steps.some(s => (!s.selector && s.point) || (s.gesture && (!s.selector || !s.endSelector)))) {
       const { screen: size } = await deviceScreen(target, signal);
@@ -492,8 +510,16 @@ export async function replayFlow(project: string, id: string, target: string, va
     }
     let captureAfter = 0;
     // attach: the app was just (re)launched by the caller (run then_flow), so do not restart it again.
-    if (flow.start.mode === "restart" && !options.attach) {
-      await launch(target, flow.app.bundleName, flow.app.ability, flow.app.module, signal, { restart: true });
+    if (restart) {
+      if (current) {
+        nextStep(-1);
+        const preflight = await acceptAgreements(target, signal);
+        current.before = preflight.nodes;
+        accepted.push(...preflight.accepted);
+      }
+      await sending(target);
+      await launch(target, flow.app.bundleName, flow.app.ability, flow.app.module, current?.signal ?? signal, { restart: true });
+      if (current) current.stage = "acknowledged";
       // Startup indicators can still fade after the UI tree is idle. Credit time spent replaying.
       if (options.snapshot) captureAfter = performance.now() + 2500;
       (await import("./repeat.js")).noteLaunch(target);
@@ -503,7 +529,7 @@ export async function replayFlow(project: string, id: string, target: string, va
       invariant(visible.passed, "UI_NOT_FOUND", "Flow app did not appear", { bundle: flow.app.bundleName });
     }
     const check = async (g: z.infer<typeof condition>) => wait((g.visible ?? g.hidden)!, g.visible ? "visible" : "hidden", g.timeoutMs ?? 5000);
-    for (const [index, guard] of (flow.requires ?? []).entries()) {
+    for (const [index, guard] of (current?.resumeAt ? [] : flow.requires ?? []).entries()) {
       const verdict = await check(guard);
       invariant(verdict.passed, "FLOW_PRECONDITION_FAILED", "Flow prerequisite not satisfied before the first step",
         { index, steps_sent: 0, matches: verdict.matches, evidence: verdict.evidence }, "Check the current screen and data prerequisites before replaying");
@@ -514,7 +540,9 @@ export async function replayFlow(project: string, id: string, target: string, va
       invariant(screen, "UI_SCREEN_UNKNOWN", "Screen size unknown for percentage point");
       return { x: Math.round((p.xPercent * screen.w) / 100), y: Math.round((p.yPercent * screen.h) / 100) };
     };
-    for (const step of flow.steps) {
+    for (const [position, step] of flow.steps.entries()) {
+      if (position < (current?.resumeAt ?? 0)) continue;
+      nextStep(position);
       signal.throwIfAborted();
       const timeout = step.timeoutMs ?? 10000;
       let dispatched = false;
@@ -527,6 +555,7 @@ export async function replayFlow(project: string, id: string, target: string, va
             repaired = true;
           }
           invariant(verdict.passed, "ASSERTION_FAILED", `${step.id} ${step.action} failed`, { matches: verdict.matches, evidence: verdict.evidence });
+          completedStep(frame.nodes, true);
           results.push({ step: step.id, ok: true });
           continue;
         }
@@ -565,6 +594,15 @@ export async function replayFlow(project: string, id: string, target: string, va
         };
         const build = map[step.action];
         invariant(build, "FLOW_UNSUPPORTED", `${step.id}: action ${step.action} is not supported by this version`);
+        if (current) {
+          current.expect = step.expect ?? (position === flow.steps.length - 1 ? flow.assert : undefined);
+          if (!step.selector || step.gesture && !step.endSelector) {
+            current.recordedBundle = flow.app.bundleName;
+            const preflight = await acceptAgreements(target, signal, frame.nodes);
+            frame.nodes = preflight.nodes;
+            accepted.push(...preflight.accepted);
+          }
+        }
         const performed = await act(target, build(), signal, false, frame);
         dispatched = true;
         accepted.push(...automaticActions(performed));
@@ -573,6 +611,7 @@ export async function replayFlow(project: string, id: string, target: string, va
           invariant(verdict.passed, "ASSERTION_FAILED", "The action completed but its expected UI state was not observed",
             { action_completed: true, matches: verdict.matches, evidence: verdict.evidence, step: step.id });
         }
+        completedStep(frame.nodes, !!step.expect);
         log(`${step.id} ${step.action} ok`);
         results.push({ step: step.id, ok: true });
         if (!frame.nodes) await delay(300, undefined, { signal });
@@ -585,7 +624,8 @@ export async function replayFlow(project: string, id: string, target: string, va
         const observation = completed ? { observation_error: cause.details?.observation_error ?? (cause.code === "ASSERTION_FAILED" ? undefined : cause) }
           : frame.nodes ? { visible: frame.nodes.filter(n => n.text && !n.covered_by && n.bundle === flow.app.bundleName).slice(0, 20).map(describe) } : {};
         throw new ToolError("FLOW_STEP_FAILED", `Flow ${id} failed at ${step.id}`, {
-          results, cause, failed_step: step.id, action_completed: completed, ...automaticResult(accepted), ...observation,
+          results, cause, failed_step: step.id, action_completed: completed,
+          ...(current && { stopped_at: position + Number(completed), completed_steps: current.progress }), ...automaticResult(accepted), ...observation,
         }, completed ? "The action was sent. Inspect its outcome before replaying the flow."
           : "Check selector evidence and prerequisites. Only use repair=true for declared alternates.");
       }
@@ -602,6 +642,15 @@ export async function replayFlow(project: string, id: string, target: string, va
       invariant(verdict.passed, "ASSERTION_FAILED", `Flow ${id} final assert failed`,
         { results, completed_steps: results.length, matches: verdict.matches, evidence: verdict.evidence },
         "All steps completed. Inspect the expected UI and data before replaying any actions.");
+    }
+    if (current) {
+      if (flow.assert) current.stage = "verified";
+      else {
+        const checked = await acceptAgreements(target, signal, frame.nodes);
+        accepted.push(...checked.accepted);
+        frame.nodes = checked.nodes;
+      }
+      current.nodes = frame.nodes;
     }
     if (repaired) {
       invariant(sha256(fs.readFileSync(flowFile(project, id), "utf8")) === original, "CONFLICT",

@@ -26,6 +26,13 @@ const categories: Record<string, ErrorCategory> = {
   ASSERTION_FAILED: "evidence",
   EFFECT_UNCERTAIN: "evidence",
   UI_STALE_REF: "evidence",
+  UI_FRAME_STALE: "evidence",
+  UI_FRAME_UNAVAILABLE: "evidence",
+  UI_VIDEO_INVALID: "evidence",
+  UI_DEVICE_CHANGED: "environment",
+  UI_PERMISSION_BLOCKED: "environment",
+  UI_CONTROL_CHANGED: "environment",
+  UI_VIDEO_LOST: "environment",
   UI_OBSERVATION_FAILED: "evidence",
 };
 

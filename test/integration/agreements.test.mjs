@@ -8,6 +8,7 @@ import { gzipSync } from "node:zlib";
 import { importFixture } from "../support/bundle.mjs";
 const root = path.resolve(import.meta.dirname, "../.."), work = temporaryDirectory("deveco-consent-");
 process.env.DEVECO_STATE_DIR = work;
+process.env.DEVECO_COORDINATION_DIR = path.join(work, "coordination");
 process.env.DEVECO_CONFIG = path.join(work, "config.json");
 fs.writeFileSync(process.env.DEVECO_CONFIG, "{}");
 const layoutPacket = (tree) => {
@@ -20,15 +21,52 @@ const dialog = (body, button, bundle) => ({ attributes: { bundleName: bundle, wi
 const app = () => ({ attributes: { bundleName: "example.application", windowId: "app", bounds: "[0,0][400,800]" }, children: [raw(`taps:${f.taps}`, "Button", 400, { id: "action", clickable: true })] });
 const reset = (frames) => { f.frames = frames; f.clicks = []; f.taps = 0; f.contextReads = 0; f.screenQueries = 0; f.metadataQueries = 0; f.removed = []; f.dumps = []; f.inputs = []; f.shots = []; delete f.windowReply; m.invalidate("test"); };
 const bundle = path.join(work, "deveco-consent-integration.mjs");
-const m = await importFixture(bundle, { stdin: { contents: `export {screenshot, grayShot} from "./src/domains/ui-media.ts";export {encodePng} from "./src/domains/visual.ts";export {uiTool,uiFlowTool} from ${JSON.stringify(path.join(root, "src/tools/ui.ts"))};export * from ${JSON.stringify(path.join(root, "src/domains/ui.ts"))};export {runBatch} from ${JSON.stringify(path.join(root, "src/domains/uibatch.ts"))};export {replayFlow,writeFlow,readFlow,startRecording as startFlowRecording,stopRecording as stopFlowRecording} from ${JSON.stringify(path.join(root, "src/domains/flows.ts"))};export {resetConfig} from ${JSON.stringify(path.join(root, "src/core/config.ts"))};export {closeDatabase} from ${JSON.stringify(path.join(root, "src/core/db.ts"))};`, resolveDir: root }, plugins: [{ name: "transport", setup(b) {
-  b.onResolve({ filter: /device\.js$/ }, (a) => /(?:domains\/(?:ui|uibatch|ui-media|ui-agent|device-resources|flows|uitest|project)\.ts|tools\/ui\.ts)$/.test(a.importer.replaceAll("\\", "/")) ? { path: "device", namespace: "fixture" } : undefined);
+const m = await importFixture(bundle, { stdin: { contents: `
+  export {stopCleanup} from "./src/core/artifacts.ts";
+  export {withResources,activeControls,closeCoordination} from "./src/core/coordination.ts";
+  export {smartRun} from "./src/domains/ui-session.ts";
+  export {reconcileControl} from "./src/domains/ui-control.ts";
+  export {screenshot, grayShot} from "./src/domains/ui-media.ts";
+  export {encodePng} from "./src/domains/visual.ts";
+  export {uiTool,uiFlowTool} from ${JSON.stringify(path.join(root, "src/tools/ui.ts"))};
+  export * from ${JSON.stringify(path.join(root, "src/domains/ui.ts"))};
+  export {runBatch} from ${JSON.stringify(path.join(root, "src/domains/uibatch.ts"))};
+  export {replayFlow,writeFlow,readFlow,startRecording as startFlowRecording,stopRecording as stopFlowRecording} from ${JSON.stringify(path.join(root, "src/domains/flows.ts"))};
+  export {resetConfig} from ${JSON.stringify(path.join(root, "src/core/config.ts"))};
+  export {closeDatabase} from ${JSON.stringify(path.join(root, "src/core/db.ts"))};
+`, resolveDir: root }, plugins: [{ name: "transport", setup(b) {
+  b.onResolve({ filter: /device\.js$/ }, (a) => /(?:domains\/(?:ui|uibatch|ui-media|ui-agent|ui-control|device-resources|flows|uitest|project)\.ts|tools\/ui\.ts)$/.test(a.importer.replaceAll("\\", "/")) ? { path: "device", namespace: "fixture" } : undefined);
   b.onLoad({ filter: /.*/, namespace: "fixture" }, () => ({ contents: `import fs from 'node:fs';import {setTimeout as pause} from 'node:timers/promises';const f=()=>globalThis.__devecoConsent;export async function resolveTarget(){return 'test'};export async function forceStop(){};export async function launch(){};export async function launchDeepLink(){};export async function installStamp(){return '1:2'};export async function pidOf(){return undefined};
+    import {AsyncLocalStorage} from "node:async_hooks";
+    export const claimedDevice = new AsyncLocalStorage();
     export async function deviceSummary(){return {device_type:'phone'}};
     export async function deviceInfo(target,signal,display){f().metadataQueries++;return {model:'fixture',...await deviceScreen(target,signal,display)}};
     export async function hilog(_target,options){if(!options.bundle)throw new Error('unscoped log');f().logQueries?.push(options);if(f().logError)throw f().logError;return {lines:0,errors:[],tail:''}}
     export async function deviceScreen(_target,_signal,display){f().screenQueries++;f().measuredDisplay=display;return {screen:f().screen??{width:400,height:800},density:2}};
-    export async function hdc(args){const local=args.at(-1);const screenshot=/\\.(png|jpg)$/.test(local);const bytes=local.endsWith('.png')?f().png:f().jpeg;fs.writeFileSync(local,screenshot?(f().brokenBytes??bytes):JSON.stringify(f().chosenTree?.(f().dumps.at(-1))??f().frames[0]));return screenshot&&f().badTransfer?{stdout:'',stderr:'interrupted',code:5}:{stdout:'FileTransfer finish',stderr:'',code:0}};
+    export async function hdc(args){
+      if (args.join(" ") === "fport ls" && f().forwards) return {code:0,stdout:f().forwards,stderr:""};
+      const local=args.at(-1);const screenshot=/\\.(png|jpg)$/.test(local);const bytes=local.endsWith('.png')?f().png:f().jpeg;fs.writeFileSync(local,screenshot?(f().brokenBytes??bytes):JSON.stringify(f().chosenTree?.(f().dumps.at(-1))??f().frames[0]));return screenshot&&f().badTransfer?{stdout:'',stderr:'interrupted',code:5}:{stdout:'FileTransfer finish',stderr:'',code:0}};
     export async function shell(_target,args,signal){signal?.throwIfAborted();const command=args.join(' ');if(command.includes('WindowManagerService')){f().contextReads++;if(f().contextDelay)await pause(f().contextDelay,undefined,{signal});return f().windowReply??{code:0,stderr:'',stdout:'WindowName DisplayId Pid WinId Type\\nFixture 0 7 123 1\\nFocus window: 123'}};
+      if (command.includes("echo OWNED"))
+        return {code:0,stdout:f().changedDevice || f().lostClaim?"":f().owned?"OWNED":"FREE",stderr:""};
+      if (command.startsWith("ln -sT ")) {
+        if (f().owned) throw Error("duplicate device claim");
+        f().owned=true;
+        if (f().lostClaim) throw new Error("claim acknowledgement lost");
+        return {code:0,stdout:"CLAIMED",stderr:""};
+      }
+      if (command.includes("echo RELEASED")) {
+        if (!f().owned && !f().lostRelease) throw Error("release without claim");
+        if (f().releaseFailure) return {code:1,stdout:"",stderr:"not released"};
+        f().owned=false;
+        if (f().lostRelease === "pending") { f().lostRelease = "absent"; throw Error("release acknowledgement lost"); }
+        return {code:0,stdout:"RELEASED",stderr:""};
+      }
+      if (command.includes("readlink -q /data/local/tmp/deveco-mcp-control") && command.includes("date +")) {
+        if (!f().owned || f().changedDevice) return {code:1,stdout:"",stderr:""};
+        f().onVerify?.();
+        return {code:0,stdout:String(Date.now()),stderr:""};
+      }
       if(args[0]==='rm'){(f().removed??=[]).push(args.at(-1));if(f().cleanupFailure)return {stdout:'',stderr:'permission denied',code:1};return {stdout:'',stderr:'',code:0}}
       if(command.includes('snapshot_display')){
         const take = command.match(/snapshot_display [^;|]+/)[0].trim();
@@ -82,7 +120,13 @@ const m = await importFixture(bundle, { stdin: { contents: `export {screenshot, 
     };` }));
 } }] });
 const ctx = { signal: new AbortController().signal };
-after(async () => { await m.closeDatabase(); fs.rmSync(bundle, { force: true }); fs.rmSync(work, { recursive: true, force: true }); delete globalThis.__devecoConsent; });
+after(async () => {
+  await m.stopCleanup();
+  await m.closeCoordination();
+  m.closeDatabase();
+  fs.rmSync(work, { recursive: true, force: true });
+  delete globalThis.__devecoConsent;
+});
 
 test("only recorded coordinates need a screen measurement and each new action observes resize", async () => {
   reset([app()]);
@@ -1256,4 +1300,315 @@ test("a missing action target fails the test even after a successful checklist a
   assert.equal(f.taps, 0);
   assert.equal(f.shots.length, 1);
   assert.equal((await call({ action: "test_finish", test_id })).status, "failed");
+});
+
+const smartApp = () => {
+  const tree = app();
+  Object.assign(tree.attributes, { type: "root", focused: true });
+  return tree;
+};
+const smartTap = { op: "click", selector: { id: "action" } };
+const counted = n => ({ visible: { text: `taps:${n}`, text_match: "exact" } });
+const taskCall = input => m.withResources(["device:test"], "ui", () =>
+  m.uiTool.handler({ target: "test", action: "act", smart: "auto", ...input }, ctx));
+const control = (session_id, session_op, extra) => m.uiTool.handler({ action: "session", session_id, session_op, ...extra }, ctx);
+
+test("smart input and waits require explicit task grants, without accepting new scopes, apps or a later task", async () => {
+  const prompt = (body = "允许访问相机吗？", button = "仅本次允许") => dialog(body, button, "example.application");
+  const grant = { source: "user", permission: "ohos.permission.CAMERA", bundle: "example.application",
+    scope: "once", expires_at: Date.now() + 60000 };
+  for (const [tree, fields] of [
+    [prompt(), {}], [prompt(), { grant: { ...grant, bundle: "another.app" } }],
+    [prompt(), { grant: { ...grant, expires_at: Date.now() - 1 } }],
+    [prompt("允许访问相机和通讯录吗？"), { grant }], [prompt(undefined, "始终允许"), { grant }],
+    [prompt(), { manual_setup: true }], [prompt(), { steps: [{ op: "wait", selector: { text: "仅本次允许" } }] }],
+    [prompt(), { steps: [smartTap], assert: counted(1) }],
+    [dialog("USB 连接方式", "传输文件", "com.huawei.hmos.usbdialog"), { grant }],
+    [dialog("允许 USB 调试吗？", "确定", "com.ohos.sceneboard"), {}],
+    [prompt(), { steps: [{ op: "wait", selector: { text: "仅本次允许" } }], grant }],
+  ]) {
+    reset([tree, smartApp()]);
+    await assert.rejects(taskCall(fields.steps ? fields : { ...smartTap, ...fields }), { code: "UI_PERMISSION_BLOCKED" });
+    assert.deepEqual(f.clicks, []);
+    assert.equal(f.owned, false);
+  }
+  reset([prompt(), smartApp()]);
+  f.onTap = () => { f.frames = [smartApp()]; };
+  try {
+    const result = await taskCall({ ...smartTap, assert: counted(1), grant });
+    assert.ok(result.effect_verified);
+    assert.deepEqual(f.clicks, [220, 420]);
+    assert.equal(result.session_id, undefined);
+    reset([prompt()]);
+    await assert.rejects(taskCall(smartTap), { code: "UI_PERMISSION_BLOCKED" });
+    assert.deepEqual(f.clicks, []);
+    assert.deepEqual(await m.activeControls(), []);
+  } finally { delete f.onTap; }
+});
+
+test("lost input receipt and failed observation reconcile the independent count without duplicate dispatch", async () => {
+  for (const loss of ["receipt", "observation"]) {
+    reset([]);
+    f.frames = [smartApp()];
+    const plan = { ...smartTap, assert: counted(1) };
+    f.onTap = () => {
+      f.frames = [smartApp()];
+      if (loss === "receipt") throw Error("transport closed");
+      f.dumpFailure = true;
+    };
+    let id;
+    try {
+      const failed = await taskCall(plan);
+      id = failed.session_id;
+      assert.ok(id);
+      assert.equal(failed.passed, false);
+      assert.equal(failed.owner, "paused");
+      if (loss === "observation") {
+        assert.ok(failed.observation_error);
+        assert.equal(failed.stopped_at, 1);
+      }
+      delete f.dumpFailure;
+      delete f.onTap;
+      assert.equal(f.taps, 1);
+      await assert.rejects(taskCall({ ...plan, session_id: id }), { code: "RESOURCE_BUSY" });
+      f.changedDevice = true;
+      await assert.rejects(control(id, "resume"), { code: "UI_DEVICE_CHANGED" });
+      delete f.changedDevice;
+      f.frames = [app()];
+      f.frames[0].children[0].attributes.text = "taps:0";
+      await assert.rejects(control(id, "resume", { assert: counted(0) }), { code: "EFFECT_UNCERTAIN" });
+      f.frames = [smartApp()];
+      const resumed = await control(id, "resume");
+      assert.equal(resumed.inputs_replayed, 0);
+      assert.equal(resumed.pending.next, 1);
+      await assert.rejects(taskCall({ ...plan, session_id: id, assert: counted(2) }), { code: "CONFLICT" });
+      const result = await taskCall({ ...plan, session_id: id });
+      assert.equal(result.effect_verified, true);
+      assert.deepEqual(result.steps, []);
+      assert.equal(f.taps, 1);
+    } finally {
+      delete f.changedDevice; delete f.dumpFailure; delete f.onTap;
+      if (id) await control(id, "stop");
+    }
+    assert.deepEqual(await m.activeControls(), []);
+    await assert.rejects(control(id, "status"), { code: "NOT_FOUND" });
+  }
+});
+
+test("a cleanup failure retains the device claim and actionable session until release is proven", async () => {
+  reset([]); f.frames = [smartApp()];
+  f.releaseFailure = true;
+  let id;
+  try {
+    await assert.rejects(taskCall(smartTap), e => {
+      id = e.details?.session_id;
+      return e.code === "DEVICE_CLEANUP_FAILED" && !!id && e.details.completed === true;
+    });
+    assert.equal((await m.activeControls()).length, 1);
+    assert.equal(f.taps, 1);
+    await assert.rejects(taskCall(smartTap), { code: "RESOURCE_BUSY" });
+    assert.equal(f.taps, 1);
+  } finally {
+    delete f.releaseFailure;
+    if (id) await control(id, "stop");
+  }
+  assert.deepEqual(await m.activeControls(), []);
+});
+
+test("a lost release receipt can be confirmed without replaying a completed action", async () => {
+  reset([]); f.frames = [smartApp()];
+  f.lostRelease = "pending";
+  let id;
+  try {
+    await assert.rejects(taskCall(smartTap), e => {
+      id = e.details?.session_id;
+      return e.code === "DEVICE_CLEANUP_FAILED" && !!id && e.details.completed === true;
+    });
+    assert.equal(f.owned, false);
+    assert.equal(f.lostRelease, "absent");
+    assert.equal((await control(id, "status")).phase, "closing");
+    await assert.rejects(taskCall(smartTap), { code: "RESOURCE_BUSY" });
+  } finally {
+    if (id) await control(id, "stop");
+    delete f.lostRelease;
+  }
+  assert.equal(f.taps, 1);
+  assert.deepEqual(await m.activeControls(), []);
+});
+
+test("a lost ownership receipt preserves an addressable cleanup without sending a command", async () => {
+  reset([smartApp()]);
+  f.lostClaim = true;
+  let id;
+  try {
+    await assert.rejects(taskCall(smartTap), e => {
+      id = e.details?.session_id;
+      return e.code === "DEVICE_CLEANUP_FAILED" && !!id && !!e.details.original;
+    });
+    assert.equal((await control(id, "status")).phase, "closing");
+    await assert.rejects(taskCall(smartTap), { code: "RESOURCE_BUSY" });
+    assert.equal(f.owned, true);
+    assert.equal(f.taps, 0);
+  } finally {
+    delete f.lostClaim;
+    if (id) await control(id, "stop");
+  }
+  assert.equal(f.owned, false);
+  assert.deepEqual(await m.activeControls(), []);
+});
+
+test("dead owner recovery refuses a different phone, an unrecognised extension or an HDC port claimed by another transport", async () => {
+  reset([]);
+  const marker = "a".repeat(32);
+  const port = { part: "agent", name: null, local: 53000, endpoint: "localabstract:uitest_socket" };
+  f.owned = true;
+  try {
+    f.changedDevice = true;
+    await assert.rejects(m.reconcileControl("test", marker, [port]), { code: "UI_DEVICE_CHANGED" });
+    delete f.changedDevice;
+    for (const line of ["other tcp:53000 localabstract:uitest_socket [Forward]",
+      "test tcp:53000 localabstract:scrcpy_grpc_socket [Forward]", "test tcp:53000 localabstract:uitest_socket [Reverse]"]) {
+      f.forwards = line;
+      await assert.rejects(m.reconcileControl("test", marker, [port]), { code: "DEVICE_CLEANUP_FAILED" });
+    }
+    await assert.rejects(m.reconcileControl("test", marker, [{ part: "agent", name: "agent.so", local: null }]), { code: "INVALID_INPUT" });
+    assert.equal(f.owned, true);
+    assert.deepEqual(f.removed, []);
+    assert.deepEqual(f.inputs, []);
+    await m.reconcileControl("test", marker, []);
+    assert.equal(f.owned, false);
+  } finally {
+    f.owned = false;
+    delete f.forwards;
+    delete f.changedDevice;
+  }
+});
+
+test("authorization expiry during the transport check is still a zero-input failure", async () => {
+  reset([dialog("允许访问相机吗？", "仅本次允许", "example.application"), smartApp()]);
+  const grant = { source: "user", permission: "ohos.permission.CAMERA", bundle: "example.application",
+    scope: "once", expires_at: Date.now() + 10000 };
+  f.onVerify = () => { grant.expires_at = Date.now() - 1; };
+  try {
+    await assert.rejects(taskCall({ ...smartTap, grant }), { code: "UI_PERMISSION_BLOCKED" });
+    assert.deepEqual(f.clicks, []);
+    assert.deepEqual(await m.activeControls(), []);
+  } finally { delete f.onVerify; }
+});
+
+test("a control already present before a lost dispatch is not independent evidence of success", async () => {
+  reset([]); f.frames = [smartApp()];
+  f.onTap = () => { throw Error("unconfirmed"); };
+  const result = await taskCall(smartTap);
+  try {
+    assert.ok(result.session_id && result.pending);
+    await assert.rejects(control(result.session_id, "resume", { assert: counted(0) }), { code: "EFFECT_UNCERTAIN" });
+    assert.equal((await control(result.session_id, "status")).owner, "paused");
+    assert.equal(f.taps, 1);
+  } finally {
+    delete f.onTap;
+    await control(result.session_id, "stop");
+  }
+});
+
+test("smart replay refuses recorded permission coordinates, then preserves the original plan across edits and recovery", async () => {
+  const flow = { version: 2, id: "smartreplay", name: "smartreplay",
+    app: { bundleName: "example.application", ability: "EntryAbility", module: "entry" },
+    start: { mode: "attach" }, variables: {},
+    steps: [{ id: "tap", action: "tap", point: { xPercent: 25, yPercent: 27.5 } }], assert: counted(1) };
+  const play = extra => m.withResources(["device:test"], "job:flow_replay", () =>
+    m.smartRun("test", { project: work, id: flow.id, smart: "auto", ...extra }, [], ctx.signal,
+      () => m.replayFlow(work, flow.id, "test", {}, {}, ctx.signal, () => {})));
+  await m.writeFlow(work, flow);
+  reset([dialog("允许访问相机吗？", "仅本次允许", "example.application"), smartApp()]);
+  await assert.rejects(play({ grant: { source: "user", permission: "ohos.permission.CAMERA", bundle: "example.application",
+    scope: "once", expires_at: Date.now() + 60000 } }), e => e.details?.cause?.code === "UI_PERMISSION_BLOCKED");
+  assert.deepEqual(f.clicks, []);
+  reset([]); f.frames = [smartApp()];
+  flow.steps = [{ id: "tap", action: "tap", selector: { id: "action" }, expect: counted(1) }];
+  await m.writeFlow(work, flow);
+  let session_id;
+  f.onTap = () => { throw Error("lost dispatch receipt"); };
+  try {
+    await assert.rejects(play(), e => {
+      session_id = e.details?.session_id;
+      return !!session_id && e.code === "FLOW_STEP_FAILED";
+    });
+    f.frames = [smartApp()];
+    await control(session_id, "resume");
+    await m.writeFlow(work, { ...flow, name: "edited" });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await assert.rejects(play({ session_id }), { code: "CONFLICT" });
+      await control(session_id, "resume");
+    }
+    await m.writeFlow(work, flow);
+    assert.equal((await play({ session_id })).effect_verified, true);
+    assert.equal(f.taps, 1);
+  } finally {
+    delete f.onTap;
+    if (session_id) await control(session_id, "stop");
+  }
+});
+
+test("smart takeover finds the first in-flight batch by its exact connection and stops queued input", async () => {
+  reset([smartApp()]);
+  await assert.rejects(control(undefined, "status", { target: "test" }), { code: "NOT_FOUND" });
+  const running = taskCall({ steps: [{ op: "wait", ms: 3000 }, smartTap] });
+  let state;
+  try {
+    for (let i = 0; i < 100 && !state?.executing; ++i) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+      try { state = await control(undefined, "status", { target: "test" }); }
+      catch (e) { if (e.code !== "NOT_FOUND") throw e; }
+    }
+    assert.equal(state?.executing?.stage, "not_sent");
+    await assert.rejects(control(undefined, "status", { target: "other" }), { code: "NOT_FOUND" });
+    assert.equal((await control(state.session_id, "takeover")).owner, "user");
+    assert.equal((await running).passed, false);
+    assert.equal((await control(state.session_id, "status")).in_flight, false);
+    assert.deepEqual(f.clicks, []);
+  } finally {
+    if (state) await control(state.session_id, "stop");
+    await running;
+  }
+  assert.deepEqual(await m.activeControls(), []);
+});
+
+test("smart drag without a transport receipt cannot hand over an unconfirmed touch", async () => {
+  const tree = smartApp();
+  tree.children.push(raw("end", "Button", 540, { id: "end", clickable: true }));
+  reset([tree]);
+  f.inputReply = { code: 1, stdout: "", stderr: "connection lost" };
+  let id;
+  try {
+    const result = await taskCall({ op: "drag", selector: { id: "action" }, to: { id: "end" } });
+    id = result.session_id;
+    assert.equal(result.passed, false);
+    assert.equal(result.touch_release, "unconfirmed");
+    assert.equal(result.owner, "paused");
+    await assert.rejects(control(id, "takeover"), { code: "EFFECT_UNCERTAIN" });
+    await assert.rejects(control(id, "resume"), { code: "EFFECT_UNCERTAIN" });
+    assert.equal(f.inputs.length, 1);
+    const stopped = await control(id, "stop");
+    id = undefined;
+    assert.equal(stopped.touch_release, "unconfirmed");
+  } finally {
+    delete f.inputReply;
+    if (id) await control(id, "stop");
+  }
+});
+
+test("a second app or a broader request replacing an authorized prompt is never clicked", async () => {
+  const grant = { source: "user", permission: "ohos.permission.CAMERA", bundle: "example.application",
+    scope: "once", expires_at: Date.now() + 60000 };
+  for (const changed of [dialog("允许访问相机吗？", "仅本次允许", "another.app"),
+    dialog("允许访问相机和通讯录吗？", "仅本次允许", grant.bundle), smartApp()]) {
+    reset([dialog("允许访问相机吗？", "仅本次允许", grant.bundle)]);
+    f.onVerify = () => { f.frames = [changed]; };
+    try {
+      await assert.rejects(taskCall({ ...smartTap, grant }), { code: "UI_PERMISSION_BLOCKED" });
+      assert.deepEqual(f.inputs, []);
+      assert.equal(f.owned, false);
+    } finally { delete f.onVerify; }
+  }
 });

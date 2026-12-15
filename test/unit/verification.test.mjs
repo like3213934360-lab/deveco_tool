@@ -242,6 +242,41 @@ test('locks coordinate processes with different state directories and preserve n
   await assert.rejects(m.withResources([key], 'failed', async () => { throw new Error('failure'); }));
   assert.equal((await m.resourceStatus()).length, 0);
 });
+test('flow reads through a project alias wait for a writer and can be cancelled without running', async () => {
+  const project = fs.mkdtempSync(path.join(work, 'flows-')), alias = project + '-alias';
+  fs.symlinkSync(project, alias, 'junction');
+  const acquired = Promise.withResolvers(), release = Promise.withResolvers();
+  const signal = AbortSignal.timeout(5000), cancel = new AbortController();
+  const writer = m.withOperation('ui_flow', { action: 'delete', project }, signal, async () => {
+    acquired.resolve();
+    await release.promise;
+  });
+  const seen = [];
+  const read = (action, signal) => m.withOperation('ui_flow', { action, project: alias }, signal, async () => {
+    seen.push(action);
+    return (await m.currentAudit())[0].resources;
+  });
+  let pending, catalog;
+  try {
+    await Promise.race([acquired.promise, writer]);
+    const held = await m.resourceStatus();
+    catalog = held.find(row => row.resource.startsWith('flows:'))?.resource;
+    assert.ok(catalog);
+    const cancelled = assert.rejects(read('list', cancel.signal), { name: 'AbortError' });
+    pending = read('show', signal);
+    await new Promise(resolve => setImmediate(resolve));
+    cancel.abort();
+    await cancelled;
+    assert.deepEqual(seen, []);
+    assert.deepEqual(await m.resourceStatus(), held);
+  } finally {
+    release.resolve();
+    await writer;
+  }
+  assert.deepEqual(await pending, [catalog]);
+  assert.deepEqual(seen, ['show']);
+  assert.deepEqual(await m.resourceStatus(), []);
+});
 function hotProject() {
   const dir = fs.mkdtempSync(path.join(work, 'hot-')), module = path.join(dir, 'entry');
   fs.mkdirSync(path.join(dir, 'AppScope')); fs.mkdirSync(path.join(module, 'src/main/ets'), { recursive: true });

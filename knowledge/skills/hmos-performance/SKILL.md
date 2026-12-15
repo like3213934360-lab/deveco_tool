@@ -9,6 +9,7 @@ description: 分析鸿蒙应用快滑掉帧、冷启动、CPU 热点、内存快
 
 - 已有两次同条件的滑动诊断 `diagnostic_artifact` 或冷启动报告 `report_artifact`，直接用 `device action=compare_perf`，分别传 `before` 和 `after`。样本不一致时说明差异，不混合指标。已有启动 trace 用 `device profile local=<绝对路径>` 离线分析。
 - 工具交互慢、重复截图用 `job metrics`。看分操作延迟、HDC 调用、界面树和截图采集、返回图片数。仅统计本进程最近的请求，后台任务另看 `elapsed_ms`。内容字节数不能直接当 Token 或应用性能。
+- 操作已知路径用 `ui act smart=auto` 配合结果断言。投屏时用 `ui session session_op=status` 携带 `session_id` 查看 `video`，分开比较 USB 与 Wi-Fi、冷启动与复用。首帧、解码、导图和丢弃帧只说明观察链路。测应用自身帧率前用 `session_op=stop` 停掉额外投屏，保持采样条件一致。
 - 需要实测才采集，先确定目标应用、设备、版本和复现动作。SDK 页面预览耗时不代表真机性能。
 
 ## 滑动与掉帧

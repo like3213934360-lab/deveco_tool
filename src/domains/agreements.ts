@@ -58,6 +58,84 @@ export function agreementAction(nodes: UiNode[], visible = visibleNodes(nodes)) 
   return undefined;
 }
 
+/** A grant is supplied by the caller for this task only. Never infer consent from the prompt. */
+export interface TaskGrant {
+  source: "user";
+  bundle: string;
+  permission: string;
+  scope: "once" | "while_using" | "always";
+  expires_at: number;
+}
+
+const scopes = {
+  once: /^(?:仅本次允许|仅此一次|仅允许本次|本次允许|allow once|only this time)$/i,
+  while_using: /^(?:仅?在?使用(?:该应用|此应用)?(?:时|期间|中)(?:允许)?|while using (?:the )?app|allow only while using (?:the )?app)$/i,
+  always: /^(?:始终允许|总是允许|always allow|allow all the time)$/i,
+};
+const names = new Map([
+  ["CAMERA", /相机|摄像头|拍摄|camera|take pictures/i],
+  ["MICROPHONE", /麦克风|录音|microphone|record audio/i],
+  ["LOCATION", /位置|定位|location/i],
+  ["READ_CONTACTS", /联系人|通讯录|contacts/i],
+  ["READ_IMAGEVIDEO", /相册|照片|图片|视频|photos|videos/i],
+  ["READ_CALENDAR", /日历|calendar/i],
+]);
+
+type Decision = { allowed: true; node: UiNode } | { allowed: false; reason: string; window: string | null };
+
+export function permissionDecision(nodes: UiNode[], grant?: TaskGrant, now = Date.now()): Decision | undefined {
+  const visible = visibleNodes(nodes);
+  // Changing USB mode can revoke the very link that owns a task. It is not
+  // an app permission, even if the system reuses an "Allow" button.
+  const connection = visible.find(n =>
+    /(?:^|\.)usb(?:dialog|manager)(?:ui)?$/i.test(n.bundle ?? "") ||
+    /(?:^|\.)(?:systemui|sceneboard|securitydialog)$/i.test(n.bundle ?? "") &&
+    /usb/i.test(n.text) && /调试|连接方式|文件传输|用途|debugging|use usb for|connection mode|file transfer/i.test(n.text));
+  if (connection) return { allowed: false, reason: "connection_prompt", window: connection.window };
+  const promptWindow = (n: UiNode) => /(?:permissionmanager|permissiondialog|securitydialog|grantpermission)/i.test(n.bundle ?? "");
+  const option = (n: UiNode) => allow.test(n.text.trim()) || Object.values(scopes).some(r => r.test(n.text.trim()));
+  const options = visible.filter(n => option(n) && visible.some(p =>
+    p.window === n.window && p.bundle === n.bundle && (permission.test(p.text) || denyAccess.test(p.text.trim()))));
+  const candidate = visible.find(promptWindow) ?? options[0];
+  if (!candidate) {
+    const setup = setupCandidate(nodes);
+    if (setup && setup.kind !== "onboarding") return { allowed: false, reason: "manual_consent", window: setup.window };
+    return;
+  }
+  const block = (reason: string): Decision => ({ allowed: false, reason, window: candidate.window });
+  const peers = visible.filter(n => n.window === candidate.window && n.bundle === candidate.bundle);
+  if (!grant || grant.source !== "user") return block("explicit_grant_required");
+  if (grant.expires_at <= now || grant.expires_at > now + 600_000) return block("grant_expired_or_out_of_range");
+  if (!candidate.window || !candidate.bundle || selectedDenial(peers)) return block("unknown_window_or_prior_denial");
+  if (visible.some(n => (promptWindow(n) || options.includes(n)) &&
+      (n.window !== candidate.window || n.bundle !== candidate.bundle))) return block("multiple_windows");
+
+  // The label in system chrome is not a package identity. Require independent requester metadata.
+  const requesters = new Set(peers.flatMap(n => [n.attributes?.requestingBundle, n.attributes?.requestBundleName])
+    .filter((name): name is string => typeof name === "string" && !!name));
+  // Guessing that a prompt is sensitive is conservative. Allowing an app
+  // to assert another app's identity requires a known system dialog.
+  if (!/^com\.(?:ohos|huawei)\.(?:permissionmanager|permissiondialog|securitydialog|grantpermission)$/.test(candidate.bundle))
+    requesters.add(candidate.bundle);
+  if (requesters.size !== 1 || !requesters.has(grant.bundle)) return block("requester_unverified");
+  const prompt = peers.filter(n => !option(n) && !denyAccess.test(n.text.trim())).map(n => n.text).join(" ");
+  const permissions = [...names].filter(([, pattern]) => pattern.test(prompt)).map(([name]) => "ohos.permission." + name);
+  const declared = peers.flatMap(n => [n.attributes?.permissionName, n.attributes?.requestPermission]).filter(Boolean);
+  if (consequential.test(prompt) || legal.test(prompt) || sensitiveSetup.test(prompt) ||
+      permissions.length !== 1 || permissions[0] !== grant.permission || declared.some(v => v !== grant.permission) ||
+      /(?:以及|和|、|及其他|其他权限|\band\b|\bor\b|[+&]|文件|通讯记录|蓝牙|通知|files|bluetooth|notifications)/i.test(prompt))
+    return block("permission_unverified_or_expanded");
+  const control = controlLookup(nodes);
+  const buttons = new Set(peers.filter(n => scopes[grant.scope].test(n.text.trim())).map(control).filter(Boolean));
+  const node = [...buttons][0];
+  if (buttons.size !== 1 || !node?.rect || node.enabled === false || node.covered_by || node.visible === false ||
+      node.window !== candidate.window || node.bundle !== candidate.bundle || !node.clickable && !/Button/i.test(node.type))
+    return block("scope_or_button_unverified");
+  if (peers.some(label => (option(label) || denyAccess.test(label.text.trim())) &&
+      !scopes[grant.scope].test(label.text.trim()) && control(label) === node)) return block("ambiguous_button");
+  return { allowed: true, node };
+}
+
 export interface AutomaticAction { text: string; kind: string }
 export interface AutomaticResult {
   agreements_accepted?: AutomaticAction[];

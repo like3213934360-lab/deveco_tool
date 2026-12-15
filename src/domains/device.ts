@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { count } from "../core/metrics.js";
 import fs from "node:fs";
 import path from "node:path";
@@ -104,8 +105,21 @@ export async function resolveTarget(target: string | undefined, signal?: AbortSi
     "Do not choose on your own: ask the user which device to use (list name, real device or emulator), then call again with target=<serial>");
 }
 
+/** A smart operation must not send shell input to a replacement at the same address. */
+export const claimedDevice = new AsyncLocalStorage<{ target: string; check: string }>();
+
 export async function shell(target: string, command: string[], signal?: AbortSignal, timeoutMs = 30000) {
-  return hdc(["-t", target, "shell", ...command], signal, timeoutMs, true);
+  const claim = claimedDevice.getStore();
+  if (claim) {
+    invariant(claim.target === target, "UI_DEVICE_CHANGED", "Connection does not belong to this operation");
+    // HDC quotes each argument of multi-part commands. Pass the guard and script as a single argument.
+    const body = command.length === 1 ? command[0] : command.map(arg => "'" + arg.replaceAll("'", "'\\''") + "'").join(" ");
+    command = [`${claim.check} || { echo DEVECO_DEVICE_CHANGED; exit 1; }; ${body}`];
+  }
+  const result = await hdc(["-t", target, "shell", ...command], signal, timeoutMs, true);
+  invariant(!claim || result.stdout.trim() !== "DEVECO_DEVICE_CHANGED", "UI_DEVICE_CHANGED",
+    "Original phone could not be verified. Command withheld.", { action_sent: false });
+  return result;
 }
 
 export async function readDisplays(target: string, signal?: AbortSignal) {

@@ -33,6 +33,10 @@ for (const profile of ["focused", "full"]) test(profile + " discovery exposes ev
   assert.equal(ui.properties.selector.properties.description.type, "string");
   assert.equal(ui.properties.selector.properties.exact, undefined);
   assert.ok(ui.properties.selector.properties.text_match.enum.includes("exact"));
+  assert.deepEqual(ui.properties.smart.enum, ["auto", "frame"]);
+  assert.ok(ui.properties.session_op.enum.includes("stop"));
+  assert.equal(ui.properties.grant.additionalProperties, false);
+  assert.deepEqual(ui.properties.grant.properties.scope.enum, ["once", "while_using", "always"]);
   for (const tool of tools) {
     if (tool.name === "discover") continue;
     const actual = allTools.find(t => t.name === tool.name);
@@ -236,4 +240,23 @@ test("retired wrappers and selector aliases cannot reach a device under either p
       assert.match(r.data.error.message, /options|exact/);
     }
   }
+});
+
+test("smart control rejects unbound arguments before device access and fails closed on missing sessions", async t => {
+  const { client } = await session(t);
+  const session_id = "38cd3875-37d6-4313-8224-fc97ab0c67df";
+  const grant = { source: "user", bundle: "test.app", scope: "once", permission: "ohos.permission.CAMERA", expires_at: 123 };
+  for (const args of [
+    { action: "session", session_op: "stop" }, { action: "session", session_id, session_op: "status", interactive: true },
+    { action: "session", session_id, session_op: "release", assert: { visible: { key: "ignored" } } },
+    { action: "observe", grant }, { action: "tree", smart: "frame" }, { action: "observe", smart: "auto", display: 1 },
+    { action: "act", op: "click", x: 1, y: 1, smart: "frame", frame_id: session_id },
+    { action: "act", smart: "auto", op: "key", key: "back", manual_setup: true, grant },
+    { action: "act", smart: "auto", op: "key", key: "back", grant: { ...grant, source: "inferred" } },
+  ]) {
+    const answer = await client.call("ui", args);
+    assert.equal(answer.data.error?.code, "INVALID_INPUT", JSON.stringify(args));
+  }
+  const expired = await client.call("ui", { action: "session", session_id, session_op: "status" });
+  assert.equal(expired.data.error.code, "NOT_FOUND");
 });

@@ -1300,3 +1300,43 @@ test("job.read compares full-frame color, returns crop-ready regions and never r
   assert.equal(stats.hdc_calls, 0);
   assert.equal(stats.screenshot_captures, 0);
 });
+
+test("lost smart sessions reject replay, bind idempotence to private inputs and never persist grants or text", async () => {
+  const db = await m.database(), signal = new AbortController().signal;
+  // A missing session is resolved in this process, before any device access.
+  const connection = { session_id: "b29be58e-283a-44f3-aed4-183e1695977b", target: "expired-session" };
+  const request = { ...connection, project: out, id: "counter", smart: "frame", variables: { test: "private-input-body" },
+    grant: { source: "user", bundle: "private.grant.example", permission: "ohos.permission.CAMERA", scope: "once", expires_at: Date.now() + 60000 } };
+  for (const [kind, input] of [["flow_replay", request], ["ui_frame", connection]]) {
+    const key = "expired-" + kind;
+    const first = await m.startAndWait(kind, input, key, 5000, signal);
+    assert.equal(first.status, "failed");
+    assert.equal(first.error.code, "NOT_FOUND");
+    assert.match(first.resume_blocked, /cannot replay inputs/);
+    assert.equal(first.next, undefined);
+    const id = first.job_id;
+    const stored = db.prepare("SELECT * FROM jobs WHERE id=?").get(id);
+    assert.doesNotMatch(JSON.stringify(stored), /private-input-body|private.grant.example|ohos.permission.CAMERA/);
+    assert.deepEqual(await m.startJob(kind, input, key), { job_id: id, deduplicated: true });
+    await assert.rejects(m.resumeJob(id, true), /cannot replay inputs/);
+    if (kind === "flow_replay") {
+      for (const changes of [{ variables: { test: "other" } }, { grant: { ...request.grant, scope: "always" } }]) {
+        await assert.rejects(m.startJob(kind, { ...request, ...changes }, key), { code: "CONFLICT" });
+      }
+    }
+  }
+});
+
+test("a persisted video receipt cannot return a picture or replay the action after process exit", async () => {
+  const db = await m.database(), signal = new AbortController().signal;
+  for (const kind of ["ui_frame", "flow_replay"]) {
+    const job_id = "j_lost_" + kind;
+    const receipt = { session_id: "c5d0fcef-6553-4728-92ed-96f306de2911", frame: { frame_id: "missing" },
+      ...(kind === "flow_replay" && { progress: { completed: 2 }, effect_verified: true }) };
+    db.prepare("INSERT INTO jobs(id,kind,status,input,result,created,updated) VALUES(?,?,'succeeded','{}',?,?,?)")
+      .run(job_id, kind, JSON.stringify(receipt), Date.now(), Date.now());
+    await assert.rejects(m.jobTool.handler({ action: "wait", job_id, wait: 1000 }, { signal }), e =>
+      e.code === "UI_FRAME_STALE" && e.details?.session_id === receipt.session_id && !e.details._image &&
+        (kind !== "flow_replay" || e.details?.progress.completed === 2 && e.details.effect_verified));
+  }
+});

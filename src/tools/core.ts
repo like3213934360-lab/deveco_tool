@@ -10,21 +10,23 @@ export const doctorTool = tool({
   name: "doctor",
   title: "Environment check",
   readOnly: true,
-  description: "Check SDK, tools, devices, project, docs, logins.",
+  description: "Check SDK, devices, project, logins. video: local HOScrcpy.",
   schema: z.object({
     project: fields.project.optional(),
     target: fields.target,
+    video: z.boolean().optional(),
     remote: z.boolean().optional().describe("Check online KB version"),
   }),
   async handler(input, ctx) {
     const { doctor } = await import("../domains/doctor.js");
-    return doctor(input, ctx.signal);
+    const result = await doctor(input, ctx.signal);
+    return input.video ? { ...result, video: await (await import("../domains/mirror-device.js")).mirrorDiagnosis() } : result;
   },
 });
 
 export const projectTool = tool({
   name: "project",
-  focused: "preview: local SDK pages, variants, preview_steps, session refresh. verify: diagnostics + registered pages, inspect verdict and coverage. Narrow via files or changed_only+base. build checks edits. test kind=instrument_check verifies HAPs locally, instrument erases data. export_page inspects without output. import_page requires review_sha256 to write.",
+  focused: "preview: SDK pages, variants, preview_steps. verify files or changed_only+base: check verdict and coverage. build checks edits. test instrument erases data, instrument_check is offline. export_page inspects. import_page needs review_sha256.",
   title: "Local preview, verification and builds",
   description: [
     "Layout → preview: local SDK ArkUI page/@Preview. Batch variants (id,page,theme,device), images=overview. preview_steps tap/resize. After edits session=refresh + session_id replays steps.",
@@ -168,7 +170,7 @@ const wantSchema = z.object({
 
 export const runTool = tool({
   name: "run",
-  focused: "build_run checks edits, builds, installs and launches. deploy uses built packages. then_flow replays after launch. assert verifies final screen. hot_reload=true records baseline. patch: restart=auto. reset_patch restores packages. uninstall erases data.",
+  focused: "build_run checks/builds/installs/launches. deploy built packages. then_flow after launch, assert final screen. hot_reload records baseline. patch restart=auto. reset_patch restores. uninstall erases data.",
   title: "Deploy and launch",
   description: [
     "build_run: check edited files, build/install/launch/crash; no code check first. Restores signing_config.",
@@ -246,7 +248,7 @@ export const runTool = tool({
 
 export const codeTool = tool({
   name: "code",
-  focused: "map/query/impact: modules, symbols and affected sources. check: static diagnostics. lint/api_scan/api_versions. Compiler is the final judge. lsp needs op. debug: start/attach, cpu_profile.",
+  focused: "map/query/impact, check, lint/api_scan/api_versions. Compiler is final judge. lsp needs op. debug start/attach, cpu_profile.",
   title: "Code checks & LSP",
   readOnly: false,
   openWorld: false,
@@ -399,7 +401,7 @@ export const codeTool = tool({
 
 export const deviceTool = tool({
   name: "device",
-  focused: "list/info/capabilities. log: HiLog. shell read-only. sqlite: write=true to mutate. databases: RDBs. app/system: operation. profile: cold start or capture=snapshot|allocation for running app. compare_perf: artifact IDs. memory: offline CLT. Use discover for parameters.",
+  focused: "list/info/capabilities. HiLog log. shell read-only. sqlite mutations need write. databases, app/system operation. profile cold start or live snapshot/allocation. compare_perf artifact IDs. memory offline.",
   title: "Devices/logs/files",
   description: "list/info: devices. capabilities: live probes. action=log: HiLog; shell: one read-only command, no pipes/redirects. file: exists/delete only. action=sqlite: write=true to mutate; databases: RDBs; fixture: owned table. scenario: testing; trace: hitrace; profile: cold-start or capture=snapshot|allocation on a running bundle; compare_perf: profile/ui perf artifact IDs; profiler: info/status/clear_cache; memory: offline CLT (trace=htrace, tshandle=ZIP, jsleak=heap snapshot). app/font/clipboard/screen/system: operation. send/recv: files. location: coordinates/GPX. network_sim: start/stop, presets briefly enables and restores. playback: session_id/bundle; seek s.",
   schema: z.object({

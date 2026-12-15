@@ -131,16 +131,19 @@ interface OwnedResources {
   trace?: boolean;
   agent?: string;
   completed?: number;
+  released?: (key: "port" | "files" | "agent") => void;
 }
 
 // Only this operation's random extension may be stopped. Recheck the full command before
 // signalling a PID and require an acknowledgement even on HDC builds that exit zero on shell errors.
-async function stopAgent(target: string, name: string) {
-  invariant(/^deveco-agent-[a-f0-9]{16}\.so$/.test(name), "INVALID_INPUT", "Invalid UITest extension name");
-  const expected = "uitest start-daemon singleness --extension-name " + name;
+export async function stopAgent(target: string, name: string, profile?: string) {
+  const valid = profile === undefined ? /^deveco-agent-[a-f0-9]{16}\.so$/.test(name)
+    : /^deveco-view-[a-f0-9]{24}\.z\.so$/.test(name) && /^(?:-[A-Za-z]+ \d+)(?: -[A-Za-z]+ \d+)*$/.test(profile);
+  invariant(valid, "INVALID_INPUT", "Invalid UITest extension or profile");
+  const expected = "uitest start-daemon singleness --extension-name " + name + (profile ? " " + profile : "");
   const command = [
     "rows=$(ps -A -o PID,ARGS) || exit 10",
-    "pid=$(printf '%s\\n' \"$rows\" | sed -n 's/^ *\\([0-9][0-9]*\\)  *" + expected.replace(".", "[.]") + "$/\\1/p') || exit 11",
+    "pid=$(printf '%s\\n' \"$rows\" | sed -n 's/^ *\\([0-9][0-9]*\\)  *" + expected.replaceAll(".", "[.]") + "$/\\1/p') || exit 11",
     'case "$pid" in "") echo AGENT_CLOSED; exit 0;; *[!0-9]*) exit 12;; esac',
     'cmd=$(ps -p "$pid" -o ARGS) || exit 13',
     "cmd=$(printf '%s\\n' \"$cmd\" | sed -n '2p') || exit 13",
@@ -156,7 +159,7 @@ async function stopAgent(target: string, name: string) {
 }
 
 /** Release every owned resource even after cancellation. Keep both the operation and cleanup errors. */
-export async function cleanupDevice(target: string, { files, port, trace, agent, completed }: OwnedResources, failure?: unknown) {
+export async function cleanupDevice(target: string, { files, port, trace, agent, completed, released }: OwnedResources, failure?: unknown) {
   const errors = [];
   if (trace) try {
     const result = await shell(target, ["hitrace", "--trace_finish_nodump"], undefined, 10000);
@@ -166,13 +169,17 @@ export async function cleanupDevice(target: string, { files, port, trace, agent,
   // The client socket is closed. Start both independent releases before either can time out.
   if (port || agent) {
     const releases = await Promise.allSettled([port && removeForward(target, port.local, port.endpoint), agent && stopAgent(target, agent)]);
-    for (const result of releases) if (result.status === "rejected") errors.push(errorResult(result.reason));
+    for (const [index, result] of releases.entries()) {
+      if (result.status === "rejected") errors.push(errorResult(result.reason));
+      else released?.(index ? "agent" : "port");
+    }
   }
   if (files?.length) try {
     invariant(files.every(file => /^\/data\/local\/tmp\/\w[\w.-]*$/.test(file)), "INVALID_INPUT", "Invalid device staging path");
     const result = await shell(target, ["rm", "-f", ...files], undefined, 10000);
     invariant(result.code === 0 && !result.truncated && !(result.stdout + result.stderr).trim(),
       "DEVICE_CLEANUP_FAILED", "Cannot confirm device staging file removal", { output: (result.stdout + result.stderr).slice(-400) });
+    released?.("files");
   } catch (error) { errors.push(errorResult(error)); }
   if (errors.length) throw new ToolError("DEVICE_CLEANUP_FAILED", "Device staging cleanup incomplete",
     { files, port, trace, agent, completed, cleanup: errors, ...(completed && !failure ? { action_completed: true } : {}), ...(failure ? { original: errorResult(failure) } : {}) });

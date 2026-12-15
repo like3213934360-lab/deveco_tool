@@ -9,7 +9,7 @@ import { importFixture } from "../support/bundle.mjs";
 import { temporaryDirectory } from "../support/workspace.mjs";
 
 const work = temporaryDirectory("ui-agent"), bundle = path.join(work, "agent.mjs");
-const { agentRpc, mp4Video, settledRotation } = await importFixture(bundle, { stdin: { contents: 'export { agentRpc } from "./src/domains/ui-agent.ts"; export { settledRotation } from "./src/domains/ui.ts"; export { mp4Video } from "./src/domains/ui-media.ts";', resolveDir: process.cwd() } });
+const { agentRpc, mp4Video, settledRotation, mapPoints, freshFrame, viewerButton, treeSignature, records, videoPacket, MirrorView } = await importFixture(bundle, { stdin: { contents: 'export { agentRpc } from "./src/domains/ui-agent.ts"; export { freshFrame, mapPoints, viewerButton } from "./src/domains/ui-video.ts"; export { videoPacket, records } from "./src/domains/mirror-stream.ts"; export { MirrorView } from "./src/domains/mirror-view.ts"; export { settledRotation, treeSignature } from "./src/domains/ui.ts"; export { mp4Video } from "./src/domains/ui-media.ts";', resolveDir: process.cwd() } });
 after(() => fs.rmSync(work, { recursive: true, force: true }));
 async function connection(t, onRequest) {
   const server = await serveAgent(t, onRequest);
@@ -123,4 +123,87 @@ test("rotation waits for asynchronous state without replaying a setter and remai
   await assert.rejects(settledRotation(async () => '1', 1, signal), { code: 'DEVICE_OUTPUT_INVALID' });
   const controller = new AbortController(); controller.abort();
   await assert.rejects(settledRotation(async () => 1, 1, controller.signal));
+});
+
+test("image pixels map to the bound primary screen; invalid and letterbox points are never clamped", () => {
+  const image = { width: 320, height: 650 }, screen = { width: 1280, height: 2600 };
+  assert.deepEqual(mapPoints({ op: "drag", x: 0, y: 0, x2: 319, y2: 649 }, image, screen),
+    { op: "drag", x: 2, y: 2, x2: 1278, y2: 2598 });
+  assert.deepEqual(mapPoints({ op: "long_click", x: 325, y: 160 }, { width: 650, height: 320 }, { width: 2600, height: 1280 }),
+    { op: "long_click", x: 1302, y: 642 });
+  for (const [x, y] of [[-1, 20], [5, -1], [320, 2], [4, 650], [0.5, 0], [1, undefined]]) {
+    assert.throws(() => mapPoints({ op: "click", x, y }, image, screen), { code: "INVALID_INPUT" });
+  }
+});
+
+test("late packets, old frame numbers, clock reversals and expired frames cannot prove an effect", () => {
+  const usable = (seq, pts, at) => freshFrame(seq, { pts, at }, 7, 9000, 62000);
+  assert.equal(usable(8, 9001, 62000), true);
+  for (const args of [[7, 9001, 62000], [8, 8999, 61999], [9, 9000, 62000], [9, 9001, 62001], [10, 9001, 2000]])
+    assert.equal(usable(...args), false);
+  assert.equal(freshFrame(9, undefined, 7, 9000), false);
+});
+
+test("HOScrcpy records reject oversized, truncated, duplicated and corrupt fields even at byte boundaries", () => {
+  // Independent minimal ReplyMessage fixture: data (Annex B IDR), len 6, pts 128.
+  const data = Buffer.from("1a100a046461746112082a060000000165011a090a036c656e120208061a0a0a037074731203088001", "hex");
+  const header = Buffer.from([0, 0, 0, 0, data.length]);
+  const result = [];
+  const read = records(b => result.push(videoPacket(b)));
+  for (const byte of Buffer.concat([header, data, header, data])) read(Buffer.from([byte]));
+  assert.equal(result.length, 2);
+  assert.deepEqual(result[0], { data: Buffer.from("000000016501", "hex"), pts: 128, type: 5 });
+  assert.equal(read.complete(), true);
+  read(header); read(data.subarray(0, 3));
+  assert.equal(read.complete(), false);
+  for (const chunk of [Buffer.from([1, 0, 0, 0, 1]), Buffer.from([0, 0, 64, 0, 1])])
+    assert.throws(() => records(() => {})(chunk), { code: "UI_VIDEO_INVALID" });
+  for (const body of [Buffer.concat([data, data]), data.subarray(0, -1), Buffer.from([0]), Buffer.from([0xff]),
+      Buffer.from(data).fill(2, 0, 1), Buffer.from(data).fill(3, 28, 29)]) {
+    assert.throws(() => videoPacket(body), { code: "UI_VIDEO_INVALID" });
+  }
+});
+
+test("the decoder keeps a bounded decodable group, expires old metadata and drops reordered data", async () => {
+  const view = new MirrorView({ state: () => ({ owner: "mcp", epoch: 1, busy: false }) },
+    async () => 0, e => assert.fail(e));
+  const push = (type, pts, length = 10) => view.push({ type, pts, data: Buffer.alloc(length) });
+  try {
+    push(7, 1000);
+    push(5, 1001);
+    assert.ok(view.queueBytes);
+    for (let i = 2; i <= 300; i++) push(1, 1000 + i, 24000);
+    assert.equal(view.queueBytes, 0);
+    assert.equal(view.metadata(1), undefined);
+    push(5, 1301);
+    assert.ok(view.queueBytes);
+    push(1, 1002);
+    assert.equal(view.latest, 301);
+    assert.equal(view.stats.stale_packets, 1);
+    assert.equal(view.queueBytes, 0);
+    assert.throws(() => push(5, 1400, 2 * 1024 * 1024), { code: "UI_VIDEO_INVALID" });
+  } finally { await view.close(); }
+});
+
+test("only an unambiguous button on an unchanged page can become a browser selector", () => {
+  const root = { i: 0, bundle: "demo", window: "primary", type: "root", focused: true, visible: true };
+  const button = { ...root, i: 1, focused: false, clickable: true, type: "Button", key: "go", text: "Go",
+    rect: { x1: 12, y1: 8, x2: 100, y2: 36 } };
+  const nodes = [root, button], previous = treeSignature(nodes);
+  const tap = { op: "click", x: 23, y: 29 };
+  assert.deepEqual(viewerButton(tap, nodes, previous), { op: "click",
+    selector: { type: "Button", key: "go", bundle: "demo", state: "actionable" } });
+  assert.equal(viewerButton(tap, nodes), undefined);
+  assert.equal(viewerButton({ ...tap, op: "drag" }, nodes, previous), undefined);
+  assert.equal(viewerButton({ ...tap, x: 100 }, nodes, previous), undefined);
+  assert.equal(viewerButton(tap, [root, { ...button, text: "Changed" }], previous), undefined);
+  for (const overrides of [{ key: "" }, { type: "Image" }, { covered_by: { extent: "center" } }, { enabled: false },
+    { bundle: "other" }, { window: "modal" }]) {
+    const page = [root, { ...button, ...overrides }];
+    assert.equal(viewerButton(tap, page, treeSignature(page)), undefined);
+  }
+  for (const overlay of [{ ...button, key: "second" }, { ...button, rect: null }, { type: "Dialog" }]) {
+    const page = [...nodes, overlay];
+    assert.equal(viewerButton(tap, page, treeSignature(page)), undefined);
+  }
 });
