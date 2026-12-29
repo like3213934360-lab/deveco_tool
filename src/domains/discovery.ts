@@ -29,27 +29,27 @@ const guides: Record<string, [string, Args?, string?]> = {
     "Keep preflight enabled. Check result.preflight.scope and errors separately from compilation. unchanged means no new checks."],
   "project.test":["本地单元测试 仪器测试 设备测试签名预检 hypium local instrument test",{project,kind:"local"},"instrument_check verifies both packages offline. instrument requires explicit data reset consent."],
   "project.testing":["DevEco Testing 服务稳定性测试",{operation:"services"}],
-  "project.verify":["新工程检查 增量验收 测试计划 受影响页面 regression",{project},"Local diagnostics + registered pages. Limit with files or changed_only + base. Check result.verdict and coverage. Custom plan: reviewed JSON."],
+  "project.verify":["新工程检查 增量验收 测试计划 受影响页面 regression",{project,files,wait:45000},"For edits pass files (project-relative) or changed_only with base. Check result.verdict, diagnostics, preview and actual coverage. Inspect the returned images for visual claims. Use a reviewed JSON plan for custom tests."],
   "project.preview":["ArkUI 本地预览 多页面预览 主题 尺寸 改码刷新 Previewer",{project,page:"pages/Index",images:"overview"},"Batch variants [{id,page,theme,device}] per build. Use session=refresh + session_id after edits (≤10 steps). Tap by Button id or x/y. Component samples need previewData: string."],
   "project.export_page":["本地 HTML 设计稿 转换 ArkUI 页面还原 导出 dark light theme",{project,plan:"/absolute/design.json"},"HTML needs source.viewport {width,height}. section=screens lists frames. source.screen isolates one frame. source.scroll opts one clipped #id or .class into native scrolling. Omit output for a summary. Export to a new directory, review candidate_page, then export arkts_plan to another new directory for the import plan."],
   "project.import_page":["导入页面 ArkTS 导入预览",{project,plan:"/absolute/import.json"},"Review preview before apply."],
-  "run.build_run":["编译安装 构建并运行 部署后回到页面 部署后返回页面 运行应用 真机部署运行 启动 自动热更新 deploy build and run",{project,target,wait:45000},"Already checks edits. For a known destination inspect ui_flow list/show, then use smart=auto with then_flow and/or assert. Flow failure may follow a successful launch. Check the original job before retrying."],
+  "run.build_run":["编译安装 构建并运行 部署后回到页面 部署后返回页面 运行应用 真机部署运行 启动 自动热更新 deploy build and run",{project,target,wait:45000},"For edited code use build_run directly (run_mode=auto). Keep user data. Inspect path, selection_reason, installation and launch separately. To return to a page check ui_flow list/show first, then add smart=auto and then_flow=<id> or assert. Inspect the original job before any retry. A failed flow may follow a successful install."],
   "run.deploy":["部署已有安装包 打好 装到手机 HAP 已编译 install existing package",{project,target},"Verify package, target and data retention. For a reviewed then_flow or final assert use smart=auto."],
   "run.launch":["打开已安装应用 启动已安装应用 启动应用 launch",{project,target}], "run.stop":["停止应用 停止运行 关闭应用 stop",{project,target}], "run.uninstall":["卸载应用 清除数据",{project,target}],
   "code.map":["工程结构 项目画像 模块依赖 文件目录 页面概览 codebaseMap overview",{project}],
   "code.query":["工程代码搜索 查找符号 资源引用 调用方 谁调用 codebaseQuery reference callers",{project,query:"Index"},"Pass query for symbol/resource or text for literal. include_code adds declarations and resource values. Static matches need LSP confirmation."],
   "code.impact":["改动 影响范围 影响 依赖关系 受影响文件 回归推荐 blast radius",{project,files},"Lists candidates only. Test affected pages via project.verify with files."],
   "code.lsp":["语言服务 精确声明 精确签名 SDK 签名 SDK signature 定义 类型 引用 调用层级 索引进度 hover definition symbols clangd",{project,op:"hover",file,symbol:"Index"}],
-  "code.lsp_restart":["重启语言服务",{project,language:"arkts"}], "code.debug":["断点调试 变量 堆栈 debugger 调试会话 实时采样 调试器采样 cpu_profile",{op:"status"},"Use cpu_profile for a running main thread. For UI steps pass this debug session as ui.act cpu_session."],
+  "code.lsp_restart":["重启语言服务",{project,language:"arkts"}], "code.debug":["断点调试 局部变量 堆栈 debugger 调试会话 实时采样 调试器采样 cpu_profile",{op:"status"},"For a running debug build attach(project,target) or start with stop_at_entry=true. Use the returned session_id for break_add(file,line starting at 1), resume if paused, trigger once, inspect status, stack and vars(frame=0). Resume and stop your session. For CPU samples use cpu_profile or ui.act cpu_session."],
   "code.check":["仅静态检查 语法错误 ArkTS C++",{project,files}], "code.lint":["代码风格检查 linter",{project}],
   "code.origin":["来源定位 git blame",{project,key:"settings"}], "code.api_scan":["兼容性扫描 SDK 升级 API",{project}], "code.api_versions":["API 版本",{}],
   "device.profile":["冷启动太慢 冷启动性能分析 首帧耗时 启动慢 CPU 热点 真机采集内存 快照 堆快照 原生分配 内存采集 snapshot allocation cold start",{bundle,target},"Cold launch can restart the app. cpu=false selects trace only. For memory collection pass capture=snapshot or allocation."],
-  "device.compare_perf":["性能优化前后对比 比较两次滑动 冷启动 compare performance",{before:"a_0000000000000000",after:"a_1111111111111111"}],
+  "device.compare_perf":["性能优化前后对比 比较两次滑动 冷启动 compare performance",{before:"a_0000000000000000",after:"a_1111111111111111"},"Offline with two original profile or ui.perf IDs in order. Check device, start screen, gesture, display, motion and sample count. A single pair does not establish a trend. Compositor frames cover the screen."],
   "device.profiler":["性能工具能力 缓存统计 profiler describe cache",{operation:"info"}],
   "device.memory":["离线内存分析 可疑泄漏 句柄 火焰图 heap leak mem-analyzer",{memory:{kind:"jsleak",inputs:["/absolute/snapshot.rawheap"]}}],
   "device.capabilities":["设备能力探测 可用性预检 硬件采样 support probes",{target},"Read-only binary, CPU event and display checks. No capture, launch or gesture."],
   "device.list":["设备列表 列出设备 连接手机 在线设备 鸿蒙手机 hdc targets",{}], "device.info":["设备信息 屏幕分辨率 系统型号",{target}],
-  "device.log":["设备日志 hilog 排查日志",{target,bundle,level:"E"}],
+  "device.log":["设备日志 hilog 排查日志",{target,bundle,level:"E"},"Use from/to durations such as 5m and 1m for a snapshot. No shell commands, pipes or redirects."],
   "device.sqlite":["数据库查询 SQL RDB",{target,bundle,db:"app.db",sql:"SELECT name FROM sqlite_master LIMIT 5"}], "device.databases":["列出应用数据库 结构指纹 schema digest",{target,bundle}],
   "device.trace":["系统跟踪 hitrace",{target,seconds:3,categories:["ace"]}], "device.shell":["只读命令 查看设备文件 列出目录 读取文件 hdc shell ls cat",{target,command:"uname -a"}], "device.file":["设备文件存在 删除 exists delete",{target,operation:"exists",remote}],
   "device.recv":["接收文件 从设备下载 拉回 导出到电脑 pull",{target,local,remote}], "device.send":["发送文件 传文件 上传到设备 文件推送 push",{target,local,remote}],
@@ -64,7 +64,7 @@ const guides: Record<string, [string, Args?, string?]> = {
   "ui.find":["查找多个控件 批量定位元素 可点击 能不能点 selector",{target,selectors:[selector,{text:"确定"}]},
     "Read only. One selector may poll with timeout_ms. Multiple selectors share a single snapshot. For a bound read use session_id and target without window or display. No smart or manual_setup. state=covered checks for overlap. actionable checks bounds, enabled and coverage only."],
   "ui.act":["连续操作手机 点击 滑动 输入文本 智能批量交互 多步操作 逐页检查 click tap swipe",examplePath,
-    "Known path: one smart=auto batch. Use observed keys (ArkUI .id) or exact text, never guess a key from a label. Put bundle inside selectors. Steps await targets. To see later rows use scroll with the list selector and direction=up (finger motion). Only scroll_find accepts scroll_offset and searches down by default. For a separate condition add op=wait + selector, never a top-level wait on smart input. A long press >30000 ms or container scroll deadline >38000 ms requires one non-smart op. Set manual_setup=true to prevent automatic consent. Choose exactly one assert.visible or assert.hidden. Prefer a unique visible destination control. Background tabs can stay in the tree. A matching entry label or a hidden tab is weak evidence. Optional layout: checkpoints after steps (0-based), screenshots=all for every checkpoint. selectors share the final snapshot. Check progress, after, effect_verified and failed_step before continuing. Stop at consent. grant needs explicit user approval of app, permission and scope. Only when authorized to save a path from launch add save_flow={project,id}."],
+    "Check saved paths via ui_flow list/show first. Known path: one smart=auto batch, bundle inside selectors. Steps await observed keys (ArkUI .id) or exact text. For new reusable pure navigation in a writable project, include learn_flow={project,id,navigation_only:true} on the FIRST visit. Use unique stable keys, click/wait only and a new assert.visible key. On the same task’s natural second visit include both learned_flow.task_id and candidate_id inside learn_flow. Never repeat to save. Exclude input, consent, writes, personal data and coordinates. For checklist verification instead add test_id and checklist_item (1-based). To see later rows use scroll with the list selector and direction=up (finger motion). Only scroll_find accepts scroll_offset and searches down by default. For a separate condition add op=wait + selector. Omit wait, request_key, width and format on smart input. A long press >30000 ms or container scroll deadline >38000 ms requires one non-smart op. manual_setup=true prevents automatic setup. Choose exactly one assert.visible or assert.hidden. Verify the destination, since old tabs can remain. Optional layout: checkpoints after steps (0-based), screenshots=all for every checkpoint. selectors share the final snapshot. Inspect progress, after, effect_verified and failed_step. Never resend unknown effects. Stop at consent. grant needs explicit user approval of app, permission and scope. Only when authorized to save a path from launch add save_flow={project,id}."],
   "ui.assert":["控件可见 是否可见 是否存在 断言 等待控件出现 显示 失败断言 校验隐藏",{target,visible:themePage.visible,timeout_ms:5000},
     "Read only. Use one top-level visible or hidden selector. For an existing control session on its original target add session_id without smart, display or window. This check never resumes a task or replaces a pending assertion. Prefer the new page's own visible control: old entries may remain in the tree."],
   "ui.session":["投屏会话 暂停 接管 交还 断线恢复 结束投屏 浏览器实时投屏 browser takeover",{session_op:"status",target},
@@ -72,24 +72,26 @@ const guides: Record<string, [string, Args?, string?]> = {
   "ui.observe":["观察当前界面 截图加控件 只读 看图操作 视频流 无标签图标 权限弹窗 HOScrcpy",{target,smart:"frame"},
     "Read only. Omit smart for screenshot + tree. smart=auto tries controls first. smart=frame returns a stable image or job_id (job.wait). For motion only add frame_mode=latest. A read_only frame has no refs or gesture credentials. Omit manual_setup, grant, format and width with smart. For authorized input only: ui.act smart=frame with session_id + latest stable frame.frame_id as frame_id, one gesture in image pixels. Reuse the open session then stop it. On observation_error observe only."], "ui.screenshot":["截屏 截图 连续截图 保存画面",{target,format:"png"}],
   "ui.windows":["窗口列表",{target}], "ui.displays":["显示器 刷新率 屏幕密度 VPR",{target,all:true}], "ui.diagnose":["界面诊断 现场证据",{target,bundle}],
-  "ui.perf":["快速连续滑动 掉帧 帧率 流畅 列表滚动性能 卡顿 jank scroll fps fling",{target,steps:[swipe],repeat:3},"Use coordinates and speed measured for the screen. Verify actual motion and coverage."],
-  "ui.layout":["布局检查 布局异常源码定位 遮挡重叠 越界 文字裁切 系统栏 状态栏 手势条 占位文本 点击区域 折叠屏 多设备 平板 适配",{target},"bar_checks checks system bands. text_checks flags placeholders. state_checks asserts per form or fold state."], "ui.visual":["视觉检查 视觉对比 截图基准 还原评分 图片差异 基线",{reference_image:"/absolute/reference.png",candidate_image:"/absolute/candidate.png"}],
+  "ui.perf":["快速连续滑动 掉帧 帧率 流畅 列表滚动性能 卡顿 jank scroll fps fling",{target,steps:[swipe],repeat:3},"Bind bundle and a unique visible start selector. Use measured coordinates and speed. Verify actual motion and coverage. Restore the same starting position before a separate run. Compare with device.compare_perf."],
+  "ui.layout":["布局检查 布局异常源码定位 遮挡重叠 越界 文字裁切 系统栏 状态栏 手势条 占位文本 点击区域 折叠屏 多设备 平板 适配",{target},"For a recorded checkpoint use test_id, checklist_item and step=test_frames[].test_step. bar_checks checks system bands. text_checks flags placeholders. state_checks asserts per form or fold state."], "ui.visual":["视觉检查 视觉对比 截图基准 还原评分 图片差异 基线",{reference_image:"/absolute/reference.png",candidate_image:"/absolute/candidate.png"}],
   "ui.form":["桌面卡片 清点 系统卡片声明 FormMgr",{target,bundle,form_action:"inventory"},"platform reads providers and storage by bundle without touching the launcher. inventory observes desktop pages."],
   "ui.record_start":["开始录屏 视频",{target}], "ui.record_stop":["结束录屏 MP4 保存视频",{target}], "ui.record_status":["录屏状态",{target}],
-  "ui.test_start":["交互验收 测试会话 创建检查清单",{target,plan:"打开设置，确认主题选项可见"}],
-  "ui.test_step":["测试步骤 检查项",{test_id:"<test_id>",op:"click",selector}],
-  "ui.review":["视觉审查 人工评审 复核历史截图",{test_id,requirement:"图标与标题对齐"},"Use step for existing evidence. Omit to capture live."], "ui.test_finish":["结束测试",{test_id}], "ui.test_log":["测试日志",{test_id}], "ui.test_export":["测试记录 导出报告 截图",{test_id,directory:"/new/evidence"}],
+  "ui.test_start":["交互验收 测试会话 创建检查清单",{target,bundle,plan:"1. 打开主题页并确认选项可见\n2. 检查图标与标题对齐"},"Start before acting. One requirement per line. Bind ui.act steps+assert or ui_flow replay (smart=auto) with test_id + checklist_item (1-based). Use test_frames[].test_step for layout/review. Preview test_finish for gaps, then close."],
+  "ui.test_step":["测试步骤 检查项",{test_id,checklist_item:1,visible:themePage.visible},"For a single check. For navigation use act smart=auto steps+assert and the same test_id + checklist_item."],
+  "ui.review":["视觉审查 人工评审 复核历史截图",{test_id,checklist_item:2,step:1,requirement:"图标与标题对齐"},"Use the actual test_step for saved evidence. Omit step only for a new live capture. Inspect that original image, then submit only test_id, returned integer review_id, outcome (passed|failed|insufficient) and a non-empty reason. Missing image means insufficient."],
+  "ui.test_finish":["结束测试 验收结案 检查遗漏",{test_id,preview:true},"preview=true keeps the record open. Inspect projected_status, checklist_coverage.missing and pending_reviews. After addressing gaps omit preview to close. A review cannot override a failed assertion."], "ui.test_log":["测试日志",{test_id}], "ui.test_export":["测试记录 导出报告 截图",{test_id,directory:"/new/evidence"}],
   "ui_flow.list":["复用路径 已保存流程 匹配回归路径 重复进入页面 查找页面 flow search",{project,query:"设置"},
-    "Inspect matches with show. If empty, list without query and check offline. Do not replay, create or repair a flow on a keyword match alone."],
+    "Inspect matches with show. If empty, list without query and check offline. Check the foreground and goal before any gesture. Reuse a matching path only from its intended start. If none fits and project writes are allowed, use ui.act learn_flow on the first pure navigation. Never repeat just to save."],
   "ui_flow.check":["流程体检 检查流程 选择器兼容性 检查录制 旧版流程 迁移预览 flow health positional selectors",{project},
     "Read-only. Inspect invalid files and migration previews offline. Omit repair, even false. Omit smart and wait. Add id and target only to check initial selectors on the live screen."],
+  "ui_flow.migrate":["修复旧路线 迁移旧版流程 升级已有操作路径 migrate saved flows",{project,id:"open-settings"},"Offline preview by project, optional id or ids. Inspect fields, review, blocked reasons and original constraints. To apply only authorized ready files repeat the same scope with its review_sha256. Recheck with check and show. Migration never verifies a live destination."],
   "ui_flow.show":["查看操作步骤 流程详情",{project,id:"open-settings"},"Only project and id, no target. Inspect app, restart/attach, every step, variables and final assertion before replay."],
   "ui_flow.replay":["回放已保存路径 重放录制的操作步骤 replay saved flow",{project,target,smart:"auto",id:"open-settings"},
-    "After list and show, confirm restart/attach, side effects and variables. Wait on the original job. Inspect progress and assertions. repair writes changes."],
+    "After list and show, confirm restart/attach, side effects and variables. Wait on the original job. Check progress, final assertion and goal evidence. No assertion means unverified. For an open checklist pass test_id and checklist_item. repair writes changes."],
   "ui_flow.record":["录制操作路径 开始录制流程",{project,target,id:"open-settings"},"Record an authorized route from launch. End with stop + assert or discard=true. For known steps use ui.act + assert + save_flow."],
   "ui_flow.stop":["结束路径录制 停止录制流程",{project,target,assert:{visible:{key:"settings-page"}}},"Only for a current recording. Use a unique final assertion and verify saved steps."],
   "ui_flow.delete":["删除操作路径",{project,id:"obsolete"}],
-  "diagnose.crash":["崩溃日志 闪退 闪退原因 白屏 异常 崩溃堆栈 栈回溯 原生崩溃 ArkTS jscrash cppcrash appfreeze app crash crashed faultlog stacktrace",{file:"/absolute/fault.log"},"Use one offline input (log, file or directory) without device filters. For live crashes use target and bundle instead."],
+  "diagnose.crash":["崩溃日志 闪退 闪退原因 白屏 异常 崩溃堆栈 栈回溯 原生崩溃 ArkTS jscrash cppcrash appfreeze app crash crashed faultlog stacktrace",{file:"/absolute/fault.log"},"Use one offline input (log, file or directory) without device filters. For live crashes use target and bundle instead. Match time, version, process and stack to source. After an authorized fix run build_run, reproduce the original path, verify the target and check only for new matching faults."],
   "diagnose.build":["编译报错 构建错误诊断",{diagnostics:[{message:"Type mismatch"}]}],"diagnose.stack":["采样栈 离线热点 ArkTS CPU profile JSON hidebug startJsCpuProfiling sample stack hotspots",{file:"/absolute/stacks.txt"},"Supply file or artifact_id. Add project for source mapping. Samples are not CPU time."],"diagnose.symbolize":["符号化 native ELF so 偏移地址 解析函数名",{file:"/absolute/library.so",pc:["00001cb4"],build_id:"<build id>"}],
   "knowledge.search":["查文档 查 API 官方文档 官方说明 官网文档 鸿蒙 API 搜索 知识库 docs",{query:"ArkUI Navigation"}],
   "knowledge.read":["阅读指定文档",{id:"<document_id>"}],"knowledge.update":["更新知识库 离线知识包 检查更新",{check:true}],"knowledge.status":["知识库版本 知识包版本",{check:false}],"knowledge.rollback":["知识库回滚 还原 离线知识包 恢复旧版",{}],
@@ -120,7 +122,7 @@ const guides: Record<string, [string, Args?, string?]> = {
   "project.stop_daemon":["停止构建守护进程 hvigor daemon",{project}],
   "ui.record_receipts":["录屏回执",{}], "ui.record_archive":["归档录屏",{target,name:"example.mp4",reason:"moved device"}],
   "ui.record_restore":["恢复录屏回执",{receipt_id:"<receipt>"}],
-  "knowledge.catalog":["知识库目录",{}], "job.list":["任务列表",{}], "job.resources":["资源锁占用",{}],
+  "knowledge.catalog":["知识库目录",{}], "job.list":["任务列表",{}], "job.resources":["设备占用 等待资源锁 设备繁忙 资源冲突",{},"Inspect the owner first. To wait use the exact resource and a bounded wait in ms. Recheck foreground and screen before continuing. Never take a live lock or repeat an uncertain gesture."],
   "job.release_resource":["清除已失效的锁",undefined,"Inspect effects and confirm a dead owner via job.resources. Supply the exact resource and owner_pid. For ui-control, the original connection is needed to verify and remove only its private resources."],
   "skills.export":["导出技能",{path:"/new/skills"}], "skills.install_mcp":["注册 MCP 工具",{host,scope:"project",project}],
   "skills.init":["初始化技能和工具",{host,scope:"project",project}], "skills.search":["技能市场搜索",{query:"ArkUI"}],
@@ -131,11 +133,19 @@ const guides: Record<string, [string, Args?, string?]> = {
 const keywords: Record<string,string> = {
   "project.build": "编译 构建 打包 打个包 安装包 应用包 只编译 只构建 生成安装包 编译工程 构建工程 编译项目 构建项目",
   "diagnose.build": "编译失败 构建失败 打包失败 编译错误 打包报错",
+  "ui_flow.migrate": "修好历史流程 旧版路径迁移 旧路线读不了 批量升级 预览改动 写回",
+  "ui.test_start": "建立验收清单 按项验收 记录验收 逐项验证 记录检查 逐项留证 测试计划 checklist",
+  "ui.test_finish": "结束验收 漏检 漏项 补验 未完成清单 待审 结束前 关闭测试 finish checklist",
+  "ui.review": "审看原图 视觉复核 对应步骤 记录视觉结论 审查图片 review screenshot",
+  "code.debug": "打断点 运行中取值 看局部变量 断点命中 读取调用栈 连接调试器 跟踪变量 breakpoint attach debugger",
+  "job.resources": "设备被占用 设备忙 锁定资源 等待设备空闲 查看占用 device busy lock",
+  "device.compare_perf": "两次测量 掉帧对比 性能前后 前后帧率 改前改后 样本可信度 对照卡顿",
+  "run.build_run": "改完复测 增量部署 保留数据 装到真机 热更后回到页面 自动选择部署方式",
   "ui.tree": "控件层级 节点层级 界面层级 组件层级 元素层级 节点树 视图树 列出控件",
   "project.preview": "预览页面 组件预览 多设备预览 电脑渲染 多尺寸布局 自动布局检查 页面布局 首页布局 调整布局 样式 配色 页面效果 深色模式 浅色 深浅色 主题适配 一张图 预览会话 弹窗样式 修改后重放 本地页面 看效果 preview pages dark mode responsive styles",
   "project.verify": "工程验收 自动验证 验证新项目 检查源码 注册页面 变更验证 检查改动 验证受影响 修改影响 影响其他页面 改动后检查 公共组件 检查引用 覆盖范围 输出证据包 verify affected pages edits regression",
-  "ui.act": "操作手机 控制手机 控制真机 批量点击 同时采样 长按 长按控件 双击 双击按钮 拖动 滑到顶部 滑到底部 滚动到底 滚动到顶 long press scroll to top 单击 点按 点一下 手势 拖拽 连续点击 依次打开 点开 点进 再点 再打开 再返回 连续操作 点击后检查页面 检查多个页面布局 检查每一步 分步检查 逐步截图 每页留图 异常时截图 沿途 逐步布局 保存操作路径 保存步骤 device interactions multi-step phone interaction control phone open settings",
-  "ui.observe": "只看手机 只看图 看图操作手机 当前画面 手机画面 手机投屏看图 查看截图和控件树 权限弹框 看图点击 像素点击 读取当前屏幕 动态帧 动态画面 动画画面 实时画面 查看当前页面 只看当前页面 控件和截图 当前屏幕状态 无障碍描述为空 没有文字的图标 看图判断 根据画面 判断下一步 看界面 同意协议 自动授权 授权弹窗 取图失败 截图失败 没有回图 inspect screen observe screen phone screen unlabeled icon",
+  "ui.act": "操作手机 控制手机 控制真机 批量点击 同时采样 长按 长按控件 双击 双击按钮 拖动 滑到顶部 滑到底部 滚动到底 滚动到顶 long press scroll to top 单击 点按 点一下 手势 拖拽 连续点击 依次打开 点开 点进 再点 再打开 再返回 连续操作 点击后检查页面 检查多个页面布局 检查每一步 分步检查 逐步截图 每页留图 异常时截图 沿途 逐步布局 保存操作路径 保存步骤 自动保存导航 复查两次 学习路线 learn_flow device interactions multi-step phone interaction control phone open settings",
+  "ui.observe": "只看手机 只看图 看图操作手机 当前画面 手机画面 手机投屏看图 查看截图和控件树 权限弹框 看图点击 像素点击 读取当前屏幕 动态帧 动态画面 动画画面 实时画面 查看当前页面 只看当前页面 控件和截图 当前屏幕状态 只按屏幕 只看屏幕 旧坐标 画面变化 无障碍描述为空 没有文字的图标 看图判断 根据画面 判断下一步 看界面 同意协议 自动授权 授权弹窗 取图失败 截图失败 没有回图 inspect screen observe screen phone screen unlabeled icon",
   "ui.session": "查看会话状态 会话恢复 恢复手机操作 关闭投屏 停止投屏 断开投屏 退出投屏 投屏",
   "device.app": "已安装应用 当前前台应用 已安装的应用 已安装包 包名列表 安装了哪些应用 installed apps foreground app",
   "ui.assert": "检查目标页 等待出现 检查控件 已到目标页 条件等待 wait for control",
@@ -154,6 +164,7 @@ function skillFor(id: string, query: string) {
   if (id === "job.read" && /截图|看图|画面|screenshot|image/i.test(query)) return "hmos-ui-verification";
   if (/^device\.(profile|memory|compare_perf|trace)|^ui\.perf/.test(id)) return "hmos-performance";
   if (/^project\.(export|import)_page|^ui\.visual/.test(id)) return "hmos-design-to-arkui";
+  if (id === "ui.test_start" || id === "ui.test_finish") return "hmos-test-design";
   if (/^ui/.test(id)) return "hmos-ui-verification";
   if (/^diagnose\.(crash|stack|symbolize)/.test(id)) return "hmos-runtime-fix-skill";
   if (/^project\.(test|verify)/.test(id)) return "hmos-test-design";
@@ -163,7 +174,7 @@ function skillFor(id: string, query: string) {
 const required: Record<string,string> = {
   "project.verify":"project", "project.preview":"project", "project.export_page":"project plan","project.import_page":"project plan",
   "project.create":"project app_name bundle_name","project.testing":"operation","code.impact":"project files","code.lsp":"project op",
-  "ui_flow.record":"id","ui_flow.show":"id","ui_flow.replay":"id","ui_flow.delete":"id","ui.test_start":"plan","ui.test_export":"test_id directory",
+  "ui_flow.migrate":"project","ui_flow.record":"id","ui_flow.show":"id","ui_flow.replay":"id","ui_flow.delete":"id","ui.test_start":"plan","ui.test_export":"test_id directory",
   "ui.diagnose":"bundle","device.memory":"memory","device.compare_perf":"before after","device.shell":"command",
   "device.sqlite":"db sql", "device.databases":"bundle", "device.send":"local remote", "device.recv":"remote local",
   "device.file":"operation remote", "ui.form":"form_action", "ui.record_restore":"receipt_id",
@@ -220,7 +231,8 @@ function createIndex() {
 const intentRequired: Record<string, RegExp> = {
   "ui_flow.record": /录制|录下|\brecord\b/,
   "ui_flow.stop": /停止|结束|保存录制|放弃录制|\bstop\b/,
-  "ui_flow.show": /流程|操作步骤|路径|\bflow\b/,
+  "ui_flow.show": /流程|路线|操作步骤|路径|\bflow\b/,
+  "ui_flow.migrate": /迁移|修[复好]|升级|批量转换|\bmigrate\b/,
   "device.scenario": /场景|转入后台|授予|撤销权限|\b(?:scenario|grant|revoke)\b/,
   "run.deploy": /部署|安装(?!包)|装到|装[已好上现进]|\b(?:deploy|install)\b/,
   "sign.auto": /签名|证书|\b(?:sign|certificate)\b/,
@@ -246,6 +258,7 @@ function flowIntent(intent: string) {
   const saved = /(?:存|录)(?:好|过|的|制的)|已存|已有|已保存|上次|之前|旧版/.test(intent);
   const route = /流程|路线|(?:导航|操作|保存|录制|旧)的?路径|(?:跳转|导航|操作)脚本|录过|操作步骤|\bflow\b/.test(intent)
     || saved && /操作/.test(intent);
+  if (route && /迁移|修[复好]|升级|批量转换|\bmigrate\b/.test(intent) && !/能否|是否|能不能|兼容|可不可以/.test(intent)) return "ui_flow.migrate";
   if (route && /哪些|列出|列一下|清单|有什么|有啥|流程列表|叫什么/.test(intent)) return "ui_flow.list";
   if (route && /能否|是否|能不能|检查|迁移|兼容|失效|失败|报错|过期|体检|校验/.test(intent)) return "ui_flow.check";
   if (route && /步骤|详情|断言/.test(intent) && /查看|看看|核对|列明/.test(intent)) return "ui_flow.show";
@@ -255,7 +268,7 @@ function flowIntent(intent: string) {
 
 function rank(intent: string, limit: number, { rows, df, avg }: ReturnType<typeof createIndex>) {
   const inspectOnly = /(?:只|仅)(?:读|看|想看|查|检查|核对|观察|等)|\bread[ -]?only\b/.test(intent);
-  const visual = /(?:无|没(?:有)?)(?:标签|文字|字)|只有图案|看图(?:点击|认|判断)|根据画面|看画面|unlabeled icon/.test(intent);
+  const visual = /(?:仅|只)(?:依据|按|看)(?:屏幕|画面)|旧坐标|画面(?:已经?|发生)变化|(?:无|没(?:有)?)(?:标签|文字|字)|只有图案|看图(?:点击|认|判断)|根据画面|看画面|unlabeled icon/.test(intent);
   const jobWait = /等.{0,12}(?:任务|编译|构建)|(?:编号|任务|构建).{0,24}等(?:待|到|它|结束)/.test(intent);
   // System dialogs require inspecting the foreground before choosing how to proceed.
   const permissionDialog = /(?:权限|授权)弹[窗框]/.test(intent);
@@ -267,11 +280,15 @@ function rank(intent: string, limit: number, { rows, df, avg }: ReturnType<typeo
   const tree = /(?:控件|节点|组件|界面|视图|元素|页面)的?(?:树|层级|层次|结构)|(?:控件|节点)信息/.test(intent) && !/源码/.test(intent);
   const treeTool = /截图|画面|截屏/.test(intent) ? "ui.observe" : "ui.tree";
   const flow = checkpoints && !/保存的|录制的|已存|回放/.test(intent) ? undefined : flowIntent(intent);
+  const perfPair = /(?:帧率|帧耗时|卡顿|流畅|滑动|掉帧|性能|fps|jank)/.test(intent)
+    && /改前|前后|两次|两份|对比|对照|比较|compare|artifact_id.*artifact_id/.test(intent);
+  const edits = /改完|改动|改了|修改|变化|变更|受影响/.test(intent);
+  const affected = edits && /页面|源码|文件/.test(intent) && /验收|检查|验证|只.{0,9}预览/.test(intent);
   const pngPair = /\.png\b.*\.png\b/.test(intent);
-  const archived = !pngPair && /(?:已存|保存|之前|昨天|历史|上次|已有).*(?:截图|画面|图片|基准图|结果图)/.test(intent);
+  const archived = !pngPair && !perfPair && /(?:已存|保存|之前|昨天|历史|上次|已有|留存|原图|两张|artifact_id).*(?:截图|画面|图片|基准图|结果图|变化区域|差异)|(?:截图|原图|图片).*artifact_id/.test(intent);
   // An installation package can be the requested output without a device action.
   const building = /编译|构建|打包|打(?:一?个|份).{0,9}包|(?:生成|编成|输出|出个)\s*(?:安装包|应用包|hap)/.test(intent);
-  const deploy = building && /安装(?!包)|装机|装到|部署|启动|并运行/.test(intent)
+  const deploy = (building || edits && !/已有安装包|现成|已编译/.test(intent)) && /安装(?!包)|装机|装到|部署|启动|并运行|真机|手机上|热更新/.test(intent)
     && !/[别不勿].{0,4}(?:安装|装机|装到|部署|启动|运行)|失败|报错|错误/.test(intent);
   const tokens = new Set(terms(intent));
   // In a query like “启动应用后闪退”, keep both clauses searchable and emphasize the outcome.
@@ -279,7 +296,7 @@ function rank(intent: string, limit: number, { rows, df, avg }: ReturnType<typeo
   const firstWord = /^[a-z]+\b/.exec(focus)?.[0];
   return rows.filter(({id})=>{
     if (intentRequired[id] && !intentRequired[id].test(intent)) return false;
-    if (id === "ui_flow.replay" && flow !== id) return false;
+    if ((id === "ui_flow.replay" || id === "ui_flow.migrate") && flow !== id) return false;
     if (building && !deploy && id.startsWith("run.") && !/热重载|热更新|补丁|hot.reload/.test(intent)) return false;
     if (id === "auth.login" && (flow || uiWait || intentRequired["auth.logout"]!.test(intent) || /点|输入|按钮/.test(intent))) return false;
     if (/(?:\.|_)delete(?:_|$)|\.remove_image$/.test(id) && !/删除|移除|\b(?:delete|remove)\b/.test(intent)) return false;
@@ -302,13 +319,15 @@ function rank(intent: string, limit: number, { rows, df, avg }: ReturnType<typeo
     }
     // An intermediate action can precede the final condition ("点开…后确认…").
     if (row.id === "ui.act" && sequence) score += 22;
+    if (row.id === "device.compare_perf" && perfPair) score += 30;
+    if (row.id === "project.verify" && affected && !deploy) score += 22;
     if (row.id === "ui.assert" && uiWait) {
       if (sequence && !inspectOnly) score *= 0.5;
       else score += 18;
     }
     if (tree && row.id === treeTool) score += 18;
     if (row.id === flow || row.id === "job.wait" && jobWait || row.id === "job.read" && archived) score += 22;
-    if (row.id === "run.build_run" && deploy && !jobWait) score += 22;
+    if (row.id === "run.build_run" && deploy && !jobWait) score += 32;
     if (row.id === "project.build" && building && !deploy && !jobWait && !/失败|报错|错误|诊断|签名/.test(intent)) score += 10;
     if (row.id === "project.preview" && /(?:本地|电脑|预览).*(?:尺寸|屏幕|大屏|小屏)/.test(intent)) score += 12;
     if (row.id === "ui.visual" && pngPair) score += 22;
