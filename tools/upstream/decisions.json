@@ -7,7 +7,7 @@
     "  '<tool> [param] [param=value] ...'  checked against the live tools/list schema. Dotted paths name nested fields. A nested field=value must advertise that enum value or constant.",
     "  'cli:<text>'  src/cli.ts must contain the text;  'prompt:<name>' / 'skill:<name>'  must be served by the MCP server"
   ],
-  "upstream_rev": {"deveco-code":"8ed57afc9325f6d5c45aadd6bd555783cc694d71","deveco-cli":"efd381c4abbca9ec7692d49995eeec2c637a4239"},
+  "upstream_rev": {"deveco-code":"8ed57afc9325f6d5c45aadd6bd555783cc694d71","deveco-cli":"273e36c0d2c8be3455cffe3b38bb03ff1dce51a7"},
   "items": {
     "cli:cmd:check scan": {"status":"skip","reason":"The standalone Code Scanner static leak analysis engine and its configuration are not exposed by the project linter or runtime heap profiler."},
     "cli:cmd:check scan:arg:path": {"status":"skip","reason":"The standalone Code Scanner static leak analysis engine and its configuration are not exposed by the project linter or runtime heap profiler."},
@@ -117,7 +117,7 @@
     "climcp:tool:codebaseMap:param:max": {"status":"full","to":"code action=map project limit","reason":"Bounded source inspection. Static candidates require confirmation by SDK or LSP."},
     "climcp:tool:codebaseMap:param:offset": {"status":"full","to":"code action=map project offset","reason":"Bounded source inspection. Static candidates require confirmation by SDK or LSP."},
     "climcp:tool:codebaseMap:param:target": {"status":"full","to":"code action=map project file query","reason":"Bounded source inspection. Static candidates require confirmation by SDK or LSP."},
-    "climcp:tool:codebaseQuery": {"status":"full","to":"code action=query project","reason":"Bounded source inspection. Static candidates require confirmation by SDK or LSP."},
+    "climcp:tool:codebaseQuery": {"status":"full","to":"code action=query project","reason":"Bounded inspection of one symbol, resource or literal per call. Use SDK or LSP for exact definitions. Upstream query planning and its in-process scan cache are implementation details."},
     "climcp:tool:codebaseQuery:param:includeCode": {"status":"full","to":"code action=query project include_code","reason":"Bounded source inspection. Static candidates require confirmation by SDK or LSP."},
     "climcp:tool:codebaseQuery:param:max": {"status":"full","to":"code action=query project limit","reason":"Bounded source inspection. Static candidates require confirmation by SDK or LSP."},
     "climcp:tool:codebaseQuery:param:query": {"status":"full","to":"code action=query project query","reason":"Bounded source inspection. Static candidates require confirmation by SDK or LSP."},
