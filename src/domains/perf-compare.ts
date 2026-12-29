@@ -13,9 +13,12 @@ interface Evidence {
   cold_start_ms?: number;
   verdict?: string;
   gestures?: unknown[];
+  start?: { verified: boolean; fingerprint: string };
+  activity?: { index: number; status: string }[];
+  sampling?: { status: string; gaps: unknown[]; windows: unknown[] };
   screen?: { w: number; h: number };
   reasons?: unknown[];
-  stats?: { frames: number; active_ms: number; refresh_hz: number; avg_fps: number; jank_rate: number; frame_ms: { p95: number } };
+  stats?: { frames: number; active_ms: number; refresh_hz: number; avg_fps: number; jank_rate: number; frame_ms: { p95: number }; excluded_intervals: unknown[] };
 }
 
 async function readReport(id: string): Promise<Evidence> {
@@ -56,13 +59,26 @@ export function compareReports(a: Evidence, b: Evidence) {
   }
   invariant(a.stats && b.stats && a.reasons?.length === 0 && b.reasons?.length === 0, "EVIDENCE_MISSING",
     "Both scroll runs need verified gestures and complete composer evidence", { before: a.reasons, after: b.reasons });
+  invariant(a.bundle && a.start?.verified && b.start?.verified && a.start.fingerprint && b.start.fingerprint,
+    "EVIDENCE_MISSING", "Repeat ui perf with bundle and a unique visible start selector on both runs. Unanchored observations cannot be paired.");
+  invariant(a.start.fingerprint === b.start.fingerprint, "INVALID_INPUT",
+    "The starting page, visible anchor or bounds differ. Restore the same visible start before measuring.");
+  for (const run of [a, b]) {
+    const { stats, gestures, activity, sampling } = run;
+    invariant(Array.isArray(gestures) && gestures.length && Array.isArray(activity) && activity.length === gestures.length &&
+      activity.every((step, i) => step?.index === i && step.status === "changed"),
+      "EVIDENCE_MISSING", "Every gesture must have verified motion without setup changes");
+    invariant(stats && Number.isInteger(stats.frames) && stats.frames >= 11 && stats.active_ms > 0 &&
+      stats.excluded_intervals?.length === 0 && sampling?.status === "overlapping" && sampling.gaps?.length === 0 && sampling.windows?.length >= 2,
+      "EVIDENCE_MISSING", "Need at least 10 active frame intervals with overlapping samples and no unexplained gaps");
+  }
   invariant(a.screen && b.screen, "EVIDENCE_MISSING", "Display dimensions were unavailable. Repeat with a readable screen.");
   invariant(a.gestures?.length && canonical(a.gestures) === canonical(b.gestures) && canonical(a.screen) === canonical(b.screen)
     && a.stats.refresh_hz && a.stats.refresh_hz === b.stats.refresh_hz, "INVALID_INPUT",
     "Scroll gesture sequence (including speed and distance), screen and refresh rate must match");
   return { ...common, gestures: a.gestures.length, refresh_hz: a.stats.refresh_hz,
     samples: [a, b].map(run => ({ frames: run.stats!.frames, active_ms: run.stats!.active_ms })), screen: a.screen,
-    scope: "Display composer. Verify that both runs showed the same app page.",
+    start: a.start, scope: "Display composer. Same observed start and gesture sequence. Other rendering, temperature and background load are not isolated.",
     metrics: {
       avg_fps: delta(a.stats.avg_fps, b.stats.avg_fps, "higher"),
       p95_frame_ms: delta(a.stats.frame_ms?.p95, b.stats.frame_ms?.p95, "lower"),

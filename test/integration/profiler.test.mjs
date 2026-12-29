@@ -266,7 +266,9 @@ test("offline cache uses content, filter and runtime, returns independent eviden
 
 test("scroll comparison only accepts matching verified gestures, timing and device", async () => {
   const a = { kind: "scroll", engine: "composer", bundle: app, target: "phone", gestures: [{ action: "swipe", speed: 3000 }],
-    screen: { w: 1080, h: 2400 }, reasons: [], stats: { frames: 210, active_ms: 2100, refresh_hz: 120, avg_fps: 100, jank_rate: 0, frame_ms: { p95: 11 } } };
+    start: { verified: true, fingerprint: "home" }, activity: [{ index: 0, status: "changed" }],
+    sampling: { status: "overlapping", gaps: [], windows: [{ poll: 0 }, { poll: 1 }] },
+    screen: { w: 1080, h: 2400 }, reasons: [], stats: { excluded_intervals: [], frames: 210, active_ms: 2100, refresh_hz: 120, avg_fps: 100, jank_rate: 0, frame_ms: { p95: 11 } } };
   const b = { ...a, stats: { ...a.stats, avg_fps: 110, jank_rate: 0.01, frame_ms: { p95: 10 } } };
   const id = async data => (await m.saveArtifact(JSON.stringify(data), "application/json")).artifact_id;
   const result = await m.compareArtifacts(await id(a), await id(b));
@@ -277,4 +279,10 @@ test("scroll comparison only accepts matching verified gestures, timing and devi
   assert.throws(() => m.compareReports(a, { ...b, screen: undefined }), { code: "EVIDENCE_MISSING" });
   assert.throws(() => m.compareReports(a, { ...b, target: "other" }), { code: "INVALID_INPUT" });
   assert.throws(() => m.compareReports(a, { ...b, reasons: ["insufficient"] }), { code: "EVIDENCE_MISSING" });
+  assert.throws(() => m.compareReports(a, { ...b, start: { ...b.start, fingerprint: "settings" } }), { code: "INVALID_INPUT" });
+  for (const patch of [
+    { start: undefined }, { start: { ...b.start, verified: false } }, { activity: [] }, { activity: [{ index: 0, status: "setup_changed" }] },
+    { sampling: { ...b.sampling, gaps: [{}] } }, { sampling: { ...b.sampling, windows: [{}] } },
+    ...[{ frames: 10 }, { active_ms: 0 }, { excluded_intervals: [{}] }].map(s => ({ stats: { ...b.stats, ...s } })),
+  ]) assert.throws(() => m.compareReports(a, { ...b, ...patch }), { code: "EVIDENCE_MISSING" });
 });

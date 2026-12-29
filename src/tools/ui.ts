@@ -47,7 +47,7 @@ export const uiTool = tool({
     "layout: current screen. inspector/layout source_lines: debugLine. tree/find: controls. tree/find/assert accept session_id for a primary display read without smart, window, display, all_windows or refs. observe adds screenshot. refs=true: one-use act ref. windows/displays. diagnose: bundle.",
     'selector/visible/hidden: objects, e.g. {"text":"Hi"}. swipe/drag to=end; scroll_find to=selector. Reuse via ui_flow list/show. Repeated pure navigation: learn_flow. Explicit save from launch: steps+assert+save_flow.',
     "Legacy auto consent (agreements_accepted) and setup preserving defaults (onboarding_completed) by window text/control state, never app names/fixed IDs. If still blocked, observe; never blindly repeat.",
-    "visual: PNGs/baseline. perf: scroll smoothness/jank. wait/request_key: layout forms and form, smart observe, standalone timed long press or extended scroll jobs only. record_start/record_stop/record_status: MP4. record_receipts/record_archive/record_restore.",
+    "visual: PNGs/baseline. perf: scroll smoothness/jank. For device compare_perf, pass bundle + unique visible start selector on both runs, with identical steps and repeat. wait/request_key: layout forms and form, smart observe, standalone timed long press or extended scroll jobs only. record_start/record_stop/record_status: MP4. record_receipts/record_archive/record_restore.",
     testGuidance,
     "Single check: test_step(test_id, op/selector or visible/hidden). review(test_id+requirement) captures an image; inspect it before review(test_id+review_id+outcome+reason) -> test_finish -> test_log/test_export. Omit outcome/review_id on capture.",
   ].join(" "),
@@ -130,7 +130,7 @@ export const uiTool = tool({
     hidden: selectorSchema.optional(),
     timeout_ms: z.number().int().min(1).max(3600000).optional(),
     interactive: z.boolean().optional().describe("Default: labelled/interactive"),
-    bundle: z.string().optional().describe("tree/find/observe filter. act: step + assert selectors. Omit for windows."),
+    bundle: z.string().optional().describe("tree/find/observe filter. perf: bundle + start selector. act: step + assert selectors. Omit for windows."),
     format: z.enum(["jpeg", "png"]).optional(),
     width: z.number().int().min(240).max(2560).optional(),
     limit: z.number().int().min(1).max(2000).optional(),
@@ -221,7 +221,7 @@ export const uiTool = tool({
       windows: ["target", "all"],
       displays: ["target", "all"],
       diagnose: ["target", "bundle", "window", "display"],
-      perf: ["target", "steps", "repeat", "bundle"],
+      perf: ["target", "steps", "repeat", "bundle", "selector"],
       visual: ["target", "window", "display", "project", "name", "update", "threshold", "require_baseline", "context", "reference_image", "candidate_image", "score_script", "score_layout"],
       layout: ["source_lines", "target", "window", "display", "project", "product", "bundle", "forms", "module", "text_checks", "bar_checks", "state_checks", "then_flow", "keep_running", "min_target_vp", "strict_targets", "request_key", "wait", "test_id", "checklist_item", "step"],
       record_start: ["target"], record_status: ["target"], record_stop: ["target", "discard", "external", "save_path"],
@@ -453,7 +453,7 @@ export const uiTool = tool({
           return stepAction(s);
         });
         const screen = await screenSize();
-        return measureScroll(target, { gestures, repeat: input.repeat, bundle: input.bundle, screen }, ctx.signal);
+        return measureScroll(target, { gestures, repeat: input.repeat, bundle: input.bundle, selector: input.selector, screen }, ctx.signal);
       }
       case "record_start": return media.startRecording(target, ctx.signal);
       case "record_stop": return media.stopRecording(target, { discard: input.discard, external: input.external, save_path: input.save_path }, ctx.signal);

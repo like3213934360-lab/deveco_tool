@@ -1,4 +1,7 @@
-import { acceptAgreements, act, automaticActions, dumpTree, treeSignature, type Action, type ActionObservation } from "./ui.js";
+import { hash } from "node:crypto";
+import { acceptAgreements, act, automaticActions, dumpTree, select, treeSignature, type Action, type ActionObservation, type Selector, type UiNode } from "./ui.js";
+import { focusedWindow, foregroundLayers } from "./ui-visibility.js";
+import { setupCandidate } from "./agreements.js";
 import { shell } from "./device.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { saveArtifact } from "../core/artifacts.js";
@@ -136,7 +139,34 @@ interface PerfOptions {
   gestures?: Action[];
   repeat?: number;
   bundle?: string;
+  selector?: Selector;
   screen: { w: number; h: number };
+}
+
+function checkWindow(nodes: UiNode[], bundle: string, originalWindow?: string) {
+  const focused = focusedWindow(nodes);
+  invariant(focused?.bundle === bundle && focused.window && (!originalWindow || focused.window === originalWindow),
+    "PERF_CAPTURE_FAILED", "The intended foreground window is unavailable or changed", { stage: "foreground", reason: "window_changed" });
+  invariant(!setupCandidate(nodes) && !foregroundLayers(nodes).some(n => n.window !== focused.window) &&
+    !nodes.some(n => n.window === focused.window && n.visible !== false && !n.covered_by &&
+      /^(Dialog|AlertDialog|CustomDialog|Popup|Menu|SheetPage)$/.test(n.type)),
+    "PERF_CAPTURE_FAILED", "An overlay or setup prompt interferes with measurement", { stage: "foreground", reason: "overlay" });
+  return focused;
+}
+
+/** Window ids are local to one run. Compare visible content and position across runs without saving UI text. */
+function startEvidence(nodes: UiNode[], bundle: string, selector: Selector, screen: PerfOptions["screen"]) {
+  const focused = checkWindow(nodes, bundle);
+  const matches = select(nodes, { ...selector, bundle });
+  const anchor = matches[0], r = anchor?.rect;
+  invariant(matches.length === 1 && anchor && anchor.window === focused.window && !anchor.covered_by && r &&
+    r.x2 > 0 && r.y2 > 0 && r.x1 < screen.w && r.y1 < screen.h,
+    "PERF_CAPTURE_FAILED", "Use one visible, unobstructed start selector in the foreground app",
+    { stage: "start", reason: "anchor_unverified", matches: matches.length });
+  const pages = [...new Set(nodes.filter(n => n.window === focused.window && n.page && n.visible !== false && !n.covered_by).map(n => n.page))].sort();
+  const fingerprint = hash("sha256", JSON.stringify([bundle, pages, anchor.type, anchor.key,
+    selector.id && anchor.id, anchor.text, anchor.description, anchor.checked, anchor.selected, r]));
+  return { window: focused.window!, start: { verified: true, fingerprint, bounds: r } };
 }
 
 /** A single per-frame source covers the gesture run. Per-second averages cannot establish jank. */
@@ -145,19 +175,27 @@ export async function measureScroll(target: string, options: PerfOptions, signal
   const elapsed = () => Math.round(performance.now() - started);
   const { w, h } = options.screen;
   invariant(!options.bundle || /^[\w.]+$/.test(options.bundle), "INVALID_INPUT", "Invalid bundle name");
+  const { bundle, selector } = options;
+  if (selector) invariant(bundle && (!selector.bundle || selector.bundle === bundle) && selector.index === undefined &&
+    selector.state !== "covered" && selector.state !== "present" &&
+    (selector.key || selector.id || selector.text || selector.description || selector.type || selector.regex || selector.xpath),
+    "INVALID_INPUT", "For comparison use bundle and a unique visible starting selector without index");
   const x = Math.round(w / 2), top = Math.round(h * 0.3), bottom = Math.round(h * 0.75);
   const sequence = options.gestures ?? [
     { action: "swipe", x, y: bottom, x2: x, y2: top, speed: 3000 } as Action,
     { action: "swipe", x, y: top, x2: x, y2: bottom, speed: 3000 } as Action,
   ];
   const gestures = Array.from({ length: options.repeat ?? (options.gestures ? 1 : 3) }, () => sequence).flat();
+  if (selector) invariant(gestures.every(g => g.window === undefined && g.display === undefined), "INVALID_INPUT",
+    "Anchored perf uses the foreground app on the primary display. Omit window and display.");
   const captures: Capture[] = [];
   const activity: { index: number; started_ms: number; finished_ms: number; status: string; scope: string }[] = [];
   const controller = new AbortController();
   const running = AbortSignal.any([signal, controller.signal]);
+  let origin: ReturnType<typeof startEvidence> | undefined;
   const evidence = (detail: Record<string, unknown>) => saveArtifact(JSON.stringify({
     kind: "scroll", engine: "composer", target, bundle: options.bundle, screen: options.screen,
-    started_at: startedAt.toISOString(), gestures, activity, captures, ...detail,
+    started_at: startedAt.toISOString(), start: origin?.start, gestures, activity, captures, ...detail,
   }, null, 2), "application/json");
 
   async function capture<T>(stage: string, command: string[], read: (text: string) => T | undefined, timeout = 15000) {
@@ -213,20 +251,40 @@ export async function measureScroll(target: string, options: PerfOptions, signal
     }
   };
   const perform = async () => {
+    const signature = (nodes: UiNode[]) => treeSignature(origin ? nodes.filter(n => n.window === origin!.window) : nodes);
     for (const g of gestures) {
       running.throwIfAborted();
       const scoped = g.action === "scroll" && g.selector;
-      const setup = scoped ? undefined : await acceptAgreements(target, running);
-      const observed: ActionObservation = {};
+      const setup = scoped || origin ? undefined : await acceptAgreements(target, running);
+      const observed: ActionObservation = { manualSetup: !!origin };
       // Resolve setup once per gesture. A previous gesture's final frame is never a new baseline.
-      if (!scoped) observed.nodes = setup?.nodes ?? await dumpTree(target, running);
-      const before = observed.nodes && treeSignature(observed.nodes);
+      if (!scoped || origin) observed.nodes = setup?.nodes ?? await dumpTree(target, running);
+      if (origin && observed.nodes) {
+        if (!activity.length) {
+          const current = startEvidence(observed.nodes, bundle!, selector!, options.screen);
+          invariant(current.window === origin.window && current.start.fingerprint === origin.start.fingerprint,
+            "PERF_CAPTURE_FAILED", "The starting anchor moved before input", { stage: "start", reason: "anchor_changed" });
+        } else checkWindow(observed.nodes, bundle!, origin.window);
+        if (scoped) {
+          const matches = select(observed.nodes, scoped);
+          invariant(matches.length === 1 && matches[0]?.window === origin.window && matches[0].bundle === bundle,
+            "PERF_CAPTURE_FAILED", "Scroll target is outside the expected window", { stage: "foreground", reason: "scroll_target" });
+        } else if ("x2" in g) {
+          const exposed = (x: number, y: number) => observed.nodes!.some(n => n.bundle === bundle && n.window === origin!.window &&
+            n.rect && !n.covered_by && n.visible !== false && n.rect.x1 <= x && x < n.rect.x2 && n.rect.y1 <= y && y < n.rect.y2);
+          invariant(exposed(g.x, g.y) && exposed(g.x2, g.y2), "PERF_CAPTURE_FAILED",
+            "Gesture leaves the exposed foreground app", { stage: "foreground", reason: "gesture_outside" });
+        }
+      }
+      const before = observed.nodes && signature(observed.nodes);
       const at = elapsed(), result = await act(target, g, running, false, observed);
-      const changed = !scoped && treeSignature(observed.nodes ?? await dumpTree(target, running)) !== before;
+      const after = !scoped || origin ? observed.nodes ?? await dumpTree(target, running) : undefined;
+      const changed = !scoped && after && signature(after) !== before;
       const status = automaticActions(setup?.accepted, result).length ? "setup_changed"
         : scoped ? result.motion?.status ?? "unobserved" : changed ? "changed" : "unchanged";
       activity.push({ index: activity.length, started_ms: at, finished_ms: elapsed(),
         status, scope: scoped ? "selected-subtree" : "screen" });
+      if (origin && after) checkWindow(after, bundle!, origin.window);
     }
     await delay(600, undefined, { signal: running });
     finished.abort();
@@ -234,6 +292,7 @@ export async function measureScroll(target: string, options: PerfOptions, signal
 
   let hz: number, memory;
   try {
+    if (selector) origin = startEvidence(await dumpTree(target, running), bundle!, selector, options.screen);
     const initial = await capture("display metrics", ["SP_daemon", "-N", "1", ...memoryArgs, "-f"], text => {
       const refresh = Number(/\brefreshrate=(\d+)\b/.exec(text)?.[1]);
       const pss = parsePss(text);
@@ -265,6 +324,7 @@ export async function measureScroll(target: string, options: PerfOptions, signal
     const artifact = await evidence({ failure: error.details });
     const noRefresh = error.details?.stage === "display metrics" && /refreshrate=\s*(?:\r?\n|$)/.test(captures.at(-1)?.stdout ?? "");
     throw new ToolError(error.code, error.message, { ...error.details, completed_gestures: activity.length,
+      ...(["foreground", "start"].includes(String(error.details?.stage)) && { action_sent: activity.length > 0, next: { tool: "ui", action: "observe", target } }),
       ...(noRefresh ? { refresh_hz: "no_measurement" } : {}), diagnostic_artifact: artifact.artifact_id },
       noRefresh ? "SP_daemon returned no display refresh rate. No gestures sent. Check device.capabilities on this target." : "Inspect the recorded commands and screen state before repeating gestures");
   }
@@ -290,7 +350,7 @@ export async function measureScroll(target: string, options: PerfOptions, signal
     settle_and_collect: elapsed() - (activity.at(-1)?.finished_ms ?? 0) };
   const artifact = await evidence({ reasons, diagnostics, sampling, stats, timings_ms });
   return { source: stats ? "composer" : "none", verdict: stats && !reasons.length ? perfVerdict(stats) : "inconclusive", ...stats,
-    gestures: gestures.length, elapsed_ms: elapsed(), timings_ms, activity, activity_verified: activityVerified,
+    gestures: gestures.length, elapsed_ms: elapsed(), timings_ms, activity, activity_verified: activityVerified, start: origin?.start,
     reasons, diagnostics, sampling, diagnostic_artifact: artifact.artifact_id, memory,
     ...(!stats ? { note: "Insufficient frame intervals. Check the gesture target and diagnostic_artifact." } : {}) };
 }

@@ -9,20 +9,24 @@ import { importFixture } from "../support/bundle.mjs";
 const root = path.resolve(import.meta.dirname, "../.."), work = temporaryDirectory("deveco-perf-");
 const f = globalThis.__devecoPerf = {};
 const entry = path.join(work, "perf.mjs");
-const m = await importFixture(entry, { entryPoints: [path.join(root, "src/domains/perf.ts")], plugins: [{ name: "commands", setup(b) {
+const m = await importFixture(entry, { stdin: { resolveDir: root, contents:
+  "export * from './src/domains/perf.ts'; export { compareReports } from './src/domains/perf-compare.ts'" }, plugins: [{ name: "commands", setup(b) {
   b.onResolve({ filter: /(?:ui|device|artifacts)\.js$/ }, (a) => /domains\/perf\.ts$/.test(a.importer.replaceAll("\\", "/")) ? { path: path.basename(a.path, ".js"), namespace: "fixture" } : undefined);
-  b.onLoad({ filter: /.*/, namespace: "fixture" }, (a) => ({ contents: {
+  b.onLoad({ filter: /.*/, namespace: "fixture" }, (a) => ({ resolveDir: root, contents: {
     artifacts: `export async function saveArtifact(raw){globalThis.__devecoPerf.artifact=JSON.parse(raw);return {artifact_id:'diagnostic'}}`,
     ui: `import { setTimeout as delay } from 'node:timers/promises';
-      export async function dumpTree(){const f=globalThis.__devecoPerf;f.reads++;return [{frame:f.still?0:f.gestures}]}
+      export { select } from "./src/domains/ui.ts";
+      export async function dumpTree(){const f=globalThis.__devecoPerf;f.reads++;return f.page?.()??[{frame:f.still?0:f.gestures}]}
       export async function acceptAgreements(){
         const f=globalThis.__devecoPerf;
+        if(f.page)throw new Error('anchored sampling must not change setup');
         return {nodes:f.setup?await dumpTree():undefined,accepted:f.consent?[{kind:'agreement'}]:[]};
       }
       export function automaticActions(accepted){return accepted??[]}
       export function treeSignature(nodes){return JSON.stringify(nodes)}
       export async function act(_t,_g,signal,_exact,observation){
         const f=globalThis.__devecoPerf;signal.throwIfAborted();f.gestures++;
+        if(f.page && !observation.manualSetup)throw new Error('setup still enabled');
         if(!f.composerCalls)throw new Error('sampling did not begin before gestures');
         if(_g.action!=='scroll'&&observation.nodes?.[0].frame!==(f.still?0:f.gestures-1))throw new Error('stale baseline');
         delete observation.nodes;
@@ -61,6 +65,42 @@ const during = (stdout, before = "0") => () => {
   // A 60 Hz monitor has only produced the first half second at poll 2.
   return { stdout: f.composerCalls === 2 ? stdout.split("\n").slice(0, 30).join("\n") : stdout };
 };
+const anchored = { screen, repeat: 1, bundle: "example.app", selector: { key: "first-row" } };
+const page = (patch = {}) => [{ frame: f.gestures, focused: true, window: "10", bundle: anchored.bundle, type: "Text",
+  page: "home", key: f.gestures ? "later-row" : "first-row", text: "sensitive row", visible: true,
+  rect: { x1: 10, y1: 40, x2: 800, y2: 180 }, ...patch },
+  { type: "List", window: patch.window ?? "10", text: "", bundle: anchored.bundle, rect: { x1: 0, y1: 0, x2: 1080, y2: 2400 } }];
+test("paired measurements check a unique visible start before sampling and again before input", async () => {
+  for (const options of [{ bundle: undefined }, { selector: { key: "row", index: 0 } }, { selector: { bundle: "other", text: "row" } }])
+    await assert.rejects(m.measureScroll("fixture", { ...anchored, ...options }, reset({ page })), { code: "INVALID_INPUT" });
+  for (const render of [() => page({ bundle: "other" }), () => page({ focused: false }), () => page({ covered_by: { extent: "center" } }),
+    () => page({ visible: false }), () => [...page(), ...page()], () => page({ type: "Dialog" })]) {
+    await assert.rejects(m.measureScroll("fixture", anchored, reset({ page: render })), err =>
+      err.code === "PERF_CAPTURE_FAILED" && err.details.action_sent === false);
+    assert.equal(f.commands.length, 0);
+    assert.equal(f.gestures, 0);
+  }
+  await assert.rejects(m.measureScroll("fixture", anchored, reset({ page: () => page({ page: f.baselineRead ? "other" : "home" }) })),
+    err => err.code === "PERF_CAPTURE_FAILED" && err.details.reason === "anchor_changed" && err.details.action_sent === false);
+  assert.equal(f.gestures, 0);
+  await assert.rejects(m.measureScroll("fixture", anchored, reset({ page: () => page({ window: f.gestures ? "11" : "10" }) })),
+    err => err.code === "PERF_CAPTURE_FAILED" && err.details.reason === "window_changed" &&
+      err.details.action_sent === true && err.details.completed_gestures === 1);
+  assert.equal(f.gestures, 1);
+});
+test("same start across window recreation is comparable without persisting anchor text", async () => {
+  const stdout = Array.from({ length: 25 }, (_, i) => String(Math.round(1e12 + i * 1e9 / 60))).join("\n");
+  const measure = async window => {
+    const r = await m.measureScroll("fixture", anchored, reset({ page: () => page({ window }), composer: during(stdout) }));
+    assert.equal(r.start.verified, true);
+    assert.equal(r.activity_verified, true);
+    assert.deepEqual(r.start, f.artifact.start);
+    assert.equal(JSON.stringify(f.artifact).includes("sensitive row"), false);
+    return f.artifact;
+  };
+  const comparison = m.compareReports(await measure("11"), await measure("25"));
+  assert.equal(comparison.metrics.avg_fps.delta, 0);
+});
 test("empty FPS stays inconclusive with raw evidence and no alternate source", async () => {
   const r = await m.measureScroll("fixture", { screen, repeat: 1 }, reset());
   assert.equal(r.verdict, "inconclusive"); assert.equal(r.source, "none");
