@@ -5,7 +5,8 @@ import { readDisplays } from "./device.js";
 import { ScreenSource } from "./mirror-device.js";
 import { MirrorView, type Capture, type ViewControl } from "./mirror-view.js";
 import { compactTree, dumpTree, issueRefs, treeSignature, type UiNode } from "./ui.js";
-import { usable } from "./ui-visibility.js";
+import { focusedWindow, usable } from "./ui-visibility.js";
+import { permissionDecision } from "./agreements.js";
 import type { BatchStep } from "./ui-input.js";
 import type { DeviceClaim } from "./ui-control.js";
 
@@ -77,11 +78,23 @@ interface Binding {
   height: number;
   issued: number;
   signature: string;
+  foreground?: { bundle: string; window: string };
 }
 
 export function freshFrame(seq: number, received: { pts: number; at: number } | undefined,
   minSeq: number, after: number, now = Date.now()) {
   return !!received && seq > minSeq && received.pts > after && received.at <= now && now - received.at < 60_000;
+}
+
+// Decoder export has no AbortSignal parameter. Stop waiting for late pixels
+// on handoff or timeout. Only the caller may turn an export into a binding.
+async function capture(view: MirrorView, signal: AbortSignal) {
+  signal.throwIfAborted();
+  const stopped = Promise.withResolvers<never>();
+  const stop = () => stopped.reject(signal.reason);
+  signal.addEventListener("abort", stop, { once: true });
+  try { return await Promise.race([view.capture(), stopped.promise]); }
+  finally { signal.removeEventListener("abort", stop); }
 }
 
 export class LiveVideo {
@@ -126,7 +139,7 @@ export class LiveVideo {
   }
 
   async observe(input: ObserveOptions, epoch: number, signal: AbortSignal, options: {
-    after?: number; minSeq?: number; timeout: number; nodes?: UiNode[]; actionSent?: boolean;
+    after?: number; minSeq?: number; timeout: number; nodes?: UiNode[]; actionSent?: boolean; previous?: Binding;
   }) {
     const start = performance.now(), deadline = start + options.timeout;
     const after = options.after ?? 0, minSeq = options.minSeq ?? 0;
@@ -141,13 +154,16 @@ export class LiveVideo {
       this.check();
       signal.throwIfAborted();
       const now = performance.now();
-      if (freshFrame(view.drawn, view.metadata(view.drawn), minSeq, after)) break;
+      const meta = view.metadata(view.drawn);
+      if (freshFrame(view.drawn, meta, minSeq, after) &&
+        (!options.previous || view.drawn === view.latest && Date.now() - meta!.at >= 80)) break;
       invariant(now < deadline, "UI_FRAME_UNAVAILABLE", "No fresh decoded HOScrcpy frame before the observation deadline",
         { ...this.stats(), action_sent: !!options.actionSent }, "Inspect the device or request observation only. Never repeat the input.");
-      if (requests.length && now - start >= requests[0]!) { view.requestKey(); requests.shift(); }
+      if (!options.previous && requests.length && now - start >= requests[0]!) { view.requestKey(); requests.shift(); }
       await delay(Math.min(now - start > 1500 ? 100 : 25, deadline - now), undefined, { signal });
     }
-    const target = this.claim.target;
+    // A supplementary image must be tied to the very same foreground read.
+    const observedSeq = view.drawn, target = this.claim.target;
     const [nodes, display, deviceTime] = await this.claim.run(() => Promise.all([
       options.nodes && performance.now() - start < 250 ? options.nodes : dumpTree(target, signal),
       primary(target, signal), this.claim.verify(signal),
@@ -160,9 +176,11 @@ export class LiveVideo {
       this.check();
       signal.throwIfAborted();
       const candidate = view.drawn;
+      if (options.previous) invariant(candidate === observedSeq && view.latest === observedSeq,
+        "UI_FRAME_STALE", "Picture changed while verifying foreground", { action_sent: false });
       if (latest || (candidate === view.latest && Date.now() - (view.metadata(candidate)?.at ?? Date.now()) >= 80)) {
         exportStart = performance.now();
-        picture = await view.capture();
+        picture = await capture(view, signal);
         this.check();
         signal.throwIfAborted();
         invariant(picture?.image && picture.width && picture.height, "UI_FRAME_UNAVAILABLE", "Decoder did not export a frame",
@@ -183,7 +201,19 @@ export class LiveVideo {
     invariant(Math.abs(width * display.height - height * display.width) <= 4 * Math.max(display.width, display.height),
       "UI_FRAME_STALE", "Video dimensions do not match the current display", { action_sent: !!options.actionSent });
     const id = latest ? undefined : randomUUID();
-    if (id) this.binding = { id, seq, epoch, display, width, height, issued: Date.now(), signature: treeSignature(nodes) };
+    if (id) {
+      const focused = focusedWindow(nodes), signature = treeSignature(nodes), previous = options.previous;
+      const foreground = focused?.bundle && focused.window && (!input.bundle || input.bundle === focused.bundle)
+        ? { bundle: focused.bundle, window: focused.window } : undefined;
+      if (previous) {
+        invariant(this.binding === previous && previous.epoch === epoch && seq === observedSeq && foreground &&
+          foreground.bundle === previous.foreground?.bundle && foreground.window === previous.foreground.window &&
+          width === previous.width && height === previous.height && JSON.stringify(display) === JSON.stringify(previous.display) &&
+          previous.signature === signature && !permissionDecision(nodes),
+          "UI_FRAME_STALE", "Page or controls changed. Inspect the foreground before observing again.", { action_sent: false });
+      }
+      this.binding = { id, seq, epoch, display, width, height, issued: Date.now(), signature, foreground };
+    }
     const { tree, ...summary } = compactTree(nodes, { refs: input.refs ? issueRefs(target, nodes) : undefined,
       interactive: input.interactive ?? true, limit: input.limit ?? 48, bundle: input.bundle, depth: input.depth });
     const frame = { ...(id ? { frame_id: id, gesture: "ui act smart=frame with session_id and frame_id for one authorized gesture in image pixels" }
@@ -191,6 +221,24 @@ export class LiveVideo {
       after_dispatch: options.actionSent ? meta.pts > after : undefined, association: "same_device_and_display", controls_matched: "not_pixel_verified",
       export_ms: Math.round(performance.now() - exportStart), image_bytes: Buffer.byteLength(image, "base64") };
     return { frame, elements: tree, nodes: nodes.length, ...summary, _image: { data: image, mime: "image/jpeg" } };
+  }
+
+  /** Return a new observation, never a substitute authorization for an old gesture. */
+  async changedPicture(id: string, epoch: number, signal: AbortSignal, after: number, minSeq: number, step: BatchStep) {
+    const previous = this.binding;
+    if (!previous?.foreground || previous.id !== id || previous.epoch !== epoch ||
+      Date.now() - previous.issued >= 60_000 || this.view.latest <= previous.seq ||
+      !freshFrame(previous.seq, this.view.metadata(previous.seq), minSeq, after)) return;
+    mapPoints(step, previous, previous.display);
+    const budget = AbortSignal.any([signal, AbortSignal.timeout(2500)]);
+    try {
+      const { frame, _image } = await this.observe({}, epoch, budget,
+        { after, minSeq: Math.max(previous.seq, minSeq), timeout: 650, previous });
+      budget.throwIfAborted();
+      return { frame, _image };
+    } finally {
+      if (this.binding === previous) this.binding = undefined;
+    }
   }
 
   /** Only the control signature can survive handoff. Never pass the input handle. */

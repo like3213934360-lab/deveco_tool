@@ -348,7 +348,9 @@ export async function serve(generation?: URL) {
       const help = err.code === "INVALID_INPUT" && name !== "discover"
         ? { discover: { query: typeof raw.action === "string" && Object.hasOwn(tool.params ?? {}, raw.action) ? name + "." + raw.action : name } }
         : {};
-      return finish({ error: err, ...help, ...(notes.length ? { notes } : {}), ...(read ? { read_full: read } : {}) }, err.code);
+      const observation = err.code === "UI_FRAME_STALE" && name === "ui" &&
+        error instanceof (await import("./domains/ui-session.js")).RejectedFrame ? error.observation : undefined;
+      return finish({ error: err, ...observation, ...help, ...(notes.length ? { notes } : {}), ...(read ? { read_full: read } : {}) }, err.code);
     }
   });
   server.on("resources/list", async () => {

@@ -16,7 +16,7 @@ const entry = path.join(out, "entry.ts");
 fs.writeFileSync(entry, [
   `export { progressSignature } from ${src("domains/ui-session.ts")};`,
   `export { treeSignature } from ${src("domains/ui.ts")};`,
-  `export { screenDiff, stepAction, visibleLabels, nextControls } from ${src("domains/uibatch.ts")};`,
+  `export { screenDiff, stepAction, validateBatchSteps, visibleLabels, nextControls } from ${src("domains/uibatch.ts")};`,
   `export { diffSources, importersOf, sourceIdentity, analysisInputs, changedSources, comparePreflight, rememberSources } from ${src("domains/preflight.ts")};`,
   `export { closeDatabase } from ${src("core/db.ts")};`,
   `export { closeAllSessions } from ${src("core/sessions.ts")};`,
@@ -166,6 +166,9 @@ test("stepAction: selector point wins; missing inputs are reported by op", () =>
   assert.deepEqual(m.stepAction({ op: "scroll", direction: "down" }), { action: "scroll", direction: "down", speed: undefined });
   assert.throws(() => m.stepAction({ op: "scroll", direction: "down", scroll_offset: 1300 }), /Only scroll_find uses scroll_offset/);
   assert.deepEqual(m.stepAction({ op: "scroll", direction: "up", selector: { key: "nested" } }), { action: "scroll", direction: "up", speed: undefined, selector: { key: "nested" } });
+  for (const extra of [{ op: "click", x: 1, y: 2, x2: 4 }, { op: "key", key: "Back", x: 1, y: 2 },
+    { op: "wait", x: 1 }, { op: "click", x: 1, y: 2, idle_ms: 1 }])
+    assert.throws(() => m.validateBatchSteps([extra]), { code: "INVALID_INPUT" });
   assert.throws(() => m.stepAction({ op: "click" }), /click needs selector or x,y/);
   assert.throws(() => m.stepAction({ op: "swipe", x: 1, y: 2 }), /x,y,x2,y2/);
 });

@@ -212,6 +212,55 @@ test("a current image is bound to the same session, device, receipt order and a 
   assert.ok(!check(view, { ...view, result: { session_id, frame: { ...frame, frame_id: session_id } } }, act));
 });
 
+test("a rejected gesture can present a new frame for a later call without erasing the failure", () => {
+  const original = { frame_id, width: 240, height: 360, seq: 4 };
+  const frame = { ...original, frame_id: "b27ad8f4-df0e-4a2f-8e64-91482b64e362", seq: 6 };
+  const view = ui({ action: "observe", smart: "frame" }, { session_id, epoch: 1, frame: original }, { image_count: 1 });
+  const details = { reason: "picture_changed", action_sent: false, observed_seq: 4 };
+  const error = { code: "UI_FRAME_STALE", details };
+  const receipt = { session_id, epoch: 1, action_sent: false, error, frame };
+  const args = { action: "act", smart: "frame", session_id, frame_id, op: "click", x: 10, y: 30 };
+  const rejected = ui(args, receipt, { succeeded: false, image_count: 1 });
+  const follow = ui({ ...args, frame_id: frame.frame_id, x: 12 }, { session_id, epoch: 1, passed: true, action_sent: true });
+  const score = (...events) => row(["frame"], ...events, follow);
+  const response = { isError: true, content: [text(receipt), image] };
+  const failed = completed(rejected, "failed", response);
+  failed.payload.item.status = "failed";
+  const late = reply(rejected, { passed: false, owner: "mcp", progress: { stage: "not_sent", completed: 0 },
+    failed_step: 0, steps: [{ i: 0, op: "click", ok: false }] });
+  const ended = { type: "mcp_tool_call_end", invocation: { server: "deveco", tool: "ui", arguments: rejected.arguments },
+    result: { Ok: response } };
+  for (const event of [failed, completed(rejected, "early", response), ended, { ...rejected, result: response }, late]) {
+    const r = score(view, event);
+    assert.deepEqual(r.tasks.frame, { attempts: 2, called: true, confirmed: true });
+    assert.equal(r.unsuccessful, 1);
+    assert.deepEqual(r.failures, ["unsuccessful_or_unconfirmed"]);
+    assert.ok(!r.passed);
+  }
+  assert.ok(!row(["frame"], view, failed).tasks.frame.confirmed);
+  assert.ok(!score(failed).tasks.frame.confirmed);
+  assert.ok(!score({ ...view, image_count: 0 }, failed).tasks.frame.confirmed);
+  const hostError = structuredClone(failed);
+  hostError.payload.item.error = "transport failed";
+  for (const event of [hostError, { ...rejected, image_count: 0 }, { ...rejected, image_count: 2 },
+    { ...rejected, received: false }, { ...rejected, protocol_error: true }, request(rejected, { target: "other" }),
+    request(rejected, { frame_id: session_id }), request(rejected, { smart: "auto" }),
+    reply(rejected, { session_id: frame_id }), reply(rejected, { epoch: 2 }), reply(rejected, { epoch: undefined }),
+    reply(rejected, { action_sent: true }), reply(rejected, { action_sent: null }), reply(rejected, { observation_error: {} }),
+    reply(rejected, { session_closed: true }), reply(rejected, { owner: "paused" }), reply(rejected, { agreements_accepted: [{}] }),
+    reply(late, { progress: { stage: "sent_unconfirmed", completed: 0 } }), reply(late, { steps: [{ i: 0, ok: true }] }),
+    reply(late, { progress: { stage: "not_sent", completed: 0, permission: "acknowledged" } }),
+    ...[{ reason: "invalid_id" }, { action_sent: true }, { observed_seq: 5 }].map(change =>
+      reply(rejected, { error: { ...error, details: { ...details, ...change } } })),
+    ...[{ seq: 4 }, { read_only: true }, { after_dispatch: true }, { width: 320 }, { image: 2 }].map(change =>
+      reply(rejected, { frame: { ...frame, ...change } }))]) {
+    const r = score(view, event);
+    assert.ok(!r.tasks.frame.confirmed && r.failures.includes("invalid_frame"));
+  }
+  const reused = reply(rejected, { frame: { ...frame, frame_id } });
+  assert.ok(!row(["frame"], view, reused, request(follow, { frame_id })).tasks.frame.confirmed);
+});
+
 test("a failed batch leaves a controller to release but no reusable frame or successful batch", () => {
   const paused = { ...batch, result: { passed: false, owner: "paused", session_id, epoch: 1, progress: { completed: 1 },
     error: { code: "UI_NOT_FOUND" }, frame: { frame_id, width: 240, height: 360 } }, image_count: 1 };

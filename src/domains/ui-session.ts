@@ -76,6 +76,15 @@ type RunInput = TaskInput & { assert?: Progress["expect"]; id?: string; variable
   controlsOnly?: boolean; save_flow?: { id: string; project: string }; learn_flow?: { id: string; project: string };
   test_id?: string; checklist_item?: number };
 
+// Keep media out of error.details, including logs and durable job errors.
+export class RejectedFrame extends ToolError {
+  constructor(stale: ToolError, readonly observation: Record<string, unknown>) {
+    super(stale.code, stale.message, stale.details, observation.frame
+      ? "No gesture sent. Inspect the attached new frame, then locate the target again. Discard the old coordinates."
+      : stale.hint);
+  }
+}
+
 const sessions = pool<UiSession>(4);
 const valid = (condition: unknown, msg: string) => invariant(condition, "UI_CONTROL_CHANGED", msg, { action_sent: false });
 
@@ -389,8 +398,31 @@ class UiSession implements ViewControl {
       };
       check();
       const resumeAt = browser ? 0 : pending?.next ?? 0;
-      const frame = input.frame_id && !resumeAt ? this.video?.requireFrame(input.frame_id, epoch) : undefined;
       const coords = steps.slice(resumeAt).filter(step => step.x !== undefined || step.y !== undefined || step.x2 !== undefined || step.y2 !== undefined);
+      const refresh = async (failure: unknown) => {
+        if (!isRecord(failure) || failure.code !== "UI_FRAME_STALE" || !isRecord(failure.details) ||
+          failure.details.reason !== "picture_changed" || failure.details.action_sent !== false ||
+          browser || pending || !this.video || input.smart !== "frame" || input.session_id !== this.id ||
+          !input.frame_id || steps.length !== 1 || coords.length !== 1) return;
+        try {
+          check();
+          const picture = await this.video.changedPicture(input.frame_id, epoch, scoped, this.after, this.minSeq, coords[0]!);
+          check();
+          if (picture) return { ...picture, session_id: this.id, epoch, action_sent: false as const };
+        } catch (e) {
+          signal.throwIfAborted();
+          return { session_id: this.id, epoch, action_sent: false as const,
+            observation_error: errorResult(controller.signal.aborted ? controller.signal.reason : e) };
+        }
+      };
+      let frame;
+      try { frame = input.frame_id && !resumeAt ? this.video?.requireFrame(input.frame_id, epoch) : undefined; }
+      catch (e) {
+        if (!(e instanceof ToolError)) throw e;
+        const observation = await refresh(e);
+        if (observation) throw new RejectedFrame(e, observation);
+        throw e;
+      }
       invariant(!coords.length && (!input.frame_id || resumeAt) || frame && steps.length === 1 && (browser || coords.length === 1),
         "UI_FRAME_REQUIRED", "Use one image-relative gesture with its current session_id and frame_id; observe smart=frame first", { action_sent: false });
       if (frame) {
@@ -496,8 +528,11 @@ class UiSession implements ViewControl {
       const wantFrame = result.passed && !input.controlsOnly && (input.smart === "frame" ||
         input.smart === "auto" && !result.effect_verified && controls &&
         (controls.some(c => c.needs_frame) || !controls.length && current.nodes?.some(n => n.focused && n.window && !n.covered_by)));
-      if (!wantFrame || browser || scoped.aborted)
-        return { ...result, ...evidence, ...(this.keep ? this.status(false) : { session_closed: true }) };
+      if (!wantFrame || browser || scoped.aborted) {
+        const replacement = !result.passed && !scoped.aborted && !current.progress && evidence.action_sent === false &&
+          !result.observation_error ? await refresh(result.error) : undefined;
+        return { ...result, ...evidence, ...replacement, ...(this.keep ? this.status(false) : { session_closed: true }) };
+      }
       this.keep = true;
       if (!video || input.id || startBeforeInput) return { ...result, ...evidence, ...this.status(false), prepare_frame: true };
       try {

@@ -297,6 +297,11 @@ export function validateBatchSteps(steps: BatchStep[]) {
       throw new ToolError("INVALID_INPUT", "Choose coordinates or a selector for each endpoint");
     if (step.selector && !needsPoint.has(step.op) && !["pinch", "rotate", "scroll"].includes(step.op) && scrollBudget(step.op) === undefined)
       throw new ToolError("INVALID_INPUT", `${step.op} does not use a selector`);
+    if ((step.x !== undefined || step.y !== undefined) && !needsPoint.has(step.op) &&
+      !["pinch", "rotate", "fling", "mouse_drag"].includes(step.op))
+      throw new ToolError("INVALID_INPUT", `${step.op} does not use x,y`);
+    if ((step.x2 !== undefined || step.y2 !== undefined) && !["swipe", "drag", "fling", "mouse_drag"].includes(step.op))
+      throw new ToolError("INVALID_INPUT", `${step.op} does not use x2,y2`);
     const point = { x: 0, y: 0 };
     stepAction(step, step.selector ? point : undefined, step.to ? point : undefined);
   }

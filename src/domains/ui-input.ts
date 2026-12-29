@@ -40,7 +40,7 @@ export const batchStepSchema = z.object({
   speed: z.number().int().min(200).max(40000).optional(),
   button: z.enum(["left", "right", "middle"]).optional(), ticks: z.number().int().min(1).max(50).optional(),
   ms: z.number().int().min(0).max(10000).optional().describe("wait: fixed pause"),
-  idle_ms: z.number().int().min(1).max(10000).optional().describe("wait: UITest idle threshold, excludes selector/ms. Deadline defaults to 5000"),
+  idle_ms: z.number().int().min(1, "Use idle_ms >= 1 only on op=wait. Omit on clicks.").max(10000).optional().describe("op=wait only. Excludes selector/ms. Default deadline 5000"),
   timeout_ms: z.number().int().min(1).optional().describe("selector, idle or scroll deadline"),
 }).strict();
 

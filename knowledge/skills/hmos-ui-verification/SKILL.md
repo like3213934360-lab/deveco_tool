@@ -41,7 +41,7 @@ description: 需要操作鸿蒙真机或模拟器、打开某页、连续导航�
 - 有 `job_id` 且状态为 `queued/running` 时用原编号 `job wait wait=45000` 直到终态。静止页首帧可能需约一分钟，不能点击催图。投屏缺组件查 `doctor video=true`。
 - 只看动画时可加 `frame_mode=latest`，不加 `refs`。`frame.read_only=true` 的动态图不提供坐标操作凭据。要点图时重新取得默认稳定帧。
 - 优先用控件。确需坐标时，`ui act smart=frame` 带原 `session_id` 和最新 `frame_id`，按返回图像的像素传一个手势，如 `op=click` 与 `x,y`。按图滑动用 `op=swipe` 和 `x,y,x2,y2`，需要调速才加 `speed`（200–40000）。`duration_ms` 仅用于 `long_click`。
-- 列表中找无文字目标时，用容器的 `selector` 加 `op=scroll` 逐屏观察。`direction=up` 向上滑，查看后面的行，不传 `scroll_offset`。已知终点控件才用 `scroll_find`，向后查找传 `direction=down`，可加 `scroll_offset`。滚动条淡出也会使旧帧失效。`UI_FRAME_STALE` 且 `action_sent=false` 时，在原会话重新观察，按新图重新定位。连续失效时，用同一个 `session_id` 的 `find` 核对图中目标与唯一控件是否对应，能确认才按控件操作，不猜序号。普通截图不能代替。默认屏的 `refs=true` 短引用只用于单步 `ref`，不与 `frame_id` 混用。
+- 列表中找无文字目标时，用容器的 `selector` 加 `op=scroll` 逐屏观察。`direction=up` 向上滑，查看后面的行，不传 `scroll_offset`。已知终点控件才用 `scroll_find`，向后查找传 `direction=down`，可加 `scroll_offset`。滚动条淡出也会使旧帧失效。`UI_FRAME_STALE` 且 `action_sent=false` 时丢弃旧坐标。若同一会话回执附带新图和新 `frame_id`，在新图重新定位。无图时先核实前台和控制权，再在原会话重新观察。连续失效时，用同一个 `session_id` 的 `find` 核对图中目标与唯一控件是否对应，能确认才按控件操作，不猜序号。普通截图不能代替。默认屏的 `refs=true` 短引用只用于单步 `ref`，不与 `frame_id` 混用。
 
 ## 权限和中断
 

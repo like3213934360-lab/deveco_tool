@@ -38,12 +38,12 @@ const testGuidance = "test_start(plan,bundle); add test_id+checklist_item to act
 
 export const uiTool = tool({
   name: "ui",
-  focused: "One act smart=auto steps+assert (visible|hidden) unique to destination. Entry may remain. Repeated pure navigation: learn_flow. bundle in selectors. Verify source/tree first. ArkUI .id maps to key. Use text for visible labels only. Steps auto-wait. op=wait + selector. Top-level act wait/request_key: standalone timed long press or extended scroll. >30s hold/>38s scroll: non-smart. direction=up for later rows. scroll_offset only scroll_find. swipe uses speed. duration_ms for long_click only. progress/effect_verified. Consent: smart=auto stops. Legacy may accept. Icons: observe smart=frame (no manual_setup), act smart=frame session_id+frame_id one gesture, image px. tree: limit,offset,bundle. Use find for selectors. grep/max_chars only for test_log. tree/find/assert allow session_id. Stop session. Smart omits width/format/diff/verify_change. windows: target,all only. " + testGuidance,
+  focused: "One act smart=auto steps+assert (visible|hidden) unique to destination. Entry may remain. Repeated pure navigation: learn_flow. bundle in selectors. Verify source/tree first. ArkUI .id maps to key. Use text for visible labels only. Steps auto-wait. op=wait only: selector or idle_ms. Top-level act wait/request_key: standalone timed long press or extended scroll. >30s hold/>38s scroll: non-smart. direction=up for later rows. scroll_offset only scroll_find. swipe uses speed. duration_ms for long_click only. progress/effect_verified. Consent: smart=auto stops. Legacy may accept. Icons: observe smart=frame (no manual_setup), act smart=frame session_id+frame_id one gesture, image px. tree: limit,offset,bundle. Use find for selectors. grep/max_chars only for test_log. tree/find/assert allow session_id. Stop session. Smart omits width/format/diff/verify_change. windows: target,all only. " + testGuidance,
   title: "Device UI",
   description: [
     "Known path: one act smart=auto steps + assert unique to destination, exactly one of visible or hidden. Unknown icon: observe smart=frame (no manual_setup) then act smart=frame with current session_id and frame_id for one gesture in image pixels. session: status/show/pause/takeover/release/resume/stop. grant only explicit user permissions.",
     "Batch act steps=[...]: waits for each element, stops at first failure. Put bundle inside selectors. Omit top-level wait and request_key for steps. Check progress, stopped_at, effect_verified. after=changes to app's on-screen elements, no extra observe.",
-    "For checks during clicks use action=act with zero-based checkpoints, screenshots=all for overview or issues for findings. ArkUI .id() → selector.key. Use assert + selectors, not screenshots alone. wait by selector or idle_ms.",
+    "For checks during clicks use action=act with zero-based checkpoints, screenshots=all for overview or issues for findings. ArkUI .id() → selector.key. Use assert + selectors, not screenshots alone. Only op=wait accepts idle_ms.",
     "layout: current screen. inspector/layout source_lines: debugLine. tree/find: controls. tree/find/assert accept session_id for a primary display read without smart, window, display, all_windows or refs. observe adds screenshot. refs=true: one-use act ref. windows/displays. diagnose: bundle.",
     'selector/visible/hidden: objects, e.g. {"text":"Hi"}. swipe/drag to=end; scroll_find to=selector. Reuse via ui_flow list/show. Repeated pure navigation: learn_flow. Explicit save from launch: steps+assert+save_flow.',
     "Legacy auto consent (agreements_accepted) and setup preserving defaults (onboarding_completed) by window text/control state, never app names/fixed IDs. If still blocked, observe; never blindly repeat.",
@@ -542,6 +542,7 @@ export const uiTool = tool({
         invariant(!input.save_flow || input.assert, "INVALID_INPUT", "save_flow needs an assert that proves the goal was reached");
         const batch = await import("../domains/uibatch.js");
         if (input.op) batch.validateBatchSteps([{ ...input, op: input.op, ...(input.ref !== undefined ? { x: 0, y: 0 } : {}) }]);
+        else if (input.steps && input.frame_id) batch.validateBatchSteps(input.steps);
         const queued = uiActionJob(input);
         invariant(!input.smart || !queued, "INVALID_INPUT", "Use the existing long press or extended scroll job without smart mode");
         invariant(!input.cpu_session || input.steps && !queued, "INVALID_INPUT", "cpu_session requires synchronous UI steps");
@@ -622,7 +623,9 @@ export const uiTool = tool({
               : "pending" in result && result.pending
               ? "Inspect pending, progress and the UI. Stop at consent. After verified session resume, continue with the same session_id and complete original plan. Never resend a slice."
               : input.frame_id && result.error?.code === "UI_FRAME_STALE" && "action_sent" in result && result.action_sent === false
-              ? "No gesture sent. Use ui observe smart=frame with the same session_id. Locate the target again. Do not reuse old coordinates."
+              ? ("frame" in result && result.frame
+                ? "No gesture sent. Locate the target again on the attached new frame. Discard the old coordinates."
+                : "No gesture sent. Use ui observe smart=frame with the same session_id. Locate the target again. Do not reuse old coordinates.")
               : result.error?.code === "UI_OBSERVATION_FAILED" ? "Observation failed. Inspect action_sent and the UI before repeating any action."
               : result.stopped_at !== undefined ? `Time budget of one call used up: call again with steps from index ${result.stopped_at}`
               : result.failed_step !== undefined ? "Inspect the failed step and current UI before continuing. Do not repeat completed actions." : "The final assert failed: check after/visible" } : {}),

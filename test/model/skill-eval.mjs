@@ -18,7 +18,7 @@ function observedEvents(trial) {
   for (const event of trial.events) {
     assert.ok(event && typeof event === "object" && !Array.isArray(event), "Expected an event object");
     const record = event.type === "event_msg" ? event.payload : event;
-    let call = event, id = event.call_id;
+    let call = event, id = event.call_id, envelope;
     if (record?.type === "mcp_tool_call_end" || record?.type === "item_completed") {
       thread ??= record.thread_id;
       assert.ok(!record.thread_id || record.thread_id === thread, "Mixed contexts in trial");
@@ -26,20 +26,24 @@ function observedEvents(trial) {
       const invocation = item ?? record.invocation;
       assert.ok((!item || item.type === "McpToolCall") && invocation?.server === "deveco", "Include only DevEco MCP events");
       id = item?.id ?? record.call_id;
-      const reply = decodeReply(item ? item.result : record.result?.Ok);
+      envelope = item ? item.result : record.result?.Ok;
+      const reply = decodeReply(envelope);
       call = { tool: invocation.tool, arguments: invocation.arguments ?? {}, ...reply };
-      // A structured tool rejection is evidence for a missing-artifact negative.
-      // A host failure, cancelled request or empty response is never that evidence.
-      if (item?.status === "failed" && !item.error && (item.result?.isError || item.result?.is_error) && reply.result?.error?.code)
+      // A structured rejection can supply evidence even if the host marks the item failed.
+      if (item?.status === "failed" && !item.error && !envelope?.error &&
+          (envelope?.isError || envelope?.is_error) && reply.result?.error?.code)
         call.returnedError = true;
       if (item && (item.status !== "completed" || item.error || !reply.result && !reply.image_count)) {
         call.succeeded = false;
         call.received = false;
       }
     } else if (event.tool && (event.result?.structuredContent || event.result?.structured_content || Array.isArray(event.result?.content))) {
-      const reply = decodeReply(event.result);
+      envelope = event.result;
+      const reply = decodeReply(envelope);
       call = { ...event, ...reply, succeeded: event.succeeded === true && reply.succeeded };
     }
+    if (call.received !== false && call.result?.error?.code === "UI_FRAME_STALE" && !envelope?.error &&
+        (envelope?.isError === true || envelope?.is_error === true)) call.returnedError = true;
     if (id !== undefined) {
       assert.ok(typeof id === "string" && id, "Invalid call ID");
       const signature = [call.tool, call.arguments, call.succeeded, call.received !== false, !!call.protocol_error, !!call.returnedError, call.result, call.image_count ?? 0];
@@ -212,6 +216,24 @@ function frameEvidence(call, session) {
   return inside(x, y) && (x2 === undefined && y2 === undefined || inside(x2, y2));
 }
 
+// Only a known, rejected gesture may replace its own picture. The failed
+// operation still counts against the trial and proves no input or effect.
+function replacementFrame(call, session) {
+  const { arguments: a, result: r } = call;
+  const details = r.error?.details, old = session.frame, frame = r.frame;
+  if (a.smart !== "frame" || (call.received === false || call.protocol_error) && !call.returnedError ||
+      r.error?.code !== "UI_FRAME_STALE" || details?.reason !== "picture_changed" ||
+      details.action_sent !== false || r.action_sent !== false || r.passed || r.effect_verified ||
+      r.agreements_accepted?.length || r.onboarding_completed?.length || r.observation_error ||
+      r.session_closed || r.pending || r.job_id || r.owner && r.owner !== "mcp" ||
+      !Number.isSafeInteger(r.epoch) || r.epoch !== session.epoch) return false;
+  if (r.progress && (r.progress.stage !== "not_sent" || r.progress.completed !== 0 || r.progress.permission || r.progress.command_started_at) ||
+      r.steps && (!Array.isArray(r.steps) || r.steps.length !== 1 || r.steps[0]?.ok !== false)) return false;
+  return call.image_count === 1 && !!frame?.frame_id && frame === presentedFrame(call) && !frame.read_only && !frame.after_dispatch &&
+    frame.frame_id !== old.frame_id && frame.width === old.width && frame.height === old.height &&
+    Number.isSafeInteger(old.seq) && details.observed_seq === old.seq && Number.isSafeInteger(frame.seq) && frame.seq > old.seq;
+}
+
 function adoptionTrial(trial, index) {
   assert.ok(Array.isArray(trial.tasks) && trial.tasks.length && trial.tasks.every(t => adoptionTasks.includes(t)) &&
     new Set(trial.tasks).size === trial.tasks.length, "Specify distinct supported adoption tasks");
@@ -257,6 +279,7 @@ function adoptionTrial(trial, index) {
     const done = ok && body?.passed === true;
     const verified = done && body.effect_verified === true && body.assert?.passed !== false;
     const matchesFrame = linked && frameEvidence(call, session);
+    const replacement = act && matchesFrame && replacementFrame(call, session);
     if (act && a.frame_id && !matchesFrame) reasons.add("invalid_frame");
     if ((act || replay || op === "ui.observe") && a.session_id && !linked && ok) reasons.add("invalid_session");
     observe("batch", act && steps.filter(s => s.op !== "wait").length >= 2, done);
@@ -286,7 +309,7 @@ function adoptionTrial(trial, index) {
     } else if (ok && op === "ui.session" && a.session_op === "resume" && seen && sid === a.session_id && r.owner === "mcp") {
       session.epoch = r.epoch;
       session.completedAt = call.completedAt;
-    } else if ((ok || allowedBlock) && sid && (act || replay || op === "ui.observe")) {
+    } else if ((ok || allowedBlock || replacement) && sid && (act || replay || op === "ui.observe")) {
       const frame = presentedFrame(call);
       sessions.set(sid, { target: a.target ?? session?.target, completedAt: call.completedAt, epoch: r.epoch,
         frame: frame?.frame_id ? frame : undefined });

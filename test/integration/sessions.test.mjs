@@ -104,6 +104,78 @@ test("a moving video frame is read-only, invalidates earlier input and still req
   await assert.rejects(observe({ frame_mode: "latest" }), { code: "UI_VIDEO_LOST" });
 });
 
+test("a stale gesture can return a single, new observation only for the same live foreground", async () => {
+  const root = { i: 0, text: "start", key: "go", type: "Button", clickable: true, bundle: "demo", window: "one",
+    enabled: true, visible: true, focused: true, rect: { x1: 10, y1: 20, x2: 50, y2: 80 } };
+  const signal = AbortSignal.timeout(5000), step = { op: "click", x: 20, y: 30 };
+  function setup(node = root) {
+    const target = { read: async () => [node] };
+    const claim = { target, run: fn => fn(), verify: async () => 2000 };
+    const frame = { seq: 5, width: 180, height: 360, image: "AAAA" };
+    const view = { drawn: 5, latest: 5, metadata: seq => ({ pts: seq * 400, at: Date.now() - 120 }), capture: async () => ({ ...frame }) };
+    const video = Object.assign(Object.create(LiveVideo.prototype), { claim, view });
+    const issue = async () => {
+      const { frame: old } = await video.observe({}, 3, signal, { nodes: [node], timeout: 500 });
+      view.drawn = view.latest = ++frame.seq;
+      return old.frame_id;
+    };
+    const refresh = (id, epoch = 3, s = signal, gesture = step) => video.changedPicture(id, epoch, s, 1000, 1, gesture);
+    return { video, target, frame, view, issue, refresh };
+  }
+
+  const { issue, refresh, video, view } = setup();
+  const id = await issue();
+  assert.throws(() => video.requireFrame(id, 3), e => e.code === "UI_FRAME_STALE" &&
+    e.details.action_sent === false && e.details.reason === "picture_changed" && e.details.observed_seq === 5 && e.details.latest_seq === 6);
+  assert.equal(await refresh("unknown"), undefined);
+  assert.equal(await refresh(id, 4), undefined);
+  await assert.rejects(refresh(id, 3, signal, { ...step, x: 180 }), { code: "INVALID_INPUT" });
+  const replacement = await refresh(id);
+  assert.notEqual(replacement.frame.frame_id, id);
+  assert.equal(replacement.frame.seq, 6);
+  assert.equal(replacement._image.data, "AAAA");
+  assert.equal(replacement.frame.after_dispatch, undefined);
+  assert.equal(await refresh(id), undefined);
+  assert.ok(video.requireFrame(replacement.frame.frame_id, 3));
+  const expired = await issue();
+  video.binding.issued -= 60000;
+  assert.equal(await refresh(expired), undefined);
+  const dropped = await issue();
+  view.metadata = () => undefined;
+  assert.equal(await refresh(dropped), undefined);
+  video.binding = undefined;
+  assert.equal(await refresh(dropped), undefined);
+
+  for (const update of [{ text: "another" }, { bundle: "other" }, { window: "two" }, { focused: false }]) {
+    const other = setup();
+    const prior = await other.issue();
+    other.target.read = async () => [{ ...root, ...update }];
+    await assert.rejects(other.refresh(prior), { code: "UI_FRAME_STALE" });
+    assert.equal(other.video.binding, undefined);
+  }
+  const prompt = setup({ ...root, bundle: "com.ohos.permissionmanager" });
+  await assert.rejects(prompt.refresh(await prompt.issue()), { code: "UI_FRAME_STALE" });
+  for (const changeAt of ["read", "capture"]) {
+    const race = setup();
+    const old = await race.issue();
+    const change = () => { race.view.latest = race.view.drawn = ++race.frame.seq; };
+    if (changeAt === "read") race.target.read = async () => { change(); return [root]; };
+    else race.view.capture = async () => { change(); return { ...race.frame }; };
+    await assert.rejects(race.refresh(old), { code: "UI_FRAME_STALE" });
+    assert.equal(race.video.binding, undefined);
+  }
+  const stuck = setup(), stale = await stuck.issue(), controller = new AbortController();
+  const late = Promise.withResolvers();
+  stuck.view.capture = () => {
+    queueMicrotask(() => controller.abort());
+    return late.promise;
+  };
+  await assert.rejects(stuck.refresh(stale, 3, controller.signal), { name: "AbortError" });
+  late.resolve(stuck.frame);
+  await late.promise;
+  assert.equal(stuck.video.binding, undefined);
+});
+
 test("a first viewer tap survives a redraw only for a stable, verified button on the sampled frame", async () => {
   const signal = AbortSignal.timeout(5000), meta = { pts: 1600, at: Date.now() };
   const root = { i: 0, bundle: "demo", window: "primary", type: "root", focused: true, visible: true };
