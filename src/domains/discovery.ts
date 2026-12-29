@@ -22,7 +22,7 @@ const keystore = "/absolute/debug.p12", keystore_password = "<secret>", csr = "/
 
 // Editorial vocabulary only. Contracts, operation names and executable validation come from the registry.
 const guides: Record<string, [string, Args?, string?]> = {
-  doctor:["环境检查 工具链 设备连接 SDK 安装 是否可用 environment setup", {project}],
+  doctor:["环境检查 工具链 设备连接 SDK 安装 是否可用 当前MCP版本 服务端构建标识 server.build_id server_only environment setup", {project}, "For the loaded MCP version and server.build_id only, pass server_only=true alone. Normal checks can query connected devices even with remote=false."],
   "project.info":["项目工程信息 产品 模块 SDK 版本", {project}],
   "project.entries":["应用入口 卡片声明 ability extension 表单", {project}],
   "project.templates":["项目模板列表 模板 scaffold",{}], "project.create":["创建新项目 新建工程",{project,app_name:"Example",bundle_name:bundle}], "project.clean":["清理构建缓存 清理产物 clean",{project}],
@@ -403,13 +403,15 @@ export function discover(query:string, limit:number, detail = false) {
   // A misplaced field still asks about the named action. Only accept field tokens
   // from that tool here so a second action or a natural-language goal stays searchable.
   const intent = searchIntent(query, catalog.rows);
+  const serverOnly = /\bserver_only\b|(?:\bmcp|\bserver|服务端)[ ._-]*(?:server\s*)?(?:版本|构建(?:标识|编号|指纹|号|id)|version\b|build[ _-]?id\b)|\bversion of (?:the )?(?:deveco )?mcp\b/.test(intent);
   const requested = namedSkill(intent, catalog.skills);
   // A negative suffix must not redirect a named observation to the input operation owning a field.
   // Never turn a negated write into an exact match by stripping its qualifier.
   const lookup = /^ui(?:\.|\s+(?:action=)?)(?:observe|find|tree|assert|inspector|windows|displays)\b/.test(intent) ? intent : query;
   const q = lookup.trim().toLowerCase().replace(/^(\w+)\s+(?:action=)?(?=\w+(?:\s|$))/,"$1.");
   const [id, ...fields] = q.split(/[\s,，]+/);
-  const exact = catalog.rows.find(row => requested ? row.id === requested.id : row.id === id && fields.every(field => {
+  const requestedId = requested?.id ?? (serverOnly ? "doctor" : undefined);
+  const exact = catalog.rows.find(row => requestedId ? row.id === requestedId : row.id === id && fields.every(field => {
     const key = /^(\w+)(?:=[\w.-]+)?$/.exec(field)?.[1];
     return !!key && Object.values(row.tool.params ?? {}).some(keys => keys.includes(key));
   }));
@@ -425,6 +427,7 @@ export function discover(query:string, limit:number, detail = false) {
     if (requested?.args) args = { ...sample, ...requested.args };
     if (op && debugContract(op)) args = debugExample(op);
     if (imagePair) args = imagePair;
+    if (id === "doctor" && serverOnly) args = { server_only:true };
     const schema = actionSchema(tool,action,mandatory(id),detail,op);
     return { id, tool:tool.name, action:action||undefined, purpose, skill,
       ...(i === 0 && (workflows.has(id) || imagePair) && catalog.skills.has(skill) &&

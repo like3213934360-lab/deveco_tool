@@ -10,15 +10,21 @@ export const doctorTool = tool({
   name: "doctor",
   title: "Environment check",
   readOnly: true,
-  description: "Check SDK, devices, project, logins. video: local HOScrcpy.",
+  description: "SDK/devices/project/logins. video: HOScrcpy. MCP version/build_id offline: server_only=true.",
   schema: z.object({
     project: fields.project.optional(),
     target: fields.target,
     video: z.boolean().optional(),
+    server_only: z.boolean().optional().describe("Only the running server version, build_id and Node version. Omit project, target, video and remote. No SDK, HDC or login checks."),
     remote: z.boolean().optional().describe("Check online KB version"),
   }),
   async handler(input, ctx) {
-    const { doctor } = await import("../domains/doctor.js");
+    const { doctor, serverIdentity } = await import("../domains/doctor.js");
+    if (input.server_only) {
+      invariant(!input.project && !input.target && !input.video && !input.remote, "INVALID_INPUT",
+        "Use server_only alone to identify the loaded MCP without environment checks");
+      return { server: serverIdentity() };
+    }
     const result = await doctor(input, ctx.signal);
     return input.video ? { ...result, video: await (await import("../domains/mirror-device.js")).mirrorDiagnosis() } : result;
   },

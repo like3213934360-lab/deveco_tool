@@ -39,6 +39,8 @@ test("a corrupt store fails doctor and jobs without replacing the database or hi
     await client.initialize();
     const { data, isError } = await client.call("doctor", { remote: false });
     assert.equal(isError, false);
+    const { version, build_id, node } = data.server;
+    assert.deepEqual((await client.call("doctor", { server_only: true })).data, { server: { version, build_id, node } });
     const check = name => data.checks.find(item => item.name === name);
     assert.ok(check("toolchain").ok && check("sdk").ok);
     assert.equal(check("state").detail.code, "STATE_CORRUPT");

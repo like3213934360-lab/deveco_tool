@@ -21,6 +21,27 @@ async function session(t, profile = "focused") {
   return { client, call, tools, directory };
 }
 
+test("the loaded MCP version is discoverable without checking devices or claiming readiness", async t => {
+  const { call, client } = await session(t);
+  for (const query of ["只查当前 MCP 版本，不连接设备", "实际加载的 MCP 构建标识", "DevEco MCP version", "doctor.server.build_id"]) {
+    const [match] = (await call("discover", { query })).matches;
+    assert.equal(match.id, "doctor", query);
+    assert.deepEqual(match.example, { server_only: true });
+  }
+  const lookup = async query => (await call("discover", { query })).matches[0];
+  assert.equal((await lookup("项目 SDK 版本")).id, "project.info");
+  assert.equal((await lookup("doctor")).example.server_only, undefined);
+  assert.equal((await lookup("diagnose.symbolize")).id, "diagnose.symbolize");
+  const manifest = JSON.parse(fs.readFileSync(new URL("../../dist/current.json", import.meta.url), "utf8"));
+  const identity = await call("doctor", { server_only: true });
+  assert.deepEqual(identity, { server: { version: manifest.version, build_id: manifest.input_hash, node: process.version } });
+  for (const extra of [{ project: "/example" }, { target: "test" }, { video: true }, { remote: true }]) {
+    const bad = await client.call("doctor", { server_only: true, ...extra });
+    assert.equal(bad.data.error.code, "INVALID_INPUT");
+  }
+  assert.equal((await call("job", { action: "metrics" })).hdc_calls, 0);
+});
+
 for (const profile of ["focused", "full"]) test(profile + " discovery exposes every operation with complete fields and valid examples", async t => {
   const { tools, call } = await session(t, profile);
   const skills = new Set((await call("skills", { action: "list" })).skills.map(s => s.name));

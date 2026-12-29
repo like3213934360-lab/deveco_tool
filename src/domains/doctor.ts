@@ -2,6 +2,11 @@ import { buildInfo, config, stateDir, version } from "../core/config.js";
 import { errorResult, invariant } from "../core/errors.js";
 import { sdkInfo, toolchain, type Component } from "../core/toolchain.js";
 
+/** Loaded build, independent of workspace configuration, SDK and device access. */
+export function serverIdentity() {
+  return { version, build_id: buildInfo.input_hash, node: process.version };
+}
+
 /** One call that tells the host what works, what is missing and how to fix it. */
 export async function doctor(options: { project?: string; target?: string; remote?: boolean }, signal: AbortSignal) {
   const checks: { name: string; ok: boolean; detail?: unknown; fix?: string }[] = [];
@@ -81,7 +86,7 @@ export async function doctor(options: { project?: string; target?: string; remot
   if (options.project) required.push("project", "compatibility");
   if (options.remote) required.push("knowledge");
   return {
-    server: { version, build_id: buildInfo.input_hash, node: process.version, state_dir: stateDir(), config: process.env.DEVECO_CONFIG ?? null, retention_days: config().retention_days },
+    server: { ...serverIdentity(), state_dir: stateDir(), config: process.env.DEVECO_CONFIG ?? null, retention_days: config().retention_days },
     ok: required.every(name => checks.some(check => check.name === name && check.ok)),
     checks,
     capabilities: await (await import("./capabilities.js")).capabilities(options.project, targets, options.target, deviceApi),

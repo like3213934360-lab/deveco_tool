@@ -13,6 +13,7 @@ description: 在鸿蒙工程中编译签名、安装调试包、热更新后回�
 
 | 用户要看什么 | 首选操作 |
 | --- | --- |
+| MCP 版本 | 只核对已加载的服务时用 `doctor server_only=true`，看 `server.version` 和 `server.build_id`。先核对宿主有该字段。普通 `doctor` 会查询设备，`remote=false` 只关闭在线知识包检查。 |
 | 环境、入口、工程结构 | 环境未知或异常用 `doctor`。声明用 `project entries`，结构用 `code map`，符号或资源用 `code query` |
 | 页面样式、尺寸、主题 | 电脑上用 `project preview`，多个场景合为 `variants` 和 `images=overview`。连续改码用 `session=refresh`。参见 `hmos-arkui-develop-skill` |
 | 共用组件改动、新工程 | `project verify` 本地诊断并预览注册页。限定范围用 `files` 或 `changed_only=true base=HEAD`。只问影响用 `code impact`，静态候选需要另验 |
