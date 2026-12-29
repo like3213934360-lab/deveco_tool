@@ -256,9 +256,15 @@ export function judge(type: string, result: any): Verdict {
     return frames.some(f => !f.layout.checked || f.layout.anomaly) ? "inconclusive" : "passed";
   }
   if (type === "build") return result.success === true ? "passed" : "failed";
+  if (type === "flow") {
+    if (result.passed === false || result.assertion?.passed === false) return "failed";
+    return result.passed === true && result.effect_verified === true && result.assertion?.passed === true &&
+      !result.assertion.already_satisfied ? "passed" : "inconclusive";
+  }
   if (type === "deploy") {
-    if (result.flow?.passed === false || result.crashed || result.launch?.crashed || result.launch?.started === false || result.launch?.smoke?.startsWith("FAIL_")) return "failed";
-    return result.launch?.smoke === "INCONCLUSIVE" ? "inconclusive" : "passed";
+    if (result.crashed || result.launch?.crashed || result.launch?.started === false || result.launch?.smoke?.startsWith("FAIL_")) return "failed";
+    const flow = result.flow ? judge("flow", result.flow) : "passed";
+    return flow !== "passed" ? flow : result.launch?.smoke === "INCONCLUSIVE" ? "inconclusive" : "passed";
   }
   if (type === "launch") return result.started === true && result.smoke === "INCONCLUSIVE" ? "inconclusive" : result.started === true && result.smoke === "PASS" ? "passed" : "failed";
   if (type === "entries") return result.issues?.length ? "failed" : result.entries?.length ? "passed" : "inconclusive";
@@ -372,7 +378,7 @@ export async function runVerification(input: VerifyInput, signal: AbortSignal, j
           }
           if (c.type === "deploy") {
             installation = result.installed?.stamp;
-            if (project.bundleName && !installation) verdicts.push("inconclusive");
+            if (project.bundleName && !installation || c.options.then_flow && !result.flow) verdicts.push("inconclusive");
           }
           if (bindInstallation) {
             await verifyInstallation();

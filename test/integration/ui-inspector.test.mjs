@@ -379,3 +379,22 @@ test("layout locates the exact overflowing component in a single inspector dump"
   await assert.rejects(call(input), { code: "EVIDENCE_MISSING" });
   assert.ok(!f.commands.some(c => c.includes("dumpLayout")));
 });
+
+test("ArkUI compid uses key, while symbolic UITest ids and on-screen checks require the device tree", async () => {
+  f.inspect.stdout = component;
+  const visible = await scopedAssertion({ key: "submit" });
+  assert.equal(visible.source, "arkui_inspector");
+  assert.equal(visible.matches[0].key, "submit");
+  f.tree.children[0].attributes.key = "native";
+  f.commands = [];
+  const found = await call({ action: "find", bundle: "com.demo", selectors: [
+    { id: "Go" }, { key: "native" }, { id: "native" }, { key: "Go" }, { key: "submit" },
+  ] });
+  assert.deepEqual(found.results.map(r => r.count), [1, 1, 0, 0, 0]);
+  assert.equal(f.commands.filter(c => c.includes("dumpLayout")).length, 1);
+  assert.ok(!f.commands.some(c => c.includes("-inspector") || c.includes("apiversion")));
+  assert.match(f.commands[0], /uitest dumpLayout/);
+  f.commands = [];
+  assert.equal((await scopedAssertion({ key: "native", state: "on_screen" })).passed, true);
+  assert.match(f.commands[0], /uitest dumpLayout/);
+});

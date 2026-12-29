@@ -1,3 +1,5 @@
+import { sha256 } from "../core/files.js";
+import { unsafeTap } from "./flow-safety.js";
 import type { ExecutedStep } from "./uibatch.js";
 import type { BatchStep } from "./ui-input.js";
 
@@ -38,7 +40,7 @@ export function batchAdvice(target: string, bundle: string | undefined, steps: P
 
 export function noteLaunch(target: string, bundle: string) {
   const h = history(target, bundle);
-  if (h.current?.length) h.runs = [...h.runs, h.current].slice(-MAX_RUNS);
+  if (h.current?.length) h.runs = [...h.runs, h.current.map(sha256)].slice(-MAX_RUNS);
   h.current = [];
 }
 
@@ -53,21 +55,25 @@ export function repeatHint(target: string, bundle: string | undefined, executed:
   if (bundle !== h.bundle || !executed.length || h.current.length + executed.length > MAX_STEPS) return breakPath(target);
   for (const { action, selector, timeoutMs } of executed) {
     if (!selector || selector.bundle && selector.bundle !== bundle || !["click", "wait"].includes(action.action)) return breakPath(target);
+    if (action.action === "click" && unsafeTap(selector) || selector.index !== undefined || selector.regex || selector.xpath ||
+      [selector.text, selector.description, selector.id, selector.key].some(v => v && /@|\d{5}|token|secret|password/i.test(v))) return breakPath(target);
     const ordered = Object.fromEntries(Object.entries(selector).sort(([a], [b]) => a.localeCompare(b)));
     const key = JSON.stringify({ op: action.action, selector: ordered, timeout_ms: timeoutMs });
     if (key.length > 1500) return breakPath(target);
     h.current.push(key);
   }
   const now = h.current;
-  if (now.length < 2 || !h.runs.some(run => now.every((k, i) => run[i] === k))) return;
+  if (now.length < 2 || !h.runs.length) return;
+  const keys = now.map(sha256);
+  if (!h.runs.some(run => keys.every((k, i) => run[i] === k))) return;
   const steps = now.map(k => JSON.parse(k) as BatchStep);
   if (steps.filter(s => s.op === "click").length < 2) return;
-  const id = now.join("\u0000");
+  const id = sha256(keys.join(""));
   if (h.suggestions.has(id)) return;
   if (h.suggestions.size >= MAX_STEPS) h.suggestions.delete(h.suggestions.values().next().value!);
   h.suggestions.add(id);
   return {
-    note: "Repeated path. Do not repeat it now. From the next matching launch, use ui act smart=auto with these steps, a destination-specific assert and save_flow={project,id}. Review before reusing with then_flow.",
+    note: "Repeated path. Never repeat to save. Next time check ui_flow list/show first. For two natural, pure navigation visits in one task use smart=auto stable keys + assert.visible + learn_flow. Explicit save_flow starts at launch. Review before then_flow.",
     steps,
   };
 }

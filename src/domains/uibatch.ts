@@ -1,5 +1,6 @@
 import { prepareDriver, shouldWarmDriver, waitForIdle, withAgentSession, type BatchStatus } from "./ui-agent.js";
 import { setTimeout as delay } from "node:timers/promises";
+import type { NavigationLearning } from "./flow-learning.js";
 import { scrollBudget, SYNC_HOLD_MS, SYNC_SCROLL_MS, type BatchStep } from "./ui-input.js";
 import { completedStep, nextStep, task } from "./ui-task.js";
 import { focusedWindow, foregroundLayers, usable } from "./ui-visibility.js";
@@ -349,7 +350,7 @@ export function failedDispatch(details?: Record<string, unknown>) {
  * appears. Each new tree is evidence of the current UI, not proof of business correctness.
  * Stops at the first failing step or observation.
  */
-export async function runBatch(target: string, steps: BatchStep[], options: { manualSetup?: boolean; checkpoints?: number[]; screenshots?: Capture; selectors?: Selector[]; assert?: { visible?: Selector; hidden?: Selector; timeout_ms?: number }; bundle?: string; budgetMs?: number }, signal: AbortSignal): Promise<BatchResult> {
+export async function runBatch(target: string, steps: BatchStep[], options: { navigation?: NavigationLearning; manualSetup?: boolean; checkpoints?: number[]; screenshots?: Capture; selectors?: Selector[]; assert?: { visible?: Selector; hidden?: Selector; timeout_ms?: number }; bundle?: string; budgetMs?: number }, signal: AbortSignal): Promise<BatchResult> {
   validateBatchSteps(steps);
   if (steps.some((step) => (step.duration_ms ?? 0) > SYNC_HOLD_MS))
     throw new ToolError("INVALID_INPUT", "Use a single ui act for a long press exceeding 30000 ms");
@@ -375,10 +376,19 @@ export async function runBatch(target: string, steps: BatchStep[], options: { ma
     const consent = options.manualSetup && !current ? { nodes, accepted: [] } : await acceptAgreements(target, signal, nodes);
     accepted.push(...consent.accepted);
     const first = consent.nodes ?? nodes;
+    const learning = options.navigation;
+    if (learning) {
+      if (current) current.flowBundle = learning.bundle;
+      if (!learning.begin(first)) {
+        if (current) current.nodes = first;
+        return { passed: true, steps: results, executed, ...agreements(), effect_verified: false,
+          assert: { passed: true, already_satisfied: true }, hint: "Already at the destination. No input or learning." };
+      }
+    }
     const frame: ActionObservation = { nodes: first, manualSetup: options.manualSetup, onSetupClick: receipt => { sent = receipt; } };
     const wait = async (selector: Selector, state: "visible" | "hidden", timeout: number) => {
       const verdict = await waitFor(target, selector, state, timeout, signal, {
-        autoAccept: true, observation: frame, foregroundBundle: current ? selector.bundle : undefined,
+        autoAccept: true, observation: frame, foregroundBundle: current ? selector.bundle ?? learning?.bundle : undefined,
       });
       accepted.push(...automaticActions(verdict));
       return verdict;
@@ -417,6 +427,7 @@ export async function runBatch(target: string, steps: BatchStep[], options: { ma
           if (s.selector) {
             const verdict = await wait(s.selector, "visible", Math.min(s.timeout_ms ?? 10000, left() - 1000));
             if (!verdict.passed) throw new ToolError("UI_NOT_FOUND", "Element did not appear", { selector: s.selector });
+            learning?.check(frame.nodes!, s.selector, false);
             executed.push({ action: { action: "wait" }, selector: s.selector, timeoutMs: s.timeout_ms });
           } else {
             invalidate(target);
@@ -443,6 +454,7 @@ export async function runBatch(target: string, steps: BatchStep[], options: { ma
           frame.nodes = consent.nodes;
           accepted.push(...consent.accepted);
         }
+        learning?.check(frame.nodes!, s.selector!, true);
         action = stepAction(s, hit && center(hit), end && center(end));
         const next = steps[i + 1];
         const untilVisible = !next ? options.assert?.visible : next.op === "wait" ? next.selector : undefined;
@@ -506,6 +518,7 @@ export async function runBatch(target: string, steps: BatchStep[], options: { ma
         frame.nodes = checked.nodes;
       }
       const last = frame.nodes ??= await dumpTree(target, signal);
+      if (assertion?.passed) learning?.end(last);
       if (current) {
         current.nodes = last;
         if (assertion?.passed) current.stage = "verified";

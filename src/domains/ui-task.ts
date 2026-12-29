@@ -36,6 +36,7 @@ export interface UiTask {
   dispatchTime?: number;
   commandStartedAt?: number;
   flowHash?: string;
+  flowOrigin?: boolean[];
   recordedBundle?: string;
   flowBundle?: string;
   resumeHash?: string;

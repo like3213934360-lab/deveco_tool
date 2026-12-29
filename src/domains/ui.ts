@@ -17,7 +17,7 @@ import { deviceScreen, shell } from "./device.js";
 
 import type { Selector } from "./selectors.js";
 export type { Selector } from "./selectors.js";
-import { focusedWindow, markCovers, requireUsable, usable, type Cover } from "./ui-visibility.js";
+import { focusedWindow, markCovers, onScreenNodes, requireUsable, usable, type Cover } from "./ui-visibility.js";
 import { matchesBundle, queryNodes, validateSelector } from "./ui-query.js";
 import { automaticResult } from "./agreements.js";
 export { automaticActions, automaticResult, type AutomaticAction, type AutomaticResult } from "./agreements.js";
@@ -125,9 +125,10 @@ export function select(nodes: UiNode[], s: Selector, forAction = false): UiNode[
   const mode = s.text_match ?? "contains";
   const scope = s.within ? new Set(subtree(nodes, s.within).map((n) => n.i)) : undefined;
   const candidates = queryNodes(nodes, s);
+  const onScreen = s.state === "on_screen" && onScreenNodes(nodes);
   const description = s.description?.toLowerCase();
   const matches = (n: UiNode) =>
-    (!scope || scope.has(n.i)) &&
+    (!scope || scope.has(n.i)) && (!onScreen || onScreen.has(n.i)) &&
     (text === undefined || (mode === "exact" ? n.text.toLowerCase() === text : mode === "prefix" ? n.text.toLowerCase().startsWith(text) : mode === "suffix" ? n.text.toLowerCase().endsWith(text) : n.text.toLowerCase().includes(text))) &&
     (description === undefined || n.description?.toLowerCase().includes(description)) &&
     (s.focused === undefined || n.focused === s.focused) &&

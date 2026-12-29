@@ -90,7 +90,7 @@ export function actionReceipt(value: unknown) {
   const details = isRecord(value.error) && isRecord(value.error.details) ? value.error.details : {};
   const out: Record<string, unknown> = {};
   for (const key of ["passed", "action_sent", "effect_verified", "progress", "session_id", "session_closed", "job_id", "status", "next",
-    "failed_step", "stopped_at", "hint", "observation_error", "suggest", "saved_flow"]) {
+    "failed_step", "stopped_at", "learned_flow", "saved_flow", "hint", "observation_error", "suggest"]) {
     if (key in value) out[key] = value[key];
     else if (["action_sent", "effect_verified", "progress", "session_id"].includes(key) && key in details) out[key] = details[key];
     else if (key === "next" && isRecord(value.error) && value.error.code === "RESOURCE_BUSY" && isRecord(details.next) &&

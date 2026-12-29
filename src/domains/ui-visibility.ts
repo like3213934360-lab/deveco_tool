@@ -84,6 +84,26 @@ export function markCovers<T extends Item>(nodes: T[]): T[] {
   return nodes;
 }
 
+/** Preserve the recorded on-screen check. UITest emits display IDs on ancestors and
+ * the first bounded node of a window defines its viewport. Index once per query. */
+export function onScreenNodes(nodes: UiNode[]) {
+  const displays = new Map<number, string | undefined>();
+  const screens = new Map<string, NonNullable<UiNode["rect"]>>();
+  const result = new Set<number>();
+  for (const node of nodes) {
+    const raw = node.attributes?.displayId;
+    const display = raw == null ? displays.get(node.parent ?? -1) : String(raw);
+    displays.set(node.i, display);
+    const rect = node.rect;
+    if (!node.window || !rect) continue;
+    const group = JSON.stringify([node.bundle, display, node.window]);
+    const screen = screens.get(group) ?? rect;
+    screens.set(group, screen);
+    if (rect.x2 > screen.x1 && rect.x1 < screen.x2 && rect.y2 > screen.y1 && rect.y1 < screen.y2) result.add(node.i);
+  }
+  return result;
+}
+
 export function usable(n: UiNode) {
   const r = n.rect;
   return !n.covered_by && n.enabled !== false && n.visible !== false && !!r &&

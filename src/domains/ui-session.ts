@@ -55,6 +55,7 @@ interface Progress {
   signature?: string;
   flow?: string;
   flowBundle?: string;
+  flowOrigin?: boolean[];
   expect?: { visible?: Selector; hidden?: Selector };
   before?: UiNode[];
   grantStage?: UiTask["grantStage"];
@@ -398,7 +399,7 @@ class UiSession implements ViewControl {
       const current: UiTask = {
         input, target, check, signal: scoped, stage: "not_sent", index: resumeAt, progress: resumeAt,
         readOnly: steps.slice(resumeAt).every(s => s.op === "wait"),
-        referenced: referenced?.nodes ?? (frame ? observed?.nodes : undefined), resumeAt, resumeHash: browser ? undefined : pending?.flow, grantStage: browser ? undefined : pending?.grantStage,
+        referenced: referenced?.nodes ?? (frame ? observed?.nodes : undefined), resumeAt, resumeHash: browser ? undefined : pending?.flow, flowOrigin: browser ? undefined : pending?.flowOrigin, grantStage: browser ? undefined : pending?.grantStage,
         verifyDevice: async inline => {
           // A shell command verifies the device in the same request. With video,
           // also take a device-clock fence to reject delayed pre-action packets.
@@ -438,7 +439,7 @@ class UiSession implements ViewControl {
             pending.resumed = false;
             pending.epoch = epoch;
           } else this.pending = { epoch, stage: current.stage, step: current.index, next: current.progress,
-            intent, flow: current.flowHash, flowBundle: current.flowBundle, before: current.before, grantStage: current.grantStage,
+            intent, flow: current.flowHash, flowBundle: current.flowBundle, flowOrigin: current.flowOrigin, before: current.before, grantStage: current.grantStage,
             signature: current.nodes && progressSignature(current.nodes),
             expect: current.expect ?? (current.index === steps.length - 1 ? input.assert : undefined) };
         }

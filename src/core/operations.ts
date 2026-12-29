@@ -23,17 +23,19 @@ export function projectResource(project: string) {
   return `project:${resourcePath(project)}`;
 }
 
-const flowQueries = new Set(["list", "show", "check"]);
+function flowQuery(action: string, input: Record<string, any>) {
+  return ["list", "show", "check"].includes(action) || action === "migrate" && !input.review_sha256;
+}
 
 // Flow queries read saved files and recording drafts, never build outputs.
 // Writers reserve both scopes up front, before any input can reach a device.
 function projectKeys(name: string, action: string, job: string | undefined, input: Record<string, any>) {
-  const save = name === "ui" && action === "act" && input.save_flow;
+  const save = name === "ui" && action === "act" && (input.save_flow ?? input.learn_flow);
   const project = save ? save.project : input.project;
   if (!project || job === "form_matrix") return [];
   if (name === "ui_flow" || save || job === "flow_replay" && input.repair) {
     const flows = `flows:${resourcePath(flowDir(project))}`;
-    if (name === "ui_flow" && flowQueries.has(action)) return [flows];
+    if (name === "ui_flow" && flowQuery(action, input)) return [flows];
     return [projectResource(project), flows];
   }
   if (job || ["project", "run", "code", "sign"].includes(name) ||
@@ -139,7 +141,7 @@ export async function withOperation<T>(name: string, input: Record<string, any>,
   const read = name === "ui" && !input.session_id && (["windows", "displays", "tree", "find", "assert", "screenshot"].includes(input.action) ||
       input.action === "observe" && !input.smart) ||
     name === "device" && input.action === "app" && ["foreground", "list", "info"].includes(input.operation) ||
-    name === "ui_flow" && flowQueries.has(input.action);
+    name === "ui_flow" && flowQuery(input.action, input);
   return withResources(keys, name, () => target ? deviceSelection.run(target, invoke) : invoke(), signal, read ? 3000 : 0,
     name.startsWith("job:") ? input._job_id : undefined);
 }

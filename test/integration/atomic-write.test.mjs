@@ -106,3 +106,14 @@ test("cancelling a pending replacement removes its temporary file without anothe
   assert.equal(fs.readFileSync(file, "utf8"), "keep");
   assert.deepEqual(fs.readdirSync(dir), ["original"]);
 });
+
+test("create-only publication cannot replace a file created by a concurrent writer", async () => {
+  for (const [name, platform] of [["win", windows], ["posix", posix]]) {
+    const dir = path.join(directory, "exclusive-" + name), file = path.join(dir, "flow");
+    await assert.rejects(platform.atomicWrite(file, "proposed", { createOnly: true,
+      guard: async promote => { fs.writeFileSync(file, "existing", { flag: "wx" }); promote(); } }), { code: "CONFLICT" });
+    await assert.rejects(platform.atomicWrite(file, "replacement", { createOnly: true }), { code: "EEXIST" });
+    assert.equal(fs.readFileSync(file, "utf8"), "existing");
+    assert.deepEqual(fs.readdirSync(dir), ["flow"]);
+  }
+});

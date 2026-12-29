@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { after, test } from "node:test";
@@ -14,6 +15,8 @@ const bundle = path.join(out, "flows.mjs");
 const flows = await importFixture(bundle, {
   stdin: { contents: `
     export * from "./src/domains/flows.ts";
+    export { prepareLearning } from "./src/domains/flow-learning.ts";
+    export { smartRun } from "./src/domains/ui-session.ts";
     export { device } from "flow:device";
     export { closeDatabase, database, kvGet, kvSet } from "./src/core/db.ts";
     export { resumeJob } from "./src/core/jobs.ts";
@@ -26,7 +29,7 @@ const flows = await importFixture(bundle, {
     const device = { path: "target", namespace: "offline" };
     build.onResolve({ filter: /^flow:device$/ }, () => device);
     build.onResolve({ filter: /\/device\.js$/ }, ({ importer }) =>
-      ["operations.ts", "jobs.ts", "flows.ts", "ui-control.ts", "ui-agent.ts", "ui.ts", "device-resources.ts"]
+      ["operations.ts", "jobs.ts", "flows.ts", "project.ts", "device-controls.ts", "ui-control.ts", "ui-agent.ts", "ui.ts", "device-resources.ts"]
         .includes(path.basename(importer)) ? device : undefined);
     build.onLoad({ filter: /.*/, namespace: "offline" }, () => ({
       contents: `
@@ -35,6 +38,8 @@ const flows = await importFixture(bundle, {
         export function resolveTarget(target) { if (!target) throw Error("Unexpected device lookup"); return target; }
         export function deviceInfo(target) { return { target, device_type: "phone", model: "test", screen: { width: 400, height: 800 } }; }
         export const hdc = () => { throw Error("Unexpected HDC call"); }, launch = hdc, deviceScreen = hdc;
+        export const deviceSummary = deviceInfo;
+        export const installedBundle = hdc, forceStop = hdc, wantArgs = hdc, sendFile = hdc;
         export const shell = (target, args, signal) => device.shell(args.join(" "), signal);
         export const uninstall = () => device.effects.push("uninstall"), installStamp = () => "1:2";
         export function install() { device.effects.push("install"); return { installed: ["entry.hap"] }; }
@@ -146,16 +151,20 @@ async function tapFlow(goal) {
     }
     if (command.includes("snapshot_display")) { state.shots++; return ok("CAPTURE_UNAVAILABLE"); }
     if (command.startsWith("rm ")) return ok("");
+    if (command.includes("WindowManagerService") && state.windowRow)
+      return ok("WindowName DisplayId Pid WinId Type\n" + state.windowRow + "\nFocus window: 1");
+    if (command === "aa dump -l" && state.ability)
+      return ok("AbilityRecord ID #1\nstate #FOREGROUND\napp name [" + state.bundle + "]\nmain name [" + state.ability + "]");
     assert.match(command, /dumpLayout/);
     const click = command.includes("uiInput click");
-    if (click) state.taps++;
+    if (click) { state.taps++; state.onTap?.(); }
     signal?.throwIfAborted();
     if (click && state.holdAck) {
       state.waiting.resolve();
       return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
     }
     if (state.taps && !click && !state.release) state.waiting.resolve();
-    const layout = Buffer.from(JSON.stringify({ attributes: { bundleName: state.bundle, type: "Button",
+    const layout = Buffer.from(JSON.stringify(state.tree?.(state.taps) ?? { attributes: { bundleName: state.bundle, type: "Button",
       focused: true, windowId: "1", bounds: "[0,0][400,800]", key: state.taps ? "Done" : "Go", text: "private-screen" } }));
     return ok((click ? "INPUT_DONE\n" : "") + "LAYOUT_BYTES " + layout.length + "\n" + gzipSync(layout).toString("base64") + "\nLAYOUT_DONE");
   };
@@ -405,6 +414,8 @@ test("a live build permits flow inspection but excludes writers before any devic
     assert.deepEqual((await flow({ action: "list" })).flows.map(f => f.id), [id]);
     assert.deepEqual(await flow({ action: "show", id }), loginFlow);
     assert.equal((await flow({ action: "check", id })).flows[0].valid, true);
+    const preview = await flow({ action: "migrate", id });
+    assert.equal(preview.written, 0);
     await flows.withOperation("ui_flow", { action: "check", project, id, target }, signal, async () => {
       assert.ok((await flows.resourceStatus()).some(r => r.resource === "device:" + target));
     });
@@ -417,6 +428,8 @@ test("a live build permits flow inspection but excludes writers before any devic
       return true;
     };
     await assert.rejects(flow({ action: "delete", id }), busy);
+    await assert.rejects(flow({ action: "migrate", id, review_sha256: preview.review_sha256 }), busy);
+    await assert.rejects(flows.invokeTool("ui", navigation(project), signal), busy);
     for (const [name, input] of [
       ["ui_flow", { action: "record", project, id }],
       ["ui_flow", { action: "stop", project, discard: true }],
@@ -684,4 +697,367 @@ test("flow search ranks labels, steps and assertions, discloses invalid files an
   assert.equal(flows.matchFlows(project, "我的").flows[0].id, "tabs");
   await flows.writeFlow(project, { ...loginFlow, id: "favorite", name: "打开收藏" });
   assert.deepEqual(flows.matchFlows(project, "我的收藏").flows.map(f => f.id), ["favorite"]);
+});
+
+test("offline migration pins selection and source, persists exact constraints and never rewrites valid files", async () => {
+  const { project, id, write } = await tapFlow("Done");
+  const signal = AbortSignal.timeout(5000), file = id => path.join(project, ".arkpilot/flows", id + ".json");
+  const current = flows.readFlow(project, id);
+  const original = fs.readFileSync(file(id), "utf8");
+  const migrate = options => flows.invokeTool("ui_flow", { action: "migrate", project, ...options }, signal);
+  const selector = { text: "private-label", textMode: "exact", clickableOnly: true, bundle_name: current.app.bundleName };
+  const legacy = { ...current, id: "old", version: 1, requires: [{ visible: { node_id: "Go" } }],
+    steps: [{ id: "start", action: "tap", selector, expect: { visible: { text: "page", exact: false } } }] };
+  write(".arkpilot/flows/old.json", legacy);
+  write(".arkpilot/flows/renamed.json", { ...current, id: "renamed", assert: { visible: { text: "private-result", exact: true } } });
+  const preview = await migrate({});
+  assert.equal(preview.mode, "preview", JSON.stringify(preview));
+  assert.equal(preview.written, 0);
+  assert.equal(preview.ready, 2);
+  assert.equal(preview.total, 3);
+  assert.deepEqual(preview.flows.find(item => item.id === "old").fields,
+    { node_id: "id", textMode: "text_match", clickableOnly: "clickable", bundle_name: "bundle", exact: "text_match" });
+  assert.doesNotMatch(JSON.stringify(preview), /private-label|private-result/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file("old"))), legacy);
+  const digest = preview.review_sha256;
+  assert.match(digest, /^[a-f0-9]{64}$/);
+  await assert.rejects(migrate({ id: "old", review_sha256: digest }), { code: "CONFLICT" });
+  const other = await tapFlow("Done");
+  other.write(".arkpilot/flows/old.json", legacy);
+  const one = await migrate({ id: "old" });
+  await assert.rejects(migrate({ project: other.project, id: "old", review_sha256: one.review_sha256 }), { code: "CONFLICT" });
+  fs.appendFileSync(file("renamed"), "\n");
+  await assert.rejects(migrate({ review_sha256: digest }), { code: "CONFLICT" });
+  assert.deepEqual(JSON.parse(fs.readFileSync(file("old"))), legacy);
+  const fresh = await migrate({});
+  const applied = await migrate({ review_sha256: fresh.review_sha256 });
+  assert.equal(applied.mode, "apply");
+  assert.equal(applied.written, 2);
+  assert.equal(fs.readFileSync(file(id), "utf8"), original);
+  const migrated = flows.readFlow(project, "old");
+  assert.deepEqual(migrated.requires, [{ visible: { id: "Go" } }]);
+  assert.deepEqual(migrated.steps[0].selector,
+    { text: "private-label", text_match: "exact", clickable: true, bundle: current.app.bundleName });
+  assert.deepEqual(migrated.steps[0].expect, { visible: { text: "page", text_match: "contains" } });
+  assert.deepEqual(flows.readFlow(project, "renamed").assert.visible, { text: "private-result", text_match: "exact" });
+  await assert.rejects(migrate({ review_sha256: fresh.review_sha256 }), { code: "CONFLICT" });
+  assert.equal((await migrate({})).ready, 0);
+});
+
+test("migration blocks ambiguous, sensitive, side-effecting and linked sources without leaking contents", async () => {
+  const { project, id, write } = await tapFlow("Done");
+  const signal = AbortSignal.timeout(5000), dir = path.join(project, ".arkpilot/flows");
+  const legacy = { ...flows.readFlow(project, id), version: 1 };
+  const blocked = {
+    lost: { selector: { key: "Go", onScreenOnly: true } }, false: { selector: { key: "Go", clickableOnly: false } },
+    cross: { selector: { key: "Go", bundle_name: "another.app" } }, weak: { selector: { type: "Button" } },
+    payment: { selector: { key: "confirmPayment" } }, toggle: { selector: { key: "ok", type: "Switch" } },
+    private: { action: "input", value: "personal-input", selector: { key: "field" } },
+    point: { point: { xPercent: 5, yPercent: 10 } }, position: { selector: { text: "private-label", index: 1 } },
+    unsupported: { selector: { text: "page", textMode: "exact", text_match: "contains" } },
+  };
+  for (const [name, step] of Object.entries(blocked))
+    write(".arkpilot/flows/" + name + ".json", { ...legacy, id: name, steps: [{ id: "start", action: "tap", ...step }] });
+  write(".arkpilot/flows/missing.json", { ...legacy, id: "missing", assert: undefined });
+  write(".arkpilot/flows/ready.json", { ...legacy, id: "ready" });
+  const doubled = JSON.stringify({ ...legacy, id: "duplicate" }).replace('"key":"Go"', '"k\\u0065y":"Delete","key":"Go"');
+  fs.writeFileSync(path.join(dir, "duplicate.json"), doubled);
+  const external = path.join(project, "external.json");
+  fs.writeFileSync(external, JSON.stringify({ ...legacy, id: "hard" }));
+  fs.linkSync(external, path.join(dir, "hard.json"));
+  fs.symlinkSync(external, path.join(dir, "symbol.json"));
+  const names = fs.readdirSync(dir).filter(name => name !== "ready.json");
+  const before = names.map(name => fs.readFileSync(path.join(dir, name), "utf8"));
+  const migrate = options => flows.invokeTool("ui_flow", { action: "migrate", project, ...options }, signal);
+  const preview = await migrate({});
+  assert.equal(preview.ready, 1, JSON.stringify(preview));
+  assert.equal(preview.blocked, Object.keys(blocked).length + 4);
+  assert.doesNotMatch(JSON.stringify(preview), /personal-input|private-label/);
+  const result = await migrate({ review_sha256: preview.review_sha256 });
+  assert.equal(result.written, 1);
+  assert.deepEqual(names.map(name => fs.readFileSync(path.join(dir, name), "utf8")), before);
+  assert.equal(flows.readFlow(project, "ready").version, 2);
+  await assert.rejects(migrate({ id: "ready", ids: ["ready"] }), { code: "INVALID_INPUT" });
+  await assert.rejects(migrate({ ids: ["ready", "ready"] }), { code: "INVALID_INPUT" });
+  const linked = fs.mkdtempSync(path.join(out, "link-"));
+  fs.symlinkSync(path.dirname(dir), path.join(linked, ".arkpilot"), "junction");
+  await assert.rejects(migrate({ project: linked }), { code: "CONFLICT" });
+});
+
+function navigation(project, ids = {}) {
+  return { action: "act", smart: "auto", target: "test", steps: [{ op: "click", selector: { key: "Go" }, timeout_ms: 200 }],
+    assert: { visible: { key: "Done" }, timeout_ms: 200 }, learn_flow: { project, id: "go-done", navigation_only: true, ...ids } };
+}
+
+test("learning needs two independent visits in one task and creates a guarded, discoverable attach flow", async () => {
+  const { project, state } = await tapFlow("Done"), signal = AbortSignal.timeout(8000);
+  const visit = (ids, overrides) => flows.invokeTool("ui", { ...navigation(project, ids), ...overrides }, signal);
+  const file = path.join(project, ".arkpilot/flows/go-done.json");
+  const first = await visit();
+  assert.equal(first.learned_flow?.status, "candidate", JSON.stringify(first));
+  assert.equal(state.taps, 1);
+  assert.equal(fs.existsSync(file), false);
+  assert.doesNotMatch(JSON.stringify(first.learned_flow), /private-screen|com.example.app|Go|Done/);
+  const { task_id, candidate_id } = first.learned_flow, ids = { task_id, candidate_id };
+  assert.equal((await visit()).learned_flow.status, "skipped", "an already satisfied destination never counts");
+  assert.equal(state.taps, 1);
+  state.taps = 0;
+  const secondTask = await visit();
+  assert.equal(secondTask.learned_flow.status, "candidate");
+  assert.notEqual(secondTask.learned_flow.task_id, task_id);
+  assert.equal(fs.existsSync(file), false);
+  state.taps = 0;
+  await assert.rejects(visit({ task_id, candidate_id: secondTask.learned_flow.candidate_id }), { code: "CONFLICT" });
+  await assert.rejects(visit(ids, { target: "another" }), { code: "CONFLICT" });
+  await assert.rejects(visit(ids, { assert: { visible: { key: "Other" } } }), { code: "CONFLICT" });
+  assert.equal(state.taps, 0);
+  const saved = await visit(ids);
+  assert.equal(saved.learned_flow.status, "saved", JSON.stringify(saved));
+  assert.equal(saved.saved_flow.saved, "go-done");
+  assert.equal(state.taps, 1);
+  assert.doesNotMatch(fs.readFileSync(file, "utf8"), /private-screen|candidate_id|task_id|windowId|xPercent|yPercent/);
+  const flow = flows.readFlow(project, "go-done");
+  assert.equal(flow.start.mode, "attach");
+  assert.deepEqual(flow.requires, [{ visible: { key: "Go" } }, { hidden: { key: "Done", bundle: loginFlow.app.bundleName } }]);
+  await assert.rejects(visit(ids), { code: "CONFLICT" }, "receipt cannot be replayed");
+  const lookup = (action, args) => flows.invokeTool("ui_flow", { project, action, ...args }, signal);
+  assert.equal((await lookup("list", { query: "go-done" })).flows[0].id, "go-done");
+  assert.equal((await lookup("check", { id: "go-done", target: "test" })).flows[0].current.ready, false);
+  state.taps = 0;
+  assert.equal((await lookup("check", { id: "go-done", target: "test" })).flows[0].current.ready, true);
+  const replay = await lookup("replay", { id: "go-done", target: "test", smart: "auto", wait: 3000 });
+  assert.equal(replay.result?.effect_verified, true, JSON.stringify(replay));
+  assert.equal(state.taps, 1);
+  state.taps = 0;
+  const reused = await visit({ id: "new-name" });
+  assert.equal(reused.learned_flow.status, "existing");
+  assert.equal(reused.learned_flow.id, "go-done");
+  assert.equal(fs.existsSync(path.join(path.dirname(file), "new-name.json")), false);
+});
+
+test("learning refuses private, read-only and state-changing plans before input", async () => {
+  const { project, state } = await tapFlow("Done"), signal = AbortSignal.timeout(6000);
+  const act = changes => flows.invokeTool("ui", { ...navigation(project), ...changes }, signal);
+  const request = navigation(project).learn_flow;
+  for (const step of [
+    { op: "input", selector: { key: "Go" }, text: "private-input" },
+    { op: "click", x: 15, y: 20 }, { op: "key", key: "Back" }, { op: "wait", selector: { key: "Go" } },
+    ...[{ key: "DeleteItem" }, { key: "go", type: "Checkbox" }, { key: "entry_123456" }, { text: "private-label" },
+      { key: "Go", bundle: "other.app" }, { key: "Go", index: 0 }, { id: "9182" }, { key: "Go", id: "Go" }]
+      .map(selector => ({ op: "click", selector })),
+  ]) {
+    await assert.rejects(act({ steps: [step] }), e => {
+      assert.equal(e.code, "INVALID_INPUT");
+      assert.doesNotMatch(JSON.stringify(e), /private-input|private-label/);
+      return true;
+    });
+  }
+  for (const changes of [{ smart: undefined }, { smart: "frame" }, { assert: { hidden: { key: "Go" } } },
+    { session_id: "00000000-0000-4000-8000-000000000000" }, { save_flow: { project, id: "save" } },
+    { learn_flow: { ...request, navigation_only: false } }, { learn_flow: { ...request, unexpected: true } },
+    { learn_flow: { ...request, candidate_id: "00000000-0000-4000-8000-000000000000" } }]) {
+    await assert.rejects(act(changes), { code: "INVALID_INPUT" });
+  }
+  await flows.startRecording(project, "test", "active", "record", loginFlow.app);
+  try { await assert.rejects(act({}), { code: "CONFLICT" }); }
+  finally { await flows.stopRecording("test", { project, discard: true }); }
+  assert.equal(state.taps, 0);
+  assert.deepEqual(fs.readdirSync(path.join(project, ".arkpilot/flows")), ["tap.json"]);
+});
+
+test("live labels, ambiguous keys, original pages and concurrent writers are checked independently", async () => {
+  const { project, state, write } = await tapFlow("Done"), signal = AbortSignal.timeout(8000);
+  const visit = ids => flows.invokeTool("ui", navigation(project, ids), signal);
+  const tree = (key, extra = {}) => ({ attributes: { key, type: "Button", bundleName: state.bundle, focused: true,
+    windowId: "1", bounds: "[0,0][400,800]", ...extra } });
+  for (const danger of [{ text: "确认支付" }, { checkable: true }, { type: "Toggle" }]) {
+    state.tree = () => tree("Go", danger);
+    const refused = await visit();
+    assert.equal(refused.action_sent, false);
+    assert.equal(refused.learned_flow.status, "skipped");
+    assert.equal(refused.error.code, "FLOW_PRECONDITION_FAILED");
+  }
+  state.tree = () => ({ ...tree("Go"), children: [tree("Go", { type: "Text" })] });
+  const duplicate = await visit();
+  assert.equal(duplicate.action_sent, false);
+  assert.equal(duplicate.learned_flow.status, "skipped");
+  assert.equal(state.taps, 0);
+  state.tree = n => n ? tree("Done") : tree("Go", { pagePath: "first.ets" });
+  const first = (await visit()).learned_flow;
+  state.taps = 0;
+  state.tree = n => n ? tree("Done") : tree("Go", { pagePath: "unrelated.ets" });
+  const receipt = ({ task_id, candidate_id }) => ({ task_id, candidate_id });
+  const unrelated = await visit(receipt(first));
+  assert.equal(unrelated.learned_flow.status, "skipped");
+  assert.equal(unrelated.action_sent, false);
+  assert.equal(state.taps, 0);
+  const next = (await visit()).learned_flow;
+  state.taps = 0;
+  state.onTap = () => write(".arkpilot/flows/go-done.json", { user: "do-not-overwrite" });
+  const raced = await visit(receipt(next));
+  assert.equal(raced.learned_flow.status, "conflict");
+  assert.equal(raced.passed, true, "an already verified navigation must not be repeated because creation failed");
+  assert.equal(raced.action_sent, true);
+  await assert.rejects(visit(), { code: "CONFLICT" });
+  assert.equal(state.taps, 1);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(project, ".arkpilot/flows/go-done.json"))), { user: "do-not-overwrite" });
+});
+
+test("identity, display and ability are checked on live inspection and before a scoped step", async () => {
+  const { project, id, state } = await tapFlow("Done"), signal = AbortSignal.timeout(8000);
+  const flow = flows.readFlow(project, id);
+  flow.steps[0].scope = { display_id: 0, window_type: "app", ability_name: flow.app.ability };
+  await flows.writeFlow(project, flow);
+  const inspect = async () => (await flows.checkFlows(project, { target: "test", id }, signal)).flows[0].current;
+  const replay = () => flows.replayFlow(project, id, "test", {}, {}, signal, () => {});
+  for (const [windowRow, ability] of [["Main 1 7 1 1", flow.app.ability], ["System 0 7 1 2001", flow.app.ability],
+    ["Other 0 7 2 1", flow.app.ability], ["Main 0 7 1 1", "OtherAbility"]]) {
+    Object.assign(state, { windowRow, ability });
+    const current = await inspect();
+    assert.equal(current.scope_verified, false);
+    assert.equal(current.ready, false);
+    await assert.rejects(replay(), e => e.code === "FLOW_STEP_FAILED" && e.details.cause.code === "FLOW_PRECONDITION_FAILED");
+    assert.equal(state.taps, 0);
+  }
+  state.ability = flow.app.ability;
+  assert.equal((await inspect()).ready, true);
+  const result = await replay();
+  assert.equal(result.effect_verified, true);
+  assert.equal(state.taps, 1);
+});
+
+test("a replay distinguishes action completion, a new destination and a read-only assertion", async () => {
+  const { project, id, state } = await tapFlow("Done"), signal = AbortSignal.timeout(6000);
+  const flow = flows.readFlow(project, id);
+  const run = async overrides => {
+    await flows.writeFlow(project, { ...flow, ...overrides });
+    return flows.replayFlow(project, id, "test", {}, {}, signal, () => {});
+  };
+  const noAssertion = await run({ assert: undefined });
+  assert.equal(noAssertion.passed, true);
+  assert.equal(noAssertion.effect_verified, false);
+  assert.equal(noAssertion.assertion, null);
+  state.taps = 0;
+  const same = await run({ assert: { visible: { type: "Button" } } });
+  assert.equal(same.assertion.passed, true);
+  assert.equal(same.assertion.already_satisfied, true);
+  assert.equal(same.effect_verified, false);
+  const current = await run({ steps: [] });
+  assert.equal(current.assertion.passed, true);
+  assert.equal(current.effect_verified, true);
+  assert.equal(state.taps, 1, "read-only assertion sends no input");
+});
+
+test("recorded root scope preserves display, ability and on-screen constraints without treating root as app", async () => {
+  const { project, id, state, write } = await tapFlow("Done"), signal = AbortSignal.timeout(8000);
+  const selector = { text: "Explore", type: "Button", textMode: "exact", bundle_name: state.bundle,
+    clickableOnly: false, onScreenOnly: true, limit: 20 };
+  const scope = { display_id: 0, window_type: "root", ability_name: "EntryAbility" };
+  const step = { id: "enter", action: "tap", selector: { ...selector, displayId: "0" }, timeoutMs: 180, scope };
+  const template = { ...flows.readFlow(project, id), steps: [step], assert: { visible: { ...selector, text: "Result" } } };
+  const migrate = args => flows.invokeTool("ui_flow", { action: "migrate", project, id, ...args }, signal);
+  for (const conflict of [{ displayId: "2" }, { limit: 3 }, { onScreenOnly: false }, { state: "visible" }]) {
+    write(".arkpilot/flows/tap.json", { ...template, steps: [{ ...step, selector: { ...step.selector, ...conflict } }] });
+    assert.equal((await migrate({})).blocked, 1);
+  }
+  write(".arkpilot/flows/tap.json", template);
+  assert.throws(() => flows.readFlow(project, id), { code: "FLOW_INVALID" });
+  const preview = await migrate({});
+  assert.equal(preview.ready, 1);
+  assert.equal(preview.flows[0].fields.displayId, "scope.display_id");
+  assert.equal((await migrate({ review_sha256: preview.review_sha256 })).written, 1);
+  const saved = flows.readFlow(project, id);
+  assert.deepEqual(saved.steps[0].scope, scope);
+  assert.deepEqual(saved.steps[0].selector, { text: "Explore", type: "Button", text_match: "exact", state: "on_screen", bundle: state.bundle });
+  assert.equal(saved.assert.visible.state, "on_screen");
+  const inspect = async () => (await flows.checkFlows(project, { target: "test", id }, signal)).flows[0].current;
+  const tree = (root = {}, child = {}) => ({ attributes: { type: "root", focused: true, displayId: 0, windowId: 1,
+    abilityName: "EntryAbility", bounds: "[0,0][400,800]", bundleName: state.bundle, ...root },
+    children: [{ attributes: { type: "Button", text: state.taps ? "Result" : "Explore", clickable: false, bounds: "[50,50][150,100]", ...child } }] });
+  for (const mismatch of [{ type: "WindowScene" }, { displayId: 1 }, { abilityName: "OtherAbility" }, { abilityName: undefined }]) {
+    state.tree = () => tree(mismatch);
+    assert.equal((await inspect()).ready, false);
+  }
+  state.tree = () => tree({}, { displayId: 1 });
+  assert.equal((await inspect()).ready, false);
+  state.tree = () => tree({}, { bounds: "[50,850][150,900]" });
+  assert.equal((await inspect()).matches, 0);
+  state.tree = () => tree({ type: "WindowScene" });
+  const replay = () => flows.replayFlow(project, id, "test", {}, {}, signal, () => {});
+  await assert.rejects(replay(), e => e.details?.cause?.code === "FLOW_PRECONDITION_FAILED");
+  assert.equal(state.taps, 0);
+  state.tree = () => tree();
+  assert.equal((await inspect()).ready, true);
+  assert.equal((await replay()).effect_verified, true);
+  assert.equal(state.taps, 1);
+});
+
+test("a symbolic UITest id is distinct from an ArkUI key at each learned click, wait and assertion", async () => {
+  const { project, state } = await tapFlow("Done"), signal = AbortSignal.timeout(5000);
+  state.tree = n => ({ attributes: { id: n ? "Destination" : "Entry", key: "Other", bundleName: state.bundle,
+    type: "Button", bounds: "[0,0][400,800]", windowId: 1, focused: true } });
+  const visit = ids => flows.invokeTool("ui", { ...navigation(project, ids),
+    steps: [{ op: "click", selector: { id: "Entry" } }, { op: "wait", selector: { id: "Destination" } }],
+    assert: { visible: { id: "Destination" } } }, signal);
+  const { task_id, candidate_id } = (await visit()).learned_flow;
+  state.taps = 0;
+  assert.equal((await visit({ task_id, candidate_id })).learned_flow.status, "saved");
+  const learned = flows.readFlow(project, "go-done");
+  assert.deepEqual(learned.steps.map(step => step.selector), [{ id: "Entry" }, { id: "Destination" }]);
+  assert.deepEqual(learned.assert.visible, { id: "Destination" });
+});
+
+test("a learning receipt is not durable and expires before a delayed repeat can dispatch", async t => {
+  const { project, state } = await tapFlow("Done");
+  const first = await flows.invokeTool("ui", navigation(project), AbortSignal.timeout(4000));
+  const { task_id, candidate_id } = first.learned_flow;
+  const { learn_flow, target, steps, assert: goal } = navigation(project, { task_id, candidate_id });
+  const args = [learn_flow, target, loginFlow.app, steps, goal];
+  const fresh = spawnSync(process.execPath, ["--input-type=module", "-e", [
+    'import assert from "node:assert/strict";',
+    'import { prepareLearning } from ' + JSON.stringify(pathToFileURL(bundle).href) + ';',
+    'await assert.rejects(prepareLearning(...' + JSON.stringify(args) + '), {code:"CONFLICT"});',
+  ].join("\n")], { encoding: "utf8", timeout: 5000 });
+  assert.equal(fresh.status, 0, fresh.stderr);
+  const expired = performance.now() + 601000;
+  const clock = t.mock.method(performance, "now", () => expired);
+  try { await assert.rejects(flows.prepareLearning(...args), { code: "CONFLICT" }); }
+  finally { clock.mock.restore(); }
+  assert.equal(state.taps, 1);
+  assert.equal(fs.existsSync(path.join(project, ".arkpilot/flows/go-done.json")), false);
+});
+
+test("a checklist replay never re-sends input to prove an already satisfied destination", async () => {
+  const { project, id, state } = await tapFlow("Go");
+  const signal = AbortSignal.timeout(5000);
+  const input = { project, id, smart: "auto", test_id: "check", checklist_item: "destination" };
+  const replay = () => flows.replayFlow(project, id, "test", {}, {}, signal, () => {});
+  await assert.rejects(flows.withOperation("job:flow_replay", { project, id, target: "test" }, signal,
+    () => flows.smartRun("test", input, [], signal, replay)), error => {
+      assert.equal(error.code, "EVIDENCE_MISSING");
+      assert.equal(error.details.action_sent, false);
+      assert.equal(error.details.already_satisfied, true);
+      assert.match(error.hint, /test_step/);
+      return true;
+    });
+  assert.equal(state.taps, 0);
+});
+
+test("ambiguous destination evidence never records a candidate or authorizes a repeated tap", async () => {
+  const { project, state } = await tapFlow("Done"), signal = AbortSignal.timeout(5000);
+  const node = key => ({ attributes: { key, type: "Button", bundleName: state.bundle, focused: true,
+    windowId: "1", bounds: "[0,0][400,800]" } });
+  state.tree = n => n ? { ...node("Done"), children: [node("Done")] } : node("Go");
+  const result = await flows.invokeTool("ui", navigation(project), signal);
+  try {
+    assert.equal(result.passed, false);
+    assert.equal(result.action_sent, true);
+    assert.equal(result.effect_verified, false);
+    assert.equal(result.observation_error.code, "FLOW_PRECONDITION_FAILED");
+    assert.equal(result.learned_flow.status, "skipped");
+    assert.equal(result.learned_flow.candidate_id, undefined);
+    assert.equal(state.taps, 1);
+  } finally {
+    if (result.session_id) await flows.invokeTool("ui", { action: "session", session_op: "stop", session_id: result.session_id }, signal);
+  }
 });

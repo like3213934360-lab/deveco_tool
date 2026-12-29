@@ -44,7 +44,7 @@ function fileRevision(file: string) {
 /** Write via a sibling temp file so readers never observe partial content.
  * A storage guard, if provided, holds its lock only during each synchronous promotion. */
 export async function atomicWrite(file: string, data: string | Buffer, options: {
-  mode?: number; signal?: AbortSignal; guard?: (promote: () => void) => Promise<void>;
+  mode?: number; signal?: AbortSignal; createOnly?: boolean; guard?: (promote: () => void) => Promise<void>;
 } = {}) {
   const { mode, signal, guard } = options;
   signal?.throwIfAborted();
@@ -54,7 +54,7 @@ export async function atomicWrite(file: string, data: string | Buffer, options: 
   let staged: string | undefined;
   try {
     try { fs.writeFileSync(fd, data); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-    if (process.platform !== "win32" && !guard) return fs.renameSync(temp, file);
+    if (process.platform !== "win32" && !guard && !options.createOnly) return fs.renameSync(temp, file);
     // Only a sharing violation on the same pending rename may wait. Never retry
     // a write, a guard failure, or an operation that may already have committed.
     staged = fileRevision(temp);
@@ -65,6 +65,12 @@ export async function atomicWrite(file: string, data: string | Buffer, options: 
         signal?.throwIfAborted();
         invariant(staged && fileRevision(temp) === staged && fileRevision(file) === original,
           "CONFLICT", "A file changed while waiting for replacement", { file });
+        if (options.createOnly) {
+          // link is atomic and fails if the destination already exists, even on a concurrent create.
+          fs.linkSync(temp, file);
+          fs.unlinkSync(temp);
+          return;
+        }
         try { fs.renameSync(temp, file); }
         catch (error) {
           const code = (error as NodeJS.ErrnoException).code;

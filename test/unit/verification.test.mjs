@@ -335,3 +335,16 @@ test('card verification separates attachment, project assertions and owned clean
   }
   assert.equal(m.checkNeedsDevice(m.planSchema.parse({ schema: 1, checks: [{ id: 'card', type: 'form' }] }).checks[0]), true);
 });
+
+test("a replay or deployed flow needs positive effect and final assertion evidence", () => {
+  const completed = { passed: true, assertion: { passed: true }, effect_verified: true };
+  for (const check of [flow => m.judge("flow", flow), flow => m.judge("deploy", { flow })]) {
+    assert.equal(check(completed), "passed");
+    for (const missing of [{ passed: true }, { ...completed, assertion: null }, { ...completed, effect_verified: false },
+      { ...completed, assertion: { passed: true, already_satisfied: true } }, { ...completed, effect_verified: undefined }]) {
+      assert.equal(check(missing), "inconclusive");
+    }
+    assert.equal(check({ ...completed, passed: false }), "failed");
+    assert.equal(check({ ...completed, assertion: { passed: false } }), "failed");
+  }
+});

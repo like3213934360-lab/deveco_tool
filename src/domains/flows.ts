@@ -8,14 +8,15 @@ import { z } from "zod";
 import { setTimeout as delay } from "node:timers/promises";
 import { isRecord } from "../mcp.js";
 import { matchesBundle, validateSelector } from "./ui-query.js";
-import { focusedWindow } from "./ui-visibility.js";
+import { focusedWindow, usable } from "./ui-visibility.js";
 import { flowId, selectorSchema } from "./selectors.js";
 import { flowDir } from "../core/config.js";
 import { kvDelete, kvGet, kvSet } from "../core/db.js";
 import { errorResult, invariant, ToolError } from "../core/errors.js";
 import { atomicWrite, sha256 } from "../core/files.js";
+import { safeFlowDir, flowSnapshot, commitFlow } from "./flow-storage.js";
 import { deviceScreen, launch } from "./device.js";
-import { acceptAgreements, automaticActions, automaticResult, act, center, describe, dumpTree, select, selectorEvidence, resolveActionTargets, singleKey, waitFor, type Action, type ActionObservation, type Selector } from "./ui.js";
+import { acceptAgreements, automaticActions, automaticResult, act, center, describe, dumpTree, listWindows, select, selectorEvidence, resolveActionTargets, singleKey, waitFor, type Action, type ActionObservation, type Selector, type UiNode } from "./ui.js";
 
 const percent = z.number().min(0).max(100);
 const pct = z.strictObject({ xPercent: percent, yPercent: percent });
@@ -29,7 +30,7 @@ const stepSchema = z.strictObject({
   expect: condition.optional(),
   id: z.string().min(1),
   fragile: z.boolean().optional(),
-  scope: z.strictObject({ display_id: z.literal(0), window_type: z.literal("app") }).optional(),
+  scope: z.strictObject({ display_id: z.literal(0), window_type: z.enum(["app", "root"]), ability_name: z.string().regex(/^[\w.$-]+$/).optional() }).optional(),
   action: z.enum(["tap", "doubleTap", "longTap", "input", "clearText", "focusInput", "key", "swipe", "drag", "fling", "dircFling",
     "waitVisible", "waitHidden", "assertVisible", "assertHidden"]),
   timeoutMs,
@@ -62,6 +63,10 @@ const flowSchema = z.strictObject({
     ctx.addIssue({ code: "custom", path: ["assert"], message: "absence cannot be repaired with another selector" });
   for (const [i, step] of flow.steps.entries()) {
     const invalid = (message: string) => ctx.addIssue({ code: "custom", path: ["steps", i], message });
+    if (step.scope?.window_type === "root" && (!step.selector || step.gesture))
+      invalid("a root window requires a selector; screen coordinates are not window-relative");
+    if (step.scope && [step.selector, step.endSelector, ...step.alternates ?? [], step.expect?.visible, step.expect?.hidden]
+      .some(selector => selector?.bundle && selector.bundle !== flow.app.bundleName)) invalid("scoped steps cannot target another app");
     if (step.expect && /^(wait|assert)/.test(step.action)) invalid("expect is for actions only");
     if (step.action === "key" && !step.key) invalid("key is required");
     if (step.append !== undefined && step.action !== "input") invalid("append is for input only");
@@ -106,7 +111,7 @@ function flowFile(project: string, id: string) {
   invariant(flowId.test(id), "INVALID_INPUT", "Flow id must be lowercase letters, digits, - or _");
   return path.join(flowDir(project), `${id}.json`);
 }
-function selectorSlots(flow: Flow) {
+export function selectorSlots(flow: Flow) {
   return [
     ...(flow.requires ?? []).map((g, i) => ({ step: "requires." + i, selectors: [g.visible, g.hidden] })),
     ...flow.steps.map(s => ({ step: s.id, selectors: [s.selector, s.endSelector, ...s.alternates ?? [], s.expect?.visible, s.expect?.hidden] })),
@@ -137,21 +142,48 @@ function normalizeTextSelectors(raw: unknown) {
   return converted;
 }
 
-function validateFlow(raw: unknown, id: string) {
+export function validateFlow(raw: unknown, id: string) {
   const flow = flowSchema.parse(raw);
   invariant(flow.id === id, "FLOW_INVALID", "File name must match the flow id");
   for (const { selectors } of selectorSlots(flow)) for (const s of selectors) if (s) validateSelector(s);
   return flow;
 }
 
-// Only check() offers this preview. Never write, relax replay validation, expose input values,
-// or drop unknown constraints such as displayId, onScreenOnly and limit.
-function migrationPreview(raw: unknown, id: string) {
+// Old recorder selectors included three defaults. clickableOnly=false applied no
+// filter; limit=20 capped displayed examples, never the match count. Translate
+// only the complete positive form with matching display and root window evidence.
+function recordedSelectors(raw: Record<string, unknown>, steps: unknown[], fields: Map<string, string>) {
+  if (!steps.length || !isRecord(raw.app) || !steps.every(step => isRecord(step) && step.action === "tap" &&
+      isRecord(step.scope) && step.scope.window_type === "root" && step.scope.display_id === 0)) return;
+  const bundle = raw.app.bundleName;
+  function translate(s: unknown, scoped: boolean) {
+    if (!isRecord(s) || s.bundle_name !== bundle || !s.text || !s.textMode || s.onScreenOnly !== true ||
+        s.clickableOnly !== false || s.limit !== 20 || "state" in s || "clickable" in s ||
+        (scoped ? s.displayId !== "0" && s.displayId !== 0 : "displayId" in s)) return;
+    if (scoped) {
+      delete s.displayId;
+      fields.set("displayId", "scope.display_id");
+    }
+    delete s.limit;
+    delete s.clickableOnly;
+    delete s.onScreenOnly;
+    s.state = "on_screen";
+    fields.set("limit", "result_preview_only");
+    fields.set("clickableOnly", "unrestricted");
+    fields.set("onScreenOnly", "state:on_screen");
+  }
+  for (const step of steps) if (isRecord(step)) translate(step.selector, true);
+  if (isRecord(raw.assert)) translate(raw.assert.visible, false);
+}
+
+// Keep the private candidate separate. Offline checks return only the value-free proposal.
+export function proposeMigration(raw: unknown, id: string) {
   if (!isRecord(raw) || (raw.version !== 1 && raw.version !== 2) ||
       !Array.isArray(raw.steps) || raw.steps.length > 200) return;
   const from = raw.version;
   const fields = new Map<string, string>();
   const review = new Set<string>();
+  if (from === 2) recordedSelectors(raw, raw.steps, fields);
   raw.version = 2;
   for (const s of rawSelectors(raw)) {
     for (const [old, key] of Object.entries({ textMode: "text_match", exact: "text_match", node_id: "id", bundle_name: "bundle", clickableOnly: "clickable" })) {
@@ -169,14 +201,16 @@ function migrationPreview(raw: unknown, id: string) {
     for (const key of ["displayId", "onScreenOnly", "limit"]) if (key in s) review.add(key);
   }
   if (from === 2 && !fields.size && !review.size) return;
-  let valid = false;
-  try { validateFlow(raw, id); valid = true; }
+  let candidate: Flow | undefined;
+  try { candidate = validateFlow(raw, id); }
   catch (e) {
     if (!(e instanceof z.ZodError || e instanceof ToolError)) throw e;
   }
-  return { from, to: 2, fields: Object.fromEntries(fields), review: [...review], schema_valid_after_changes: valid,
-    written: false, next: valid ? "Review the proposed names, start state, inputs and final assertion before saving a separate v2 flow. Not executed."
-      : "Cannot safely translate all constraints. Review the flagged fields or re-record the flow from its intended start screen." };
+  return { candidate, proposal: {
+    from, to: 2, fields: Object.fromEntries(fields), review: [...review], schema_valid_after_changes: !!candidate,
+    written: false, next: candidate ? "Use ui_flow migrate(project,id) for an offline safety review. No execution or write."
+      : "Cannot safely translate all constraints. Review the flagged fields or re-record the flow from its intended start screen.",
+  } };
 }
 
 function loadFlow(project: string, id: string, preview = false) {
@@ -192,7 +226,7 @@ function loadFlow(project: string, id: string, preview = false) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new ToolError("NOT_FOUND", `Flow ${id} not found`, { file });
     // A hand-edited or truncated file: say which one and what to do, not a raw parser message.
     const detail = error instanceof z.ZodError ? z.prettifyError(error) : error instanceof SyntaxError ? "Invalid JSON" : (error as Error).message;
-    throw new ToolError("FLOW_INVALID", `Flow ${id} cannot be read: ${detail.slice(0, 300)}`, { file, ...(preview && { migration: migrationPreview(raw, id) }) },
+    throw new ToolError("FLOW_INVALID", `Flow ${id} cannot be read: ${detail.slice(0, 300)}`, { file, ...(preview && { migration: proposeMigration(raw, id)?.proposal }) },
       "Fix the reported JSON or field. Flow selectors use the ui schema, including text_match, id, bundle and clickable. You can also record a new flow.");
   }
 }
@@ -228,6 +262,49 @@ function variableNames(flow: Flow) {
   return Object.entries(flow.variables).filter(([name, spec]) => spec.required || used.has(name)).map(([name]) => name);
 }
 
+async function scopeMatches(target: string, bundle: string, step: Step, nodes: UiNode[] | undefined, signal: AbortSignal) {
+  if (!step.scope) return true;
+  const scope = step.scope;
+  const front = focusedWindow(nodes);
+  if (!nodes || front?.bundle !== bundle || !front.window) return false;
+  const attribute = (node: UiNode, key: string) => {
+    for (let n: UiNode | undefined = node; n; n = n.parent === null ? undefined : nodes[n.parent]) {
+      if (n.attributes?.[key] != null) return String(n.attributes[key]);
+    }
+  };
+  const root = scope.window_type === "root";
+  const sameDisplay = (node: UiNode) => attribute(node, "displayId") === String(scope.display_id);
+  for (const selector of [step.selector, step.endSelector]) {
+    if (selector && select(nodes, selector, true).some(n => n.window !== front.window || n.bundle !== bundle ||
+        root && !sameDisplay(n) || !/^(wait|assert)/.test(step.action) && !usable(n))) return false;
+  }
+  if (root) {
+    // A UITest root is a tree node, not the WindowManager application class.
+    const roots = nodes.filter(n => n.type === "root" && n.depth <= 1 && n.bundle === bundle && n.rect &&
+      n.visible !== false && n.focused !== false && sameDisplay(n) &&
+      (!scope.ability_name || attribute(n, "abilityName") === scope.ability_name));
+    return roots.length === 1 && roots[0]!.window === front.window;
+  }
+  const windows = (await listWindows(target, true, signal)).filter(w => w.focused && w.visible && w.display === scope.display_id);
+  const win = windows[0];
+  if (windows.length !== 1 || !win || String(win.id) !== front.window || win.type <= 0 || win.type >= 2000) return false;
+  if (!scope.ability_name) return true;
+  const { appControl } = await import("./device-controls.js");
+  const foreground = await appControl(target, { operation: "foreground" }, signal);
+  const active = "applications" in foreground && foreground.applications?.filter(a => a.bundle === bundle);
+  return !!active && active.length === 1 && active[0]!.ability === scope.ability_name;
+}
+
+/** A hidden target in another app is never proof. A positive state belongs
+ * to one control in the same foreground window, even on a split display. */
+function destinationObserved(nodes: UiNode[] | undefined, goal: NonNullable<Flow["assert"]>, bundle: string) {
+  const selector = goal.visible ?? goal.hidden!;
+  const front = focusedWindow(nodes);
+  if (!nodes || !front || front.bundle !== (selector.bundle ?? bundle)) return false;
+  const hits = select(nodes, { bundle, ...selector });
+  return goal.visible ? hits.length === 1 && hits[0]!.window === front.window : hits.length === 0;
+}
+
 export async function checkFlows(project: string, options: { id?: string; target?: string; limit?: number; offset?: number; variables?: Record<string, string> }, signal: AbortSignal) {
   invariant(options.id || !options.target && !options.variables, "INVALID_INPUT", "Live checks and variable checks need a single saved flow id");
   const dir = flowDir(project);
@@ -259,11 +336,23 @@ export async function checkFlows(project: string, options: { id?: string; target
     let current;
     if (options.target) {
       const tree = await dumpTree(options.target, signal, { bundle: flow.app.bundleName });
-      const first = flow.steps[0]?.selector;
-      const matched = first && select(tree, first);
+      const step = flow.steps[0], first = step?.selector;
+      const front = focusedWindow(tree), bundle = flow.app.bundleName;
+      const foreground = !!front && front.bundle === bundle;
+      const matched = first && select(tree, { bundle, ...first });
+      const requires = flow.requires?.map(g => {
+        const selector = (g.visible ?? g.hidden)!;
+        return foreground && matchesBundle(selector, bundle) && (select(tree, { ...selector, bundle }).length > 0) === !!g.visible;
+      });
+      const scopeVerified = !step || await scopeMatches(options.target, bundle, step, tree, signal);
+      const destination = flow.assert && destinationObserved(tree, flow.assert, bundle);
+      const ready = foreground && scopeVerified && !missing.length && !unknown.length && !requires?.includes(false) &&
+        (!destination || flow.steps.every(s => /^(wait|assert)/.test(s.action))) &&
+        (step ? !!first && matchesBundle(first, bundle) && !!matched && (step.action.endsWith("Hidden") ? matched.length === 0 :
+          matched.length === 1 && matched[0]!.window === front.window && (/^(wait|assert)/.test(step.action) || usable(matched[0]!))) : !!destination);
       current = { scope: "current screen before any restart", matches: matched?.length,
         covered: first && select(tree, { ...first, state: "covered" }).length, evidence: first && selectorEvidence(tree, first),
-        requires: flow.requires?.map(g => (select(tree, (g.visible ?? g.hidden)!).length > 0) === !!g.visible) };
+        foreground, requires, ready, destination_satisfied: destination, ...(step?.scope && { scope_verified: scopeVerified }) };
     }
     results.push({ id, valid: true, start: flow.start.mode, steps: flow.steps.length, required, missing, unknown,
       converted_exact: converted, requires: flow.requires?.length ?? 0, warnings, current });
@@ -352,9 +441,9 @@ export function matchFlows(project: string, query?: string, limit?: number, bund
     ...(invalid.length && { invalid_count: invalid.length, invalid_ids: invalid.slice(0, 10) }),
     ...(tokens && { scope: "static candidates only" }),
     next: !flows.length && !invalid.length
-      ? "No match. Inspect the current page. For a reusable path from launch, use ui act steps with selector waits, assert and save_flow."
+      ? "No match. Inspect the current page. For repeated pure navigation use smart=auto with stable key steps, assert.visible and learn_flow. Explicit save_flow is for launch paths only."
       : [
-        invalid.length && "Invalid files: use ui_flow check(project,id) offline. Omit target and repair. Never replay invalid files.",
+        invalid.length && "Invalid files: use ui_flow check(project,id) offline. Omit target and repair. Preview ui_flow migrate offline. Never replay invalid files.",
         flows.some(flow => !flow.invalid) && "Valid candidates: ui_flow show(project,id) only. Review writes and restart/attach. Use check(project,id) before replay. Add target to check initial selectors. Omit smart, wait and repair on check.",
       ].filter(Boolean).join(" ") };
 }
@@ -617,6 +706,24 @@ export async function replayFlow(project: string, id: string, target: string, va
         { index, steps_sent: 0, matches: verdict.matches, evidence: verdict.evidence }, "Check the current screen and data prerequisites before replaying");
     }
     let repaired = false;
+    let origin = current?.flowOrigin;
+    const hasActions = flow.steps.some(step => !/^(wait|assert)/.test(step.action));
+    const checklist = current && "test_id" in current.input && current.input.test_id;
+    const checkStart = (already: boolean) => {
+      if (checklist && already) throw new ToolError("EVIDENCE_MISSING", "The destination already held before the checklist action",
+        { already_satisfied: true, action_sent: current?.dispatchTime !== undefined },
+        "Use an independent ui test_step to check the current page. Do not repeat input to obtain evidence.");
+    };
+    if (checklist && hasActions && flow.assert && !origin) {
+      frame.nodes ??= await dumpTree(target, signal);
+      checkStart(destinationObserved(frame.nodes, flow.assert, flow.app.bundleName));
+    }
+    const checkScope = async (step: Step) => {
+      if (!step.scope) return;
+      frame.nodes ??= await dumpTree(target, signal);
+      invariant(await scopeMatches(target, flow.app.bundleName, step, frame.nodes, signal), "FLOW_PRECONDITION_FAILED",
+        "The focused app window, display or ability does not match the saved scope", { step: step.id, action_sent: false });
+    };
     const results: { step: string; ok: boolean; detail?: unknown }[] = [];
     const point = (p: { xPercent: number; yPercent: number }) => {
       invariant(screen, "UI_SCREEN_UNKNOWN", "Screen size unknown for percentage point");
@@ -637,6 +744,7 @@ export async function replayFlow(project: string, id: string, target: string, va
             repaired = true;
           }
           invariant(verdict.passed, "ASSERTION_FAILED", `${step.id} ${step.action} failed`, { matches: verdict.matches, evidence: verdict.evidence });
+          await checkScope(step);
           completedStep(frame.nodes, true);
           results.push({ step: step.id, ok: true });
           continue;
@@ -688,6 +796,15 @@ export async function replayFlow(project: string, id: string, target: string, va
             accepted.push(...preflight.accepted);
           }
         }
+        await checkScope(step);
+        if (!origin && flow.assert) {
+          const before = frame.nodes ??= await dumpTree(target, signal);
+          // Keep only booleans across handoffs; check the alternate actually selected on repair.
+          origin = [flow.assert.visible ?? flow.assert.hidden!, ...flow.assert.alternates ?? []]
+            .map(selector => !!select(before, scoped(selector)).length === !!flow.assert!.visible);
+          checkStart(!!origin[0]);
+          if (current) current.flowOrigin = origin;
+        }
         const performed = await act(target, build(), signal, false, frame);
         dispatched = true;
         accepted.push(...automaticActions(performed));
@@ -702,6 +819,7 @@ export async function replayFlow(project: string, id: string, target: string, va
         if (!frame.nodes) await delay(300, undefined, { signal });
       } catch (error) {
         signal.throwIfAborted();
+        if (error instanceof ToolError && error.code === "EVIDENCE_MISSING" && error.details?.already_satisfied) throw error;
         const cause = errorResult(error);
         const completed = dispatched || cause.details?.action_completed === true;
         results.push({ step: step.id, ok: completed, detail: cause.message });
@@ -715,7 +833,8 @@ export async function replayFlow(project: string, id: string, target: string, va
           : "Check selector evidence and prerequisites. Only use repair=true for declared alternates.");
       }
     }
-    let assertion: unknown = null;
+    let assertion: (Awaited<ReturnType<typeof wait>> & { already_satisfied?: boolean }) | null = null;
+    let effect_verified = false;
     if (flow.assert) {
       const selector = flow.assert.visible ?? flow.assert.hidden;
       const verdict = await wait(selector!, flow.assert.visible ? "visible" : "hidden", flow.assert.timeoutMs ?? 5000, flow.assert.alternates);
@@ -723,14 +842,17 @@ export async function replayFlow(project: string, id: string, target: string, va
         flow.assert.visible = promote(selector!, flow.assert.alternates!, verdict.alternate);
         repaired = true;
       }
-      assertion = verdict;
+      const already = origin?.[verdict.alternate ?? 0] === true;
+      assertion = already ? { ...verdict, already_satisfied: true } : verdict;
+      effect_verified = verdict.passed && (!hasActions || !!origin && !already) &&
+        destinationObserved(frame.nodes, flow.assert, flow.app.bundleName);
       invariant(verdict.passed, "ASSERTION_FAILED", `Flow ${id} final assert failed`,
         { results, completed_steps: results.length, matches: verdict.matches, evidence: verdict.evidence },
         "All steps completed. Inspect the expected UI and data before replaying any actions.");
     }
     if (current) {
-      if (flow.assert) current.stage = "verified";
-      else {
+      if (effect_verified) current.stage = "verified";
+      if (!flow.assert) {
         const checked = await acceptAgreements(target, signal, frame.nodes);
         accepted.push(...checked.accepted);
         frame.nodes = checked.nodes;
@@ -740,12 +862,14 @@ export async function replayFlow(project: string, id: string, target: string, va
       current.nodes = frame.nodes;
     }
     if (repaired) {
-      invariant(sha256(fs.readFileSync(flowFile(project, id), "utf8")) === original, "CONFLICT",
+      const dir = safeFlowDir(project);
+      const prior = flowSnapshot(dir, id);
+      invariant(prior?.sha256 === original, "CONFLICT",
         "Flow changed during replay. Completed actions were not repeated and the edited file was preserved", { results });
-      await writeFlow(project, flow);
+      await commitFlow(dir, id, JSON.stringify(validateFlow(flow, id), null, 2) + "\n", signal, prior);
     }
     const remaining = captureAfter - performance.now();
     if (remaining > 0) await delay(remaining, undefined, { signal });
-    return { flow: id, passed: true, effect_verified: !!flow.assert, ...(converted && { converted_exact: converted }), steps: results.length, repaired, assertion, ...automaticResult(accepted) };
+    return { flow: id, passed: true, effect_verified, ...(converted && { converted_exact: converted }), steps: results.length, repaired, assertion, ...automaticResult(accepted) };
   });
 }

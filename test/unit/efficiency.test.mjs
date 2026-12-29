@@ -1265,3 +1265,15 @@ test("smart UI distinguishes four state changes, unlabeled controls, duplicate n
   assert.ok(change.changed && change.foreground);
   assert.equal(change.effect_verified, undefined);
 });
+
+test("a repeated state change or private locator never becomes a navigation suggestion", () => {
+  const tap = selector => ({ action: { action: "click" }, selector });
+  for (const [i, selector] of [{ key: "DeleteItem" }, { text: "发送" }, { text: "private@example.com" }, { key: "token_value" },
+    { key: "Control", checkable: true }, { key: "Stable", index: 1 }].entries()) {
+    const target = "risky-" + i;
+    for (let run = 0; run < 2; run++) {
+      m.noteLaunch(target, "app");
+      assert.equal(m.repeatHint(target, "app", [tap({ key: "Open" }), tap(selector)]), undefined);
+    }
+  }
+});
