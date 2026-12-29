@@ -380,6 +380,9 @@ test("job resources waits without replay, honors cancellation and rechecks exact
   const blocked = await resources({ resource, wait: 100 });
   assert.equal(blocked.reason, "timeout");
   assert.equal(blocked.available, false);
+  assert.equal(blocked.action_sent, false);
+  assert.equal(blocked.blocker, undefined);
+  assert.equal(blocked.applications, undefined);
   assert.deepEqual(await resources(), []);
 });
 

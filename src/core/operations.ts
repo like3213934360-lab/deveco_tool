@@ -36,8 +36,12 @@ export async function waitForResource(key: string, wait: number, signal: AbortSi
   invariant(wait > 0 && (target || path.isAbsolute(project) && !project.includes("\0")), "INVALID_INPUT",
     "Use device:<exact connection> or project:<absolute path> with a positive wait in ms");
   const start = performance.now();
-  const budget = AbortSignal.any([signal, AbortSignal.timeout(wait)]);
   const resource = target ? key : projectResource(project);
+  // An outstanding foreground read can have no active handles. Keep its deadline
+  // alive until a receipt is returned, then release the timer even on cancellation.
+  const deadline = new AbortController();
+  const budget = AbortSignal.any([signal, deadline.signal]);
+  const timer = setTimeout(() => deadline.abort(new DOMException("Resource wait timed out", "TimeoutError")), wait);
   const receipt = (held?: Record<string, unknown>) => ({ resource: held?.resource === key ? key : resource,
     ...(target && { target }), elapsed_ms: Math.round(performance.now() - start), action_sent: false });
   let blocker: Record<string, unknown> | undefined;
@@ -74,6 +78,8 @@ export async function waitForResource(key: string, wait: number, signal: AbortSi
     return { ...receipt(blocker), available: false, reason: "timeout", blocker,
       hint: target ? "Availability or foreground unconfirmed. Inspect job resources. No input was queued."
         : "Project availability unconfirmed. Inspect job resources. No write was queued." };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
