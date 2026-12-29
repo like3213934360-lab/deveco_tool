@@ -3,7 +3,7 @@ import { ToolError } from "../core/errors.js";
 import type { UiNode } from "./ui.js";
 
 const legal = /协议|隐私|条款|(?:阅读|用户|服务).{0,12}声明|privacy|terms(?: of (?:use|service))?|licen[cs]e|agreement/i;
-const permission = /权限|授权|(?:访问|使用|获取|拍摄|录制|读取).{0,20}(?:相机|摄像头|麦克风|位置|照片|视频|音频|联系人|通讯录|文件)|permission|(?:access (?:to )?|use |read )(?:your |the )?(?:camera|microphone|location|photos|contacts|files)|take pictures|record (?:video|audio)/i;
+const permission = /权限|授权|(?:访问|使用|获取|拍摄|录制|读取).{0,20}(?:相机|摄像头|麦克风|位置|照片|视频|音频|联系人|通讯录|文件)|permission|(?:access (?:to )?|use |read )(?:your |the )?(?:camera|microphone|location|photos|contacts|files)|\b(?:camera|microphone|location|photo|photos|contacts|file|files) access\b|take pictures|record (?:video|audio)/i;
 const allow = /^(?:允许|始终允许|仅在使用(?:期间|中)(?:允许)?|使用(?:时|期间)允许|仅本次允许|仅此一次|授权|确认授权|allow|allow once|allow all|while using (?:the )?app|allow only while using (?:the )?app)$/i;
 const denyAccess = /^(?:不允许|禁止|拒绝|不再允许|deny|don['’]t allow|do not allow)$/i;
 const positive = /^(?:我(?:已阅读(?:并)?)?)?(?:同意|接受)(?:全部|协议|条款|并继续(?:使用)?|并使用|并开始|并进入|并启用|并授权)?$|^(?:i )?(?:agree|accept)(?: (?:all|and continue|& continue|the terms|the agreement))?$|^(?:已阅读并同意|我已阅读并同意|i have read and agree)/i;

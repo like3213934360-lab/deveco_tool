@@ -39,7 +39,7 @@ const m = await importFixture(bundle, { stdin: { contents: `
   export {closeDatabase} from ${JSON.stringify(path.join(root, "src/core/db.ts"))};
 `, resolveDir: root }, plugins: [{ name: "transport", setup(b) {
   b.onResolve({ filter: /device\.js$/ }, (a) => /(?:domains\/(?:ui|uibatch|ui-media|ui-agent|ui-control|ui-inspector|device-resources|flows|uitest|project)\.ts|tools\/ui\.ts|core\/operations\.ts|\/jobs\.ts)$/.test(a.importer.replaceAll("\\", "/")) ? { path: "device", namespace: "fixture" } : undefined);
-  b.onLoad({ filter: /.*/, namespace: "fixture" }, () => ({ contents: `import fs from 'node:fs';import {setTimeout as pause} from 'node:timers/promises';const f=()=>globalThis.__devecoConsent;export async function resolveTarget(){return 'test'};export async function forceStop(){};export async function launch(){};export async function launchDeepLink(){};export async function installStamp(){return f().installation??'1:2'};export async function pidOf(){return undefined};
+  b.onLoad({ filter: /.*/, namespace: "fixture" }, () => ({ contents: `import fs from 'node:fs';import {setTimeout as pause} from 'node:timers/promises';const f=()=>globalThis.__devecoConsent;export async function resolveTarget(){return 'test'};export async function forceStop(){};export async function launch(){f().onLaunch?.()};export async function launchDeepLink(){};export async function installStamp(){return f().installation??'1:2'};export async function pidOf(){return undefined};
     import {AsyncLocalStorage} from "node:async_hooks";
     export const claimedDevice = new AsyncLocalStorage();
     export async function deviceSummary(){return {device_type:'phone'}};
@@ -1460,6 +1460,7 @@ test("linked batch covers a real endpoint, saved layout and independent image re
   const act = { action: "act", smart: "auto", test_id, steps: [smartTap, smartTap], assert: counted(2),
     checkpoints: [0, 1], screenshots: "all" };
   for (const extra of [{}, { checklist_item: 4 }, { checklist_item: 1, assert: undefined },
+    { checklist_item: 1, learn_flow: { project:work, id:"no-learning", navigation_only:true } },
     { checklist_item: 1, smart: undefined }, { checklist_item: 1, receipt: { passed: true } }])
     await assert.rejects(testUi({ ...act, ...extra }), { code: "INVALID_INPUT" });
   await assert.rejects(testUi({ ...act, checklist_item: 1, assert: { hidden: { bundle: "foreign.app", text: "other" } } }), { code: "CONFLICT" });
@@ -1501,6 +1502,69 @@ test("linked batch covers a real endpoint, saved layout and independent image re
   assert.deepEqual([f.dumps.length, f.taps, f.shots.length], [reads, 2, 2]);
   await assert.rejects(testUi({ ...act, checklist_item: 1 }), { code: "CONFLICT" });
   assert.equal(f.taps, 2);
+});
+
+test("a test capture cannot pair the old assertion with a different screen or an intervening permission dialog", async t => {
+  t.after(() => { delete f.chosenTree; delete f.onTap; });
+  for (const mode of ["page","window","permission","ambiguous"]) {
+    startCounter();
+    const { test_id } = await appTest("View the updated counter");
+    f.onTap = () => { f.frames = [smartApp()]; };
+    f.chosenTree = () => {
+      const tree = smartApp();
+      if (mode === "ambiguous" && f.taps) tree.children.push(raw("taps:1", "Text", 500));
+      if (!f.shots.length) return tree;
+      if (mode === "permission") return dialog("Allow camera access?", "Allow once", "example.application");
+      if (mode === "window") tree.attributes.windowId = "second";
+      if (mode === "page") tree.children[0].attributes.text = "another page";
+      return tree;
+    };
+    const result = await testUi({ action:"act", smart:"auto", test_id, steps:[smartTap], assert:counted(1) });
+    try {
+      assert.equal(result.passed, false, mode);
+      assert.equal(result.action_sent, true);
+      assert.equal(result.observation_error?.code, mode === "permission" ? "UI_PERMISSION_BLOCKED" : "EVIDENCE_MISSING");
+      assert.equal(result.test_frames?.length, 0);
+      assert.equal((await testUi({ action:"test_finish",test_id })).status, "inconclusive");
+      assert.equal(f.taps, 1);
+    } finally { if (result.session_id) await control(result.session_id, "stop"); }
+    delete f.chosenTree;
+  }
+});
+
+test("a checklist cannot dispatch the first tap when the destination appears while resolving its selector", async t => {
+  startCounter();
+  const { test_id } = await appTest("Verify the delayed result");
+  let reads = 0;
+  f.chosenTree = () => {
+    const tree = smartApp();
+    if (++reads === 1) tree.children[0].attributes.id = "loading";
+    else tree.children.push(raw("Goal", "Text", 500));
+    return tree;
+  };
+  t.after(() => { delete f.chosenTree; });
+  const result = await testUi({ action:"act",smart:"auto",test_id,steps:[smartTap],assert:{ visible:{ text:"Goal" } } });
+  try {
+    assert.equal(result.action_sent, false);
+    assert.equal(result.error?.details?.already_satisfied, true);
+    assert.equal(f.taps, 0);
+    assert.notEqual((await testUi({ action:"test_finish",test_id })).status, "passed");
+  } finally { if (result.session_id) await control(result.session_id, "stop"); }
+});
+
+test("a checklist checks the existing foreground destination before a restart", async t => {
+  startCounter();
+  let launches = 0;
+  f.onLaunch = () => { launches++; };
+  t.after(() => { delete f.onLaunch; });
+  const { test_id } = await appTest("Counter still zero");
+  const id = "restart-existing";
+  await m.writeFlow(work, { version:2, id, name:id, app:{ bundleName:"example.application", ability:"EntryAbility", module:"entry" },
+    start:{ mode:"restart" }, variables:{}, steps:[{ id:"tap", action:"tap", selector:{ id:"action" } }], assert:counted(0) });
+  const result = await m.invokeTool("ui_flow", { action:"replay",smart:"auto",project:work,id,test_id,wait:10000 },ctx.signal);
+  assert.equal(result.status, "failed");
+  assert.equal(result.error.code, "EVIDENCE_MISSING", JSON.stringify(result.error));
+  assert.deepEqual([launches, f.taps], [0,0]);
 });
 
 test("linked replay validates the saved assertion and app, then records one execution and original screenshot", async t => {

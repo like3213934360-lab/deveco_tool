@@ -13,7 +13,7 @@ import type { BatchStep } from "./ui-input.js";
 import { matchesBundle } from "./ui-query.js";
 import { task } from "./ui-task.js";
 import { focusedWindow } from "./ui-visibility.js";
-import { automaticResult, act, compact, compactTree, dumpTree, invalidate, waitFor, type Action, type ActionObservation, type AutomaticResult, type Selector, type UiNode } from "./ui.js";
+import { automaticResult, act, compact, compactTree, dumpTree, invalidate, treeSignature, waitFor, type Action, type ActionObservation, type AutomaticResult, type Selector, type UiNode } from "./ui.js";
 
 /*
  * Host-driven UI test sessions (parity with deveco-code verify_ui / get_ui_verification_log /
@@ -137,6 +137,16 @@ function guardPrompt(nodes: UiNode[], effects?: Record<string, unknown>) {
     { reason: decision.reason, window: decision.window, ...effects }, "Inspect the prompt and prior action receipt. Do not repeat completed input.");
 }
 
+// A digest protects a stored file. Independently bracket the actual capture
+// with the foreground app, window and screen state it is meant to document.
+export async function verifyCapturedScreen(target: string, before: UiNode[], bundle: string, signal: AbortSignal, display?: number) {
+  const after = await dumpTree(target, signal, { display });
+  requireTestScreen(after, bundle);
+  const signature = (nodes: UiNode[]) => treeSignature(nodes.filter(n => n.bundle === bundle));
+  invariant(signature(before) === signature(after), "EVIDENCE_MISSING",
+    "The test screen changed during capture. Do not reuse this image or repeat input.");
+}
+
 export function requireTestScreen(nodes: UiNode[], bundle: string) {
   guardPrompt(nodes);
   invariant(focusedWindow(nodes)?.bundle === bundle, "EVIDENCE_MISSING", "Cannot verify the test app in the foreground");
@@ -179,6 +189,8 @@ export async function startTest(target: string, input: { limit?: number; screens
   const nodes = owned ?? await dumpTree(target, signal, s.scope);
   guardPrompt(nodes);
   const baseline = s.screenshots === "all" ? await evidenceImage(await shot(target, signal, s.scope?.display)) : undefined;
+  if (baseline && s.bundle && s.scope?.window === undefined)
+    await verifyCapturedScreen(target, displayTree!, s.bundle, signal, s.scope?.display);
   invariant(!input.bundle || await installStamp(target, input.bundle, signal) === installation, "EVIDENCE_MISSING", "Installed app changed during the UI baseline");
   const evidence = await elementEvidence(nodes, input.bundle, input.limit ?? 120);
   s.steps.push({ n: 0, kind: "observe", description: "baseline", ...baseline, ...evidence, at: Date.now() });
@@ -269,8 +281,11 @@ export async function testStep(s: TestSession, step: { capture?: boolean; limit?
     }
     const nodes = frame.nodes ?? await dumpTree(s.target, signal, scope);
     guardPrompt(nodes);
-    if (step.capture || !record.passed || s.screenshots === "all" || (actionCompleted && s.screenshots !== "issues"))
-      Object.assign(record, await evidenceImage(await shot(s.target, signal, scope.display)));
+    if (step.capture || !record.passed || s.screenshots === "all" || (actionCompleted && s.screenshots !== "issues")) {
+      const id = await shot(s.target, signal, scope.display);
+      if (s.bundle && scope.window === undefined) await verifyCapturedScreen(s.target, nodes, s.bundle, signal, scope.display);
+      Object.assign(record, await evidenceImage(id));
+    }
     Object.assign(record, await elementEvidence(nodes, s.bundle, step.limit ?? 80));
     if (s.bundle) {
       const log = await hilog(s.target, { bundle: s.bundle, from: `${Date.now() - started + 500}ms`, lines: 400 }, signal);
@@ -481,6 +496,7 @@ export async function review(s: TestSession, input: { step?: number; checklist_i
       if (s.scope?.window !== undefined) guardPrompt(await dumpTree(s.target, signal, s.scope));
     }
     const shot = await screenshot(s.target, { width: 1080, display }, signal);
+    if (s.bundle && s.scope?.window === undefined) await verifyCapturedScreen(s.target, nodes, s.bundle, signal, display);
     await checkInstallation(s, signal);
     id = shot.artifact_id; data = shot.data; mime = shot.mime;
     image_sha256 = sha256(Buffer.from(data, "base64"));

@@ -16,7 +16,7 @@ import { errorResult, invariant, ToolError } from "../core/errors.js";
 import { atomicWrite, sha256 } from "../core/files.js";
 import { safeFlowDir, flowSnapshot, commitFlow } from "./flow-storage.js";
 import { deviceScreen, launch } from "./device.js";
-import { acceptAgreements, automaticActions, automaticResult, act, center, describe, dumpTree, listWindows, select, selectorEvidence, resolveActionTargets, singleKey, waitFor, type Action, type ActionObservation, type Selector, type UiNode } from "./ui.js";
+import { acceptAgreements, automaticActions, automaticResult, act, center, describe, destinationObserved, dumpTree, listWindows, select, selectorEvidence, resolveActionTargets, singleKey, waitFor, type Action, type ActionObservation, type Selector, type UiNode } from "./ui.js";
 
 const percent = z.number().min(0).max(100);
 const pct = z.strictObject({ xPercent: percent, yPercent: percent });
@@ -297,16 +297,6 @@ async function scopeMatches(target: string, bundle: string, step: Step, nodes: U
   const foreground = await appControl(target, { operation: "foreground" }, signal);
   const active = "applications" in foreground && foreground.applications?.filter(a => a.bundle === bundle);
   return !!active && active.length === 1 && active[0]!.ability === scope.ability_name;
-}
-
-/** A hidden target in another app is never proof. A positive state belongs
- * to one control in the same foreground window, even on a split display. */
-function destinationObserved(nodes: UiNode[] | undefined, goal: NonNullable<Flow["assert"]>, bundle: string) {
-  const selector = goal.visible ?? goal.hidden!;
-  const front = focusedWindow(nodes);
-  if (!nodes || !front || front.bundle !== (selector.bundle ?? bundle)) return false;
-  const hits = select(nodes, { bundle, ...selector });
-  return goal.visible ? hits.length === 1 && hits[0]!.window === front.window : hits.length === 0;
 }
 
 export async function checkFlows(project: string, options: { id?: string; target?: string; limit?: number; offset?: number; variables?: Record<string, string> }, signal: AbortSignal) {
@@ -674,8 +664,18 @@ export async function replayFlow(project: string, id: string, target: string, va
     const restart = flow.start.mode === "restart" && !options.attach && !current?.resumeHash;
     if (current) current.readOnly = !restart && flow.steps.slice(current.resumeAt)
       .every(step => ["waitVisible", "assertVisible", "waitHidden", "assertHidden"].includes(step.action));
+    const checklist = current && "test_id" in current.input && current.input.test_id;
+    const checkStart = (already: boolean) => {
+      if (checklist && already) throw new ToolError("EVIDENCE_MISSING", "The destination already held before the checklist action",
+        { already_satisfied: true, action_sent: current?.dispatchTime !== undefined },
+        "Use an independent ui test_step to check the current page. Do not repeat input to obtain evidence.");
+    };
     // A restart also checks the outgoing window and waits for the new app.
     if (current && shouldWarmDriver(target, flow.steps.length - current.resumeAt + Number(restart))) {
+      // A completed destination must not require starting a control driver. After
+      // potentially slow setup recheck in the normal preflight immediately before launch.
+      if (checklist && restart && flow.assert)
+        checkStart(destinationObserved(await dumpTree(target, signal), flow.assert, flow.app.bundleName));
       await prepareDriver(session, current.signal);
     }
     let screen = options.screen;
@@ -690,6 +690,7 @@ export async function replayFlow(project: string, id: string, target: string, va
         nextStep(-1);
         const preflight = await acceptAgreements(target, signal);
         current.before = preflight.nodes;
+        if (checklist && flow.assert) checkStart(destinationObserved(preflight.nodes, flow.assert, flow.app.bundleName));
         accepted.push(...preflight.accepted);
       }
       await sending(target);
@@ -712,12 +713,6 @@ export async function replayFlow(project: string, id: string, target: string, va
     let repaired = false;
     let origin = current?.flowOrigin;
     const hasActions = flow.steps.some(step => !/^(wait|assert)/.test(step.action));
-    const checklist = current && "test_id" in current.input && current.input.test_id;
-    const checkStart = (already: boolean) => {
-      if (checklist && already) throw new ToolError("EVIDENCE_MISSING", "The destination already held before the checklist action",
-        { already_satisfied: true, action_sent: current?.dispatchTime !== undefined },
-        "Use an independent ui test_step to check the current page. Do not repeat input to obtain evidence.");
-    };
     if (checklist && hasActions && flow.assert && !origin) {
       frame.nodes ??= await dumpTree(target, signal);
       checkStart(destinationObserved(frame.nodes, flow.assert, flow.app.bundleName));

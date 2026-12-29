@@ -5,7 +5,7 @@ import { scrollBudget, SYNC_HOLD_MS, SYNC_SCROLL_MS, type BatchStep } from "./ui
 import { completedStep, nextStep, task } from "./ui-task.js";
 import { focusedWindow, foregroundLayers, usable } from "./ui-visibility.js";
 import { errorResult, ToolError } from "../core/errors.js";
-import { chordCodes, singleKey, automaticActions, automaticResult, acceptAgreements, act, center, describe, dumpTree, findOnNodes, invalidate, validateScrollTarget, requireMatch, resolveActionTargets, select, stateful, treeSignature, waitFor, type Action, type ActionObservation, type AutomaticResult, type Selector, type UiNode } from "./ui.js";
+import { chordCodes, singleKey, automaticActions, automaticResult, acceptAgreements, act, center, describe, destinationObserved, dumpTree, findOnNodes, invalidate, validateScrollTarget, requireMatch, resolveActionTargets, select, stateful, treeSignature, waitFor, type Action, type ActionObservation, type AutomaticResult, type Selector, type UiNode } from "./ui.js";
 
 /* ------------------------------ screen diff ------------------------------ */
 
@@ -316,6 +316,7 @@ export async function inspectFrame(target: string, step: number, nodes: UiNode[]
   const selected = capture || !layout.passed || layout.issues.length > 0;
   const shot = selected ? await (await import("./ui-media.js")).screenshot(target,
     { width: screen.width, artifactOnly: true, measuredScreen: screen }, signal) : undefined;
+  if (expectedBundle && shot) await (await import("./uitest.js")).verifyCapturedScreen(target, nodes, expectedBundle, signal);
   return { step, bundle, screen, layout, ...shot };
 }
 
@@ -388,13 +389,19 @@ export async function runBatch(target: string, steps: BatchStep[], options: { na
     }
     const frame: ActionObservation = { nodes: first, manualSetup: options.manualSetup, onSetupClick: receipt => { sent = receipt; } };
     const goal = options.assert?.visible ?? options.assert?.hidden;
-    if (options.bundle && actions.length && goal && focusedWindow(first)?.bundle === options.bundle &&
-        (select(first, goal).length > 0) === !!options.assert?.visible)
-      throw new ToolError("EVIDENCE_MISSING", "The test goal already holds. No batch steps sent.",
-        { already_satisfied: true, action_sent: accepted.length > 0 }, "Check the current state with test_step visible/hidden. Do not replay the path.");
+    // Recheck after a selector wait as well. The page can settle on the target
+    // before the first actual input, including after a read-only wait step.
+    const guardStart = (snapshot?: UiNode[]) => {
+      if (options.bundle && actions.length && goal && !sent && current?.dispatchTime === undefined &&
+          focusedWindow(snapshot)?.bundle === options.bundle &&
+          (select(snapshot!, { bundle: options.bundle, ...goal }).length > 0) === !!options.assert?.visible)
+        throw new ToolError("EVIDENCE_MISSING", "The test goal already holds. No batch steps sent.",
+          { already_satisfied: true, action_sent: accepted.length > 0 }, "Check the current state with test_step visible/hidden. Do not replay the path.");
+    };
+    guardStart(first);
     const wait = async (selector: Selector, state: "visible" | "hidden", timeout: number) => {
       const verdict = await waitFor(target, selector, state, timeout, signal, {
-        autoAccept: true, observation: frame, foregroundBundle: current ? selector.bundle ?? learning?.bundle : undefined,
+        autoAccept: true, observation: frame, foregroundBundle: current ? selector.bundle ?? learning?.bundle ?? options.bundle : undefined,
       });
       accepted.push(...automaticActions(verdict));
       return verdict;
@@ -460,6 +467,7 @@ export async function runBatch(target: string, steps: BatchStep[], options: { na
           frame.nodes = consent.nodes;
           accepted.push(...consent.accepted);
         }
+        if (frame.nodes !== first) guardStart(frame.nodes);
         learning?.check(frame.nodes!, s.selector!, true);
         action = stepAction(s, hit && center(hit), end && center(end));
         const next = steps[i + 1];
@@ -524,6 +532,8 @@ export async function runBatch(target: string, steps: BatchStep[], options: { na
         frame.nodes = checked.nodes;
       }
       const last = frame.nodes ??= await dumpTree(target, signal);
+      if (assertion?.passed && options.bundle && options.assert && !destinationObserved(last, options.assert, options.bundle))
+        throw new ToolError("EVIDENCE_MISSING", "The checklist destination must be unambiguous in the foreground window.");
       if (assertion?.passed) learning?.end(last);
       if (current) {
         current.nodes = last;

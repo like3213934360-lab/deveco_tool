@@ -153,6 +153,16 @@ export function select(nodes: UiNode[], s: Selector, forAction = false): UiNode[
   return hit ? [hit] : [];
 }
 
+/** A hidden target in another app is never proof. A positive state belongs
+ * to one control in the same foreground window, even on a split display. */
+export function destinationObserved(nodes: UiNode[] | undefined, goal: { visible?: Selector; hidden?: Selector }, bundle: string) {
+  const selector = goal.visible ?? goal.hidden!;
+  const front = focusedWindow(nodes);
+  if (!nodes || !front || front.bundle !== (selector.bundle ?? bundle)) return false;
+  const hits = select(nodes, { bundle, ...selector });
+  return goal.visible ? hits.length === 1 && hits[0]!.window === front.window : hits.length === 0;
+}
+
 export function center(node: UiNode) {
   invariant(node.rect, "UI_NO_BOUNDS", "Node has no bounds");
   requireUsable(node);
