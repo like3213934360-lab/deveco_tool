@@ -1,4 +1,4 @@
-import { operations, debugContract, debugOps, lspOperations } from "../core/action-fields.js";
+import { operations, debugContract, debugOps, lspOperations, layoutLimitExclusions, maxLayoutIssues, supportsLayoutLimit } from "../core/action-fields.js";
 import { toolProfile } from "../core/limits.js";
 import { z } from "zod";
 import { invariant } from "../core/errors.js";
@@ -72,6 +72,8 @@ export function requestView(name: string, input: Schema) {
   const view = supportsView(name) ? args.view : undefined;
   if (supportsView(name)) delete args.view;
   invariant(view === undefined || view === "normal" || view === "full" || view === "summary", "INVALID_INPUT", "view must be summary, normal or full");
+  if (name === "ui" && args.action === "layout" && view === "full" && args.limit === undefined && supportsLayoutLimit(args))
+    args.limit = maxLayoutIssues;
   return { args, view };
 }
 
@@ -131,6 +133,12 @@ export function actionSchema(tool: ToolDef, action: string, required: string[], 
     properties.assert = { ...properties.assert, oneOf: [{ required: ["visible"] }, { required: ["hidden"] }] };
   }
   if (tool.name === "ui") {
+    if (action === "layout") {
+      properties.limit = { ...properties.limit as Schema, maximum: maxLayoutIssues,
+        description: `Live device issue details only. Default 20, view=full ${maxLayoutIssues}. Counts and verdict cover all issues.` };
+      conditions.if = { required: ["limit"] };
+      conditions.then = { not: { anyOf: layoutLimitExclusions.map(field => ({ required: [field] })) } };
+    }
     // Match the action validator without making session_id mandatory for a status lookup.
     if (action === "session") conditions.anyOf = [
       { required: ["session_id"] },

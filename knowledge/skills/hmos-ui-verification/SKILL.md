@@ -12,8 +12,8 @@ description: 需要操作鸿蒙真机或模拟器、打开某页、连续导航�
 - 已有两份本地 PNG 时用 `ui visual`，传 `reference_image` 和 `candidate_image` 的绝对路径。已附原图无需重读。放大细节用 `job read artifact_id=... crop={x,y,width,height}`，不传 `images`。普通 `ui observe` 用 `screenshot` 作编号，`ui screenshot` 用 `artifact_id`。裁剪按 `image_size` 内的图像像素取值，控件树坐标可能不同。单张未附原图用 `job read artifact_id=... images=originals`。多张用 `job read artifact_ids=[...]`，每批最多 12 张，按 `gallery` 从 1 起的编号核对。相同回复内，相同 `image` 和 `tile` 对应同一份图像数据，不逐张重读。两张同尺寸图按先后传，加 `images=changes`。过期图不能用当前画面替代。
 - `tree`、`find`、`assert`、`observe` 都是只读操作，不传 `manual_setup` 或 `grant`。截图加控件树用 `ui observe`，只查控件用 `ui tree` 或 `ui find selectors=[...]`。只等一个条件用 `ui assert`，顶层传 `visible` 或 `hidden`。同一连接上由 MCP 控制的会话可在 `tree`、`find`、`assert` 加原 `session_id` 和 `target`，不传 `smart`、`manual_setup`、`window` 或 `display`，绑定 `tree` 不申请 `refs` 或 `all_windows`。读取不会推进暂停的操作。只读场景不发点击、授权或回放。
 - 用 `limit` 限制 `tree` 的节点数，被截断时按 `next_offset` 传 `offset` 续读。`ui` 中只有 `test_log` 接受 `grep` 和 `max_chars`。按文字正则找控件，用 `ui find` 的 `selector.regex.text`。每次都会重读屏幕，筛选条件不变且页面不动时才接着翻。新引用替换旧引用，页面变了就从头查。
-- 能从当前控件树、已有流程或源码确认的连续导航放进同一批 `steps`。用可见文字或实测的 `.id()` 定位。路径明确就执行，遇到要看图才能选择的分支再停。陌生页先看 `controls`，缺少定位依据时再查相关源码，避免为每个控件逐次检索。目标断言需要页面独有的证据。
-- 单页布局用 `ui layout`，源码行号加 `source_lines=true`，以 Inspector 提供的信息为准。用 `ui displays all=true` 查 `vpr`，px 除以它得到 vp。多形态模拟器用 `project` 和 `forms`，不传 `target/bundle/window/display`。
+- 能从当前控件树、已有流程或源码确认的连续导航放进同一批 `steps`。用可见文字或实测的 `.id()` 定位。路径明确就执行，遇到要看图才能选择的分支再停。陌生页先看 `controls`，缺少定位依据时再查相关源码。用 `code query` 的 `text` 查非空白单行文字，`include_code=true` 附命中行，`module`、`file`、`files` 只选一个。读完整源码用宿主的只读文件工具。目标断言需要页面独有的证据。
+- 普通当前页布局用 `ui layout`。预计问题较多可一次加 `view=full` 或 `limit=1..200`。`more` 表示未列完，保持阈值，确认页面稳定再增加条数重采。结合原图核对背景页控件与前景内容，分别报告规则判定和肉眼可见的遮挡。查源码行号用 `source_lines=true`，以 Inspector 提供的信息为准。用 `ui displays all=true` 查 `vpr`，px 除以它得到 vp。多形态模拟器用 `project` 和 `forms`，不传 `target/bundle/window/display`。
 
 ## 已知路径一次执行
 
@@ -46,7 +46,7 @@ description: 需要操作鸿蒙真机或模拟器、打开某页、连续导航�
 
 ## 权限和中断
 
-- 遇到协议或授权不明的弹窗先停下。普通操作可能自动处理协议，不用它绕过智能模式的拦截。只有明确授权的应用、权限和范围才可在智能操作传 `grant`，含 `source=user`、`bundle`、完整 `permission`、`scope=once|while_using|always` 和十分钟内的毫秒时间戳 `expires_at`。`manual_setup=true` 与授权互斥。
+- 遇到协议或授权不明的弹窗先停下。跳转后权限框可能稍晚出现。应用树突然为空时，用 `ui windows all=true` 和不带 `bundle` 的 `ui tree` 核对当前焦点及弹窗，处理后再确认终点。普通操作可能自动处理协议，不用它绕过智能模式的拦截。只有明确授权的应用、权限和范围才可在智能操作传 `grant`，含 `source=user`、`bundle`、完整 `permission`、`scope=once|while_using|always` 和十分钟内的毫秒时间戳 `expires_at`。`manual_setup=true` 与授权互斥。
 - 先核对 `progress`、`stopped_at`、`failed_step`、`action_sent` 和当前状态。`observation_error` 只补观察。输入已发或不确定时不重发。已返回 `session_id` 就沿用，结束用 `ui session session_op=stop` 关闭。`session_closed=true` 或任务结束且未返回编号时无需再查会话或发送停止。
 - 首次智能任务仍在运行而编号未知时，才用 `session_op=status` 和原连接的精确 `target` 查询。其余会话操作带 `session_id`。`show` 返回一次性本机链接，授权交互才加 `interactive=true`。用 `takeover` 接管、`release` 交还。暂停后核对 `pending` 和现场，动作结果不确定且原计划已有断言时，`resume` 仍验证原断言，不能换条件重试。未绑定原断言才补独立断言。恢复后按原计划和会话续行。若要改选择器或步骤，先 `stop` 旧会话，核实当前页后只执行剩余操作。
 - 投屏输入被占用或画面变化时，保留明确未发出的草稿。已发或结果未知的先核对目标输入框和回显，勿再提交。等待资源用 `job resources` 查询原持有者，确认空闲后重读前台。

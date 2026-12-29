@@ -13,6 +13,12 @@ export const operations: Record<string, Record<string, string[]>> = {
 export const debugOps = ["attach", "cpu_profile", "status", "stop", "threads", "pause", "resume", "step_into", "step_over", "step_out", "stack", "vars", "eval", "set", "break_add", "break_remove", "break_list", "break_enable", "break_disable", "events"] as const;
 export const lspOperations = ["hover", "definition", "declaration", "implementation", "references", "symbols", "workspace_symbols", "diagnostics", "completion", "signature", "call_hierarchy"] as const;
 
+export const maxLayoutIssues = 200;
+export const layoutLimitExclusions = ["source_lines", "project", "forms", "test_id", "step", "checklist_item"];
+export function supportsLayoutLimit(input: Record<string, unknown>) {
+  return layoutLimitExclusions.every(key => input[key] === undefined);
+}
+
 const source = ["project", "product", "target", "bundle", "module", "output_path"];
 const thread = ["session_id", "thread"];
 const breakpoint = [...thread, "query", "file", "line", "all"];

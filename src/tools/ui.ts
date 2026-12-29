@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { maxLayoutIssues, supportsLayoutLimit } from "../core/action-fields.js";
 import { errorResult, invariant, ToolError } from "../core/errors.js";
 import { FRAME_WAIT_MS } from "../core/limits.js";
 import { baselineName } from "../domains/quality.js";
@@ -205,6 +206,8 @@ export const uiTool = tool({
     if (input.action === "act" && !input.steps && (!input.smart && input.assert || input.save_flow || input.selectors)) ctx.addIssue({ code: "custom", message: "assert/save_flow/selectors require steps; use a one-step array for one action plus assertion" });
     if (input.action !== "act" && input.timeout_ms !== undefined && (input.timeout_ms < 100 || input.timeout_ms > 120000))
       ctx.addIssue({ code: "custom", path: ["timeout_ms"], message: "UI selector timeout_ms must be in 100–120000" });
+    if (input.action === "layout" && input.limit !== undefined && (!supportsLayoutLimit(input) || input.limit > maxLayoutIssues))
+      ctx.addIssue({ code: "custom", path: ["limit"], message: `Use 1–${maxLayoutIssues} for live device layout only. Omit limit with source_lines, project, forms or linked tests.` });
   }),
   params: (() => {
     const act = ["target", "op", "selector", "to", "touch", "scroll_offset", "duration_ms", "window", "display", "keys", "button", "ticks", "verify_change", "x", "y", "x2", "y2", "direction", "text", "append", "key", "speed"];
@@ -223,7 +226,7 @@ export const uiTool = tool({
       diagnose: ["target", "bundle", "window", "display"],
       perf: ["target", "steps", "repeat", "bundle", "selector"],
       visual: ["target", "window", "display", "project", "name", "update", "threshold", "require_baseline", "context", "reference_image", "candidate_image", "score_script", "score_layout"],
-      layout: ["source_lines", "target", "window", "display", "project", "product", "bundle", "forms", "module", "text_checks", "bar_checks", "state_checks", "then_flow", "keep_running", "min_target_vp", "strict_targets", "request_key", "wait", "test_id", "checklist_item", "step"],
+      layout: ["source_lines", "target", "window", "display", "limit", "project", "product", "bundle", "forms", "module", "text_checks", "bar_checks", "state_checks", "then_flow", "keep_running", "min_target_vp", "strict_targets", "request_key", "wait", "test_id", "checklist_item", "step"],
       record_start: ["target"], record_status: ["target"], record_stop: ["target", "discard", "external", "save_path"],
       record_receipts: ["target"], record_archive: ["target", "name", "reason"], record_restore: ["receipt_id"],
       test_start: ["target", "screenshots", "limit", "window", "display", "plan", "project", "module", "bundle", "fresh_start"],
@@ -416,6 +419,14 @@ export const uiTool = tool({
       case "layout": {
         if (input.source_lines) return (await import("../domains/ui-inspector.js")).inspectLayout(target, input, ctx.signal);
         const { checkLayout, layoutViewport, readBars } = await import("../domains/layout.js");
+        const checks = { limit: input.limit, text_checks: input.text_checks, min_target_vp: input.min_target_vp, strict_targets: input.strict_targets };
+        const details = (layout: ReturnType<typeof checkLayout>) => {
+          if (!("more" in layout) || !layout.more || !supportsLayoutLimit(input)) return layout;
+          const hint = layout.issues.length === maxLayoutIssues
+            ? `Issue details capped at ${maxLayoutIssues}. Counts include all issues.`
+            : `For more details rerun ui layout with limit=${Math.min(maxLayoutIssues, layout.issues.length + layout.more)} on a stable screen. Each call captures a new tree. Keep thresholds unchanged.`;
+          return { ...layout, hint: layout.hint ? `${layout.hint} ${hint}` : hint };
+        };
         const selected = await inputWindow();
         const display = selected?.display ?? input.display;
         if (display !== undefined) {
@@ -424,7 +435,7 @@ export const uiTool = tool({
           const [x, y, w, h] = selected?.bounds ?? [0, 0, screen.width, screen.height];
           const scopedNodes = x || y ? nodes.map(n => n.rect ? { ...n, rect: { x1: n.rect.x1 - x!, y1: n.rect.y1 - y!, x2: n.rect.x2 - x!, y2: n.rect.y2 - y! } } : n) : nodes;
           const bars = input.bar_checks ? await readBars(target, { ...scope, display }, screen, ctx.signal) : undefined;
-          return { window: selected?.id, display, ...checkLayout(scopedNodes, { w: w!, h: h! }, { bundle: input.bundle, bars, density, text_checks: input.text_checks, min_target_vp: input.min_target_vp, strict_targets: input.strict_targets }) };
+          return { window: selected?.id, display, ...details(checkLayout(scopedNodes, { w: w!, h: h! }, { bundle: input.bundle, bars, density, ...checks })) };
         }
         const [nodes, { screen, density }, windows] = await Promise.all([ui.dumpTree(target, ctx.signal), deviceScreen(target, ctx.signal),
           ui.listWindows(target, !!input.bar_checks, ctx.signal)]);
@@ -432,8 +443,8 @@ export const uiTool = tool({
         const bundle = binding?.bundle ?? input.bundle ?? nodes.find((n) => n.bundle && !/systemui|sceneboard|launcher/.test(n.bundle) && n.text)?.bundle ?? undefined;
         const size = layoutViewport(nodes, bundle, windows, screen);
         const bars = input.bar_checks ? await readBars(target, { display: 0, bundle }, screen, ctx.signal, windows) : undefined;
-        const layout = checkLayout(nodes, size, { bundle, bars, density, text_checks: input.text_checks, min_target_vp: input.min_target_vp, strict_targets: input.strict_targets });
-        return { window: `${size.w}x${size.h}`, ...(bundle ? { bundle } : {}), ...(binding ? await (await uitest()).testLayout(binding, input, ctx.signal, { nodes, layout }) : layout) };
+        const layout = checkLayout(nodes, size, { bundle, bars, density, ...checks });
+        return { window: `${size.w}x${size.h}`, ...(bundle ? { bundle } : {}), ...(binding ? await (await uitest()).testLayout(binding, input, ctx.signal, { nodes, layout }) : details(layout)) };
       }
       case "visual": {
         const { visualCheck, visualReference } = await import("../domains/visual.js");

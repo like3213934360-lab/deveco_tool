@@ -25,6 +25,7 @@ const bundle = path.join(work, "deveco-consent-integration.mjs");
 const m = await importFixture(bundle, { stdin: { contents: `
   export {stopCleanup,lookupArtifact} from "./src/core/artifacts.ts";
   export {invokeTool} from "./src/server.ts";
+  export {actionSchema,requestView} from "./src/tools/contracts.ts";
   export {withResources,activeControls,closeCoordination} from "./src/core/coordination.ts";
   export {smartRun} from "./src/domains/ui-session.ts";
   export {withAgentSession} from "./src/domains/ui-agent.ts";
@@ -498,6 +499,67 @@ test("layout only reads one DisplayManager snapshot and skips unrelated metadata
   assert.equal(f.screenQueries, 1);
   assert.equal(f.metadataQueries, 0);
   assert.equal(f.contextReads, 1);
+});
+
+const liveLayout = options => m.invokeTool("ui", m.requestView("ui", { action: "layout", target: "test", ...options }).args, ctx.signal);
+
+test("live layout exposes late overlaps without changing thresholds, counts or verdict", async () => {
+  const children = Array.from({ length: 27 }, (_, i) => {
+    const y = i === 26 ? 632 : i * 25;
+    return raw(`button ${i}`, "Button", y, { clickable: true, bounds: `[0,${y}][100,${y + 20}]` });
+  });
+  reset([{ ...app(), children }]);
+  const first = await liveLayout({});
+  assert.deepEqual(first.counts, { tiny_target: 27, overlap: 1 });
+  assert.equal(first.passed, false);
+  assert.deepEqual([first.issues.length, first.more], [20, 8]);
+  assert.ok(first.issues.every(issue => issue.rule === "tiny_target"));
+  assert.match(first.hint, /limit=28.*stable screen.*new tree.*thresholds unchanged/);
+  for (const options of [{ limit: 28 }, { view: "full" }]) {
+    const full = await liveLayout(options);
+    assert.deepEqual(full.counts, first.counts);
+    assert.equal(full.passed, first.passed);
+    assert.deepEqual(full.issues.slice(0, 20), first.issues);
+    assert.equal(full.issues.length, 28);
+    assert.equal(full.issues.at(-1).rule, "overlap");
+    assert.equal(full.more, undefined);
+    assert.equal(full.hint, undefined);
+  }
+  const narrow = await liveLayout({ display: 0, view: "full", limit: 1 });
+  assert.deepEqual([narrow.issues.length, narrow.more, narrow.passed], [1, 27, false]);
+  assert.deepEqual(narrow.counts, first.counts);
+  assert.equal(f.dumps.length, 4, "one fresh tree per call");
+});
+
+test("live layout caps details without changing the verdict for non-strict small targets", async () => {
+  const children = Array.from({ length: 201 }, (_, i) =>
+    raw(`button ${i}`, "Button", 0, { clickable: true, bounds: `[0,${i * 3}][100,${i * 3 + 2}]` }));
+  reset([{ ...app(), children }]);
+  const first = await liveLayout({});
+  assert.match(first.hint, /limit=200/);
+  for (const options of [{ view: "full" }, { limit: 200, strict_targets: true }]) {
+    const result = await liveLayout(options);
+    assert.deepEqual(result.counts, { tiny_target: 201 });
+    assert.deepEqual([result.issues.length, result.more], [200, 1]);
+    assert.equal(result.passed, !options.strict_targets);
+    assert.match(result.hint, /capped at 200/);
+    assert.doesNotMatch(result.hint, /rerun/);
+  }
+});
+
+test("layout limits are specific to ordinary live checks and rejected before device access elsewhere", async () => {
+  reset([app()]);
+  const limit = action => m.actionSchema(m.uiTool, action, [], true).properties.limit;
+  assert.deepEqual([limit("layout").minimum, limit("layout").maximum, limit("tree").maximum], [1, 200, 2000]);
+  for (const value of [0, 1.5, 201])
+    await assert.rejects(liveLayout({ limit: value }), { code: "INVALID_INPUT", message: /limit/ });
+  for (const options of [{ source_lines: true }, { test_id: "linked" }, { test_id: "saved", step: 0 },
+    { project: work }, { project: work, forms: ["phone"] }]) {
+    const args = { action: "layout", ...options };
+    assert.deepEqual(m.requestView("ui", { ...args, view: "full" }).args, args);
+    await assert.rejects(m.invokeTool("ui", { ...args, limit: 21 }, ctx.signal), { code: "INVALID_INPUT", message: /limit/ });
+  }
+  assert.deepEqual([f.dumps.length, f.screenQueries, f.contextReads], [0, 0, 0]);
 });
 
 test("layout matches the observed bundle window regardless of translation and window list order", async () => {
