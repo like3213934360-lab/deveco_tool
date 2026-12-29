@@ -81,11 +81,16 @@ function learned(calls) {
   if (!a.learn_flow?.navigation_only || a.learn_flow.task_id || a.learn_flow.candidate_id || !next ||
     token?.status !== "candidate" || !token.task_id || !token.candidate_id || body(first).saved_flow ||
     token.task_id !== next.task_id || token.candidate_id !== next.candidate_id) return false;
+  // A later deletion, including one with a lost receipt, invalidates proof of reuse.
+  const { project, id } = a.learn_flow;
+  const paths = posix.isAbsolute(project) ? posix : win32;
+  if (calls.some(c => c.startedAt > second.completedAt && op(c) === "ui_flow.delete" &&
+    (c.arguments.id === id || body(c)?.deleted === id) && paths.relative(project, c.arguments.project) === "")) return false;
   return first.completedAt < second.startedAt && a.target === b.target && same(a.steps, b.steps) && same(a.assert, b.assert) &&
-    (token.id === undefined || token.id === a.learn_flow.id) &&
-    (saved.learned_flow?.id === undefined || saved.learned_flow.id === a.learn_flow.id) &&
+    (token.id === undefined || token.id === id) &&
+    (saved.learned_flow?.id === undefined || saved.learned_flow.id === id) &&
     same({ ...a.learn_flow, task_id: token.task_id, candidate_id: token.candidate_id }, next) &&
-    saved.learned_flow?.status === "saved" && saved.saved_flow?.saved === a.learn_flow.id;
+    saved.learned_flow?.status === "saved" && saved.saved_flow?.saved === id;
 }
 
 function migrated(calls) {

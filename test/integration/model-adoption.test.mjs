@@ -504,6 +504,15 @@ test("a natural revisit needs matching candidate IDs, project, steps and both ef
     { ...batch.result, learned_flow: { status:"saved" }, saved_flow: { saved:learn_flow.id } });
   const confirmed = (...events) => workflow("learn", events).results[0].confirmed;
   assert.ok(confirmed(first, second));
+  const remove = (root, id) => call("ui_flow", { action: "delete", project: root, id }, { deleted: id });
+  const deletion = remove(project, learn_flow.id);
+  assert.ok(!confirmed(first, second, deletion));
+  assert.ok(!confirmed(first, second, remove(project + "/.", learn_flow.id)));
+  const malformed = workflow("learn", [first, second, remove(undefined, learn_flow.id)]).results[0];
+  assert.ok(malformed.invalid === 1 && !malformed.passed);
+  assert.ok(!confirmed(first, second, { ...deletion, received: false, result: undefined }));
+  assert.ok(confirmed(deletion, first, second));
+  assert.ok(confirmed(first, second, remove(project, "other"), remove("/other", learn_flow.id)));
   assert.ok(!confirmed(first, first));
   assert.ok(!confirmed(second));
   assert.ok(!confirmed(first, second, second));
