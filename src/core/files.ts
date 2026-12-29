@@ -132,12 +132,12 @@ export function inside(root: string, relative: string): string {
   return target;
 }
 
-export function* walk(dir: string, skip = new Set(["node_modules", "oh_modules", "build", ".hvigor", ".git", ".idea"])): Generator<string> {
-  if (!fs.existsSync(dir)) return;
+export function* walk(dir: string, skip = new Set(["node_modules", "oh_modules", "build", ".hvigor", ".git", ".idea"]), excludedDirs?: ReadonlySet<string>): Generator<string> {
+  if (excludedDirs?.has(dir) || !fs.existsSync(dir)) return;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     if (skip.has(entry.name)) continue;
     const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) yield* walk(full, skip);
+    if (entry.isDirectory()) yield* walk(full, skip, excludedDirs);
     else if (entry.isFile()) yield full;
   }
 }

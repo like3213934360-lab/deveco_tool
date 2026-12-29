@@ -72,7 +72,9 @@ for (const profile of ["focused", "full"]) test(profile + " discovery exposes ev
       if (id === "code.query") {
         assert.equal(fields.files.maxItems, 200);
         assert.ok(fields.file && hit.example.files.length);
+        assert.match(fields.module.description, /exact module name.*omit file and files/);
         assert.match(hit.note, /file .* or files .*1-200/);
+        assert.match(hit.note, /nonblank.*whole files.*host.*read-only/);
       }
       if (id === "ui.act") {
         assert.equal(fields.selector.$ref, "#/$defs/Selector");
@@ -485,7 +487,10 @@ test("summary paging has no gaps and explicit top-level limits win", async t => 
   const files = [full.hits.at(-1).file, full.hits[0].file];
   const selected = await call("code", { ...args, files, view:"summary" });
   assert.deepEqual(selected.hits.map(hit => hit.file), files);
-  for (const invalid of [{ files: [] }, { files: Array(201).fill(files[0]) }, { files, file: "entry" }, { files, fix: true }]) {
+  const scoped = await call("code", { ...args, module: "entry", view: "full", include_code: true });
+  assert.deepEqual(scoped.hits, full.hits);
+  for (const invalid of [{ files: [] }, { files: Array(201).fill(files[0]) }, { files, file: "entry" }, { files, fix: true },
+    { module: "unknown" }, { module: "entry", files }, { module: "entry", file: "entry" }]) {
     const result = await client.call("code", { ...args, ...invalid });
     assert.equal(result.data.error?.code, "INVALID_INPUT");
   }

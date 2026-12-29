@@ -9,7 +9,7 @@ import { maskNonCode } from "./code.js";
 import { inspectProject, normalizeDeviceType, type Project, type Module } from "./project.js";
 
 interface Options {
-  product?: string; file?: string; files?: string[];
+  product?: string; module?: string; file?: string; files?: string[];
   query?: string; text?: string; limit?: number; offset?: number; include_code?: boolean;
 }
 const skip = new Set(["node_modules", "oh_modules", "build", "dist", ".git", ".idea", ".hvigor", ".cxx", ".cache", ".scratch", ".arkpilot", ".preview", ".agents", ".codex"]);
@@ -78,7 +78,29 @@ function scope(m: Model, file?: string) {
   return target;
 }
 
-async function inventory(m: Model, base: string, signal: AbortSignal, paths?: string[]) {
+function queryModule(m: Model, name: string) {
+  const matches = m.project.modules.filter(mod => mod.name === name);
+  const selected = matches[0];
+  invariant(name.trim() && matches.length === 1 && selected && m.modules.includes(selected) && fs.lstatSync(selected.root).isDirectory(),
+    "INVALID_INPUT", "Use an exact module name from code.map with a unique in-project directory", { module: name, product: m.project.product });
+  const physical = fs.realpathSync.native(selected.root);
+  invariant(!m.modules.some(mod => mod !== selected && fs.realpathSync.native(mod.root) === physical),
+    "INVALID_INPUT", "Multiple modules share this directory", { module: name, product: m.project.product });
+  // inspectProject omits inactive products. Their nested modules still delimit this search.
+  const declared = readJson5(path.join(m.project.root, "build-profile.json5")).modules as { srcPath: string }[];
+  const excluded = new Set<string>();
+  for (const mod of [...declared, { srcPath: "AppScope" }]) {
+    if (typeof mod.srcPath !== "string" || !mod.srcPath.trim()) continue;
+    const root = path.resolve(m.project.root, mod.srcPath);
+    if (!within(m.project.root, root) || !fs.existsSync(root)) continue;
+    const actual = fs.realpathSync.native(root);
+    // Keep the selected prefix, but use the child names readdir will actually emit.
+    if (actual !== physical && within(physical, actual)) excluded.add(path.join(selected.root, path.relative(physical, actual)));
+  }
+  return { root: selected.root, excluded };
+}
+
+async function inventory(m: Model, base: string, signal: AbortSignal, paths?: string[], excludedDirs?: ReadonlySet<string>) {
   const app = path.join(m.project.root, "AppScope");
   const roots = [...m.modules.map(mod => mod.root), app].filter((dir, _, all) => !all.some(parent => dir !== parent && within(parent, dir)));
   const projectFiles = ["build-profile.json5", "oh-package.json5", "hvigorfile.ts"].map(name => path.join(m.project.root, name));
@@ -102,7 +124,7 @@ async function inventory(m: Model, base: string, signal: AbortSignal, paths?: st
     if (!within(base, dir) && !within(dir, base)) continue;
     const start = within(dir, base) ? base : dir;
     if (excluded(dir, start)) continue;
-    for (const f of fs.statSync(start).isFile() ? [start] : walk(start, skip)) {
+    for (const f of fs.statSync(start).isFile() ? [start] : walk(start, skip, excludedDirs)) {
       if (++visited % 128 === 0) await setImmediate(undefined, { signal });
       if (visited > maxFiles) { m.skipped.push("inventory limit 20000"); return files; }
       if (supported(f)) files.add(f);
@@ -191,7 +213,8 @@ async function systemResource(key: RegExpMatchArray) {
 function search(input: Options, add: (hit: Hit, sourceLine?: string) => void) {
   invariant((input.query === undefined) !== (input.text === undefined), "INVALID_INPUT", "Pass query for one symbol or resource, or text for a literal");
   const term = input.text ?? input.query!.trim();
-  invariant(term.trim() && term.length <= 256 && !/[\r\n]/.test(term), "INVALID_INPUT", "Use a nonempty single-line search up to 256 characters");
+  invariant(term.trim() && term.length <= 256 && !/[\r\n]/.test(term), "INVALID_INPUT",
+    "Use a nonblank single-line query or text up to 256 characters. For whole files use the host's read-only file viewer.");
   const key = input.query === undefined ? undefined : resourceKey(term);
   const name = key?.[3] ?? term;
   invariant(input.text !== undefined || key || /^[\p{L}_$][\p{L}\p{N}_$-]*$/u.test(name), "INVALID_INPUT", "Use a symbol, app.type.name or text for literal searches");
@@ -463,12 +486,16 @@ async function impact(m: Model, files: Set<string>, changed: Set<string>, read: 
 export async function inspectCode(action: "map" | "query" | "impact", root: string, input: Options, signal: AbortSignal) {
   signal.throwIfAborted();
   const paths = action === "query" ? input.files : undefined;
+  const name = action === "query" ? input.module : undefined;
+  if (name !== undefined) invariant(input.file === undefined && paths === undefined,
+    "INVALID_INPUT", "Scope query with only one of module, file or files");
   if (paths !== undefined) invariant(input.file === undefined && paths.length > 0 && paths.length <= 200,
     "INVALID_INPUT", "For query, pass file or 1-200 explicit files");
   invariant(fs.statSync(root, { throwIfNoEntry: false })?.isDirectory(), "NOT_FOUND", "Project directory not found");
   const project = inspectProject(fs.realpathSync(root), input.product);
   const m = model(project);
-  const base = scope(m, input.file);
+  const selectedModule = name === undefined ? undefined : queryModule(m, name);
+  const base = selectedModule?.root ?? scope(m, input.file);
   const offset = input.offset ?? 0, limit = input.limit ?? 30;
   const page = (total: number) => ({ total, offset, truncated: offset + limit < total, ...(offset + limit < total && { next_offset: offset + limit }) });
   const report = () => ({ product: project.product, partial: m.skipped.length > 0, ...(m.skipped.length && { skipped: m.skipped.slice(0, 10), skipped_count: m.skipped.length }) });
@@ -489,10 +516,10 @@ export async function inspectCode(action: "map" | "query" | "impact", root: stri
     }
     hits.push(hit);
   }) : undefined;
-  const files = await inventory(m, base, signal, paths);
+  const files = await inventory(m, base, signal, paths, selectedModule?.excluded);
   const resource = action === "query" && input.query ? resourceKey(input.query) : undefined;
   const sdk_resource = resource?.[1]?.startsWith("sys.") ? await systemResource(resource) : undefined;
-  const read = sourceReader(m, paths !== undefined);
+  const read = sourceReader(m, paths !== undefined || selectedModule !== undefined);
   if (action === "map") {
     const needle = input.query?.trim().toLowerCase();
     invariant(input.query === undefined || needle && needle.length <= 256, "INVALID_INPUT", "Use a path substring or glob up to 256 characters");

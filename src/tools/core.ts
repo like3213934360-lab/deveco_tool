@@ -249,19 +249,19 @@ export const runTool = tool({
 
 export const codeTool = tool({
   name: "code",
-  focused: "query: query=symbol OR text=nonblank literal/expression. file OR files[]. include_code excerpts. lsp/debug need op. debug: attach(project,target) no wait/skip_build. start may deploy. status alone lists sessions. session_id: break_add, stack, vars, break_remove(query=breakpointId), resume, stop.",
+  focused: "query: query=symbol OR text=nonblank literal. module|file|files[]. include_code excerpts. Full file: host read-only. lsp/debug need op. debug: attach(project,target) no wait/skip_build. start may deploy. status alone lists sessions. session_id: break_add, stack, vars, break_remove(query=breakpointId), resume, stop.",
   title: "Code checks & LSP",
   readOnly: false,
   openWorld: false,
   description: [
-    "map: modules/paths/outline. query: query for one symbol/resource or text for a source expression or literal. Scope with file or files. impact lists importers/tests/flows. check: static files. For affected pages use project verify.",
+    "map: modules/paths/outline. query: query for one symbol/resource or text for a nonblank source expression or literal. Scope with module, file or files. Read whole files with the host's read-only viewer. impact lists importers/tests/flows. check: static files. For affected pages use project verify.",
     "origin: source candidates/Git blame. lint, api_scan, api_versions: compiler is the final judge. action=lsp requires op: status for indexing. lsp_restart resync=true.",
     "debug: start(project, module/ability); attach(project or bundle, target, optional pid), no wait/skip_build. Use session_id for break_add, stack, vars, resume, stop. cpu_profile: running main thread. output_path: NDJSON. break_add: file/line.",
   ].join(" "),
   schema: z.object({
     action: z.enum(["map", "query", "impact", "check", "lint", "api_scan", "api_versions", "lsp", "lsp_restart", "origin", "debug"]),
     project: fields.project.optional(),
-    files: z.array(z.string()).max(200).optional().describe("query: 1-200 exact file paths, omit file. impact/check/api_scan/lsp diagnostics: check uses files, not file. Max 20 native files."),
+    files: z.array(z.string()).max(200).optional().describe("query: 1-200 exact file paths, omit module and file. impact/check/api_scan/lsp diagnostics: check uses files, not file. Max 20 native files."),
     fix: z.boolean().optional(),
     product: fields.product,
     op: z.enum([...lspOperations, "start", ...debugOps]).optional(),
@@ -288,7 +288,7 @@ export const codeTool = tool({
     target: fields.target,
     bundle: z.string().optional(),
     pid: z.number().int().min(1).max(2147483647).optional(),
-    module: z.string().optional(),
+    module: z.string().optional().describe("query: exact module name for this product from code.map, omit file and files. debug: declared module."),
     ability: z.string().optional(),
     session_id: z.string().optional(),
     frame: z.number().int().min(0).max(1000).optional(),
@@ -330,7 +330,7 @@ export const codeTool = tool({
   }),
   params: {
     map: ["project", "product", "file", "query", "limit", "offset"],
-    query: ["project", "product", "file", "files", "query", "text", "limit", "offset", "include_code"],
+    query: ["project", "product", "module", "file", "files", "query", "text", "limit", "offset", "include_code"],
     impact: ["project", "product", "files", "limit", "offset"],
     origin: ["project", "key", "text", "file", "line"],
     check: ["project", "files", "fix", "product"],

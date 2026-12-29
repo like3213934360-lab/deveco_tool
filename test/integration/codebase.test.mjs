@@ -77,6 +77,39 @@ test("symbol, caller and resource matches exclude generated files and distinguis
   assert.equal((await run("query", { query: "sum", offset: 1, limit: 1 })).hits[0].file, r.hits[1].file);
 });
 
+test("module queries use the selected product's exact name and stop at nested module roots", async t => {
+  const original = fs.readFileSync(path.join(project, "build-profile.json5"), "utf8");
+  const profile = JSON.parse(original);
+  // Case-insensitive filesystems can return a different directory spelling than the profile.
+  fs.mkdirSync(path.join(project, "lib/child"));
+  profile.modules.push({ name: "child", srcPath: "lib/CHILD" },
+    { name: "wear", srcPath: "lib/wear", targets: [{ name: "default", applyToProducts: ["watch"] }] });
+  write("build-profile.json5", profile);
+  const files = ["lib/src/child/Page.ets", "lib/CHILD/Page.ets", "lib/wear/Page.ets", "app/Page.ets"];
+  for (const file of files) write(file, "Text('收藏')");
+  t.after(() => {
+    write("build-profile.json5", original);
+    for (const file of files) fs.unlinkSync(path.join(project, file));
+  });
+  const query = module => run("query", { module, text: "收藏", include_code: true });
+  const own = await query("math");
+  assert.deepEqual(own.hits.map(hit => hit.file), [files[0]]);
+  assert.equal(own.hits[0].code, "Text('收藏')");
+  assert.deepEqual((await query("child")).hits.map(hit => hit.file), [files[1]]);
+  assert.deepEqual((await run("query", { product: "watch", module: "wear", text: "收藏" })).hits.map(hit => hit.file), [files[2]]);
+  assert.deepEqual((await run("query", { module: "entry", query: "app.string.sum" })).counts, { resource_use: 1, resource: 1 });
+  for (const module of ["", " ", "lib", "lib/src", "Math", "math@default", "wear", "unknown"]) {
+    await assert.rejects(query(module), { code: "INVALID_INPUT" }, module);
+  }
+  for (const conflict of [{ product: "watch" }, { file: "entry" }, { files: [files[3]] }]) {
+    await assert.rejects(run("query", { module: "entry", text: "收藏", ...conflict }), { code: "INVALID_INPUT" });
+  }
+  for (const ambiguous of [{ name: "math", srcPath: "app" }, { name: "alias", srcPath: "lib" }]) {
+    write("build-profile.json5", { ...profile, modules: [...profile.modules, ambiguous] });
+    await assert.rejects(query("math"), { code: "INVALID_INPUT" });
+  }
+});
+
 test("explicit query files share one search, preserve order and exclude unrelated matches", async () => {
   const page = "app/src/main/Page.ets", source = "lib/src/Total.ets";
   const files = [source, page, path.resolve(project, source)];
@@ -143,7 +176,9 @@ test("literal code excerpts are opt-in, paged and limited to source lines", asyn
   assert.doesNotMatch(hit.code, /hidden/);
   const manifest = await run("query", { file: "build-profile.json5", text: "products", include_code: true });
   assert.ok(manifest.total && manifest.hits.every(h => !("code" in h)));
-  await assert.rejects(run("query", { file, text: "  ", include_code: true }), { code: "INVALID_INPUT" });
+  await assert.rejects(run("query", { file, text: "  ", include_code: true }), {
+    code: "INVALID_INPUT", message: /nonblank.*whole file.*host.*read-only/i,
+  });
 });
 
 test("impact follows re-exports, local packages, tests and resource users, without running flows", async () => {
