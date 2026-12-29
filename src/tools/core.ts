@@ -315,6 +315,8 @@ export const codeTool = tool({
         ctx.addIssue({ code: "custom", path: ["break_kind"], message: "break_remove with break_kind requires all=true" });
       if (input.op === "attach" && !input.project && (!input.bundle || input.product !== undefined || input.module !== undefined))
         ctx.addIssue({ code: "custom", path: ["project"], message: "Attach requires project or bundle. Pass product or module only with project" });
+      if (input.op === "cpu_profile" && input.thread)
+        ctx.addIssue({ code: "custom", path: ["thread"], message: "CPU profiling only supports the main thread. Omit thread or pass 0" });
       if (input.op === "status" && input.thread !== undefined && !input.session_id)
         ctx.addIssue({ code: "custom", path: ["session_id"], message: "Select a session before selecting its thread" });
       return;

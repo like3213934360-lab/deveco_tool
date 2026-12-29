@@ -513,6 +513,10 @@ test("debug op discovery narrows accepted parameters and teaches session handoff
       assert.ok(required.includes("target"));
       assert.deepEqual(hit.inputSchema.anyOf, [{ required: ["project"] }, { required: ["bundle"] }]);
     }
+    if (op === "cpu_profile") {
+      assert.equal(properties.thread.const, 0);
+      assert.equal(detailed.inputSchema.properties.thread.const, 0);
+    }
     if (op === "break_add") assert.ok(required.includes("file") && required.includes("line"));
     const { failures } = validateCalls([{ tool: "code", arguments: hit.example }], tools);
     assert.deepEqual(failures, [], op);
@@ -524,7 +528,7 @@ test("debug op discovery narrows accepted parameters and teaches session handoff
     { op:"break_add", session_id:"unknown", line:3 },
     { op:"resume", target:"unused", session_id:"unknown" },
     { op:"vars", project:"/absent", session_id:"unknown" },
-    { op:"events" }, { op:"status", thread:1 },
+    { op:"events" }, { op:"status", thread:1 }, { op:"cpu_profile", session_id:"unknown", thread:1 },
   ]) {
     const r = await client.call("code", { action:"debug", ...args });
     assert.equal(r.data.error.code, "INVALID_INPUT", JSON.stringify(r.data));

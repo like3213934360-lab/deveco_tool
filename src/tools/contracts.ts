@@ -109,6 +109,7 @@ export function actionSchema(tool: ToolDef, action: string, required: string[], 
         conditions.anyOf = [{ required: ["project"] }, { required: ["bundle"] }];
         conditions.dependentRequired = { product: ["project"], module: ["project"] };
       }
+      if (op === "cpu_profile") properties.thread = { type: "integer", const: 0 };
       if (op === "status") conditions.dependentRequired = { thread: ["session_id"] };
       if (["break_remove", "break_enable", "break_disable"].includes(op)) {
         conditions.oneOf = [{ required: ["query"] }, { required: ["file", "line"] },
