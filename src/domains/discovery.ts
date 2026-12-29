@@ -1,4 +1,5 @@
 import { allTools } from "../tools/index.js";
+import { debugContract } from "../core/action-fields.js";
 import { actionSchema, profile } from "../tools/contracts.js";
 import type { ToolDef } from "../registry.js";
 
@@ -40,7 +41,7 @@ const guides: Record<string, [string, Args?, string?]> = {
   "code.query":["工程代码搜索 查找符号 资源引用 调用方 谁调用 codebaseQuery reference callers",{project,query:"Index"},"Pass query for symbol/resource or text for literal. include_code adds declarations and resource values. Static matches need LSP confirmation."],
   "code.impact":["改动 影响范围 影响 依赖关系 受影响文件 回归推荐 blast radius",{project,files},"Lists candidates only. Test affected pages via project.verify with files."],
   "code.lsp":["语言服务 精确声明 精确签名 SDK 签名 SDK signature 定义 类型 引用 调用层级 索引进度 hover definition symbols clangd",{project,op:"hover",file,symbol:"Index"}],
-  "code.lsp_restart":["重启语言服务",{project,language:"arkts"}], "code.debug":["断点调试 局部变量 堆栈 debugger 调试会话 实时采样 调试器采样 cpu_profile",{op:"status"},"For a running debug build attach(project,target) or start with stop_at_entry=true. Use the returned session_id for break_add(file,line starting at 1), resume if paused, trigger once, inspect status, stack and vars(frame=0). Resume and stop your session. For CPU samples use cpu_profile or ui.act cpu_session."],
+  "code.lsp_restart":["重启语言服务",{project,language:"arkts"}], "code.debug":["断点调试 局部变量 堆栈 debugger 调试会话 实时采样 调试器采样 cpu_profile",{op:"status"},"For an already running debug build use op=attach with project,target. Omit skip_build and wait. Only start may deploy. Discover 'code.debug op=attach' or another exact op. Use the returned session_id for break_add(file,line starting at 1), confirm it bound, resume if paused, trigger once, inspect status, stack and vars(frame=0). Remove your breakpoint, resume and stop your session. For CPU samples use cpu_profile or ui.act cpu_session."],
   "code.check":["仅静态检查 语法错误 ArkTS C++",{project,files}], "code.lint":["代码风格检查 linter",{project}],
   "code.origin":["来源定位 git blame",{project,key:"settings"}], "code.api_scan":["兼容性扫描 SDK 升级 API",{project}], "code.api_versions":["API 版本",{}],
   "device.profile":["冷启动太慢 冷启动性能分析 首帧耗时 启动慢 CPU 热点 真机采集内存 快照 堆快照 原生分配 内存采集 snapshot allocation cold start",{bundle,target},"Cold launch can restart the app. cpu=false selects trace only. For memory collection pass capture=snapshot or allocation."],
@@ -337,6 +338,16 @@ function rank(intent: string, limit: number, { rows, df, avg }: ReturnType<typeo
   }).filter(r=>r.score>0).sort((a,b)=>b.score-a.score||a.row.id.localeCompare(b.row.id)).slice(0,limit).map(r=>r.row);
 }
 
+function debugExample(op: string) {
+  if (op === "attach" || op === "start") return { op, project, target };
+  const session = { op, session_id: "<session_id>" };
+  if (op === "break_add") return { ...session, file, line: 12 };
+  if (["break_enable","break_disable","break_remove"].includes(op)) return { ...session, query: "<breakpointId>" };
+  if (op === "set") return { ...session, symbol: "count", query: "1" };
+  if (op === "eval") return { ...session, query: "count" };
+  return session;
+}
+
 export function discover(query:string, limit:number, detail = false) {
   const catalog = index ??= createIndex();
   // A misplaced field still asks about the named action. Only accept field tokens
@@ -355,9 +366,12 @@ export function discover(query:string, limit:number, detail = false) {
   const matches = ranked.map(({id,tool,action},i)=>{
     const [purpose,sample,note] = guides[id] ?? [tool.title];
     if (i > 0 && !detail) return { id, purpose };
-    const schema = actionSchema(tool,action,mandatory(id),detail);
+    const ops = exact && id === "code.debug" ? fields.filter(f => f.startsWith("op=")) : [];
+    const op = ops.length === 1 ? ops[0]!.slice(3) : undefined;
+    const args = op && debugContract(op) ? debugExample(op) : sample;
+    const schema = actionSchema(tool,action,mandatory(id),detail,op);
     return { id, tool:tool.name, action:action||undefined, purpose, skill:skillFor(id,query), note,
-      example:sample && action ? { action, ...sample } : sample,
+      example:args && action ? { action, ...args } : args,
       ...(exact || detail ? { inputSchema:schema } : { required:schema.required }) };
   });
   return { profile, matches, ...(!matches.length ? {hint:"Try an English tool.action or shorter keywords."} : {}) };

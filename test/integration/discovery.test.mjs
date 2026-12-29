@@ -491,3 +491,43 @@ test("UI waits distinguish an input sequence from a read-only condition or a job
     assert.ok(!matches[0].inputSchema, query);
   }
 });
+
+test("debug op discovery narrows accepted parameters and teaches session handoff before dispatch", async t => {
+  const { client, call, tools } = await session(t);
+  const [general] = (await call("discover", { query: "code.debug" })).matches;
+  const ops = general.inputSchema.properties.op.enum;
+  assert.ok(ops.includes("attach") && ops.includes("break_add") && ops.includes("resume"));
+  for (const op of ops) {
+    const [hit] = (await call("discover", { query: "code.debug op=" + op })).matches;
+    const detailed = (await call("discover", { query: "code action=debug op=" + op, detail: true })).matches[0];
+    const { properties, required } = hit.inputSchema;
+    assert.equal(properties.op.const, op);
+    assert.deepEqual(Object.keys(detailed.inputSchema.properties), Object.keys(properties));
+    assert.equal(hit.example.op, op);
+    assert.equal(Object.hasOwn(properties, "wait"), ["start", "events"].includes(op));
+    assert.equal(Object.hasOwn(properties, "skip_build"), op === "start");
+    assert.equal(required.includes("session_id"), !["attach","start","status"].includes(op));
+    assert.ok(Object.keys(hit.example).every(key => Object.hasOwn(properties, key)));
+    assert.ok(required.every(key => Object.hasOwn(hit.example, key)));
+    if (op === "attach") {
+      assert.ok(required.includes("target"));
+      assert.deepEqual(hit.inputSchema.anyOf, [{ required: ["project"] }, { required: ["bundle"] }]);
+    }
+    if (op === "break_add") assert.ok(required.includes("file") && required.includes("line"));
+    const { failures } = validateCalls([{ tool: "code", arguments: hit.example }], tools);
+    assert.deepEqual(failures, [], op);
+  }
+  for (const args of [
+    { op:"attach", project:"/absent", target:"unused", wait:5000, skip_build:true },
+    { op:"attach", bundle:"com.example.app" },
+    { op:"attach", bundle:"com.example.app", target:"unused", module:"entry" },
+    { op:"break_add", session_id:"unknown", line:3 },
+    { op:"resume", target:"unused", session_id:"unknown" },
+    { op:"vars", project:"/absent", session_id:"unknown" },
+    { op:"events" }, { op:"status", thread:1 },
+  ]) {
+    const r = await client.call("code", { action:"debug", ...args });
+    assert.equal(r.data.error.code, "INVALID_INPUT", JSON.stringify(r.data));
+    if (args.wait) assert.match(JSON.stringify(r.data.error), /attach.*(skip_build|wait).*Accepted/);
+  }
+});

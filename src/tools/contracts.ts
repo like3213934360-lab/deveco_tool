@@ -1,4 +1,4 @@
-import { operations, debugOps, lspOperations } from "../core/action-fields.js";
+import { operations, debugContract, debugOps, lspOperations } from "../core/action-fields.js";
 import { toolProfile } from "../core/limits.js";
 import { z } from "zod";
 import { invariant } from "../core/errors.js";
@@ -75,7 +75,7 @@ export function requestView(name: string, input: Schema) {
   return { args, view };
 }
 
-export function actionSchema(tool: ToolDef, action: string, required: string[], detail: boolean) {
+export function actionSchema(tool: ToolDef, action: string, required: string[], detail: boolean, op?: string) {
   const schema = schemaOf(tool);
   const allowed = tool.params && Object.hasOwn(tool.params,action) ? tool.params[action] : undefined;
   invariant(allowed || !action, "INVALID_INPUT", "Unknown action");
@@ -97,6 +97,30 @@ export function actionSchema(tool: ToolDef, action: string, required: string[], 
     if (choices) properties.operation = { type: "string", enum: choices };
   }
   const conditions: Schema = {};
+  if (op && tool.name === "code" && action === "debug") {
+    const contract = debugContract(op);
+    if (contract) {
+      for (const key of Object.keys(properties)) {
+        if (key !== "action" && key !== "view" && !contract.fields.includes(key)) delete properties[key];
+      }
+      properties.op = { type: "string", const: op };
+      mandatory.push(...contract.required);
+      if (op === "attach") {
+        conditions.anyOf = [{ required: ["project"] }, { required: ["bundle"] }];
+        conditions.dependentRequired = { product: ["project"], module: ["project"] };
+      }
+      if (op === "status") conditions.dependentRequired = { thread: ["session_id"] };
+      if (["break_remove", "break_enable", "break_disable"].includes(op)) {
+        conditions.oneOf = [{ required: ["query"] }, { required: ["file", "line"] },
+          { required: ["all"], properties: { all: { const: true } } }];
+        conditions.dependentRequired = { file: ["line"], line: ["file"] };
+        if (op === "break_remove") {
+          conditions.if = { required: ["break_kind"] };
+          conditions.then = { required: ["all"], properties: { all: { const: true } } };
+        }
+      }
+    }
+  }
   if (tool.name === "job" && action === "read") {
     conditions.oneOf = [{ required: ["artifact_id"] }, { required: ["artifact_ids"] }];
     conditions.if = { required: ["images"], properties: { images: { const: "changes" } } };

@@ -1,5 +1,5 @@
 import { previewFields, validatePreview } from "../domains/preview-input.js";
-import { lspOperations, debugOps } from "../core/action-fields.js";
+import { lspOperations, debugContract, debugParameters, debugOps } from "../core/action-fields.js";
 import { z } from "zod";
 import { assertSchema } from "../domains/ui-input.js";
 import { errorResult, invariant } from "../core/errors.js";
@@ -249,14 +249,14 @@ export const runTool = tool({
 
 export const codeTool = tool({
   name: "code",
-  focused: "Compiler is final judge. lsp/debug need op. debug: attach/start, session_id, break_add, stack, vars, resume, stop. cpu_profile samples.",
+  focused: "Compiler is final judge. lsp/debug need op. debug: attach(project,target) no wait/skip_build. start may deploy. Then session_id: break_add, stack, vars, resume, stop. cpu_profile samples.",
   title: "Code checks & LSP",
   readOnly: false,
   openWorld: false,
   description: [
     "map: modules/paths/outline. query: symbol/resource/text. impact lists importers/tests/flows. check: static files. For affected pages use project verify.",
     "origin: source candidates/Git blame. lint, api_scan, api_versions: compiler is the final judge. action=lsp requires op: status for indexing. lsp_restart resync=true.",
-    "debug: start(project, module/ability); attach(project or bundle, pid). cpu_profile: running main thread. output_path: NDJSON. break_add: file/line.",
+    "debug: start(project, module/ability); attach(project or bundle, target, optional pid), no wait/skip_build. Use session_id for break_add, stack, vars, resume, stop. cpu_profile: running main thread. output_path: NDJSON. break_add: file/line.",
   ].join(" "),
   schema: z.object({
     action: z.enum(["map", "query", "impact", "check", "lint", "api_scan", "api_versions", "lsp", "lsp_restart", "origin", "debug"]),
@@ -303,6 +303,22 @@ export const codeTool = tool({
     log_level: z.enum(["debug", "info", "warn", "error"]).optional(),
     log_expression: z.string().optional(),
   }).superRefine((input, ctx) => {
+    if (input.action === "debug") {
+      const contract = debugContract(input.op);
+      if (!contract) return ctx.addIssue({ code: "custom", path: ["op"], message: "Choose a code.debug op" });
+      const extra = Object.keys(input).filter(key => key !== "action" && !contract.fields.includes(key));
+      if (extra.length) ctx.addIssue({ code: "custom", path: [extra[0]!],
+        message: "debug " + input.op + " does not use " + extra.join(", ") + ". Accepted: " + contract.fields.join(", ") });
+      for (const field of contract.required) if (!input[field as keyof typeof input])
+        ctx.addIssue({ code: "custom", path: [field], message: "debug " + input.op + " requires " + field });
+      if (input.break_kind !== undefined && input.op === "break_remove" && !input.all)
+        ctx.addIssue({ code: "custom", path: ["break_kind"], message: "break_remove with break_kind requires all=true" });
+      if (input.op === "attach" && !input.project && (!input.bundle || input.product !== undefined || input.module !== undefined))
+        ctx.addIssue({ code: "custom", path: ["project"], message: "Attach requires project or bundle. Pass product or module only with project" });
+      if (input.op === "status" && input.thread !== undefined && !input.session_id)
+        ctx.addIssue({ code: "custom", path: ["session_id"], message: "Select a session before selecting its thread" });
+      return;
+    }
     if (input.action !== "api_scan") return;
     if (input.files && input.modules) ctx.addIssue({ code: "custom", message: "Pass API scan files or modules, not both" });
     if (input.files && (!input.files.length || input.files.some(f => !/\.(ets|c|cpp)$/.test(f))))
@@ -321,36 +337,20 @@ export const codeTool = tool({
     api_versions: ["project"],
     lsp: ["project", "op", "file", "files", "symbol", "line", "column", "query", "language", "limit", "direction", "product"],
     lsp_restart: ["project", "language", "resync", "product", "wait"],
-    debug: ["op", "seconds", "project", "product", "target", "bundle", "pid", "module", "ability", "output_path", "session_id", "file", "line", "column", "query", "symbol", "text", "frame", "thread", "limit", "modules", "wait", "skip_build", "stop_at_entry", "hit_count", "disabled", "all", "break_kind", "log_level", "log_expression"],
+    debug: debugParameters,
   },
   async handler(input, ctx) {
     if (input.action === "origin") { invariant(input.project, "INVALID_INPUT", "origin requires project"); return (await import("../domains/origin.js")).sourceOrigin(input.project, input, ctx.signal); }
     if (input.action === "debug") {
-      invariant(input.op === "cpu_profile" || input.seconds === undefined, "INVALID_INPUT", "seconds requires cpu_profile");
-      invariant(input.all === undefined || ["break_enable", "break_disable", "break_remove"].includes(input.op ?? ""), "INVALID_INPUT", "all requires a breakpoint change");
-      invariant(input.break_kind === undefined || input.op === "break_list" || input.op === "break_remove" && input.all === true,
-        "INVALID_INPUT", "break_kind requires break_list or break_remove with all=true");
-      invariant(input.op === "break_add" || input.log_level === undefined && input.log_expression === undefined, "INVALID_INPUT", "log_level and log_expression apply to logpoints");
-      invariant((input.pid === undefined || input.op === "attach") && (input.ability === undefined || input.op === "start") &&
-        ((input.bundle === undefined && input.module === undefined && input.output_path === undefined) || input.op === "start" || input.op === "attach"),
-      "INVALID_INPUT", "Bundle, module and output_path apply to start/attach; pid to attach; ability to start");
       if (input.op === "start") {
-        invariant(input.project && !input.session_id && input.thread === undefined, "INVALID_INPUT", "Debug start requires project; omit session_id and thread");
         const { project, product, target, module, modules, ability, bundle, output_path, skip_build, stop_at_entry } = input;
         return startAndWait("ark_debug_start", { project, product, target, module, modules, ability, bundle, output_path, skip_build, stop_at_entry }, undefined, input.wait, ctx.signal);
       }
-      invariant((input.wait === undefined || input.op === "events") && input.modules === undefined && input.skip_build === undefined && input.stop_at_entry === undefined,
-        "INVALID_INPUT", "Debug wait requires start/events. Modules and launch flags require start");
-      invariant(input.op === "break_add" || input.hit_count === undefined && input.disabled === undefined, "INVALID_INPUT", "hit_count and disabled require break_add");
       const { arkDebug, debugOps } = await import("../domains/ark-debug.js");
       const op = debugOps.find((action) => action === input.op);
       invariant(op, "INVALID_INPUT", "Pass an ArkTS debug operation");
-      let project;
-      if (op === "attach") {
-        invariant((input.project || input.bundle) && !input.session_id && (input.project || input.product === undefined),
-          "INVALID_INPUT", "Attach requires project or bundle; product requires project and session_id must be omitted");
-        if (input.project) project = (await import("../domains/project.js")).inspectProject(input.project, input.product);
-      }
+      const project = op === "attach" && input.project
+        ? (await import("../domains/project.js")).inspectProject(input.project, input.product) : undefined;
       return arkDebug({ ...input, op }, input.target, project, ctx.signal);
     }
     if (input.action === "map" || input.action === "query" || input.action === "impact") {
