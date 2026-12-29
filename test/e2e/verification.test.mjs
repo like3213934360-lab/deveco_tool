@@ -47,6 +47,8 @@ struct Index {
     const summary = result.previews[0];
     assert.equal(summary.builds, 1);
     assert.equal(summary.frames, 2);
+    assert.ok(summary.job_id);
+    assert.deepEqual(summary.read, { tool: 'job', action: 'read', job_id: summary.job_id, artifact_ids: summary.screenshots });
     assert.deepEqual(summary.variants.map(v => v.theme), ['light', 'dark']);
     if (rule) {
       assert.equal(summary.locations.length, 1);
@@ -102,7 +104,7 @@ struct Page${i} {
   assert.equal(limit.data.error.code, 'INVALID_INPUT');
   assert.deepEqual(limit.data.error.details, { planned: 1189, checks: 101, limit: 100, measured: 0 });
   fs.writeFileSync(profile, JSON.stringify({ src: pages }));
-  const { result } = await run();
+  const { result, job_id: parentId } = await run();
   assert.equal(result.scope, 'local');
   assert.equal(result.verdict, 'passed', JSON.stringify(result));
   assert.equal(result.evidence, undefined);
@@ -113,8 +115,15 @@ struct Page${i} {
   assert.deepEqual(result.previews.map(p => p.frames), [12, 1]);
   assert.deepEqual(result.previews.flatMap(p => p.variants.map(v => v.page)), pages);
   const last = result.previews[1].screenshots[0];
-  const saved = await raw('job', { action: 'read', artifact_id: last });
+  const { tool, ...read } = result.previews[1].read;
+  assert.equal(tool, 'job');
+  assert.ok(parentId && read.job_id && read.job_id !== parentId);
+  assert.equal(read.job_id, result.previews[1].job_id);
+  assert.equal(read.artifact_id, last);
+  const saved = await raw(tool, read);
   assert.equal(saved.images.length, 1);
+  const mismatch = await raw(tool, { ...read, job_id: parentId });
+  assert.equal(mismatch.data.error.code, 'INVALID_INPUT');
   assert.equal(fs.existsSync(path.join(project, '.git')), false);
   assert.equal(fs.existsSync(path.join(project, '.arkpilot')), false);
   const edited = 'entry/src/main/ets/pages/Page13.ets';

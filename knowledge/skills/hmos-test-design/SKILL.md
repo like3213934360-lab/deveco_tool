@@ -10,7 +10,7 @@ description: 验收鸿蒙工程、仅验证改动涉及的页面、建立逐项�
 - 新工程技术检查用 `project action=verify`，只传可信工程的绝对路径 `project` 即可。默认在电脑执行源码诊断并分批预览已注册页面，需要 SDK 和就绪的工程依赖，无需手机。只想看指定页面外观用 `project action=preview`。
 - 仅验证改动时，已知文件传 `files=["entry/src/main/ets/pages/Index.ets"]`。按 Git 选变更则传 `changed_only=true` 与实际 `base`，如 `HEAD`。两者互斥。直接改动和静态导入链可关联注册页，动态路由和未解析依赖需另验。只列可能受影响的模块、测试和流程用 `code action=impact`。
 - 需设备检查、命令或基线时，先审查自定义 `plan` 的执行范围和副作用，再交给 `verify`。只授权已审查的命令。`files` 仅限无计划模式。计划按 Git 筛选时核对 `affects` 覆盖。记录基线不算通过。
-- 任务排队或运行中用原 `job_id` 调 `job action=wait wait=45000` 直到终态，核对 `status` 和 `result`。验收看 `result.verdict`，本地检查对照 `result.coverage` 的注册、计划、实测和未测范围。按需用 `job action=read` 读 `report_artifact` 或批量复核预览图。任务执行完毕不等于检查通过。
+- 任务排队或运行中用原 `job_id` 调 `job action=wait wait=45000` 直到终态，核对 `status` 和 `result`。验收看 `result.verdict`，本地检查对照 `result.coverage` 的注册、计划、实测和未测范围。报告用 `job action=read` 读 `report_artifact`。预览图按 `previews[].read` 取原图或总览，省略 `job_id` 或用同条预览的子任务编号，不能用验收父任务编号。任务执行完毕不等于检查通过。
 
 ## 需要逐项验收时
 

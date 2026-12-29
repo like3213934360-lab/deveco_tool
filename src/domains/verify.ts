@@ -206,7 +206,7 @@ type PreviewLocation = {
 };
 
 /** Retain the original frame evidence and index only SDK-reported source locations. */
-function previewSummary(check: Check, input: VerifyInput, result: Render) {
+function previewSummary(check: Check, input: VerifyInput, result: Render & { job_id?: string }) {
   const expected = scenarios({ ...check.options, project: input.project, product: input.product });
   const failures = "failures" in result ? result.failures ?? [] : [];
   const failed = new Set(failures.map(f => f.id));
@@ -237,9 +237,15 @@ function previewSummary(check: Check, input: VerifyInput, result: Render) {
     }
   }
   invariant(index === result.frames.length, "EVIDENCE_MISSING", "Unexpected preview frame count");
+  const screenshots = result.frames.flatMap(f => f.artifact_id ? [f.artifact_id] : []);
+  // Images belong to the preview sub-job. The verification job owns the JSON report.
+  const read = screenshots.length && screenshots.length <= 12
+    ? { tool: "job", action: "read", job_id: result.job_id, ...(screenshots.length === 1
+      ? { artifact_id: screenshots[0], images: "originals" } : { artifact_ids: screenshots }) }
+    : undefined;
   return { check: check.id, scope: "measured_geometry", frames: index, builds: result.build_count, variants: result.variants,
     failures: failures.map(({ id, page, error }) => ({ id, page, code: error.code })),
-    screenshots: result.frames.flatMap(f => f.artifact_id ? [f.artifact_id] : []), locations: [...locations.values()] };
+    job_id: result.job_id, screenshots, read, locations: [...locations.values()] };
 }
 
 function reportOptions(c: Check) {
