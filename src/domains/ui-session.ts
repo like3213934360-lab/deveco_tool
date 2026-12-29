@@ -584,7 +584,7 @@ async function useSession<T>(target: string, session: string | undefined, signal
       if (!session) await s.claim.open(signal);
       return result = await work(s);
     }
-    catch (e) { failure = e; throw e; }
+    catch (e) { failure = e; }
     finally {
       if (!s.keep) try { await sessions.close(id); }
       catch (cleanup) {
@@ -594,6 +594,11 @@ async function useSession<T>(target: string, session: string | undefined, signal
           cleanup: errorResult(cleanup) }, "Inspect the receipt and retry session stop only. Do not repeat the input.");
       }
     }
+    // A cold observation can release a previously returned controls session.
+    // Only completed cleanup permits callers to discard that handle.
+    if (session && !s.keep && failure instanceof ToolError) throw new ToolError(failure.code, failure.message,
+      { ...failure.details, session_closed: true }, failure.hint, failure.retryable);
+    throw failure;
   });
 }
 

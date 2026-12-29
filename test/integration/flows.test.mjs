@@ -23,7 +23,7 @@ const flows = await importFixture(bundle, {
     export { stopCleanup } from "./src/core/artifacts.ts";
     export { closeCoordination, resourceStatus } from "./src/core/coordination.ts";
     export { withOperation } from "./src/core/operations.ts";
-    export { invokeTool, actionReceipt } from "./src/server.ts";
+    export { invokeTool, actionReceipt, attachObservation } from "./src/server.ts";
   `, resolveDir: process.cwd() },
   plugins: [{ name: "offline-target", setup(build) {
     const device = { path: "target", namespace: "offline" };
@@ -423,6 +423,21 @@ test("short host previews keep action state, the matching job and useful recover
   assert.equal(busy("INVALID_INPUT", payload.next), undefined);
   assert.equal(busy("RESOURCE_BUSY", { ...payload.next, job_id: "j_failed" }), undefined);
   assert.equal(busy("RESOURCE_BUSY", { ...payload.next, action: "resume" }), undefined);
+});
+
+test("a failed post-action frame discards only a confirmed closed session and preserves the original effect", () => {
+  const receipt = { passed: true, action_sent: true, effect_verified: true, session_id: "owner", phase: "controls" };
+  const failed = { status: "failed", kind: "ui_frame", error: { code: "UI_VIDEO_START", details: { session_closed: true } } };
+  const result = flows.attachObservation(receipt, failed);
+  assert.equal(result.session_closed, true);
+  assert.ok(!("session_id" in result) && !("phase" in result));
+  assert.ok(result.action_sent && result.effect_verified && result.passed);
+  assert.deepEqual(result.observation_error, failed.error);
+  const pending = flows.attachObservation(receipt, { job_id: "job", status: "running" });
+  assert.equal(pending.session_id, "owner");
+  const uncertain = flows.attachObservation(receipt, { error: { code: "DEVICE_CLEANUP_FAILED" } });
+  assert.equal(uncertain.session_id, "owner");
+  assert.equal(uncertain.session_closed, undefined);
 });
 
 test("a live build permits flow inspection but excludes writers before any device action", async () => {

@@ -252,6 +252,20 @@ function summarize(value: unknown) {
   return Object.keys(omitted).length ? { ...out, summary_omitted: omitted } : out;
 }
 
+/** A failed follow-up frame is separate from the action. Discard a session
+ * handle only after its owner confirmed release. */
+export function attachObservation(receipt: Record<string, unknown>, observation: Record<string, unknown>) {
+  const result = { ...receipt, ...observation };
+  if (!isRecord(observation.error)) return result;
+  if (isRecord(observation.error.details) && observation.error.details.session_closed === true) {
+    delete result.session_id;
+    delete result.phase;
+    result.session_closed = true;
+  }
+  return { ...result, observation_error: observation.error,
+    hint: "Keep the action receipt. Do not repeat input. Follow the observation error guidance." };
+}
+
 export async function serve(generation?: URL) {
   const profile = toolProfile();
   let listed: unknown[] | undefined;
@@ -318,9 +332,7 @@ export async function serve(generation?: URL) {
             ...(read && { bundle: input.bundle, depth: input.depth, limit: input.limit, interactive: input.interactive, refs: input.refs, frame_mode: input.frame_mode }),
           }, read && typeof input.request_key === "string" ? input.request_key : undefined,
           Math.max(0, Math.min(wait, Math.floor(SYNC_WAIT_MS - (performance.now() - started)))), signal);
-          return { ...receipt, ...observation, ...("error" in observation && observation.error && {
-            observation_error: observation.error, hint: "Keep the action receipt. Repeat only observation."
-          }) };
+          return attachObservation(receipt, observation);
         } catch (e) {
           return { ...receipt, observation_error: errorResult(e), hint: "Inspect the action receipt. Do not repeat input." };
         }
