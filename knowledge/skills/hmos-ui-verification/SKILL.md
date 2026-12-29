@@ -27,6 +27,7 @@ description: 需要操作鸿蒙真机或模拟器、打开某页、连续导航�
 
 - 每步自动等目标出现。冷启动时，树中已有入口也可能被开屏动画遮住。可用页面就绪后才出现的控件作为 `requires`，或等待遮挡层消失，不用额外点击试探。只为独立中间条件加 `op=wait` 和 `selector`，不插固定毫秒等待。只有 `op=wait` 可用 `idle_ms` 等待空闲。延长单步等待用步骤内的 `timeout_ms`。智能批次不传顶层 `wait`、`request_key` 或 `op`。长按超过 30 秒、容器滚动超时超过 38 秒时只能单独发普通 `op`，设置 `manual_setup=true`，遇到弹窗先停下。
 - ArkUI 的 `.id("theme")` 对应 `selector.key`，只用实测值，不从按钮文字猜键名。限定应用时把 `bundle` 放进每个选择器，`act` 顶层不传。文字默认包含匹配，`text_match=exact` 也忽略大小写。重名时用唯一的 `key`、祖先 `within` 或控件状态区分。末页多项查询加 `selectors`，按顺序核对 `results`。
+- 键盘会让输入框移位。没有稳定标识时，先用 `click` 聚焦，下一步 `input` 用同一选择器加 `focused=true`，核对原值和回显。若回执有 `focus_clicked=true` 和 `text_sent=false`，先核对唯一焦点及内容，只补未执行的编辑。身份或发送状态不明就停下。
 - 仅需沿途布局时加 `checkpoints`，最多 12 个不同的步骤下标，从 0 起，等待也算一步。默认保留最后检查点及问题画面。每处留图用 `screenshots=all`，只留问题用 `issues`。分别核对 `frames[].layout` 和图片。图集和实时帧一起返回时，按从 1 开始的 `gallery[].image` 和 `frame.image` 区分，勿在图集上取操作坐标。无需沿途检查时去掉这两个字段。
 - 保留 `passed`、`assert`、`effect_verified`、`after`、`progress`、`suggest` 和错误信息，勿只截取开头或图片。`assert.already_satisfied=true` 说明操作前条件就成立，不能证明跳转。只读检查目标页特征，不重发。证据已足就不再逐步补树或截图。界面变化和输入成功都不能证明业务正确。
 

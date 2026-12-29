@@ -901,7 +901,7 @@ export async function act(target: string, a: Action, signal?: AbortSignal, exact
         invariant(point, "UI_OBSERVATION_FAILED", "Cannot confirm the same focused editor after the keyboard appeared",
           { action_completed: false, focus_clicked: true, text_sent: false, focused_editors: nodes.filter(n => isEditor(n) && n.focused).length,
             selected_editor: !!selectedEditor(nodes, a), ...automaticResult(setup.accepted) },
-          "Inspect the focused field before continuing. No clear or text operation was sent.");
+          "Focus click sent. No clear or text operation was sent. Inspect the current field and its contents. Only if the intended editor is uniquely confirmed, use its selector with focused=true for the remaining edit. Do not replay the click.");
         editorMoved = point.x !== a.x || point.y !== a.y;
         if (editorMoved) a = { ...a, ...point };
       } else if (!setup.nodes) await delay(250, undefined, { signal });

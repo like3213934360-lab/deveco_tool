@@ -364,6 +364,20 @@ test("a keyboard may translate an identified editor, never replace it with a loo
       assert.equal(f.inputs.length, 1, "no clear or paste after identity or focus changed");
     }
   }
+  const anonymous = focused => field(focused, { key: "", id: "" });
+  reset([anonymous(false)]);
+  f.onScopedCommand = command => {
+    if (command.includes("uiInput click")) f.frames = [anonymous(true)];
+  };
+  await assert.rejects(m.uiTool.handler({ target: "test", action: "act", op: "input",
+    selector: { type: "TextInput" }, text: "next" }, ctx), error => {
+    assert.equal(error.code, "UI_OBSERVATION_FAILED");
+    assert.equal(error.details.focus_clicked, true);
+    assert.equal(error.details.text_sent, false);
+    assert.match(error.hint, /focused=true.*Do not replay the click/);
+    return true;
+  });
+  assert.equal(f.inputs.length, 1, "moving unnamed field requires independent confirmation before editing");
 });
 
 test("window-scoped observations and input use the selected display on the wire", async () => {
