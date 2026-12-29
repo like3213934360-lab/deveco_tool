@@ -7,7 +7,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { processIsGone } from "./pid.js";
 import { invariant, ToolError } from "./errors.js";
-import { jobWaitHint } from "./limits.js";
+import { deviceWaitHint, jobWaitHint } from "./limits.js";
 import { waitForSqlite, writeTransaction } from "./sqlite.js";
 
 interface Owner { token: string; keys: Set<string> }
@@ -96,8 +96,9 @@ export async function withResources<T>(keys: string[], operation: string, fn: ()
               : ownerAlive
               ? `Wait for ${previous.operation} to finish. No operation started. Recheck the foreground before input.`
               : "The owner exited. Inspect effects first, then use job release_resource with the exact resource and owner_pid.";
+            const next = blocking ? jobWaitHint(blocking) : ownerAlive && key.startsWith("device:") ? deviceWaitHint(key) : undefined;
             throw new ToolError("RESOURCE_BUSY", `Resource is reserved: ${key}`, { resource: key, ...info, owner_alive: ownerAlive,
-              ...(blocking && { next: jobWaitHint(blocking) }) },
+              ...(next && { next }) },
               hint, waitMs > 0 && ownerAlive);
           }
           db.prepare("INSERT INTO locks VALUES(?,?,?,?,?)").run(key, owner.token, process.pid, operation, Date.now());
@@ -175,9 +176,9 @@ export async function reserveControl(target: string) {
   return { ready, release, parts, marker: markerId(token), run: <T>(work: () => Promise<T>) => custody.run(token, work) };
 }
 
-export async function activeControls() {
+export async function activeControls(signal?: AbortSignal) {
   const db = await coordination();
-  return waitForSqlite(() => db.prepare("SELECT resource,pid,operation FROM locks WHERE resource LIKE 'ui-control:%'").all());
+  return waitForSqlite(() => db.prepare("SELECT resource,pid,operation FROM locks WHERE resource LIKE 'ui-control:%'").all(), signal);
 }
 
 /** Release only a verified dead owner after explicit reconciliation by the caller. */

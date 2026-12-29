@@ -94,8 +94,9 @@ export function actionReceipt(value: unknown) {
     if (key in value) out[key] = value[key];
     else if (["action_sent", "effect_verified", "progress", "session_id"].includes(key) && key in details) out[key] = details[key];
     else if (key === "next" && isRecord(value.error) && value.error.code === "RESOURCE_BUSY" && isRecord(details.next) &&
-        details.next.tool === "job" && details.next.action === "wait" && typeof details.next.job_id === "string" &&
-        details.next.job_id !== value.job_id) out.next = details.next;
+        details.next.tool === "job" && (details.next.action === "wait" && typeof details.next.job_id === "string" &&
+        details.next.job_id !== value.job_id || details.next.action === "resources" && typeof details.resource === "string" &&
+        details.resource.startsWith("device:") && details.next.resource === details.resource)) out.next = details.next;
   }
   const { _checkpointImages: images, ...receipt } = value;
   if (Array.isArray(images)) {
@@ -176,7 +177,8 @@ export function checkArguments(tool: ToolDef, raw: unknown) {
   }
   for (const key of ["wait"]) {
     if (typeof args[key] === "number" && (args[key] as number) > MAX_WAIT_MS) {
-      notes.push(`${key}=${args[key]} capped at ${MAX_WAIT_MS} ms; if the job is still running, call job action=wait again`);
+      notes.push(`${key}=${args[key]} capped at ${MAX_WAIT_MS} ms` +
+        (action === "resources" ? "" : "; if the job is still running, call job action=wait again"));
       args[key] = MAX_WAIT_MS;
     }
   }

@@ -10,7 +10,7 @@ process.env.DEVECO_STATE_DIR = path.join(work, "state");
 process.env.DEVECO_COORDINATION_DIR = path.join(work, "coordination");
 const bundle = path.join(work, "device-controls-test.mjs");
 const f = globalThis.__controls = { calls: [], respond: () => ({ code: 0, stdout: "success", stderr: "" }) };
-const m = await importFixture(bundle, { stdin: { contents: `export * from './src/domains/device-controls.ts'; export { playback, locationMock } from './src/domains/device-media-location.ts'; export { networkSimulation } from './src/domains/network-simulation.ts'; export { install, uninstall, parseBundleInfo, installStamp, installedProcess, patchBase, installedBundle, validatePackages, listTargets, resolveTarget, shell, deviceInfo, hilog } from './src/domains/device.ts'; export { ToolError } from './src/core/errors.ts'; export { closeDatabase } from './src/core/db.ts'; export { withOperation } from './src/core/operations.ts'; export { withResources, closeCoordination } from './src/core/coordination.ts';`, resolveDir: root }, plugins: [{ name: "transport", setup(b) {
+const m = await importFixture(bundle, { stdin: { contents: `export * from './src/domains/device-controls.ts'; export { playback, locationMock } from './src/domains/device-media-location.ts'; export { networkSimulation } from './src/domains/network-simulation.ts'; export { install, uninstall, parseBundleInfo, installStamp, installedProcess, patchBase, installedBundle, validatePackages, listTargets, resolveTarget, shell, deviceInfo, hilog } from './src/domains/device.ts'; export { ToolError } from './src/core/errors.ts'; export { closeDatabase } from './src/core/db.ts'; export { withOperation } from './src/core/operations.ts'; export { jobTool } from './src/tools/jobs.ts'; export { withResources, closeCoordination } from './src/core/coordination.ts';`, resolveDir: root }, plugins: [{ name: "transport", setup(b) {
     b.onResolve({ filter: /(?:proc|toolchain|ui)\.js$/ }, (a) => /domains\/(?:device|device-controls)\.ts$/.test(a.importer.replaceAll("\\", "/")) ? { path: path.basename(a.path, ".js"), namespace: "transport" } : undefined);
     b.onLoad({ filter: /.*/, namespace: "transport" }, (a) => ({ contents: {
       proc: `export async function run(command,options){options.signal?.throwIfAborted();const f=globalThis.__controls;f.calls.push(command.args);return f.respond(command.args,options)}`,
@@ -246,6 +246,54 @@ test("UI metadata queues behind a device owner and waiting requests can be cance
   } finally { unlock(); await writer; }
   await Promise.all(waiting);
   assert.deepEqual(executed.sort(), ["displays", "windows"]);
+});
+
+test("job resources waits without replay, honors cancellation and rechecks exactly the original foreground", async () => {
+  const resource = "device:fixture";
+  const resources = (args = {}, sig = signal) => m.jobTool.handler({ action: "resources", ...args }, { signal: sig });
+  f.calls = [];
+  f.respond = args => args[0] === "list" ? reply("other\nfixture") :
+    args[3] === "aa dump -l" ? reply("AbilityRecord ID #1\n state #FOREGROUND\n app name [com.example.app]\n main name [Main]") : assert.fail(args);
+  for (const args of [{ wait: 10 }, { resource, wait: 0 }, { resource: "project:example" }])
+    await assert.rejects(resources(args), { code: "INVALID_INPUT" });
+  for (const key of [resource, "ui-control:fixture"]) {
+    const gate = Promise.withResolvers(), entered = Promise.withResolvers();
+    const writer = m.withResources([key], "writer", async () => { entered.resolve(); await gate.promise; });
+    await entered.promise;
+    let waiting;
+    try {
+      assert.equal((await resources())[0].resource, key);
+      const ctrl = new AbortController();
+      const cancelled = assert.rejects(resources({ resource }, ctrl.signal), { name: "AbortError" });
+      const busy = await resources({ resource, wait: 50 });
+      assert.equal(busy.reason, "timeout");
+      assert.equal(busy.available, false);
+      assert.equal(busy.action_sent, false);
+      assert.equal(busy.blocker.pid, process.pid);
+      assert.deepEqual(busy.blocker.next, { tool: "job", action: "resources", resource, wait: 20000 });
+      ctrl.abort();
+      await cancelled;
+      waiting = resources({ resource, wait: 20000 });
+      await new Promise(resolve => setTimeout(resolve, 25));
+      assert.deepEqual(f.calls, []);
+    } finally { gate.resolve(); await writer; }
+    const free = await waiting;
+    assert.equal(free.available, true);
+    assert.equal(free.action_sent, false);
+    assert.deepEqual(free.applications, [{ bundle: "com.example.app", ability: "Main" }]);
+    assert.deepEqual(f.calls.splice(0), [["list", "targets"], ["-t", "fixture", "shell", "aa dump -l"]]);
+    assert.deepEqual(await resources(), []);
+  }
+  f.respond = () => reply("replacement");
+  await assert.rejects(resources({ resource }), { code: "DEVICE_UNAVAILABLE" });
+  assert.deepEqual(f.calls, [["list", "targets"]]);
+  f.respond = (args, options) => args[0] === "list" ? reply("fixture") : new Promise((_, reject) => {
+    options.signal.addEventListener("abort", () => reject(options.signal.reason), { once: true });
+  });
+  const blocked = await resources({ resource, wait: 100 });
+  assert.equal(blocked.reason, "timeout");
+  assert.equal(blocked.available, false);
+  assert.deepEqual(await resources(), []);
 });
 
 test("preset discovery never repeats a failed network restore or selects a scenario", async () => {

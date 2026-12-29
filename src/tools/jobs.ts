@@ -60,9 +60,9 @@ export async function startAndWait(kind: string, input: unknown, key: string | u
 
 export const jobTool = tool({
   name: "job",
-  focused: "Wait same job_id wait=45000 ms, never resubmit. Check status AND result. Review needs_input/effects before resume. read: artifact_ids [verify job_id], images=originals or changes(2). Exports 24h. release_resource: dead owner only.",
+  focused: "Wait same job_id wait=45000 ms, never resubmit. Check status AND result. Review needs_input/effects before resume. read: artifact_ids [verify job_id], images=originals or changes(2). Exports 24h. Busy device: resources resource=device:<exact> wait=20000. release_resource: dead owner only.",
   title: "Jobs",
-  description: `read: reuse saved artifacts offline. Optional job_id checks that every artifact belongs to that job. Inspect images already returned by preview. Batch remaining artifact_ids (1-12) for one overview or images=originals. For changes use artifact_ids=[before,after] of equal size with images=changes. Single artifact_id accepts images=originals or overview, crop alone, or text filters line/limit, grep. Artifacts and tracked local exports expire after 24h. wait: 20000 ms (max ${MAX_WAIT_MS}), repeat with the same job_id and wait=45000 while running. Check status and result (verdict/coverage when present). status/list/cancel. resume failed/interrupted/needs_input only after inspection (force=true retries uncertain steps). metrics: RPC time/bytes, HDC, captures/images, RSS and workers. release_idle: close idle workers only. resources: reservations. release_resource(resource,owner_pid): confirmed dead owner only, reconcile effects first.`,
+  description: `read: reuse saved artifacts offline. Optional job_id checks that every artifact belongs to that job. Inspect images already returned by preview. Batch remaining artifact_ids (1-12) for one overview or images=originals. For changes use artifact_ids=[before,after] of equal size with images=changes. Single artifact_id accepts images=originals or overview, crop alone, or text filters line/limit, grep. Artifacts and tracked local exports expire after 24h. wait: 20000 ms (max ${MAX_WAIT_MS}), repeat with the same job_id and wait=45000 while running. Check status and result (verdict/coverage when present). status/list/cancel. resume failed/interrupted/needs_input only after inspection (force=true retries uncertain steps). metrics: RPC time/bytes, HDC, captures/images, RSS and workers. release_idle: close idle workers only. resources: list reservations. To wait without replay, pass resource=device:<exact connection> and wait=20000. Recheck foreground afterward. release_resource(resource,owner_pid): confirmed dead owner only, reconcile effects first.`,
   schema: z.object({
     action: z.enum(["wait", "status", "list", "cancel", "resume", "read", "resources", "release_resource", "metrics", "release_idle"]),
     resource: z.string().optional(),
@@ -82,7 +82,7 @@ export const jobTool = tool({
     grep: z.string().optional().describe("read: regex filter, e.g. 'error|ERROR'"),
   }),
   params: {
-    metrics: [], release_idle: [], resources: [], release_resource: ["resource", "owner_pid"],
+    metrics: [], release_idle: [], resources: ["resource", "wait"], release_resource: ["resource", "owner_pid"],
     wait: ["job_id", "wait"], status: ["job_id", "detail"], list: ["limit", "status"], cancel: ["job_id"],
     resume: ["job_id", "force"], read: ["artifact_id", "artifact_ids", "job_id", "crop", "images", "line", "offset", "limit", "grep"],
   },
@@ -93,7 +93,11 @@ export const jobTool = tool({
         worker_caches: (await import("../core/sessions.js")).cacheStatus() };
     }
     if (input.action === "release_idle") return (await import("../core/sessions.js")).releaseIdle();
-    if (input.action === "resources") return (await import("../core/coordination.js")).resourceStatus();
+    if (input.action === "resources") {
+      if (input.resource !== undefined) return (await import("../domains/ui-control.js")).waitForDevice(input.resource, input.wait ?? 20000, signal);
+      invariant(input.wait === undefined, "INVALID_INPUT", "Waiting requires resource=device:<exact connection>");
+      return (await import("../core/coordination.js")).resourceStatus();
+    }
     if (input.action === "release_resource") {
       invariant(input.resource && input.owner_pid, "INVALID_INPUT", "Exact resource and owner_pid required after reconciling side effects");
       return (await import("../core/coordination.js")).releaseResource(input.resource, input.owner_pid);

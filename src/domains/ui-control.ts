@@ -1,9 +1,11 @@
 import { hash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { activeControls, coordinationDirectory, reserveControl, type ControlPart } from "../core/coordination.js";
+import { setTimeout as delay } from "node:timers/promises";
+import { activeControls, coordinationDirectory, reserveControl, withResources, type ControlPart } from "../core/coordination.js";
+import { deviceWaitHint } from "../core/limits.js";
 import { processIsGone } from "../core/pid.js";
-import { invariant } from "../core/errors.js";
+import { invariant, ToolError } from "../core/errors.js";
 import { claimedDevice, hdc, shell } from "./device.js";
 
 // A single exclusive link is atomic, including if HDC disconnects halfway
@@ -34,13 +36,59 @@ export async function guardControl(target: string, name: string, input: Record<s
   if (name === "ui" && input.action === "observe" && !input.smart) return;
   if (bound.has(target) && bound.get(target) === input.session_id &&
       (name === "job:ui_frame" || name === "browser" || input.smart && (name === "ui" || name === "job:flow_replay"))) return;
-  const live = await activeControls();
-  invariant(!live.some(x => x.resource === "ui-control:" + target || x.operation === "ui.claim"),
-    "RESOURCE_BUSY", "A smart task controls this device. Use its session, or stop it before another write.");
+  const live = await activeControls(signal);
   if (!live.length) return;
+  const owner = live.find(x => x.resource === "ui-control:" + target) ?? live.find(x => x.operation === "ui.claim");
+  const resource = "device:" + target;
+  const next = deviceWaitHint(resource);
+  if (owner) {
+    const owner_alive = !processIsGone(Number(owner.pid));
+    throw new ToolError("RESOURCE_BUSY", "A smart task controls this device. Use its session or wait for it to finish.",
+      { resource, control: owner.resource, pid: owner.pid, owner_alive, ...(owner_alive && { next }) });
+  }
   const r = await shell(target, [`${free} && echo FREE`], signal, 4000);
   invariant(r.code === 0 && !r.truncated && !r.stderr.trim() && r.stdout.trim() === "FREE", "RESOURCE_BUSY",
-    "Cannot prove that this connection is independent of an active control session");
+    "Cannot prove that this connection is independent of an active control session", { resource, next });
+}
+
+/** Wait for both ordinary writers and smart control. Never queue or replay an input. */
+export async function waitForDevice(resource: string, wait: number, signal: AbortSignal) {
+  const target = /^device:([^\s\x00-\x1f]{1,256})$/.exec(resource)?.[1];
+  invariant(target && wait > 0, "INVALID_INPUT", "Use device:<exact connection> with a positive wait in ms");
+  const start = performance.now();
+  const budget = AbortSignal.any([signal, AbortSignal.timeout(wait)]);
+  const receipt = () => ({ resource, target, elapsed_ms: Math.round(performance.now() - start), action_sent: false });
+  let blocker: Record<string, unknown> | undefined;
+  try {
+    for (;;) {
+      budget.throwIfAborted();
+      try {
+        const foreground = await withResources([resource], "job.resources", async () => {
+          blocker = undefined;
+          await guardControl(target, "job", { action: "resources" }, budget);
+          const { listTargets } = await import("./device.js");
+          invariant((await listTargets(budget)).includes(target), "DEVICE_UNAVAILABLE",
+            "Original connection is unavailable. Do not substitute another device.", { resource, action_sent: false });
+          const { appControl } = await import("./device-controls.js");
+          return appControl(target, { operation: "foreground" }, budget);
+        }, budget);
+        budget.throwIfAborted();
+        return { ...foreground, ...receipt(), available: true, next: { tool: "ui", action: "observe", target },
+          hint: "Snapshot only. Confirm the intended foreground and observe again before input. Do not reuse coordinates." };
+      } catch (e) {
+        if (!(e instanceof ToolError && e.code === "RESOURCE_BUSY")) throw e;
+        blocker = e.details;
+        if (blocker?.owner_alive === false) return { ...receipt(), available: false, reason: "owner_exited", blocker,
+          hint: "Inspect effects and job resources before reconciling the dead owner's exact reservation." };
+        await delay(Math.min(600, 150 + performance.now() - start), undefined, { signal: budget });
+      }
+    }
+  } catch (e) {
+    signal.throwIfAborted();
+    if (!budget.aborted) throw e;
+    return { ...receipt(), available: false, reason: "timeout", blocker,
+      hint: "Availability or foreground unconfirmed. Inspect job resources. No input was queued." };
+  }
 }
 
 export class DeviceClaim {
