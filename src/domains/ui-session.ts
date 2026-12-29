@@ -52,6 +52,7 @@ interface Progress {
   step: number;
   next: number;
   intent: string;
+  learning?: boolean;
   signature?: string;
   flow?: string;
   flowBundle?: string;
@@ -72,7 +73,8 @@ interface SessionRequest {
 type Observation = Awaited<ReturnType<LiveVideo["observe"]>>;
 type SmartResult = { passed: boolean; effect_verified?: boolean; observation_error?: unknown; error?: { code: string } };
 type RunInput = TaskInput & { assert?: Progress["expect"]; id?: string; variables?: Record<string, string>; project?: string;
-  controlsOnly?: boolean; save_flow?: { id: string; project: string }; test_id?: string; checklist_item?: number };
+  controlsOnly?: boolean; save_flow?: { id: string; project: string }; learn_flow?: { id: string; project: string };
+  test_id?: string; checklist_item?: number };
 
 const sessions = pool<UiSession>(4);
 const valid = (condition: unknown, msg: string) => invariant(condition, "UI_CONTROL_CHANGED", msg, { action_sent: false });
@@ -107,7 +109,8 @@ class UiSession implements ViewControl {
       in_flight: inFlight, ...(running && running.started && { executing: {
         step: running.index, stage: running.stage, completed: running.progress,
       } }), reconnects: this.reconnects, ...(this.releaseUncertain && { touch_release: "unconfirmed" }), ...(this.video && { video: this.video.stats() }),
-      ...(p && { pending: { step: p.step, stage: p.stage, next: p.next, permission: p.grantStage, reconciled: !!p.resumed } }) };
+      ...(p && { pending: { step: p.step, stage: p.stage, next: p.next, permission: p.grantStage, reconciled: !!p.resumed,
+        ...(p.learning && { learning: true, resumable: false }) } }) };
   }
 
   private expire() {
@@ -135,7 +138,13 @@ class UiSession implements ViewControl {
     this.video?.view.update();
   }
 
+  requireResumable() {
+    invariant(!this.pending?.learning, "CONFLICT", "Interrupted navigation learning cannot be resumed or transferred",
+      { ...this.status(), action_sent: false }, "Inspect the current page with ui tree/find/assert, then stop this session. Never repeat completed input.");
+  }
+
   async transfer(to: Owner) {
+    this.requireResumable();
     invariant(!this.closing && this.owner !== "switching", "RESOURCE_BUSY", "Control transfer in progress");
     invariant(to !== "browser" || this.owner !== "user", "RESOURCE_BUSY", "Release phone control first");
     const evidence = to === "browser" && this.owner === "mcp" && !this.active && !this.pending
@@ -146,6 +155,11 @@ class UiSession implements ViewControl {
     const epoch = this.epoch;
     await this.active?.done;
     valid(epoch === this.epoch && !this.closing, "Control transfer superseded");
+    if (this.pending?.learning) {
+      this.owner = "paused";
+      this.pending.epoch = this.epoch;
+      this.requireResumable();
+    }
     if (this.releaseUncertain) {
       this.owner = "paused";
       this.video?.view.update();
@@ -179,6 +193,7 @@ class UiSession implements ViewControl {
   }
 
   async resume(assertion: SessionRequest["assert"], signal: AbortSignal) {
+    this.requireResumable();
     invariant(this.owner === "paused" && !this.active, "CONFLICT", "Release control before resuming");
     return this.use(signal, controller => this.reconcile(assertion, AbortSignal.any([signal, controller.signal])));
   }
@@ -355,8 +370,9 @@ class UiSession implements ViewControl {
     const target = this.claim.target, owner = browser ? "browser" : "mcp";
     invariant(this.owner === owner && !this.closing, "RESOURCE_BUSY", "Task does not own control", this.status());
     invariant(!this.releaseUncertain && !this.video?.failure, "UI_CONTROL_CHANGED", "Verify device and video before issuing input");
+    this.requireResumable();
     const intent = sha256(JSON.stringify([steps, input.assert, input.id, input.variables, input.project, input.ref, input.manual_setup,
-      input.test_id, input.checklist_item]));
+      input.test_id, input.checklist_item, !!input.learn_flow]));
     const pending = this.pending;
     if (!browser && pending) {
       invariant(pending.resumed && pending.intent === intent, "CONFLICT",
@@ -441,7 +457,7 @@ class UiSession implements ViewControl {
             pending.resumed = false;
             pending.epoch = epoch;
           } else this.pending = { epoch, stage: current.stage, step: current.index, next: current.progress,
-            intent, flow: current.flowHash, flowBundle: current.flowBundle, flowOrigin: current.flowOrigin, before: current.before, grantStage: current.grantStage,
+            intent, learning: !!input.learn_flow, flow: current.flowHash, flowBundle: current.flowBundle, flowOrigin: current.flowOrigin, before: current.before, grantStage: current.grantStage,
             signature: current.nodes && progressSignature(current.nodes),
             expect: current.expect ?? (current.index === steps.length - 1 ? input.assert : undefined) };
         }
@@ -634,6 +650,7 @@ export async function controlSession(input: SessionRequest, signal: AbortSignal)
       }
       case "resume": return s.resume(input.assert, signal);
       case "show": {
+        if (input.interactive) s.requireResumable();
         invariant(s.video && !s.video.failure, "UI_FRAME_REQUIRED", "Use observe smart=frame first");
         invariant(!input.interactive || !s.video.view.interactive, "RESOURCE_BUSY", "An interactive viewer is already open");
         return { ...s.status(), url: s.video.view.ticket(input.interactive ? "interactive" : "viewer"),

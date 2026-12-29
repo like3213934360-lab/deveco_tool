@@ -13,8 +13,8 @@ import { flowId, selectorSchema } from "./selectors.js";
 import { flowDir } from "../core/config.js";
 import { kvDelete, kvGet, kvSet } from "../core/db.js";
 import { errorResult, invariant, ToolError } from "../core/errors.js";
-import { atomicWrite, sha256 } from "../core/files.js";
-import { safeFlowDir, flowSnapshot, commitFlow } from "./flow-storage.js";
+import { validNavigation } from "./flow-safety.js";
+import { flowProject, safeFlowDir, flowSnapshot, commitFlow } from "./flow-storage.js";
 import { deviceScreen, launch } from "./device.js";
 import { acceptAgreements, automaticActions, automaticResult, act, center, describe, destinationObserved, dumpTree, listWindows, select, selectorEvidence, resolveActionTargets, singleKey, waitFor, type Action, type ActionObservation, type Selector, type UiNode } from "./ui.js";
 
@@ -46,8 +46,10 @@ const stepSchema = z.strictObject({
   gesture: z.strictObject({ fromXPercent: percent, fromYPercent: percent, toXPercent: percent, toYPercent: percent, velocity }).optional(),
   direction: z.number().int().min(0).max(3).optional(),
 });
+const navigationHash = z.string().regex(/^[a-f0-9]{64}$/);
 const flowSchema = z.strictObject({
   version: z.literal(2),
+  navigation: z.strictObject({ anchors: z.array(navigationHash).min(1).max(30), destination: navigationHash }).optional(),
   id: z.string().regex(flowId),
   name: z.string(),
   app: z.strictObject({ bundleName: z.string().min(1), module: z.string().min(1), ability: z.string().min(1) }),
@@ -107,9 +109,13 @@ export function requireFlowVariables(flow: Flow, values: Record<string, string> 
     `Flow ${flow.id} variables do not match its inputs`, { missing, unknown, variables: Object.keys(flow.variables) });
 }
 
+// A missing project can still own a draft. Never create directories during a lookup.
+function existingFlowDir(project: string) {
+  return fs.existsSync(project) ? safeFlowDir(project) : flowDir(project);
+}
 function flowFile(project: string, id: string) {
   invariant(flowId.test(id), "INVALID_INPUT", "Flow id must be lowercase letters, digits, - or _");
-  return path.join(flowDir(project), `${id}.json`);
+  return path.join(existingFlowDir(project), `${id}.json`);
 }
 export function selectorSlots(flow: Flow) {
   return [
@@ -145,6 +151,7 @@ function normalizeTextSelectors(raw: unknown) {
 export function validateFlow(raw: unknown, id: string) {
   const flow = flowSchema.parse(raw);
   invariant(flow.id === id, "FLOW_INVALID", "File name must match the flow id");
+  invariant(!flow.navigation || validNavigation(flow), "FLOW_INVALID", "Invalid navigation constraints or control evidence");
   for (const { selectors } of selectorSlots(flow)) for (const s of selectors) if (s) validateSelector(s);
   return flow;
 }
@@ -217,12 +224,14 @@ function loadFlow(project: string, id: string, preview = false) {
   const file = flowFile(project, id);
   let raw: unknown;
   try {
-    const source = fs.readFileSync(file, "utf8");
-    raw = JSON.parse(source);
+    const snapshot = flowSnapshot(path.dirname(file), id);
+    invariant(snapshot, "NOT_FOUND", "Flow " + id + " not found", { file });
+    raw = JSON.parse(snapshot.source);
     const converted = normalizeTextSelectors(raw);
     const flow = validateFlow(raw, id);
-    return { flow, converted, sha256: sha256(source) };
+    return { flow, converted, sha256: snapshot.sha256 };
   } catch (error) {
+    if (error instanceof ToolError && error.code === "NOT_FOUND") throw error;
     if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new ToolError("NOT_FOUND", `Flow ${id} not found`, { file });
     // A hand-edited or truncated file: say which one and what to do, not a raw parser message.
     const detail = error instanceof z.ZodError ? z.prettifyError(error) : error instanceof SyntaxError ? "Invalid JSON" : (error as Error).message;
@@ -256,8 +265,11 @@ function requireAppSelectors(flow: Flow) {
 }
 
 export function deleteFlow(project: string, id: string) {
-  readFlow(project, id);
-  fs.rmSync(flowFile(project, id));
+  const dir = safeFlowDir(project);
+  const original = loadFlow(project, id);
+  invariant(safeFlowDir(project) === dir && flowSnapshot(dir, id)?.sha256 === original.sha256,
+    "CONFLICT", "Flow changed before deletion", { id });
+  fs.unlinkSync(path.join(dir, id + ".json"));
   return { deleted: id };
 }
 
@@ -301,7 +313,7 @@ async function scopeMatches(target: string, bundle: string, step: Step, nodes: U
 
 export async function checkFlows(project: string, options: { id?: string; target?: string; limit?: number; offset?: number; variables?: Record<string, string> }, signal: AbortSignal) {
   invariant(options.id || !options.target && !options.variables, "INVALID_INPUT", "Live checks and variable checks need a single saved flow id");
-  const dir = flowDir(project);
+  const dir = existingFlowDir(project);
   const ids = options.id ? [options.id] : fs.existsSync(dir) ? fs.readdirSync(dir, { withFileTypes: true })
     .filter(f => f.isFile() && f.name.endsWith(".json")).map(f => f.name.slice(0, -5)).sort() : [];
   const results = [];
@@ -329,7 +341,7 @@ export async function checkFlows(project: string, options: { id?: string; target
     const unknown = Object.keys(options.variables ?? {}).filter(name => !Object.hasOwn(flow.variables, name));
     let current;
     if (options.target) {
-      const tree = await dumpTree(options.target, signal, { bundle: flow.app.bundleName });
+      const tree = await dumpTree(options.target, signal, flow.navigation ? {} : { bundle: flow.app.bundleName });
       const step = flow.steps[0], first = step?.selector;
       const front = focusedWindow(tree), bundle = flow.app.bundleName;
       const foreground = !!front && front.bundle === bundle;
@@ -340,13 +352,24 @@ export async function checkFlows(project: string, options: { id?: string; target
       });
       const scopeVerified = !step || await scopeMatches(options.target, bundle, step, tree, signal);
       const destination = flow.assert && destinationObserved(tree, flow.assert, bundle);
-      const ready = foreground && scopeVerified && !missing.length && !unknown.length && !requires?.includes(false) &&
+      let navigationVerified;
+      if (flow.navigation) {
+        try {
+          (await import("./flow-learning.js")).verifyNavigation(flow, tree, destination ? undefined : 0);
+          navigationVerified = true;
+        } catch (error) {
+          if (!(error instanceof ToolError && error.code === "FLOW_PRECONDITION_FAILED")) throw error;
+          navigationVerified = false;
+        }
+      }
+      const ready = foreground && scopeVerified && navigationVerified !== false && !missing.length && !unknown.length && !requires?.includes(false) &&
         (!destination || flow.steps.every(s => /^(wait|assert)/.test(s.action))) &&
         (step ? !!first && matchesBundle(first, bundle) && !!matched && (step.action.endsWith("Hidden") ? matched.length === 0 :
           matched.length === 1 && matched[0]!.window === front.window && (/^(wait|assert)/.test(step.action) || usable(matched[0]!))) : !!destination);
       current = { scope: "current screen before any restart", matches: matched?.length,
         covered: first && select(tree, { ...first, state: "covered" }).length, evidence: first && selectorEvidence(tree, first),
-        foreground, requires, ready, destination_satisfied: destination, ...(step?.scope && { scope_verified: scopeVerified }) };
+        foreground, requires, ready, destination_satisfied: destination && navigationVerified !== false,
+        navigation_verified: navigationVerified, ...(step?.scope && { scope_verified: scopeVerified }) };
     }
     results.push({ id, valid: true, start: flow.start.mode, steps: flow.steps.length, required, missing, unknown,
       converted_exact: converted, requires: flow.requires?.length ?? 0, warnings, current });
@@ -357,8 +380,12 @@ export async function checkFlows(project: string, options: { id?: string; target
     scope: "Syntax, selectors and declared inputs. No actions, restart or file writes. Check data prerequisites separately.", flows: results };
 }
 
-export async function writeFlow(project: string, flow: Flow) {
-  await atomicWrite(flowFile(project, flow.id), JSON.stringify(flowSchema.parse(flow), null, 2) + "\n");
+export async function writeFlow(project: string, flow: Flow, options: { createOnly?: boolean; signal?: AbortSignal } = {}) {
+  const checked = validateFlow(flow, flow.id);
+  if (!options.createOnly) fs.mkdirSync(project, { recursive: true });
+  const dir = safeFlowDir(project);
+  const original = options.createOnly ? undefined : flowSnapshot(dir, flow.id);
+  await commitFlow(dir, flow.id, JSON.stringify(checked, null, 2) + "\n", options.signal, original);
 }
 interface FlowSummary {
   id: string; name?: string; bundle?: string; steps?: number; variables?: string[]; has_assert?: boolean;
@@ -406,7 +433,7 @@ function rankFlow(flow: Flow, tokens: Set<string>, query: string) {
 }
 
 export function matchFlows(project: string, query?: string, limit?: number, bundle?: string, offset = 0) {
-  const dir = flowDir(project);
+  const dir = existingFlowDir(project);
   const flows: FlowSummary[] = [];
   const tokens = query ? terms(query, true) : undefined;
   const invalid: string[] = [];
@@ -478,9 +505,9 @@ async function draft(target: string) {
 
 async function projectDrafts(project: string) {
   const { kvEntries } = await import("../core/db.js");
-  const prefix = "recording:";
+  const prefix = "recording:", owner = flowProject(project);
   return (await kvEntries(prefix)).map(r => parseDraft(r.value, r.key.slice(prefix.length)))
-    .filter(d => path.resolve(d.project) === path.resolve(project)).map(d => d.read());
+    .filter(d => flowProject(d.project) === owner).map(d => d.read());
 }
 export async function listDrafts(project: string) {
   return (await projectDrafts(project)).map(d => ({ id: d.flow.id, name: d.flow.name, target: d.target,
@@ -495,12 +522,21 @@ export async function showFlow(project: string, id: string) {
   return { ...flow, status: "draft", target, next: "ui_flow stop with final assert, or discard=true" };
 }
 
+export async function requireNewFlow(project: string, id: string, target?: string) {
+  project = flowProject(project);
+  const file = flowFile(project, id);
+  invariant(!(await listDrafts(project)).some(d => d.id === id && d.target !== target) && !fs.lstatSync(file, { throwIfNoEntry: false }),
+    "CONFLICT", "Flow ID already belongs to a file or recording. Inspect it or choose a different ID.", { id });
+  return project;
+}
+
 export async function startRecording(project: string, target: string, id: string, name: string, app: Flow["app"]) {
   const open = await draft(target);
   // Drafts survive server restarts: say whose it is, so a forgotten one can be dealt with.
   invariant(!open, "CONFLICT", `A recording is already active on ${target}`,
     open ? { flow: open.flow.id, project: open.project, steps: open.flow.steps.length, started: new Date(open.started).toISOString() } : undefined,
     "Finish it with ui_flow action=stop (project of that recording, with an assert) or drop it with discard=true");
+  project = await requireNewFlow(project, id);
   const flow = newFlow(id, name, app);
   await kvSet(`recording:${target}`, JSON.stringify({ project, target, flow, started: Date.now() } satisfies Draft));
   return { recording: id, target, note: "Perform steps with ui act (selector-based actions are recorded). Finish with ui_flow action=stop and an assert." };
@@ -588,26 +624,27 @@ export async function recordActions(current: Draft | undefined, executed: Execut
 }
 
 type FinalAssertion = { visible?: Selector; hidden?: Selector; timeout_ms?: number };
-async function finishFlow(project: string, flow: Flow, assertion: FinalAssertion) {
+async function finishFlow(project: string, flow: Flow, assertion: FinalAssertion, signal?: AbortSignal) {
   flow.assert = { visible: assertion.visible, hidden: assertion.hidden, timeoutMs: assertion.timeout_ms ?? 5000 };
-  await writeFlow(project, flow);
+  await writeFlow(project, flow, { createOnly: true, signal });
   return { saved: flow.id, steps: flow.steps.length, variables: Object.keys(flow.variables), file: flowFile(project, flow.id) };
 }
 
 export async function saveExecutedFlow(project: string, id: string, name: string, app: Flow["app"], executed: ExecutedStep[],
-  assertion: FinalAssertion, screen: { w: number; h: number } | undefined) {
+  assertion: FinalAssertion, screen: { w: number; h: number } | undefined, signal?: AbortSignal) {
   flowFile(project, id);
   invariant(executed.length, "INVALID_INPUT", "Recording has no steps");
   const flow = newFlow(id, name, app);
   appendActions(flow, executed, screen);
-  return finishFlow(project, flow, assertion);
+  const owner = await requireNewFlow(project, id);
+  return finishFlow(owner, flow, assertion, signal);
 }
 
 export async function stopRecording(target: string, options: { project: string; assert?: FinalAssertion; discard?: boolean }, signal?: AbortSignal) {
   const raw = await kvGet(`recording:${target}`);
   invariant(raw !== undefined, "NOT_FOUND", `No active recording on ${target}`);
   const current = parseDraft(raw, target);
-  invariant(options.project && path.resolve(options.project) === path.resolve(current.project), "INVALID_INPUT",
+  invariant(options.project && flowProject(options.project) === flowProject(current.project), "INVALID_INPUT",
     `The recording on ${target} belongs to ${current.project}`,
     { flow: current.flow.id, project: current.project }, "Pass the project of the recording to save or discard it");
   if (options.discard) {
@@ -618,11 +655,13 @@ export async function stopRecording(target: string, options: { project: string; 
     undefined, "The assert proves the flow reached its goal, e.g. {visible:{text:'订单已提交'}}");
   const { flow } = current.read();
   invariant(flow.steps.length > 0, "INVALID_INPUT", "Recording has no steps");
+  const owner = await requireNewFlow(current.project, flow.id, target);
   const selector = (options.assert.visible ?? options.assert.hidden)!;
   const verdict = await waitFor(target, selector, options.assert.visible ? "visible" : "hidden", options.assert.timeout_ms ?? 5000, signal);
   invariant(verdict.passed, "ASSERTION_FAILED", "Final assert failed on the current screen; the flow was not saved", { matches: verdict.matches, evidence: verdict.evidence },
     "Reach the goal state first, or fix the assert selector");
-  const saved = await finishFlow(current.project, flow, options.assert);
+  invariant(flowProject(current.project) === owner, "CONFLICT", "Recording project changed before saving");
+  const saved = await finishFlow(owner, flow, options.assert, signal);
   await kvDelete(`recording:${target}`);
   return saved;
 }
@@ -649,14 +688,16 @@ export async function replayFlow(project: string, id: string, target: string, va
       current.flowHash = original;
       current.recordedPoints = flow.steps.some(s => !s.selector && !!s.point || !!s.gesture && (!s.selector || !s.endSelector));
     }
-    const frame: ActionObservation = { manualSetup: options.manualSetup, captureAfter: !!current };
+    const navigation = flow.navigation ? (await import("./flow-learning.js")).verifyNavigation : undefined;
+    invariant(!navigation || !current?.input.grant, "CONFLICT", "Learned navigation cannot grant permissions", { action_sent: false });
+    const frame: ActionObservation = { manualSetup: navigation ? true : options.manualSetup, captureAfter: !!current };
     // Standalone flows can intentionally cross apps. Unqualified selectors and
     // recorded coordinates always belong to the original app.
-    const scoped = (s: Selector): Selector => current && !s.bundle ? { ...s, bundle: flow.app.bundleName } : s;
+    const scoped = (s: Selector): Selector => (current || navigation) && !s.bundle ? { ...s, bundle: flow.app.bundleName } : s;
     const wait = async (selector: Selector, state: "visible" | "hidden", timeout: number, alternates?: Selector[]) => {
       if (current) current.flowBundle = scoped(selector).bundle;
       const verdict = await waitFor(target, selector, state, timeout, signal,
-        { autoAccept: true, foregroundBundle: current?.flowBundle, observation: frame, alternates: options.repair ? alternates : undefined });
+        { autoAccept: true, foregroundBundle: current?.flowBundle ?? (navigation ? flow.app.bundleName : undefined), observation: frame, alternates: options.repair ? alternates : undefined });
       accepted.push(...automaticActions(verdict));
       return verdict;
     };
@@ -704,6 +745,14 @@ export async function replayFlow(project: string, id: string, target: string, va
       const visible = await wait({ bundle: flow.app.bundleName }, "visible", 10000);
       invariant(visible.passed, "UI_NOT_FOUND", "Flow app did not appear", { bundle: flow.app.bundleName });
     }
+    if (navigation && !current?.resumeAt) {
+      const first = frame.nodes ??= await dumpTree(target, signal);
+      if (select(first, flow.requires![1]!.hidden!).length) {
+        navigation(flow, first);
+        throw new ToolError("FLOW_PRECONDITION_FAILED", "Learned destination already visible. Do not repeat input.",
+          { already_satisfied: true, action_sent: false });
+      }
+    }
     const check = async (g: z.infer<typeof condition>) => wait((g.visible ?? g.hidden)!, g.visible ? "visible" : "hidden", g.timeoutMs ?? 5000);
     for (const [index, guard] of (current?.resumeAt ? [] : flow.requires ?? []).entries()) {
       const verdict = await check(guard);
@@ -744,6 +793,7 @@ export async function replayFlow(project: string, id: string, target: string, va
           }
           invariant(verdict.passed, "ASSERTION_FAILED", `${step.id} ${step.action} failed`, { matches: verdict.matches, evidence: verdict.evidence });
           await checkScope(step);
+          navigation?.(flow, frame.nodes!, position);
           completedStep(frame.nodes, true);
           results.push({ step: step.id, ok: true });
           continue;
@@ -751,6 +801,8 @@ export async function replayFlow(project: string, id: string, target: string, va
         let xy: { x: number; y: number } | undefined, end: { x: number; y: number } | undefined;
         const endSelector = step.endSelector;
         if (step.selector || endSelector) {
+          // Previous assertions and waits may have observed a different screen using the same key.
+          if (navigation) delete frame.nodes;
           const candidates = step.selector ? [step.selector, ...(options.repair ? step.alternates ?? [] : [])].map(scoped) : [];
           const { hit, index, end: destination } = await resolveActionTargets(target, frame, accepted, candidates, endSelector && scoped(endSelector), timeout, signal);
           if (hit) xy = center(hit);
@@ -804,6 +856,7 @@ export async function replayFlow(project: string, id: string, target: string, va
           checkStart(!!origin[0]);
           if (current) current.flowOrigin = origin;
         }
+        navigation?.(flow, frame.nodes!, position);
         const performed = await act(target, build(), signal, false, frame);
         dispatched = true;
         accepted.push(...automaticActions(performed));
@@ -824,7 +877,7 @@ export async function replayFlow(project: string, id: string, target: string, va
         results.push({ step: step.id, ok: completed, detail: cause.message });
         // Use the observation that failed selection, never issue another device read on error.
         const observation = completed ? { observation_error: cause.details?.observation_error ?? (cause.code === "ASSERTION_FAILED" ? undefined : cause) }
-          : frame.nodes ? { visible: frame.nodes.filter(n => n.text && !n.covered_by && n.bundle === flow.app.bundleName).slice(0, 20).map(describe) } : {};
+          : frame.nodes && !navigation ? { visible: frame.nodes.filter(n => n.text && !n.covered_by && n.bundle === flow.app.bundleName).slice(0, 20).map(describe) } : {};
         throw new ToolError("FLOW_STEP_FAILED", `Flow ${id} failed at ${step.id}`, {
           results, cause, failed_step: step.id, action_completed: completed,
           ...(current && { stopped_at: position + Number(completed), completed_steps: current.progress }), ...automaticResult(accepted), ...observation,
@@ -840,6 +893,15 @@ export async function replayFlow(project: string, id: string, target: string, va
       if (verdict.alternate) {
         flow.assert.visible = promote(selector!, flow.assert.alternates!, verdict.alternate);
         repaired = true;
+      }
+      if (navigation && verdict.passed) {
+        try { navigation(flow, frame.nodes!); }
+        catch (error) {
+          if (!(error instanceof ToolError)) throw error;
+          const sent = flow.steps.slice(current?.resumeAt ?? 0).some(step => step.action === "tap");
+          throw new ToolError(error.code, error.message, { ...error.details, step: "destination", action_sent: sent,
+            completed_steps: results.length, effect_verified: false }, "Inspect the destination without repeating the completed actions.");
+        }
       }
       const already = origin?.[verdict.alternate ?? 0] === true;
       assertion = already ? { ...verdict, already_satisfied: true } : verdict;

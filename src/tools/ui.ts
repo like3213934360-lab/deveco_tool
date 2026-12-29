@@ -558,10 +558,11 @@ export const uiTool = tool({
         invariant(!binding || !recording, "CONFLICT", "Complete the active flow recording before a linked test");
         if (input.steps || input.smart) {
           let app;
+          const saveProject = input.save_flow && await flows.requireNewFlow(input.save_flow.project, input.save_flow.id);
           const save = input.save_flow ?? input.learn_flow;
           if (save) {
             const { inspectProject, deviceAbility } = await import("../domains/project.js");
-            const project = inspectProject(save.project);
+            const project = inspectProject(saveProject ?? save.project);
             invariant(project.bundleName, "PROJECT_INVALID", "bundleName missing");
             app = { bundleName: project.bundleName, ...await deviceAbility(project, target, ctx.signal, save.module) };
           }
@@ -588,9 +589,9 @@ export const uiTool = tool({
           try {
             recorded = await flows.recordActions(recording, executed, readScreen);
             if (result.passed && input.save_flow && app) {
-              const { project, id, name } = input.save_flow;
+              const { id, name } = input.save_flow;
               const screen = executed.some(e => flows.recordsCoordinates(e.action, e.selector)) ? await readScreen() : undefined;
-              saved = await flows.saveExecutedFlow(project, id, name ?? id, app, executed, input.assert!, screen);
+              saved = await flows.saveExecutedFlow(saveProject!, id, name ?? id, app, executed, input.assert!, screen, ctx.signal);
             }
           } catch (error) {
             ctx.signal.throwIfAborted();
@@ -612,6 +613,8 @@ export const uiTool = tool({
             ...("cpu_error" in profile && { passed: false, hint: "CPU capture failed. Inspect the executed steps before retrying." }),
             ...(!result.passed ? { hint: "test_error" in result && result.test_error
               ? "Inspect test_error, action_sent and progress. Use test_finish preview=true for saved steps. Do not repeat input to recover evidence."
+              : learned && "pending" in result && result.pending
+              ? "Learning interrupted. Inspect the current page with ui tree/find/assert, then stop this session. Do not resume or repeat completed input."
               : learned && result.action_sent === false && result.failed_step !== undefined
               ? "No input sent. Check the focused UITest tree. ArkUI .id() is key; id is a separate UITest attribute. Use only a unique stable control and inspect any blocker."
               : input.assert?.hidden && result.assert && !result.error && !result.observation_error

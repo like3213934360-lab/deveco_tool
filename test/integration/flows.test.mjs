@@ -142,6 +142,7 @@ async function tapFlow(goal) {
   flows.device.shell = (command, signal) => {
     const ok = stdout => ({ code: 0, stdout, stderr: "" });
     if (command.startsWith("ln -sT ")) return ok("CLAIMED");
+    if (command.endsWith(" && date +%s%3N")) return ok(String(Date.now()));
     if (command.includes("echo RELEASED")) {
       if (state.release) {
         state.waiting.resolve();
@@ -155,6 +156,7 @@ async function tapFlow(goal) {
       return ok("WindowName DisplayId Pid WinId Type\n" + state.windowRow + "\nFocus window: 1");
     if (command === "aa dump -l" && state.ability)
       return ok("AbilityRecord ID #1\nstate #FOREGROUND\napp name [" + state.bundle + "]\nmain name [" + state.ability + "]");
+    if (/^uitest uiInput click [0-9]+ [0-9]+$/.test(command)) { state.taps++; state.onTap?.(); return ok("No Error"); }
     assert.match(command, /dumpLayout/);
     const click = command.includes("uiInput click");
     if (click) { state.taps++; state.onTap?.(); }
@@ -829,7 +831,10 @@ test("learning needs two independent visits in one task and creates a guarded, d
   assert.equal(replay.result?.effect_verified, true, JSON.stringify(replay));
   assert.equal(state.taps, 1);
   state.taps = 0;
-  const reused = await visit({ id: "new-name" });
+  const reused = await visit({ id: "new-name" }, {
+    steps: [{ op: "click", selector: { key: "Go", bundle: state.bundle }, timeout_ms: 500 }],
+    assert: { visible: { key: "Done", bundle: state.bundle }, timeout_ms: 600 },
+  });
   assert.equal(reused.learned_flow.status, "existing");
   assert.equal(reused.learned_flow.id, "go-done");
   assert.equal(fs.existsSync(path.join(path.dirname(file), "new-name.json")), false);
@@ -870,7 +875,8 @@ test("live labels, ambiguous keys, original pages and concurrent writers are che
   const visit = ids => flows.invokeTool("ui", navigation(project, ids), signal);
   const tree = (key, extra = {}) => ({ attributes: { key, type: "Button", bundleName: state.bundle, focused: true,
     windowId: "1", bounds: "[0,0][400,800]", ...extra } });
-  for (const danger of [{ text: "确认支付" }, { checkable: true }, { type: "Toggle" }]) {
+  for (const danger of [{ text: "确认支付" }, { checkable: true }, { type: "Toggle" }, { clickable: false },
+    { text: "Next", description: "Next", accessibilityText: "Delete" }, { text: "Next", content: "提交" }]) {
     state.tree = () => tree("Go", danger);
     const refused = await visit();
     assert.equal(refused.action_sent, false);
@@ -1060,4 +1066,268 @@ test("ambiguous destination evidence never records a candidate or authorizes a r
   } finally {
     if (result.session_id) await flows.invokeTool("ui", { action: "session", session_op: "stop", session_id: result.session_id }, signal);
   }
+});
+
+test("learned navigation guards the actual button, page and destination without storing labels", async () => {
+  const { project, state, write } = await tapFlow("Done"), signal = AbortSignal.timeout(9000);
+  const id = "go-done", file = path.join(project, ".arkpilot/flows", id + ".json");
+  const image = { attributes: { type: "Image", key: "Go", clickable: false, bounds: "[0,0][100,100]" } };
+  let label = "确认支付", source = "first-private-page", destination = "last-private-page";
+  state.tree = count => ({
+    attributes: { type: "Button", pagePath: count ? destination : source, bounds: "[0,0][400,800]", windowId: 1,
+      clickable: true, bundleName: state.bundle, focused: true, ...(count && { key: "Done" }) },
+    children: count ? [] : [image, { attributes: { type: "Text", text: label, bounds: "[150,0][300,100]" } }],
+  });
+  const visit = ids => flows.invokeTool("ui", navigation(project, ids), signal);
+  const refused = await visit();
+  assert.equal(refused.error?.code, "FLOW_PRECONDITION_FAILED");
+  assert.equal(refused.action_sent, false);
+  assert.equal(state.taps, 0);
+  label = "private-label";
+  const { task_id, candidate_id } = (await visit()).learned_flow;
+  state.taps = 0;
+  assert.equal((await visit({ task_id, candidate_id })).learned_flow.status, "saved");
+  const saved = flows.readFlow(project, id);
+  assert.equal(saved.navigation.anchors.length, 1);
+  assert.match(saved.navigation.destination, /^[a-f0-9]{64}$/);
+  assert.doesNotMatch(fs.readFileSync(file, "utf8"), /private-label|private-page|确认支付|windowId|task_id|candidate_id/);
+  const replay = () => flows.replayFlow(project, id, "test", {}, {}, signal, () => {});
+  const inspect = async () => (await flows.checkFlows(project, { target: "test", id }, signal)).flows[0].current;
+  assert.equal((await inspect()).destination_satisfied, true);
+  await assert.rejects(replay(), e => e.code === "FLOW_PRECONDITION_FAILED" && e.details.already_satisfied);
+  destination = "unrelated-page";
+  assert.equal((await inspect()).destination_satisfied, false);
+  await assert.rejects(replay(), e => e.code === "FLOW_PRECONDITION_FAILED" && !e.details.already_satisfied);
+  await assert.rejects(visit(), { code: "FLOW_PRECONDITION_FAILED" });
+  assert.equal(state.taps, 1);
+  destination = "last-private-page";
+  state.taps = 0;
+  label = "删除";
+  assert.equal((await inspect()).navigation_verified, false);
+  await assert.rejects(replay(), e => e.details.cause.code === "FLOW_PRECONDITION_FAILED" && !JSON.stringify(e).includes("删除"));
+  assert.equal(state.taps, 0);
+  label = "private-label";
+  source = "other-private-page";
+  assert.equal((await inspect()).ready, false);
+  await assert.rejects(replay(), e => e.details.cause.code === "FLOW_PRECONDITION_FAILED");
+  assert.equal(state.taps, 0);
+  source = "first-private-page";
+  assert.equal((await inspect()).navigation_verified, true);
+  // The first frame satisfies both prerequisites, but the action has since changed.
+  const tree = state.tree;
+  let reads = 0;
+  state.tree = n => { if (++reads === 2) label = "提交"; return tree(n); };
+  await assert.rejects(replay(), e => e.details.cause.code === "FLOW_PRECONDITION_FAILED");
+  assert.equal(state.taps, 0);
+  state.tree = tree;
+  label = "private-label";
+  destination = "different-outcome";
+  await assert.rejects(replay(), e => e.code === "FLOW_PRECONDITION_FAILED" && e.details.step === "destination" &&
+    e.details.action_sent && e.details.completed_steps === 1 && e.details.effect_verified === false);
+  assert.equal(state.taps, 1);
+  for (const patch of [
+    { requires: undefined }, { start: { mode: "restart" } }, { navigation: { ...saved.navigation, anchors: [] } },
+    { steps: [{ ...saved.steps[0], action: "input", value: "do-not-send" }] },
+    { steps: [{ ...saved.steps[0], alternates: [{ key: "Other" }] }] },
+  ]) {
+    write(".arkpilot/flows/" + id + ".json", { ...saved, ...patch });
+    await assert.rejects(replay(), { code: "FLOW_INVALID" });
+  }
+  assert.equal(state.taps, 1);
+  // A separate explicitly authored business flow has no implicit navigation policy.
+  state.taps = 0;
+  label = "删除";
+  assert.equal((await flows.replayFlow(project, "tap", "test", {}, { manualSetup: true }, signal, () => {})).passed, true);
+  assert.equal(state.taps, 1);
+});
+
+test("every learned tap rechecks live evidence, including later steps of a smart replay", async () => {
+  const { project, state } = await tapFlow("Done"), signal = AbortSignal.timeout(5500);
+  const target = "fixture:1", id = "go-done";
+  let warning = false;
+  state.tree = n => ({ attributes: { key: ["Go", "Next", "Done"][n], type: "Button", bundleName: state.bundle,
+    text: n === 1 && warning ? "Delete" : "page", windowId: 1, focused: true, bounds: "[0,0][400,800]" } });
+  const visit = ids => flows.invokeTool("ui", { ...navigation(project, ids), target, steps: [
+    { op: "click", selector: { key: "Go" } }, { op: "click", selector: { key: "Next" } },
+  ] }, signal);
+  const { task_id, candidate_id } = (await visit()).learned_flow;
+  state.taps = 0;
+  assert.equal((await visit({ task_id, candidate_id })).learned_flow.status, "saved");
+  state.taps = 0;
+  warning = true;
+  const replay = await flows.invokeTool("ui_flow", { action: "replay", project, id, target, smart: "auto", wait: 3000 }, signal);
+  try {
+    assert.equal(replay.status, "failed", JSON.stringify(replay));
+    assert.equal(replay.error.details.action_sent, true);
+    assert.equal(replay.error.details.progress.completed, 1);
+    assert.equal(state.taps, 1);
+  } finally {
+    const session_id = replay.error?.details.session_id;
+    if (session_id) await flows.invokeTool("ui", { action: "session", session_op: "stop", session_id }, signal);
+  }
+});
+
+test("interrupted learning allows independent reads and stop, never an unguarded resume", async () => {
+  const { project, state } = await tapFlow("Done"), signal = AbortSignal.timeout(5000);
+  const request = navigation(project);
+  request.assert.visible.key = "Unreached";
+  const result = await flows.invokeTool("ui", request, signal);
+  const session_id = result.session_id;
+  try {
+    assert.equal(result.pending?.resumable, false);
+    assert.match(result.hint, /Do not resume/);
+    const call = args => flows.invokeTool("ui", { session_id, ...args }, signal);
+    for (const session_op of ["resume", "takeover"]) await assert.rejects(call({ action: "session", session_op }), { code: "CONFLICT" });
+    await assert.rejects(call({ action: "session", session_op: "show", interactive: true }), { code: "CONFLICT" });
+    const { learn_flow, ...ordinary } = request;
+    await assert.rejects(call(ordinary), { code: "RESOURCE_BUSY" });
+    const proof = await call({ action: "assert", visible: { key: "Done" }, timeout_ms: 200 });
+    assert.equal(proof.passed, true);
+    assert.equal(proof.action_sent, false);
+    assert.equal(state.taps, 1);
+    assert.equal(fs.existsSync(path.join(project, ".arkpilot/flows/go-done.json")), false);
+  } finally {
+    if (session_id) await flows.invokeTool("ui", { action: "session", session_op: "stop", session_id }, signal);
+  }
+});
+
+async function recordOneVisit(project, target, id) {
+  await flows.startRecording(project, target, id, "draft", loginFlow.app);
+  const selector = { key: "Go" };
+  const recording = await flows.prepareRecording(target, [{ op: "click", selector }], false);
+  await flows.recordActions(recording, [{ action: { action: "click", x: 12, y: 15 }, selector }],
+    async () => assert.fail("selector recording needs no display size"));
+}
+
+test("aliased projects share recording ownership and cannot replace files created during recording", async () => {
+  const { project, state, write } = await tapFlow("Done"), signal = AbortSignal.timeout(5000);
+  const alias = project + "-alias", target = "alias-recorder", id = "go-done";
+  fs.symlinkSync(project, alias, "junction");
+  await recordOneVisit(alias, target, id);
+  try {
+    const draftKey = "recording:" + target;
+    const original = JSON.parse(await flows.kvGet(draftKey));
+    assert.equal(original.project, fs.realpathSync(project));
+    // Old drafts may still name the alias as their project root.
+    await flows.kvSet(draftKey, JSON.stringify({ ...original, project: alias }));
+    assert.equal((await flows.listDrafts(project))[0].id, id);
+    await assert.rejects(flows.startRecording(project, "second-recorder", id, "name", loginFlow.app), { code: "CONFLICT" });
+    const { learn_flow, ...explicit } = navigation(project);
+    await assert.rejects(flows.invokeTool("ui", { ...explicit, learn_flow }, signal), { code: "CONFLICT" });
+    await assert.rejects(flows.invokeTool("ui", { ...explicit, save_flow: { project, id } }, signal), { code: "CONFLICT" });
+    assert.equal(state.taps, 0);
+    const theirs = { user: "unchanged" };
+    write(".arkpilot/flows/" + id + ".json", theirs);
+    await assert.rejects(flows.stopRecording(target, { project, assert: { visible: { key: "Go" } } }, signal), { code: "CONFLICT" });
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(alias, ".arkpilot/flows", id + ".json"), "utf8")), theirs);
+    assert.equal((await flows.listDrafts(alias)).length, 1);
+  } finally {
+    await flows.stopRecording(target, { project, discard: true });
+  }
+  assert.equal((await flows.listDrafts(project)).length, 0);
+});
+
+test("explicit save through an intentional project alias creates once, then refuses every conflicting ID before input", async () => {
+  const { project, state } = await tapFlow("Done"), signal = AbortSignal.timeout(6000);
+  const alias = project + "-alias", id = "new-route";
+  fs.symlinkSync(project, alias, "junction");
+  const { learn_flow, ...steps } = navigation(project);
+  const save = () => flows.invokeTool("ui", { ...steps, save_flow: { project: alias, id } }, signal);
+  const result = await save();
+  assert.equal(result.saved_flow.saved, id);
+  assert.equal(state.taps, 1);
+  assert.equal(flows.readFlow(project, id).navigation, undefined);
+  state.taps = 0;
+  await assert.rejects(save(), { code: "CONFLICT" });
+  await assert.rejects(flows.startRecording(project, "new-recorder", id, id, loginFlow.app), { code: "CONFLICT" });
+  await assert.rejects(flows.invokeTool("ui", { ...steps, learn_flow: { ...learn_flow, id } }, signal), { code: "CONFLICT" });
+  assert.equal(state.taps, 0);
+  assert.deepEqual(flows.deleteFlow(alias, id), { deleted: id });
+  assert.equal(fs.existsSync(path.join(project, ".arkpilot/flows", id + ".json")), false);
+});
+
+test("a link below the project root cannot redirect save, stop, learning, repair or deletion", async () => {
+  for (const part of [".arkpilot", ".arkpilot/flows"]) {
+    const { project, state } = await tapFlow("Done"), signal = AbortSignal.timeout(5000);
+    const target = "link-recorder", dir = path.join(project, part), elsewhere = project + "-external";
+    const saved = flows.readFlow(project, "tap");
+    await recordOneVisit(project, target, "unfinished");
+    try {
+      fs.renameSync(dir, elsewhere);
+      fs.symlinkSync(elsewhere, dir, "junction");
+      const externalFlows = part === ".arkpilot" ? path.join(elsewhere, "flows") : elsewhere;
+      const original = fs.readFileSync(path.join(externalFlows, "tap.json"));
+      const { learn_flow, ...request } = navigation(project);
+      await assert.rejects(flows.invokeTool("ui", { ...request, learn_flow }, signal), { code: "CONFLICT" });
+      await assert.rejects(flows.invokeTool("ui", { ...request, save_flow: { project, id: "new-route" } }, signal), { code: "CONFLICT" });
+      await assert.rejects(flows.writeFlow(project, { ...saved, name: "must-not-write" }), { code: "CONFLICT" });
+      await assert.rejects(flows.stopRecording(target, { project, assert: { visible: { key: "Go" } } }, signal), { code: "CONFLICT" });
+      await assert.rejects(flows.replayFlow(project, "tap", "test", {}, { repair: true }, signal, () => {}), { code: "CONFLICT" });
+      assert.throws(() => flows.deleteFlow(project, "tap"), { code: "CONFLICT" });
+      assert.equal(state.taps, 0);
+      assert.deepEqual(fs.readdirSync(externalFlows), ["tap.json"]);
+      assert.deepEqual(fs.readFileSync(path.join(externalFlows, "tap.json")), original);
+    } finally {
+      await flows.stopRecording(target, { project, discard: true });
+    }
+  }
+});
+
+test("symbolic IDs distinguish pages even without pagePath, while transient numeric IDs stay out of the saved route", async () => {
+  const { project, state } = await tapFlow("Done"), signal = AbortSignal.timeout(6000);
+  const id = "go-done";
+  let screen = "Overview", transient = 53429;
+  state.tree = n => ({ attributes: { id: n ? "Done" : "Go", type: "Button", bundleName: state.bundle, windowId: "1",
+    focused: true, clickable: true, bounds: "[0,0][400,800]" }, children: [
+      { attributes: { id: n ? "Summary" : screen, type: "Text", bounds: "[100,200][140,250]" } },
+      { attributes: { id: ++transient, type: "Text", bounds: "[200,245][235,256]" } },
+    ] });
+  const visit = ids => flows.invokeTool("ui", { ...navigation(project, ids),
+    steps: [{ op: "click", selector: { id: "Go" } }], assert: { visible: { id: "Done" } } }, signal);
+  const { task_id, candidate_id } = (await visit()).learned_flow;
+  state.taps = 0;
+  assert.equal((await visit({ task_id, candidate_id })).learned_flow.status, "saved");
+  assert.doesNotMatch(fs.readFileSync(path.join(project, ".arkpilot/flows", id + ".json"), "utf8"), /Overview|Summary|"id":\s*"?534[0-9]{2}/);
+  state.taps = 0;
+  screen = "Elsewhere";
+  await assert.rejects(flows.replayFlow(project, id, "test", {}, {}, signal, () => {}),
+    e => e.details.cause.code === "FLOW_PRECONDITION_FAILED");
+  assert.equal(state.taps, 0);
+});
+
+test("linked flow files cannot be removed, replaced or shadowed by a new recording", async () => {
+  const { project } = await tapFlow("Done");
+  const file = path.join(project, ".arkpilot/flows/tap.json"), other = project + "-external.json";
+  const saved = flows.readFlow(project, "tap"), original = fs.readFileSync(file);
+  fs.linkSync(file, other);
+  assert.throws(() => flows.deleteFlow(project, "tap"), { code: "FLOW_INVALID" });
+  await assert.rejects(flows.writeFlow(project, { ...saved, name: "updated" }), { code: "CONFLICT" });
+  await assert.rejects(flows.startRecording(project, "new-recorder", "tap", "name", loginFlow.app), { code: "CONFLICT" });
+  assert.deepEqual(fs.readFileSync(file), original);
+  assert.deepEqual(fs.readFileSync(other), original);
+  assert.equal(fs.lstatSync(other).nlink, 2);
+});
+
+test("the same destination key on another page consumes the receipt without qualifying as a second visit", async () => {
+  const { project, state } = await tapFlow("Done"), signal = AbortSignal.timeout(6000);
+  let destination = "Details";
+  state.tree = n => ({ attributes: { key: n ? "Done" : "Go", type: "Button", bundleName: state.bundle, windowId: 1,
+    pagePath: n ? destination : "Index", focused: true, bounds: "[0,0][400,800]" } });
+  const visit = ids => flows.invokeTool("ui", navigation(project, ids), signal);
+  const { task_id, candidate_id } = (await visit()).learned_flow;
+  state.taps = 0;
+  destination = "Other";
+  const second = await visit({ task_id, candidate_id });
+  try {
+    assert.equal(second.passed, false);
+    assert.equal(second.action_sent, true);
+    assert.equal(second.effect_verified, false);
+    assert.equal(second.observation_error.code, "FLOW_PRECONDITION_FAILED");
+    assert.equal(second.learned_flow.status, "skipped");
+    assert.equal(fs.existsSync(path.join(project, ".arkpilot/flows/go-done.json")), false);
+  } finally {
+    if (second.session_id) await flows.invokeTool("ui", { action: "session", session_op: "stop", session_id: second.session_id }, signal);
+  }
+  await assert.rejects(visit({ task_id, candidate_id }), { code: "CONFLICT" });
+  assert.equal(state.taps, 1);
 });
