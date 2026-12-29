@@ -375,6 +375,7 @@ test("window-scoped observations and input use the selected display on the wire"
   try {
     const observed = await call({ action: "observe", format: "png" });
     assert.equal(observed.display, 2);
+    assert.deepEqual(observed.image_size, { width: 1, height: 1 });
     assert.match(f.dumps[0], /-w 123 -d 2\b/);
     assert.match(f.scopedCommands[0], /^snapshot_display .* -i 2$/);
     await call({ action: "act", op: "fling", x: 60, y: 400, x2: 60, y2: 100, diff: false });
@@ -727,6 +728,37 @@ test("a satisfied hidden assertion completes before optional window metadata", a
   } finally { delete f.contextDelay; }
 });
 
+test("observe and screenshot report the attached pixels for offline crops independently of the tree and request", async () => {
+  const { default: jpeg } = await import("jpeg-js");
+  const original = f.jpeg;
+  reset([raw("Screen", "Text", 0, { bounds: "[0,0][1280,640]" })]);
+  f.screen = { width: 1280, height: 640 };
+  f.jpeg = jpeg.encode({ width: 1080, height: 540, data: Buffer.alloc(1080 * 540 * 4, 240) }).data;
+  f.png = m.encodePng(3, 2, Uint8Array.of(1, 2, 3, 4, 5, 6));
+  try {
+    const observed = await m.invokeTool("ui", { action: "observe", target: "test" }, ctx.signal);
+    assert.match(observed.elements, /\[0,0,1280,640\]/);
+    assert.deepEqual(observed.image_size, { width: 1080, height: 540 });
+    assert.match(f.shots[0], /-w 1080 -h 540/);
+    f.fileTransfer = true;
+    const shot = await m.invokeTool("ui", { action: "screenshot", target: "test", format: "png", width: 240 }, ctx.signal);
+    assert.deepEqual(shot.image_size, { width: 3, height: 2 });
+    for (const [result, bytes] of [[observed, f.jpeg], [shot, f.png]]) {
+      const { _image, ...receipt } = result;
+      assert.ok(Buffer.from(_image.data, "base64").equals(bytes));
+      assert.ok(!JSON.stringify(receipt).includes(_image.data));
+      const artifact_id = receipt.screenshot ?? receipt.artifact_id;
+      const read = args => m.invokeTool("job", { action: "read", artifact_id, ...args }, ctx.signal);
+      const { width, height } = receipt.image_size;
+      const crop = { x: width - 1, y: height - 1, width: 1, height: 1 };
+      assert.equal((await read({ crop }))._image.length, 1);
+      await assert.rejects(read({ crop: { ...crop, x: width } }), { code: "INVALID_INPUT", details: { width, height } });
+      await assert.rejects(read({ crop, images: "originals" }), { code: "INVALID_INPUT" });
+    }
+    assert.deepEqual([f.shots.length, f.dumps.length, f.screenQueries], [2, 1, 2]);
+  } finally { f.jpeg = original; delete f.png; delete f.screen; delete f.fileTransfer; }
+});
+
 test("inline screenshot verifies length, contents, dimensions and remote cleanup without recapture", async () => {
   reset([app()]);
   f.png = m.encodePng(2, 2, Uint8Array.of(1, 2, 3, 4));
@@ -802,6 +834,18 @@ test("failed and unfinished screenshot transfers preserve an existing destinatio
       assert.equal(fs.readFileSync(file, "utf8"), bytes);
     }
     assert.equal(f.removed.filter((name) => name.includes("deveco-shot")).length, 2);
+    const png = m.encodePng(2, 2, Uint8Array.of(1, 2, 3, 4));
+    png.writeUInt32BE(4, 16); // Changed IHDR with the original checksum.
+    const jpeg = Buffer.from(f.jpeg);
+    const start = jpeg.indexOf(Buffer.from([0xff, 0xc0]));
+    assert.ok(start > 0);
+    jpeg.writeUInt16BE(0, start + 7); // A complete envelope cannot prove a valid width.
+    for (const [format, invalid] of [["png", png], ["jpeg", jpeg]]) {
+      f.brokenBytes = invalid;
+      await assert.rejects(m.screenshot("test", { format, save_path: file }, ctx.signal), { code: "SCREENSHOT_FAILED" });
+      assert.equal(fs.readFileSync(file, "utf8"), bytes);
+    }
+    assert.equal(f.shots.length, 4);
   } finally { delete f.badTransfer; delete f.fileTransfer; delete f.brokenBytes; fs.rmSync(file, { force: true }); }
 });
 

@@ -10,6 +10,7 @@ import { sha256 } from "../core/files.js";
 import { invariant, ToolError } from "../core/errors.js";
 import { killTree, spawnManaged, watchClose } from "../core/proc.js";
 import { localPort } from "./device-resources.js";
+import { jpegSize } from "./image-size.js";
 import { checkPreviewLayout, previewTap } from "./preview-layout.js";
 import { validateSteps, type Viewport, type Steps } from "./preview-input.js";
 import type { DataCommand } from "./preview-component.js";
@@ -17,23 +18,12 @@ import type { DataCommand } from "./preview-component.js";
 // The SDK sends full frames with a 40-byte network-order header, followed by one JPEG.
 export function previewFrame(raw: Buffer) {
   invariant(raw.length > 44 && raw.readUInt32BE(0) === 0x12345678 &&
-    raw.readUInt32BE(4) === raw.readUInt32BE(12) && raw.readUInt32BE(8) === raw.readUInt32BE(16) &&
-    raw.readUIntBE(40, 3) === 0xffd8ff && raw.readUInt16BE(raw.length - 2) === 0xffd9,
+    raw.readUInt32BE(4) === raw.readUInt32BE(12) && raw.readUInt32BE(8) === raw.readUInt32BE(16),
   "PREVIEW_FRAME_INVALID", "Invalid SDK Previewer frame");
   const width = raw.readUInt32BE(4), height = raw.readUInt32BE(8), jpeg = raw.subarray(40);
-  // Check JPEG segment boundaries and the encoded size independently of the SDK envelope.
-  let dimensions = false;
-  for (let at = 2; at + 4 < jpeg.length && jpeg[at] === 0xff;) {
-    const marker = jpeg[at + 1], length = jpeg.readUInt16BE(at + 2);
-    const end = at + 2 + length;
-    if (length < 2 || end >= jpeg.length - 2) break;
-    if (marker === 0xc0 || marker === 0xc2) {
-      dimensions = length >= 11 && width > 0 && height > 0 && jpeg.readUInt16BE(at + 5) === height && jpeg.readUInt16BE(at + 7) === width;
-    }
-    if (marker === 0xda && length >= 8 && dimensions) return { width, height, jpeg };
-    at = end;
-  }
-  throw new ToolError("PREVIEW_FRAME_INVALID", "Incomplete JPEG or wrong preview dimensions");
+  const size = jpegSize(jpeg);
+  invariant(size && size.width === width && size.height === height, "PREVIEW_FRAME_INVALID", "Incomplete JPEG or wrong preview dimensions");
+  return { width, height, jpeg };
 }
 
 function pipe(name: string) {

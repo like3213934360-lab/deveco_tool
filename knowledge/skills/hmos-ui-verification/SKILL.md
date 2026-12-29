@@ -9,10 +9,10 @@ description: 需要操作鸿蒙真机或模拟器、打开某页、连续导航�
 
 ## 先选入口
 
-- 已有两份本地 PNG 时用 `ui visual`，传 `reference_image` 和 `candidate_image` 的绝对路径。单张 MCP 截图用 `job read artifact_id=... images=originals`。多张用 `job read artifact_ids=[...]`，每批最多 12 张，按 `gallery` 从 1 起的编号核对。相同回复内，相同 `image` 和 `tile` 对应同一份图像数据，不逐张重读。两张同尺寸图按先后传，加 `images=changes`。放大用单个 `artifact_id` 和 `crop={x,y,width,height}`。过期图不能用当前画面替代。
+- 已有两份本地 PNG 时用 `ui visual`，传 `reference_image` 和 `candidate_image` 的绝对路径。已附原图无需重读。放大细节用 `job read artifact_id=... crop={x,y,width,height}`，不传 `images`。普通 `ui observe` 用 `screenshot` 作编号，`ui screenshot` 用 `artifact_id`。裁剪按 `image_size` 内的图像像素取值，控件树坐标可能不同。单张未附原图用 `job read artifact_id=... images=originals`。多张用 `job read artifact_ids=[...]`，每批最多 12 张，按 `gallery` 从 1 起的编号核对。相同回复内，相同 `image` 和 `tile` 对应同一份图像数据，不逐张重读。两张同尺寸图按先后传，加 `images=changes`。过期图不能用当前画面替代。
 - `tree`、`find`、`assert`、`observe` 都是只读操作，不传 `manual_setup` 或 `grant`。截图加控件树用 `ui observe`，只查控件用 `ui tree` 或 `ui find selectors=[...]`。只等一个条件用 `ui assert`，顶层传 `visible` 或 `hidden`。同一连接上由 MCP 控制的会话可在 `tree`、`find`、`assert` 加原 `session_id` 和 `target`，不传 `smart`、`manual_setup`、`window` 或 `display`，绑定 `tree` 不申请 `refs` 或 `all_windows`。读取不会推进暂停的操作。只读场景不发点击、授权或回放。
 - 用 `limit` 限制 `tree` 的节点数，被截断时按 `next_offset` 传 `offset` 续读。`ui` 中只有 `test_log` 接受 `grep` 和 `max_chars`。按文字正则找控件，用 `ui find` 的 `selector.regex.text`。每次都会重读屏幕，筛选条件不变且页面不动时才接着翻。新引用替换旧引用，页面变了就从头查。
-- 路径已知时一次批量执行。遇到要看图才能选择的分支，只走到分支点再看图。第一次打开陌生页时，先从工程源码核对目标控件标识，再用现场结果验证。需求中的标识符可能是 `.id()`，只在实际显示该文字时使用 `text`。
+- 能从当前控件树、已有流程或源码确认的连续导航放进同一批 `steps`。用可见文字或实测的 `.id()` 定位。路径明确就执行，遇到要看图才能选择的分支再停。陌生页先看 `controls`，缺少定位依据时再查相关源码，避免为每个控件逐次检索。目标断言需要页面独有的证据。
 - 单页布局用 `ui layout`，源码行号加 `source_lines=true`，以 Inspector 提供的信息为准。用 `ui displays all=true` 查 `vpr`，px 除以它得到 vp。多形态模拟器用 `project` 和 `forms`，不传 `target/bundle/window/display`。
 
 ## 已知路径一次执行
@@ -25,7 +25,7 @@ description: 需要操作鸿蒙真机或模拟器、打开某页、连续导航�
 {"action":"act","target":"<device>","smart":"auto","steps":[{"op":"click","selector":{"key":"settings","bundle":"com.example.app"}},{"op":"wait","selector":{"key":"settings-page","bundle":"com.example.app"}},{"op":"click","selector":{"key":"theme","bundle":"com.example.app"}}],"assert":{"visible":{"key":"theme-picker","bundle":"com.example.app"}},"checkpoints":[1,2],"screenshots":"all"}
 ```
 
-- 每步自动等目标出现。只为独立中间条件加 `op=wait` 和 `selector`，不插固定毫秒等待。只需空闲可用 `idle_ms`。延长单步等待用步骤内的 `timeout_ms`。智能批次不传顶层 `wait`、`request_key` 或 `op`。长按超过 30 秒、容器滚动超时超过 38 秒时只能单独发普通 `op`，设置 `manual_setup=true`，遇到弹窗先停下。
+- 每步自动等目标出现。冷启动时，树中已有入口也可能被开屏动画遮住。可用页面就绪后才出现的控件作为 `requires`，或等待遮挡层消失，不用额外点击试探。只为独立中间条件加 `op=wait` 和 `selector`，不插固定毫秒等待。只有 `op=wait` 可用 `idle_ms` 等待空闲。延长单步等待用步骤内的 `timeout_ms`。智能批次不传顶层 `wait`、`request_key` 或 `op`。长按超过 30 秒、容器滚动超时超过 38 秒时只能单独发普通 `op`，设置 `manual_setup=true`，遇到弹窗先停下。
 - ArkUI 的 `.id("theme")` 对应 `selector.key`，只用实测值，不从按钮文字猜键名。限定应用时把 `bundle` 放进每个选择器，`act` 顶层不传。文字默认包含匹配，`text_match=exact` 也忽略大小写。重名时用唯一的 `key`、祖先 `within` 或控件状态区分。末页多项查询加 `selectors`，按顺序核对 `results`。
 - 仅需沿途布局时加 `checkpoints`，最多 12 个不同的步骤下标，从 0 起，等待也算一步。默认保留最后检查点及问题画面。每处留图用 `screenshots=all`，只留问题用 `issues`。分别核对 `frames[].layout` 和图片。图集和实时帧一起返回时，按从 1 开始的 `gallery[].image` 和 `frame.image` 区分，勿在图集上取操作坐标。无需沿途检查时去掉这两个字段。
 - 保留 `passed`、`assert`、`effect_verified`、`after`、`progress`、`suggest` 和错误信息，勿只截取开头或图片。`assert.already_satisfied=true` 说明操作前条件就成立，不能证明跳转。只读检查目标页特征，不重发。证据已足就不再逐步补树或截图。界面变化和输入成功都不能证明业务正确。

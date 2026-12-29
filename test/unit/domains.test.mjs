@@ -48,7 +48,14 @@ test("preview rejects malformed streams and mismatched JPEG dimensions", () => {
   for (const i of [8, 16]) header.writeUInt32BE(600, i);
   const packet = hex => Buffer.concat([header, Buffer.from(hex, "hex")]);
   const wrongWidth = "ffd8ffc0000b080258019101011100ffda0008010100003f0000ffd9";
-  for (const bad of [Buffer.alloc(0), packet("ffd8ffffd9"), packet("ffd8ffe0ffff0000ffd9"), packet(wrongWidth)])
+  const sof = "ffc0000b080258019001011100", scan = "ffda0008010100003f0000ffd9";
+  for (const frame of [sof, sof.replace("ffc0", "ffc2")]) {
+    const jpeg = "ffd8ffe10006ffc0ffff" + frame + scan; // Ignore apparent markers inside APP1.
+    assert.deepEqual(m.previewFrame(packet(jpeg)), { width: 400, height: 600, jpeg: Buffer.from(jpeg, "hex") });
+  }
+  for (const bad of [Buffer.alloc(0), packet("ffd8ffffd9"), packet("ffd8ffe0ffff0000ffd9"), packet(wrongWidth),
+    packet("ffd8" + sof + "ffd9"), packet("ffd8" + sof + sof + scan), packet("ffd8" + sof.replace("ffc0", "ffc3") + scan),
+    packet("ffd8" + sof.replace("000b", "0001") + scan), packet("ffd8" + sof + scan.replace("0008", "0007"))])
     assert.throws(() => m.previewFrame(bad), { code: "PREVIEW_FRAME_INVALID" });
 });
 

@@ -212,7 +212,7 @@ MCP 运行时按文件到期时间清理；退出或电脑休眠期间不能执�
 - 有目标控件时用选择器等待。需要等待设备报告界面空闲时，可用 `{"op":"wait","idle_ms":150,"timeout_ms":5000}`，不能同时传 `selector` 或 `ms`，不能录制为流程。界面空闲不代表业务完成。
 - 留下一张图时直接返回原图，多张时返回编号总览。用 `job` 传 `{"action":"read","artifact_ids":["图一的ID","图二的ID"],"images":"originals"}` 批量看原图，省略 `images` 返回总览。单个 `artifact_id` 也可指定 `images:"originals"` 或 `images:"overview"`，裁剪单独请求。读取制品通常只需制品编号。可选的 `job_id` 会校验每个制品的来源，跨任务比图时省略。每批 1–12 张，单图最多 12 MiB，原图合计最多 12 MiB，总览输入最多 32 MiB。内容完全相同的图共享位置，`gallery` 按原顺序保留 ID，`image` 和 `tile` 编号从 1 开始。
 - 只看变化可向 `job` 传 `{"action":"read","artifact_ids":["修改前的ID","修改后的ID"],"images":"changes"}`。两图尺寸须一致。`comparison.region_count` 统计达到阈值的变化区域，`regions` 最多列 12 个。有变化时附上前后对照图，无变化时只返回数据。比较使用已存图片，无需重新截图。
-- 放大细节可传 `{"action":"read","artifact_id":"截图ID","crop":{"x":0,"y":0,"width":240,"height":240}}`，坐标以已存图像的像素为准，裁剪最多 400 万像素。总览和裁剪在内存中生成，不另存副本，不访问手机。临时制品有效期 24 小时。
+- 放大细节可传 `{"action":"read","artifact_id":"截图ID","crop":{"x":0,"y":0,"width":240,"height":240}}`，不同时传 `images`。普通 `ui observe` 和 `ui screenshot` 返回 `image_size`，裁剪坐标以该原图的像素为准，控件树坐标可能不同。裁剪最多 400 万像素。总览和裁剪在内存中生成，不另存副本，不访问手机。临时制品有效期 24 小时。
 - `ui layout bar_checks=true` 在指定窗口或前台应用中检查文字与可点击控件的中心点。用未合并的窗口树或 Inspector 对照当前屏的状态栏、底部手势区，报告 `system_bar` 和屏幕像素坐标。中心点重合提示需要检查，不能证明触摸一定被拦截。缺少边缘窗口或无法锁定应用内容时返回 `bar_check.status: "unavailable"`，不判通过。支持 `forms` 矩阵。
 - `ui layout source_lines=true` 用 Inspector 检查窗口布局。有调试信息时返回源码位置。未提供行号时请检查 `has_debug_line`，不要根据控件文字推测位置。
 

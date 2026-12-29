@@ -1074,6 +1074,14 @@ test("artifact read hints: every artifact id in any response shape gets a job re
   assert.match(m.artifactHint("project", missing), /omitted_artifact_ids.*artifact_ids=.*up to 12/);
   assert.match(m.artifactHint("project", { ...attached, _image: [{}] }), /artifact_ids=/);
   assert.equal(m.artifactHint("ui", { artifact_id: a, _image: {} }, "review"), undefined);
+  for (const [action, id] of [["observe", { screenshot: a }], ["screenshot", { artifact_id: a }]]) {
+    const hint = m.artifactHint("ui", { ...id, image_size: { width: 1080, height: 540 }, _image: {} }, action);
+    assert.match(hint, /already attached.*artifact_id=a_0123456789abcdef crop=\{x,y,width,height\}.*image_size pixels.*Omit images/);
+    assert.equal(hint.includes("Tree coordinates"), action === "observe");
+    assert.doesNotMatch(hint, /images=|Text:|line\/limit|grep|artifact_ids=/);
+  }
+  assert.equal(m.artifactHint("ui", { frame: { frame_id: "live" }, _image: {} }, "observe"), undefined);
+  assert.match(m.artifactHint("ui", { screenshot: a }, "observe"), /screenshot: job action=read/);
   assert.match(m.artifactHint("ui", { after_screenshot: a, step: 2 }, "test_step"), /review.*step=2/);
   // bounded: many ids -> 3 listed + count
   const many = { files: Array.from({ length: 6 }, (_, i) => ({ artifact_id: `a_${String(i).repeat(16)}` })) };

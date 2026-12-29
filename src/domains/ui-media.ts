@@ -8,6 +8,7 @@ import { errorResult, invariant, ToolError } from "../core/errors.js";
 import { fileTransferCompleted } from "../core/files.js";
 import { cleanupDevice, captureDeviceFile } from "./device-resources.js";
 import { deviceScreen, hdc, shell } from "./device.js";
+import { jpegSize, pngSize } from "./image-size.js";
 
 /** Strict bounded PNG decoder: 8-bit grayscale/RGB/RGBA, non-interlaced. */
 export function pngPixels(buf: Buffer) {
@@ -106,12 +107,11 @@ async function finalizedScreenshot(file: string, format: "jpeg" | "png", signal?
     const { size } = await handle.stat();
     const png = format === "png";
     if (size < (png ? 45 : 16)) return false;
-    const head = Buffer.alloc(png ? 24 : 3), tail = Buffer.alloc(png ? 12 : 2);
+    const head = Buffer.alloc(png ? 33 : 3), tail = Buffer.alloc(png ? 12 : 2);
     const [start, end] = await Promise.all([handle.read(head, 0, head.length, 0), handle.read(tail, 0, tail.length, size - tail.length)]);
     signal?.throwIfAborted();
     if (start.bytesRead !== head.length || end.bytesRead !== tail.length) return false;
-    return png ? head.subarray(0, 16).toString("hex") === "89504e470d0a1a0a0000000d49484452"
-      && head.readUInt32BE(16) > 0 && head.readUInt32BE(20) > 0 && tail.toString("hex") === "0000000049454e44ae426082"
+    return png ? !!pngSize(head) && tail.toString("hex") === "0000000049454e44ae426082"
       : head.toString("hex") === "ffd8ff" && tail.toString("hex") === "ffd9";
   } finally { await handle.close(); }
 }
@@ -146,7 +146,7 @@ export async function blankScreen(target: string, signal?: AbortSignal) {
 }
 
 export function screenshot(target: string, options: ScreenshotOptions & { artifactOnly: true }, signal?: AbortSignal): Promise<Screenshot>;
-export function screenshot(target: string, options?: ScreenshotOptions, signal?: AbortSignal): Promise<Screenshot & { data: string }>;
+export function screenshot(target: string, options?: ScreenshotOptions, signal?: AbortSignal): Promise<Screenshot & { data: string; image_size: { width: number; height: number } }>;
 export async function screenshot(target: string, options: ScreenshotOptions & { artifactOnly?: boolean } = {}, signal?: AbortSignal) {
   const format = options.format ?? "jpeg";
   const mime = format === "png" ? "image/png" : "image/jpeg";
@@ -156,10 +156,13 @@ export async function screenshot(target: string, options: ScreenshotOptions & { 
   try {
     await capture(target, local, options, signal);
     const data = options.artifactOnly ? undefined : await fs.promises.readFile(local, { signal });
+    const image_size = data && (format === "png" ? pngSize(data) : jpegSize(data));
+    invariant(!data || image_size, "SCREENSHOT_FAILED", "Cannot verify the encoded screenshot dimensions");
     const saved = options.save_path ? await saveCopy(local, options.save_path) : undefined;
     const artifact = await commitArtifact(id, local, mime);
     committed = true;
-    return { artifact_id: artifact.artifact_id, bytes: artifact.bytes, mime, ...(data ? { data: data.toString("base64") } : {}), ...(saved ? { saved } : {}) };
+    return { artifact_id: artifact.artifact_id, bytes: artifact.bytes, mime,
+      ...(data ? { data: data.toString("base64"), image_size } : {}), ...(saved ? { saved } : {}) };
   } finally {
     if (!committed) fs.rmSync(local, { force: true });
   }

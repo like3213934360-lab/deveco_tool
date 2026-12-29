@@ -489,7 +489,8 @@ export const uiTool = tool({
       }
       case "screenshot": {
         const shot = await media.screenshot(target, { format: input.format, width: input.width, display: await inputDisplay(), save_path: input.save_path }, ctx.signal);
-        return { artifact_id: shot.artifact_id, bytes: shot.bytes, ...(shot.saved ? { saved: shot.saved } : {}), _image: { data: shot.data, mime: shot.mime } };
+        return { artifact_id: shot.artifact_id, image_size: shot.image_size, bytes: shot.bytes,
+          ...(shot.saved ? { saved: shot.saved } : {}), _image: { data: shot.data, mime: shot.mime } };
       }
       case "observe": {
         if (input.smart) {
@@ -507,7 +508,8 @@ export const uiTool = tool({
         const display = await inputDisplay();
         const [nodes, shot] = await Promise.all([ui.dumpTree(target, ctx.signal, input.refs ? {} : { ...scope, display }), media.screenshot(target, { format: input.format, width: input.width, display }, ctx.signal)]);
         const { tree, ...summary } = ui.compactTree(nodes, { refs: input.refs ? ui.issueRefs(target, nodes) : undefined, interactive: input.interactive ?? true, limit: input.limit ?? 200, bundle: input.bundle, depth: input.depth });
-        return { elements: tree, nodes: nodes.length, ...summary, ...(display === undefined ? {} : { display }), screenshot: shot.artifact_id, _image: { data: shot.data, mime: shot.mime } };
+        return { screenshot: shot.artifact_id, image_size: shot.image_size, elements: tree, nodes: nodes.length, ...summary,
+          ...(display === undefined ? {} : { display }), _image: { data: shot.data, mime: shot.mime } };
       }
       case "tree":
       case "find":

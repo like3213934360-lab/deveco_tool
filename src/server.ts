@@ -43,7 +43,13 @@ export function artifactHint(tool: string, value: unknown, action?: unknown) {
   if (isRecord(value)) {
     // Do not ask the model to fetch an image it has just received. A table of
     // saved frames needs one batch-read hint, even when a report accompanies it.
-    if (value._image && typeof value.artifact_id === "string") refs.delete(value.artifact_id);
+    if (value._image) {
+      const shot = action === "observe" ? value.screenshot : action === "screenshot" ? value.artifact_id : undefined;
+      if (tool === "ui" && typeof shot === "string" && refs.delete(shot)) {
+        hints.push(`Image already attached. For detail only use job action=read artifact_id=${shot} crop={x,y,width,height} within image_size pixels. Omit images.` +
+          (action === "observe" ? " Tree coordinates may differ." : ""));
+      } else if (typeof value.artifact_id === "string") refs.delete(value.artifact_id);
+    }
     const result = isRecord(value.result) ? value.result : value;
     const frames = value.kind === "verify" ? result.previews : (tool === "ui" || value.kind === "preview") ? result.frames : undefined;
     if (Array.isArray(frames)) {
