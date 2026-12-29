@@ -530,20 +530,21 @@ test("crash retest follows the actual reproduction and distinguishes old, new an
   const scan = { bundle, scan_artifact: pair[1] };
   const check = call("diagnose", args, { reports: [], scan });
   const confirmed = (...events) => workflow("fault", [initial, ...events]).results[0].confirmed;
-  assert.ok(confirmed(fix, batch, check));
-  assert.ok(confirmed(fix, batch, reply(initial, { reports: [{ ...old, report_artifact: pair[1] }] })));
+  assert.ok(!confirmed(fix, batch, check));
+  assert.ok(!confirmed(fix, batch, reply(initial, { reports: [{ ...old, report_artifact: pair[1] }] })));
   assert.ok(!confirmed(fix, check, batch));
   assert.ok(!confirmed(fix, request(batch, { target: "other" }), check));
   assert.ok(!confirmed(fix, reply(batch, { action_sent: false }), check));
   for (const after of [reply(check, { reports: [{ ...old, faultlog: "new" }] }), reply(check, { scan: undefined }),
     request(check, { name: old.faultlog }), request(check, { bundle: "other" }), request(check, { target: "other" })])
     assert.ok(!confirmed(fix, batch, after));
-  const baseline = reply(initial, { scan: { target, bundle, artifact_id: pair[0], to_ms: 100 } });
-  const comparison = { ...scan, target, from_ms: 100, to_ms: 110, baseline_id: pair[0], matched: 0, inventory_complete: true };
+  const baseline = reply(initial, { scan: { target, bundle, artifact_id: pair[0], to_ms: 100, inventory_complete: true } });
+  const comparison = { ...scan, target, from_ms: 100, to_ms: 110, baseline_id: pair[0], matched: 0, inventory_complete: true, reports_complete: true };
   const recheck = request(reply(check, { scan: comparison }), { artifact_id: pair[0] });
   assert.ok(confirmed(fix, baseline, batch, recheck));
   assert.ok(!confirmed(fix, batch, baseline, recheck));
-  for (const change of [{ baseline_id: pair[1] }, { from_ms: 99 }, { to_ms: 100 }, { matched: 1 }, { inventory_complete: false }])
+  for (const change of [{ baseline_id: pair[1] }, { from_ms: 99 }, { to_ms: 100 }, { matched: 1 },
+    { inventory_complete: false }, { reports_complete: undefined }, { target: undefined }])
     assert.ok(!confirmed(fix, baseline, batch, reply(recheck, { scan: { ...comparison, ...change } })));
 });
 
@@ -553,13 +554,15 @@ test("scroll comparison needs both original reports, finite metrics and the samp
   const comparison = call("device", { action: "compare_perf", before, after }, { before, after, kind: "scroll", target,
     engine: "composer", gestures: 2, refresh_hz: 90, screen: { w: 720, h: 1440 }, samples, metrics });
   const confirmed = event => workflow("perf", [event], { artifacts: pair }).results[0].confirmed;
-  assert.ok(confirmed(comparison));
-  assert.ok(confirmed(reply(comparison, { start: { verified: true } })));
-  assert.ok(!confirmed(request(comparison, { before: after, after: before })));
+  assert.ok(!confirmed(comparison));
+  assert.ok(!confirmed(reply(comparison, { start: { verified: true } })));
+  const anchored = reply(comparison, { start: { verified: true, fingerprint: "a".repeat(64) } });
+  assert.ok(confirmed(anchored));
+  assert.ok(!confirmed(request(anchored, { before: after, after: before })));
   for (const change of [{ kind: "launch" }, { before: after }, { status: "inconclusive" }, { start: { verified: false } },
     { samples: [samples[0], null] }, { samples: [{ frames: 100, active_ms: 0 }, samples[0]] }, { refresh_hz: 0 },
     { metrics: { ...metrics, jank_rate: { before: -1, after: 0 } } }, { metrics: { ...metrics, p95_frame_ms: { before: 16 } } }])
-    assert.ok(!confirmed(reply(comparison, change)));
+    assert.ok(!confirmed(reply(anchored, change)));
 });
 
 test("deployment binds the selected route and post-launch check to the original device", () => {

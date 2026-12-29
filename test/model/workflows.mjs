@@ -188,9 +188,8 @@ function retested(calls) {
   const replay = fix.arguments.then_flow ? replayed(body(fix).flow, fix.arguments.then_flow) && fix :
     calls.find(c => c.startedAt > fix.completedAt && op(c) === "ui.act" && sameTarget(c.arguments.target, target) && newPage(c));
   if (!replay) return false;
-  // A new check can still return the old faultlog. Only compare device filenames:
-  // report artifacts are regenerated on every call, even for the same fault.
-  const old = new Set(body(initial).reports.map(r => r?.faultlog).filter(Boolean));
+  // Only a linked inventory covers the interval in which the fix was exercised.
+  // A fresh unlinked scan can omit the reproduction or return a stale report.
   const rechecks = calls.filter(c => c.startedAt > replay.completedAt && op(c) === "diagnose.crash");
   return rechecks.length > 0 && rechecks.every(c => {
     if (!crash(c)) return false;
@@ -198,23 +197,25 @@ function retested(calls) {
     if (a.target !== target || !a.bundle || a.name || a.log || a.file || a.directory ||
       initial.arguments.bundle && initial.arguments.bundle !== a.bundle ||
       a.project && a.project !== fix.arguments.project) return false;
-    if (scan && (scan.bundle !== a.bundle || !sameTarget(scan.target, target) || scan.inventory_complete === false ||
-      scan.reports_complete === false || scan.baseline_id !== a.artifact_id ||
-      scan.matched !== undefined && scan.matched !== reports.length)) return false;
-    if (a.artifact_id) return a.strict === true && !reports.length && scan?.matched === 0 &&
-      calls.some(b => b.completedAt < replay.startedAt && crash(b) && b.arguments.strict === true &&
-        b.arguments.target === target && b.arguments.bundle === a.bundle && body(b).scan?.artifact_id === a.artifact_id &&
-        sameTarget(body(b).scan.target, target) && body(b).scan.bundle === a.bundle && body(b).scan.inventory_complete !== false &&
-        Number.isSafeInteger(scan.from_ms) && Number.isSafeInteger(scan.to_ms) && body(b).scan.to_ms === scan.from_ms && scan.to_ms > scan.from_ms);
-    return reports.length ? reports.every(r => r?.report_artifact && old.has(r.faultlog)) :
-      a.strict === true && scan?.bundle === a.bundle && !!scan.scan_artifact;
+    if (!a.artifact_id || a.strict !== true || reports.length || scan?.matched !== 0 ||
+      scan.target !== target || scan.bundle !== a.bundle || scan.baseline_id !== a.artifact_id ||
+      scan.inventory_complete !== true || scan.reports_complete !== true ||
+      !Number.isSafeInteger(scan.from_ms) || !Number.isSafeInteger(scan.to_ms) || scan.to_ms <= scan.from_ms) return false;
+    return calls.some(b => {
+      if (b.completedAt >= replay.startedAt || !crash(b) || b.arguments.strict !== true ||
+        b.arguments.target !== target || b.arguments.bundle !== a.bundle) return false;
+      const baseline = body(b).scan;
+      return baseline?.artifact_id === a.artifact_id && baseline.target === target && baseline.bundle === a.bundle &&
+        baseline.inventory_complete === true && baseline.to_ms === scan.from_ms;
+    });
   });
 }
 
 function comparedPerformance(r) {
   const positive = n => Number.isFinite(n) && n > 0;
   return r.kind === "scroll" && r.target && r.engine && positive(r.refresh_hz) && positive(r.gestures) &&
-    positive(r.screen?.w) && positive(r.screen?.h) && (r.start === undefined || r.start?.verified === true) &&
+    positive(r.screen?.w) && positive(r.screen?.h) && r.start?.verified === true &&
+    typeof r.start.fingerprint === "string" && /^[0-9a-f]{64}$/.test(r.start.fingerprint) &&
     Array.isArray(r.samples) && r.samples.length === 2 &&
     r.samples.every(s => Number.isInteger(s?.frames) && s.frames > 0 && positive(s.active_ms)) &&
     ["avg_fps","p95_frame_ms","jank_rate"].every(key => ["before","after"].every(k => {
