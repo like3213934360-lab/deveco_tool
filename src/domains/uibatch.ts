@@ -306,11 +306,12 @@ export type ExecutedStep = { action: Action | { action: "wait"; window?: never }
 
 type Capture = "all" | "final_and_issues" | "issues";
 
-async function inspectFrame(target: string, step: number, nodes: UiNode[], capture: boolean, signal: AbortSignal) {
+export async function inspectFrame(target: string, step: number, nodes: UiNode[], capture: boolean, signal: AbortSignal, expectedBundle?: string) {
+  if (expectedBundle) (await import("./uitest.js")).requireTestScreen(nodes, expectedBundle);
   const { deviceScreen } = await import("./device.js");
   const { checkLayout } = await import("./layout.js");
   const { screen, density } = await deviceScreen(target, signal);
-  const bundle = appBundle(nodes);
+  const bundle = expectedBundle ?? appBundle(nodes);
   const layout = checkLayout(nodes, { w: screen.width, h: screen.height }, { bundle, density, limit: 6 });
   const selected = capture || !layout.passed || layout.issues.length > 0;
   const shot = selected ? await (await import("./ui-media.js")).screenshot(target,
@@ -386,6 +387,11 @@ export async function runBatch(target: string, steps: BatchStep[], options: { na
       }
     }
     const frame: ActionObservation = { nodes: first, manualSetup: options.manualSetup, onSetupClick: receipt => { sent = receipt; } };
+    const goal = options.assert?.visible ?? options.assert?.hidden;
+    if (options.bundle && actions.length && goal && focusedWindow(first)?.bundle === options.bundle &&
+        (select(first, goal).length > 0) === !!options.assert?.visible)
+      throw new ToolError("EVIDENCE_MISSING", "The test goal already holds. No batch steps sent.",
+        { already_satisfied: true, action_sent: accepted.length > 0 }, "Check the current state with test_step visible/hidden. Do not replay the path.");
     const wait = async (selector: Selector, state: "visible" | "hidden", timeout: number) => {
       const verdict = await waitFor(target, selector, state, timeout, signal, {
         autoAccept: true, observation: frame, foregroundBundle: current ? selector.bundle ?? learning?.bundle : undefined,
@@ -400,7 +406,7 @@ export async function runBatch(target: string, steps: BatchStep[], options: { na
       const scope = AbortSignal.any([signal, AbortSignal.timeout(Math.ceil(left()))]);
       const capture = failed || options.screenshots === "all" || (options.screenshots !== "issues" && i === Math.max(...points));
       frame.nodes ??= await dumpTree(target, scope);
-      frames.push(await inspectFrame(target, i, frame.nodes, capture, scope));
+      frames.push(await inspectFrame(target, i, frame.nodes, capture, scope, options.bundle));
       // Device state may move while transferring an image. Never use its old coordinates.
       if (i < steps.length - 1) delete frame.nodes;
     };
@@ -524,7 +530,6 @@ export async function runBatch(target: string, steps: BatchStep[], options: { na
         if (assertion?.passed) current.stage = "verified";
       }
       if (options.checkpoints) await checkpoint(steps.length - 1, assertion?.passed === false);
-      const goal = options.assert?.visible ?? options.assert?.hidden;
       const already = assertion?.passed && goal && (select(first, goal).length > 0) === !!options.assert?.visible;
       return {
         passed: !assertion || assertion.passed, effect_verified: assertion?.passed === true, steps: results, executed,

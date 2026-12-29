@@ -746,6 +746,7 @@ function focusedEditor(nodes: UiNode[] | undefined, field: TextAction, before?: 
 /** One caller-owned, same-action observation. Never serialize the raw tree in a tool result. */
 export interface ActionObservation {
   window?: number; display?: number; nodes?: UiNode[]; manualSetup?: boolean; captureAfter?: boolean;
+  guard?: (nodes: UiNode[], effects?: Record<string, unknown>) => void;
   onSetupClick?: (sent: true | null) => void;
 }
 
@@ -868,8 +869,9 @@ export async function act(target: string, a: Action, signal?: AbortSignal, exact
         const current = await requireActionWindow(target, scoped, signal, { display: displayScope });
         invariant(inputWindow?.pid === current.pid, "CONFLICT", "Window owner changed before keyboard input", { text_sent: false });
       }
-      if (current || setup.accepted.length || editor || (scoped !== undefined && a.selector)) {
+      if (current || observation?.guard || setup.accepted.length || editor || (scoped !== undefined && a.selector)) {
         let nodes = scoped === undefined && setup.nodes ? setup.nodes : await dumpTree(target, signal, { window: scoped, display: displayScope });
+        observation?.guard?.(nodes, { focus_clicked: true, text_sent: false });
         const returned = selectedEditor(nodes, a);
         // A completed IME guide can return to the app with focus on the root.
         // Re-enter only the same identified field in that focused window, once.
@@ -899,9 +901,10 @@ export async function act(target: string, a: Action, signal?: AbortSignal, exact
     if (clear && !empty) {
       await sending(target, !displayScope);
       await clearFocusedText(target, displayScope, signal);
-      if (current && a.action === "input") {
-        const refreshed = await dumpTree(target, signal);
-        preflightPoints(refreshed, { action: "type", text: "" });
+      if ((current || observation?.guard) && a.action === "input") {
+        const refreshed = await dumpTree(target, signal, { window: scoped, display: displayScope });
+        observation?.guard?.(refreshed, { action_sent: true, text_sent: false });
+        if (current) preflightPoints(refreshed, { action: "type", text: "" });
         invariant(focusedEditor(refreshed, a, editor), "UI_STALE_REF", "Focused editor changed after clearing", { text_sent: false });
       }
     }
@@ -913,12 +916,12 @@ export async function act(target: string, a: Action, signal?: AbortSignal, exact
     return { ...await completed({ performed: a.action, method: "uinput" }), duration_ms: a.durationMs };
   }
   if (a.action === "pinch" || a.action === "rotate") {
-    await twoFingerGesture(target, a, inputWindow, signal, initial);
+    await twoFingerGesture(target, a, inputWindow, signal, initial, observation?.guard);
     return completed({ performed: a.action, method: "uitest-agent" });
   }
   if (a.action === "scroll_start" || a.action === "scroll_end" || a.action === "scroll_find") {
     if (a.to) validateScrollTarget(a.to);
-    const { tree, ...evidence } = await layoutScroll(target, a, signal, initial);
+    const { tree, ...evidence } = await layoutScroll(target, a, signal, initial, observation?.guard);
     return { ...await completed({ performed: a.action, method: "uitest-layout" }, undefined, tree), ...evidence };
   }
   if (current && a.action === "type" && /[^\x20-\x7e]|['"`]/.test(a.text)) {
@@ -1011,7 +1014,7 @@ type ContainerScroll = Extract<Action, { action: "scroll_start" | "scroll_end" |
 
 /** Bind to the same container for every gesture. Ignore transient accessibility IDs,
  * but reject a change of window, page or anchor. Only descendants can satisfy a search. */
-async function layoutScroll(target: string, action: ContainerScroll, signal?: AbortSignal, initial?: UiNode[]) {
+async function layoutScroll(target: string, action: ContainerScroll, signal?: AbortSignal, initial?: UiNode[], guard?: ActionObservation["guard"]) {
   const milliseconds = action.timeoutMs ?? scrollBudget(action.action)!;
   const left = action.deadline === undefined ? milliseconds : Math.ceil(action.deadline - performance.now());
   invariant(left > 0, "TIMEOUT", "No time remains to start the scroll", { timeout_ms: milliseconds, gestures: 0, gesture_attempted: false, action_completed: false });
@@ -1025,6 +1028,7 @@ async function layoutScroll(target: string, action: ContainerScroll, signal?: Ab
     let tree = initial ?? await dumpTree(target, budget);
     for (;;) {
       budget.throwIfAborted();
+      guard?.(tree);
       const container = requireMatch(select(tree, action.selector), action.selector);
       requireUsable(container);
       invariant(container.scrollable && container.rect, "INVALID_INPUT", "The selected container must be visible and scrollable");
@@ -1085,7 +1089,7 @@ async function layoutScroll(target: string, action: ContainerScroll, signal?: Ab
 }
 
 async function twoFingerGesture(target: string, action: Extract<Action, { action: "pinch" | "rotate" }>,
-  window: Awaited<ReturnType<typeof requireActionWindow>> | undefined, signal?: AbortSignal, initial?: UiNode[]) {
+  window: Awaited<ReturnType<typeof requireActionWindow>> | undefined, signal?: AbortSignal, initial?: UiNode[], guard?: ActionObservation["guard"]) {
   const display = window?.display;
   const node = action.selector && (window
     ? requireMatch(select(await dumpTree(target, signal, { window: action.window, display }), action.selector), action.selector)
@@ -1128,6 +1132,7 @@ async function twoFingerGesture(target: string, action: Extract<Action, { action
       await call("PointerMatrix.setPoint", matrix, [finger, step, points[finger]![step]]);
     }
     // Driver startup and matrix construction can outlive the original observation.
+    if (guard) guard(await dumpTree(target, signal, { display }), { action_sent: false });
     if (current && gesture) {
       const fresh = await dumpTree(target, current.signal);
       preflightPoints(fresh, action, gesture);
@@ -1205,6 +1210,7 @@ async function observeUntil<T>(target: string, timeoutMs: number, caller: AbortS
         nodes = consent.nodes ?? nodes;
         accepted.push(...consent.accepted);
       }
+      observation?.guard?.(nodes);
       if (observation) observation.nodes = nodes;
       const { done, value, diagnose } = probe(nodes);
       const elapsed = performance.now() - started, remaining = deadline - performance.now();

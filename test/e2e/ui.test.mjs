@@ -877,7 +877,9 @@ test("UI checkpoints batch a changing page, reuse saved evidence and crop withou
   const visible = text => ({ text, text_match: "exact", bundle });
   const tap = { op: "click", selector: { key: "TapBox", bundle } };
   assert.ok((await ui({ action: "assert", bundle, visible: visible("taps:0") })).passed);
-  const response = await raw("ui", { action: "act", target, steps: [tap, { op: "wait", selector: visible("taps:1") },
+  const linked = await ui({ action: "test_start", plan: "1. Counter reaches two\n2. First layout\n3. Counter appearance", bundle });
+  const response = await raw("ui", { action: "act", target, smart: "auto", test_id: linked.test_id, checklist_item: 1,
+    steps: [tap, { op: "wait", selector: visible("taps:1") },
     tap, { op: "wait", selector: visible("taps:2") }], assert: { visible: visible("taps:2") }, checkpoints: [1,3], screenshots: "all" });
   assert.equal(response.isError, false, JSON.stringify(response.data));
   const result = response.data;
@@ -888,6 +890,25 @@ test("UI checkpoints batch a changing page, reuse saved evidence and crop withou
   assert.ok(result.frames.every(frame => frame.layout.checked > 0 && frame.bundle === bundle));
   assert.deepEqual(result.gallery.map(frame => frame.tile), [1,2]);
   const ids = result.frames.map(frame => frame.artifact_id);
+  assert.equal(result.test_status, "passed");
+  assert.equal(result.progress.completed, 4);
+  assert.deepEqual(result.test_frames.map(frame => frame.artifact_id), ids);
+  assert.equal(result.test_step, result.test_frames[1].test_step);
+  const savedLayout = await ui({ action: "layout", test_id: linked.test_id, checklist_item: 2, step: result.test_frames[0].test_step });
+  assert.deepEqual(savedLayout.counts, result.frames[0].layout.counts);
+  assert.equal(savedLayout.passed, result.frames[0].layout.passed);
+  const gaps = await ui({ action: "test_finish", test_id: linked.test_id, preview: true });
+  assert.equal(gaps.status, "running");
+  assert.deepEqual(gaps.checklist_coverage.missing.map(item => item.checklist_item), savedLayout.passed ? [3] : [2, 3]);
+  const review = await raw("ui", { action: "review", test_id: linked.test_id, checklist_item: 3, step: result.test_step,
+    requirement: "Check counter appearance against the original frame" });
+  assert.equal(review.isError, false, JSON.stringify(review.data));
+  assert.equal(review.data.artifact_id, ids[1]);
+  assert.equal(review.images[0].sha256, review.data.image_sha256);
+  // This device test cannot supply a host visual judgement.
+  const incomplete = await ui({ action: "test_finish", test_id: linked.test_id });
+  assert.equal(incomplete.unresolved_reviews, 1);
+  assert.equal(incomplete.status, savedLayout.passed ? "inconclusive" : "failed");
   assert.deepEqual(result.gallery.map(item => [item.width, item.height]), result.frames.map(f => [f.screen.width, f.screen.height]));
   const diff = await raw("job", { action: "read", artifact_ids: ids, images: "changes" });
   assert.equal(diff.isError, false, JSON.stringify(diff.data));

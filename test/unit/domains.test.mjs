@@ -364,6 +364,10 @@ test("parses the WindowManagerService window table", () => {
 test("splits a test plan into a checklist", () => {
   assert.deepEqual(m.checklist("1. 打开首页\n2) 点击登录\n- 看到欢迎"), ["打开首页", "点击登录", "看到欢迎"]);
   assert.deepEqual(m.checklist("打开首页。点击登录。"), ["打开首页。", "点击登录。"]);
+  assert.deepEqual(m.checklist("1. 首页\n第二屏\n- 终点"), ["首页", "第二屏", "终点"]);
+  assert.deepEqual(m.checklist("A\nB"), ["A", "B"]);
+  for (const invalid of ["   ", "1. \n2. item", "step\n".repeat(51), "- item\n".repeat(51)])
+    assert.throws(() => m.checklist(invalid), { code: "INVALID_INPUT" });
 });
 
 test("checklist preserves versions and dotted tokens without losing sentence or list boundaries", () => {

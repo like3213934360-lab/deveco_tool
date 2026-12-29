@@ -54,8 +54,10 @@ export async function writeUiReport(file: string, session: TestSession, missing:
     yield `</ol><details><summary>Original plan</summary><pre>${escape(s.plan)}</pre></details></section>
       <main><h2>Steps</h2>`;
     for (const st of s.steps) {
-      const outcome = st.kind === "review" ? (st.detail as { outcome?: string } | undefined)?.outcome : st.passed === undefined ? "observed" : st.passed ? "passed" : "failed";
+      const outcome = st.unconfirmed && st.passed !== false ? "unconfirmed" : st.kind === "review" ? (st.detail as { outcome?: string } | undefined)?.outcome : st.passed === undefined ? "observed" : st.passed ? "passed" : "failed";
       yield `<article><h3>#${escape(st.n)} · ${escape(st.kind)} ${badge(outcome ?? "pending")}</h3>
+        ${st.checklist_item ? `<small>Checklist #${escape(st.checklist_item)}</small>` : ""}
+        ${st.checkpoint !== undefined ? `<small>Checkpoint ${escape(st.checkpoint)}</small>` : ""}
         <p>${escape(st.description ?? st.action?.action ?? "")}</p>`;
       if (st.detail !== undefined) yield `<details><summary>Result</summary><pre>${escape(JSON.stringify(st.detail, null, 2))}</pre></details>`;
       if (st.elements) yield `<details><summary>Observed elements</summary><pre>${escape(st.elements)}</pre></details>`;
@@ -66,7 +68,8 @@ export async function writeUiReport(file: string, session: TestSession, missing:
     }
     if (s.reviews.length) yield "<h2>Visual reviews</h2>";
     for (const [index, review] of s.reviews.entries()) {
-      yield `<article><h3>R${index} · ${escape(review.requirement)} ${badge(review.outcome ?? "pending")}</h3><p>${escape(review.reason)}</p>`;
+      yield `<article><h3>R${index} · ${escape(review.requirement)} ${badge(review.unconfirmed && review.outcome !== "failed" ? "unconfirmed" : review.outcome ?? "pending")}</h3>
+        <small>Step #${escape(review.step)} · Checklist #${escape(review.checklist_item)}</small><p>${escape(review.reason)}</p>`;
       yield* picture(review.screenshot, "Review image");
       yield "</article>";
     }

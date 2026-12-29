@@ -236,12 +236,16 @@ export function readFlow(project: string, id: string): Flow {
 
 /** Pin the inspected flow to the job. Never silently replay a newer file after a long build. */
 export function prepareReplay(project: string, id: string, variables: Record<string, string> | undefined,
-  app?: Flow["app"], expected?: string) {
+  app?: Flow["app"], expected?: string, testBundle?: string) {
   const { flow, sha256 } = loadFlow(project, id);
   invariant(!expected || sha256 === expected, "CONFLICT", "Flow changed after submission. Inspect the current flow before continuing.");
   invariant(!app || flow.app.bundleName === app.bundleName && flow.app.module === app.module && flow.app.ability === app.ability,
     "CONFLICT", "Flow app does not match the selected deployment entry", { flow: flow.app, selected: app });
-  if (app) requireAppSelectors(flow);
+  if (testBundle) {
+    invariant(flow.app.bundleName === testBundle, "CONFLICT", "Flow belongs to another test app");
+    invariant(flow.assert, "INVALID_INPUT", "A test replay requires a saved final assertion");
+  }
+  if (app || testBundle) requireAppSelectors(flow);
   requireFlowVariables(flow, variables);
   return sha256;
 }

@@ -72,7 +72,7 @@ interface SessionRequest {
 type Observation = Awaited<ReturnType<LiveVideo["observe"]>>;
 type SmartResult = { passed: boolean; effect_verified?: boolean; observation_error?: unknown; error?: { code: string } };
 type RunInput = TaskInput & { assert?: Progress["expect"]; id?: string; variables?: Record<string, string>; project?: string;
-  controlsOnly?: boolean; save_flow?: { id: string; project: string } };
+  controlsOnly?: boolean; save_flow?: { id: string; project: string }; test_id?: string; checklist_item?: number };
 
 const sessions = pool<UiSession>(4);
 const valid = (condition: unknown, msg: string) => invariant(condition, "UI_CONTROL_CHANGED", msg, { action_sent: false });
@@ -354,7 +354,8 @@ class UiSession implements ViewControl {
     const target = this.claim.target, owner = browser ? "browser" : "mcp";
     invariant(this.owner === owner && !this.closing, "RESOURCE_BUSY", "Task does not own control", this.status());
     invariant(!this.releaseUncertain && !this.video?.failure, "UI_CONTROL_CHANGED", "Verify device and video before issuing input");
-    const intent = sha256(JSON.stringify([steps, input.assert, input.id, input.variables, input.project, input.ref, input.manual_setup]));
+    const intent = sha256(JSON.stringify([steps, input.assert, input.id, input.variables, input.project, input.ref, input.manual_setup,
+      input.test_id, input.checklist_item]));
     const pending = this.pending;
     if (!browser && pending) {
       invariant(pending.resumed && pending.intent === intent, "CONFLICT",

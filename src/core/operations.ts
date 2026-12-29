@@ -71,7 +71,8 @@ export async function operationResources(name: string, input: Record<string, any
   const job = name.startsWith("job:") ? name.slice(4) : undefined;
   const device = job ? ["device_install", "device_profile", "testing_run", "build_run", "deploy", "flow_replay", "form_check", "form_inventory", "ui_frame", "ui_long_press", "ui_scroll", "ark_debug_start"].includes(job) || (job === "project_test" && input.kind === "instrument") || (job === "verify" && !!input.target)
     : name === "browser" || (name === "run" && !hot) || (name === "code" && action === "debug" && input.op === "attach") || (name === "device" && ["app", "file", "clipboard", "screen", "system", "font", "location", "network_sim", "playback", "sqlite", "send", "recv", "scenario", "databases", "fixture", "trace", "capabilities"].includes(action))
-      || (name === "ui" && !(action === "review" && (input.step !== undefined || input.outcome !== undefined)) && !["test_finish", "test_export", "test_log", "record_receipts", "record_archive", "record_restore"].includes(action))
+      || (name === "ui" && !(action === "review" && (input.step !== undefined || input.outcome !== undefined)) && !(action === "layout" && input.step !== undefined)
+        && !["test_finish", "test_export", "test_log", "record_receipts", "record_archive", "record_restore"].includes(action))
       || (name === "ui_flow" && (["record", "stop"].includes(action) || action === "check" && !!input.target));
   const keys = projectKeys(name, action, job, input);
   if (job === "testing_service" || job === "testing_run") keys.push("testing:services");
@@ -96,10 +97,11 @@ export async function operationResources(name: string, input: Record<string, any
     invariant(!input.target || input.target === recorded, "CONFLICT", "Debug session belongs to another target", { target: recorded });
     if (input.op !== "events") keys.push(`device:${recorded}`);
   }
-  if (name === "ui" && input.test_id) keys.push(`ui-test:${input.test_id}`);
+  const testId = (name === "ui" || job === "flow_replay") && input.test_id;
+  if (testId) keys.push(`ui-test:${testId}`);
   if (device) {
     const { resolveTarget } = await import("../domains/device.js");
-    const sessionTarget = name === "ui" && input.test_id ? await (await import("../domains/uitest.js")).testTarget(input.test_id) : undefined;
+    const sessionTarget = testId ? await (await import("../domains/uitest.js")).testTarget(testId) : undefined;
     // Verification already pinned the serial at submission. Never reinterpret it as a name.
     const controlled = input.session_id && (name === "browser" || job === "ui_frame" || name === "ui" && ["tree", "find", "assert"].includes(action) ||
       input.smart && (name === "ui" || job === "flow_replay"));

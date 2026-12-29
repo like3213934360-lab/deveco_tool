@@ -371,6 +371,12 @@ const sessionReceipt = (result: { session_id?: string; session_closed?: boolean 
   ...(result.session_closed && { session_closed: true }),
 });
 
+function assertionReceipt(value: unknown) {
+  if (!value) return null;
+  const assertion = value as { passed?: boolean; already_satisfied?: boolean };
+  return { passed: assertion.passed === true, ...(assertion.already_satisfied && { already_satisfied: true }) };
+}
+
 /** After launch: walk a saved flow to the target page (attach: the app was just started). */
 const flowStep = {
   id: "flow", ...once,
@@ -387,7 +393,7 @@ const flowStep = {
       const { smartRun } = await import("./domains/ui-session.js");
       const result = await smartRun(target, { project, id, variables, smart, controlsOnly: true }, [], ctx.signal, replay);
       return { flow: result.flow, passed: result.passed, action_sent: result.action_sent, steps: result.steps, effect_verified: result.effect_verified,
-        progress: result.progress, assertion: result.assertion ? { passed: result.effect_verified } : null, ...sessionReceipt(result) };
+        progress: result.progress, assertion: assertionReceipt(result.assertion), ...sessionReceipt(result) };
     } catch (error) {
       // Cancellation may arrive after dispatch. Keep the session's receipt alongside the cancellation code.
       const observed = errorResult(error);
@@ -607,9 +613,9 @@ defineJob<RunInput>({ kind: "deploy", steps: runSteps(false), summarize: runSumm
 singleStepJob<Parameters<typeof import("./domains/ark-debug.js").startArkDebug>[0]>("ark_debug_start", "start", async (ctx) =>
   (await import("./domains/ark-debug.js")).startArkDebug(ctx.input, ctx.signal, ctx.job_id), once);
 
-singleStepJob<import("./domains/ui-task.js").TaskInput & { project: string; target?: string; id: string; variables: Record<string, string>; manual_setup?: boolean; repair: boolean; snapshot?: boolean; _flow_hash?: string }>("flow_replay", "replay", async (ctx) => {
+singleStepJob<import("./domains/ui-task.js").TaskInput & { project: string; target?: string; id: string; variables: Record<string, string>; manual_setup?: boolean; repair: boolean; snapshot?: boolean; _flow_hash?: string; test_id?: string; checklist_item?: number }>("flow_replay", "replay", async (ctx) => {
   const { resolveTarget, deviceInfo } = await import("./domains/device.js");
-  const { replayFlow } = await import("./domains/flows.js");
+  const { replayFlow, prepareReplay } = await import("./domains/flows.js");
   const target = await resolveTarget(ctx.input.target, ctx.signal);
   const info = ctx.input.snapshot ? await deviceInfo(target, ctx.signal) : undefined;
   const screen = info && { w: info.screen.width, h: info.screen.height };
@@ -617,11 +623,23 @@ singleStepJob<import("./domains/ui-task.js").TaskInput & { project: string; targ
     { manualSetup: ctx.input.manual_setup, repair: ctx.input.repair, snapshot: ctx.input.snapshot, screen, expectedHash: ctx.input._flow_hash }, ctx.signal, ctx.log);
   const smart = async () => {
     const { smartRun, observeLive } = await import("./domains/ui-session.js");
-    const result = await smartRun(target, ctx.input, [], ctx.signal, replay);
+    let evidence: Record<string, unknown> = {};
+    const result = await smartRun(target, ctx.input, [], ctx.signal, async () => {
+      if (!ctx.input.test_id) return replay();
+      const t = await import("./domains/uitest.js");
+      const s = await t.testBinding(ctx.input.test_id, ctx.signal);
+      const { bundle } = t.linkedApp(s, ctx.input.checklist_item);
+      prepareReplay(ctx.input.project, ctx.input.id, ctx.input.variables, undefined, ctx.input._flow_hash, bundle);
+      const linked = await t.testExecution(s, ctx.input.checklist_item, "replay", replay);
+      evidence = { test_id: linked.test_id, test_step: linked.test_step, checklist_item: linked.checklist_item,
+        test_status: linked.test_status, test_frames: linked.test_frames,
+        ...(linked.test_error && { test_error: { code: linked.test_error.code }, hint: linked.hint }) };
+      return linked;
+    });
     // Only the caller's checks and progress belong in the journal. Never persist matched UI content.
     const receipt = { flow: result.flow, passed: result.passed, action_sent: result.action_sent, effect_verified: result.effect_verified, steps: result.steps,
-      repaired: result.repaired, progress: result.progress, assertion: result.assertion ? { passed: result.effect_verified } : null,
-      ...sessionReceipt(result) };
+      repaired: result.repaired, progress: result.progress, assertion: assertionReceipt(result.assertion),
+      ...evidence, ...sessionReceipt(result) };
     if (!("prepare_frame" in result && result.prepare_frame)) return receipt;
     try {
       const { frame, phase, epoch, video, reconnects } = await observeLive({ target, session_id: result.session_id, epoch: result.epoch }, ctx.signal, ctx.job_id);

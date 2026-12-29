@@ -23,7 +23,7 @@ const app = () => ({ attributes: { bundleName: "example.application", windowId: 
 const reset = (frames) => { f.frames = frames; f.clicks = []; f.taps = 0; f.contextReads = 0; f.screenQueries = 0; f.metadataQueries = 0; f.removed = []; f.dumps = []; f.inputs = []; f.shots = []; delete f.windowReply; m.invalidate("test"); };
 const bundle = path.join(work, "deveco-consent-integration.mjs");
 const m = await importFixture(bundle, { stdin: { contents: `
-  export {stopCleanup} from "./src/core/artifacts.ts";
+  export {stopCleanup,lookupArtifact} from "./src/core/artifacts.ts";
   export {invokeTool} from "./src/server.ts";
   export {withResources,activeControls,closeCoordination} from "./src/core/coordination.ts";
   export {smartRun} from "./src/domains/ui-session.ts";
@@ -38,8 +38,8 @@ const m = await importFixture(bundle, { stdin: { contents: `
   export {resetConfig} from ${JSON.stringify(path.join(root, "src/core/config.ts"))};
   export {closeDatabase} from ${JSON.stringify(path.join(root, "src/core/db.ts"))};
 `, resolveDir: root }, plugins: [{ name: "transport", setup(b) {
-  b.onResolve({ filter: /device\.js$/ }, (a) => /(?:domains\/(?:ui|uibatch|ui-media|ui-agent|ui-control|ui-inspector|device-resources|flows|uitest|project)\.ts|tools\/ui\.ts|core\/operations\.ts)$/.test(a.importer.replaceAll("\\", "/")) ? { path: "device", namespace: "fixture" } : undefined);
-  b.onLoad({ filter: /.*/, namespace: "fixture" }, () => ({ contents: `import fs from 'node:fs';import {setTimeout as pause} from 'node:timers/promises';const f=()=>globalThis.__devecoConsent;export async function resolveTarget(){return 'test'};export async function forceStop(){};export async function launch(){};export async function launchDeepLink(){};export async function installStamp(){return '1:2'};export async function pidOf(){return undefined};
+  b.onResolve({ filter: /device\.js$/ }, (a) => /(?:domains\/(?:ui|uibatch|ui-media|ui-agent|ui-control|ui-inspector|device-resources|flows|uitest|project)\.ts|tools\/ui\.ts|core\/operations\.ts|\/jobs\.ts)$/.test(a.importer.replaceAll("\\", "/")) ? { path: "device", namespace: "fixture" } : undefined);
+  b.onLoad({ filter: /.*/, namespace: "fixture" }, () => ({ contents: `import fs from 'node:fs';import {setTimeout as pause} from 'node:timers/promises';const f=()=>globalThis.__devecoConsent;export async function resolveTarget(){return 'test'};export async function forceStop(){};export async function launch(){};export async function launchDeepLink(){};export async function installStamp(){return f().installation??'1:2'};export async function pidOf(){return undefined};
     import {AsyncLocalStorage} from "node:async_hooks";
     export const claimedDevice = new AsyncLocalStorage();
     export async function deviceSummary(){return {device_type:'phone'}};
@@ -529,12 +529,20 @@ test("UI test inherits the selected display and window for steps and capture", a
     const { test_id } = await call({ action: "test_start", plan: "1. Selected window", window: 123, display: 2, bundle: "example.application" });
     const proof = await call({ action: "test_step", test_id, hidden: { text: "Wrong window" }, timeout_ms: 150 });
     assert.equal(proof.passed, true);
-    assert.ok(f.dumps.every((dump) => dump.includes("-w 123 -d 2")));
+    assert.ok(f.dumps.every(dump => dump.includes("-d 2")));
+    assert.equal(f.dumps.filter(dump => dump.includes("-w 123 -d 2")).length, 2, "only the selected window can supply the baseline and assertion");
+    assert.equal(f.dumps.filter(dump => !dump.includes("-w ")).length, 2, "each read first checks the display for an overlaid permission prompt");
     const review = await call({ action: "review", test_id, requirement: "Selected window screenshot" });
     assert.ok(review._image?.data);
     assert.ok(f.scopedCommands.every((command) => command.endsWith("-i 2")));
+    await assert.rejects(call({ action: "review", test_id, window: 42, display: 0, requirement: "Different window" }), { code: "CONFLICT" });
     const mismatch = await call({ action: "test_step", test_id, window: 42, display: 0, hidden: { text: "Wrong window" }, timeout_ms: 150 });
     assert.equal(mismatch.passed, false, "an explicitly different window must still establish the app's identity");
+    const selected = f.chosenTree;
+    f.chosenTree = command => command.includes("-w 123") ? selected(command) : dialog("允许访问相机吗？", "仅本次允许", "example.application");
+    const blocked = await call({ action: "test_step", test_id, hidden: { text: "Wrong window" }, timeout_ms: 150 });
+    assert.equal(blocked.detail.error.code, "UI_PERMISSION_BLOCKED");
+    assert.deepEqual(f.clicks, []);
   } finally { delete f.chosenTree; delete f.scopedCommands; }
 });
 
@@ -1390,7 +1398,8 @@ test("reviews of one saved image retain independent decisions in the HTML report
   const proof = await call({ action: "test_step", test_id, visible: { id: "action" }, capture: true });
   for (const outcome of ["passed", "failed"]) {
     const { review_id } = await call({ action: "review", test_id, step: proof.step, requirement: outcome });
-    await call({ action: "review", test_id, review_id, outcome });
+    await assert.rejects(call({ action: "review", test_id, review_id, outcome }), { code: "INVALID_INPUT" });
+    await call({ action: "review", test_id, review_id, outcome, reason: "Independent fixture decision" });
   }
   assert.equal(f.shots.length, 1);
   assert.equal((await call({ action: "test_finish", test_id })).status, "failed");
@@ -1426,6 +1435,266 @@ const taskCall = input => m.withResources(["device:test"], "ui", () =>
   m.uiTool.handler({ target: "test", action: "act", smart: "auto", ...input }, ctx));
 const control = (session_id, session_op, extra) => m.uiTool.handler({ action: "session", session_id, session_op, ...extra }, ctx);
 
+const testUi = args => m.invokeTool("ui", args, ctx.signal);
+const startCounter = () => { reset([]); f.frames = [smartApp()]; };
+const appTest = (plan, extra) => testUi({ action: "test_start", target: "test", bundle: "example.application", plan, ...extra });
+const withFixtureDriver = (observe, run) => m.withAgentSession("test", async session => {
+  session.driver = "Driver#1";
+  session.socket = Object.assign(new EventEmitter(), {
+    destroy() {},
+    write(message) {
+      const { api } = JSON.parse(message).params;
+      observe(api);
+      const result = api === "PointerMatrix.create" ? "PointerMatrix#1" : true;
+      this.emit("data", Buffer.from(JSON.stringify({ result })));
+    },
+  });
+  return run();
+});
+
+test("linked batch covers a real endpoint, saved layout and independent image review without more input", async t => {
+  startCounter();
+  f.onTap = () => { f.frames = [smartApp()]; };
+  t.after(() => { delete f.onTap; });
+  const { test_id } = await appTest("1. Counter 2\n2. First layout\n3. Last image");
+  const act = { action: "act", smart: "auto", test_id, steps: [smartTap, smartTap], assert: counted(2),
+    checkpoints: [0, 1], screenshots: "all" };
+  for (const extra of [{}, { checklist_item: 4 }, { checklist_item: 1, assert: undefined },
+    { checklist_item: 1, smart: undefined }, { checklist_item: 1, receipt: { passed: true } }])
+    await assert.rejects(testUi({ ...act, ...extra }), { code: "INVALID_INPUT" });
+  await assert.rejects(testUi({ ...act, checklist_item: 1, assert: { hidden: { bundle: "foreign.app", text: "other" } } }), { code: "CONFLICT" });
+  assert.equal(f.taps, 0);
+  const result = await withFixtureDriver(api => {
+    if (api === "Driver.click") { f.taps++; f.onTap(); }
+  }, () => testUi({ ...act, checklist_item: 1 }));
+  assert.equal(result.test_status, "passed", JSON.stringify(result));
+  assert.equal(result.test_step, 2);
+  assert.deepEqual(result.test_frames, result.frames.map(({ step, artifact_id }) => ({ step, test_step: step + 1, artifact_id })));
+  const reads = f.dumps.length;
+  const preview = () => testUi({ action: "test_finish", test_id, preview: true });
+  const before = await preview();
+  assert.equal(before.status, "running");
+  assert.equal(before.projected_status, "inconclusive");
+  assert.equal(before.report_artifact, undefined);
+  assert.deepEqual(before.test_frames, result.test_frames.map(frame => ({ ...frame, assertion_step: result.test_step, checklist_item: 1 })));
+  assert.deepEqual(before.checklist_coverage.missing.map(item => item.checklist_item), [2, 3]);
+  const layout = { action: "layout", test_id, step: result.test_frames[0].test_step, checklist_item: 2 };
+  await assert.rejects(testUi({ ...layout, strict_targets: true }), { code: "INVALID_INPUT" });
+  const recorded = await testUi(layout);
+  assert.equal(recorded.passed, true, JSON.stringify(recorded));
+  assert.deepEqual(recorded.counts, result.frames[0].layout.counts);
+  const review = await testUi({ action: "review", test_id, step: result.test_step, checklist_item: 3, requirement: "Second count legible" });
+  assert.equal(review.artifact_id, result.frames[1].artifact_id);
+  assert.equal(review._image.data, f.jpeg.toString("base64"));
+  const decision = { action: "review", test_id, review_id: review.review_id, outcome: "passed", reason: "The fixture text is legible." };
+  for (const extra of [{ review_id: undefined }, { reason: " " }])
+    await assert.rejects(testUi({ ...decision, ...extra }), { code: "INVALID_INPUT" });
+  for (const extra of [{ step: 1 }, { checklist_item: 2 }])
+    await assert.rejects(testUi({ ...decision, ...extra }), { code: "CONFLICT" });
+  assert.equal((await preview()).pending_reviews[0].review_id, review.review_id);
+  await testUi(decision);
+  await assert.rejects(testUi(decision), { code: "NOT_FOUND" });
+  assert.equal((await preview()).projected_status, "passed");
+  const final = await testUi({ action: "test_finish", test_id });
+  assert.equal(final.status, "passed");
+  assert.deepEqual(final.checklist_coverage, { total: 3, completed: 3, missing: [] });
+  assert.deepEqual([f.dumps.length, f.taps, f.shots.length], [reads, 2, 2]);
+  await assert.rejects(testUi({ ...act, checklist_item: 1 }), { code: "CONFLICT" });
+  assert.equal(f.taps, 2);
+});
+
+test("linked replay validates the saved assertion and app, then records one execution and original screenshot", async t => {
+  startCounter();
+  f.onTap = () => { f.frames = [smartApp()]; };
+  t.after(() => { delete f.onTap; });
+  const { test_id } = await appTest("Counter becomes one");
+  const flow = { version: 2, id: "test-counter", name: "test counter",
+    app: { bundleName: "example.application", ability: "EntryAbility", module: "entry" },
+    start: { mode: "attach" }, variables: {}, steps: [{ id: "tap", action: "tap", selector: { id: "action" } }] };
+  const replay = extra => m.invokeTool("ui_flow", { action: "replay", smart: "auto", project: work, id: flow.id, test_id,
+    request_key: "linked-replay", wait: 10000, ...extra }, ctx.signal);
+  await m.writeFlow(work, flow);
+  await assert.rejects(replay(), { code: "INVALID_INPUT" });
+  await m.writeFlow(work, { ...flow, assert: { hidden: { bundle: "another.app", id: "action" } } });
+  await assert.rejects(replay(), { code: "CONFLICT" });
+  await m.writeFlow(work, { ...flow, assert: counted(1) });
+  await assert.rejects(replay({ target: "other" }), { code: "CONFLICT" });
+  await assert.rejects(replay({ snapshot: true }), { code: "INVALID_INPUT" });
+  assert.equal(f.taps, 0);
+  const job = await replay();
+  assert.equal(job.status, "succeeded", JSON.stringify(job));
+  assert.equal(job.result.test_status, "passed");
+  assert.equal(job.result.test_step, 1);
+  assert.equal(job.result.test_id, test_id);
+  assert.deepEqual(job.result.assertion, { passed: true });
+  assert.ok(job.result.test_frames[0].artifact_id);
+  assert.equal((await replay()).job_id, job.job_id);
+  assert.equal((await testUi({ action: "test_finish", test_id })).status, "passed");
+  assert.deepEqual([f.taps, f.shots.length], [1, 1]);
+});
+
+test("test controls stop at a prompt before, during and after input, even with legacy setup enabled", async t => {
+  const prompt = dialog("允许访问相机吗？", "仅本次允许", "example.application");
+  reset([prompt, smartApp()]);
+  await assert.rejects(appTest("Tap the counter"), { code: "UI_PERMISSION_BLOCKED" });
+  assert.deepEqual(f.inputs, []);
+  startCounter();
+  const { test_id } = await appTest("Tap the counter");
+  const step = { action: "test_step", test_id, ...smartTap, ...counted(1) };
+  f.chosenTree = command => command.includes("-b ") ? smartApp() : prompt;
+  t.after(() => { delete f.chosenTree; delete f.onTap; });
+  const blocked = await testUi(step);
+  assert.equal(blocked.detail.error.code, "UI_PERMISSION_BLOCKED");
+  assert.equal(blocked.action_sent, false);
+  assert.equal((await testUi({ action: "test_step", test_id, hidden: { id: "absent" } })).passed, false);
+  await assert.rejects(testUi({ action: "review", test_id, requirement: "Inspect counter" }), { code: "UI_PERMISSION_BLOCKED" });
+  await assert.rejects(testUi({ action: "layout", test_id }), { code: "UI_PERMISSION_BLOCKED" });
+  assert.deepEqual(f.inputs, []);
+  delete f.chosenTree;
+  f.onTap = () => { f.frames = [prompt, smartApp()]; };
+  const after = await testUi(step);
+  assert.equal(after.detail.error.code, "UI_PERMISSION_BLOCKED");
+  assert.equal(after.action_sent, true);
+  assert.equal(after.detail.action_completed, true);
+  assert.deepEqual(f.clicks, [420]);
+  assert.equal((await testUi({ action: "test_finish", test_id })).status, "failed");
+
+  startCounter();
+  const other = await appTest("Two clicks");
+  const action = { action: "act", smart: "auto", test_id: other.test_id, steps: [smartTap, smartTap], assert: counted(2) };
+  const result = await withFixtureDriver(api => {
+    if (api === "Driver.click") { f.taps++; f.onTap(); }
+  }, () => testUi(action));
+  try {
+    assert.equal(result.passed, false);
+    assert.equal(result.error.code, "UI_PERMISSION_BLOCKED");
+    assert.equal(result.action_sent, true);
+    assert.equal(result.progress.completed, 1);
+    assert.equal(f.taps, 1);
+    assert.deepEqual(f.clicks, []);
+  } finally { if (result.session_id) await control(result.session_id, "stop"); }
+});
+
+test("a wrong, replaced or expired review image cannot pass or be recaptured from a different screen", async () => {
+  startCounter();
+  const first = await appTest("Appearance"), second = await appTest("Appearance");
+  const request = test_id => testUi({ action: "review", test_id, requirement: "Counter legible" });
+  const a = await request(first.test_id), b = await request(second.test_id);
+  const decision = { action: "review", test_id: first.test_id, review_id: a.review_id, outcome: "passed", reason: "The label is distinct" };
+  await assert.rejects(testUi({ ...decision, test_id: second.test_id }), { code: "NOT_FOUND" });
+  fs.writeFileSync((await m.lookupArtifact(a.artifact_id)).file, "changed");
+  await assert.rejects(testUi(decision), { code: "EVIDENCE_MISSING" });
+  await assert.rejects(testUi({ action: "review", test_id: first.test_id, requirement: "Verify again", step: a.step }), { code: "EVIDENCE_MISSING" });
+  const incomplete = await testUi({ action: "test_finish", test_id: first.test_id });
+  assert.equal(incomplete.status, "inconclusive");
+  assert.equal(incomplete.checklist_coverage.completed, 0);
+  const directory = path.join(work, "altered-review");
+  const exported = await testUi({ action: "test_export", test_id: first.test_id, directory });
+  assert.deepEqual(exported.missing_artifacts, [a.artifact_id]);
+  assert.doesNotMatch(fs.readFileSync(path.join(directory, "report.html"), "utf8"), /src="data:image/);
+  await testUi({ ...decision, test_id: second.test_id, review_id: b.review_id });
+  const preview = { action: "test_finish", test_id: second.test_id, preview: true };
+  assert.equal((await testUi(preview)).projected_status, "passed");
+  fs.unlinkSync((await m.lookupArtifact(b.artifact_id)).file);
+  assert.equal((await testUi(preview)).projected_status, "inconclusive");
+  const final = await testUi({ action: "test_finish", test_id: second.test_id });
+  assert.equal(final.status, "inconclusive");
+  assert.equal(final.checklist_coverage.completed, 0);
+  assert.equal(f.shots.length, 2);
+});
+
+test("linked checks cannot use a changed installation, an existing goal, or an absent historical image", async t => {
+  t.after(() => { delete f.onTap; delete f.installation; });
+  for (const mode of ["changed_before", "changed_after", "already_visible", "missing_image"]) {
+    startCounter();
+    delete f.installation;
+    f.onTap = () => {
+      f.frames = [smartApp()];
+      if (mode === "changed_after") f.installation = "1:3";
+    };
+    const { test_id } = await appTest("Counter", { screenshots: "issues" });
+    const act = { action: "act", smart: "auto", test_id, steps: [smartTap],
+      assert: mode === "already_visible" ? { visible: { id: "action" } } : counted(1) };
+    if (mode === "already_visible") {
+      await assert.rejects(testUi(act), e => e.code === "EVIDENCE_MISSING" && e.details.already_satisfied && e.details.action_sent === false);
+      assert.deepEqual(f.inputs, []);
+    } else if (mode === "changed_before") {
+      f.installation = "2:3";
+      await assert.rejects(testUi(act), { code: "EVIDENCE_MISSING" });
+      delete f.installation;
+      await assert.rejects(testUi(act), { code: "EVIDENCE_MISSING" });
+      assert.equal(f.taps, 0);
+    } else {
+      if (mode === "missing_image") {
+        const page = smartApp();
+        page.children[0].attributes.bounds = "[0,400][200,520]";
+        f.onTap = () => { page.children[0].attributes.text = "taps:1"; f.frames = [page]; };
+      }
+      const result = await testUi(act);
+      try {
+        assert.equal(result.action_sent, true);
+        if (mode === "missing_image") {
+          assert.equal(result.test_status, "passed");
+          assert.equal(f.shots.length, 0);
+          await assert.rejects(testUi({ action: "review", test_id, step: result.test_step, requirement: "Original counter" }), { code: "EVIDENCE_MISSING" });
+          assert.equal(f.shots.length, 0);
+        } else {
+          assert.equal(result.passed, false);
+          assert.equal(result.test_status, "inconclusive");
+          assert.equal(result.test_error.code, "EVIDENCE_MISSING");
+        }
+        assert.equal(f.taps, 1);
+      } finally { if (result.session_id) await control(result.session_id, "stop"); }
+    }
+    assert.equal((await testUi({ action: "test_finish", test_id })).status, "inconclusive");
+  }
+});
+
+test("live test layouts require owned content, retain failed checks and cannot infer a pass from zero nodes", async () => {
+  for (const empty of [true, false]) {
+    const tree = smartApp();
+    if (empty) tree.children = [];
+    else tree.children[0].attributes.bounds = "[450,900][580,940]";
+    reset([tree]);
+    const { test_id } = await appTest("Current layout");
+    const layout = await testUi({ action: "layout", test_id });
+    assert.equal(layout.test_status, empty ? "inconclusive" : "failed", JSON.stringify(layout));
+    assert.equal((await testUi({ action: "test_finish", test_id })).status, layout.test_status);
+  }
+  startCounter();
+  const { test_id } = await appTest("Current layout");
+  assert.equal((await testUi({ action: "layout", test_id })).test_status, "passed");
+  assert.equal((await testUi({ action: "test_finish", test_id })).status, "passed");
+});
+
+test("a visual review cannot cover a linked assertion failure, and a lost checkpoint never resends input", async t => {
+  t.after(() => { delete f.onTap; delete f.badTransfer; });
+  for (const lost of [false, true]) {
+    startCounter();
+    f.onTap = () => { f.frames = [smartApp()]; f.badTransfer = lost; };
+    const { test_id } = await appTest("Counter must change");
+    const action = { action: "act", smart: "auto", test_id, steps: [smartTap], assert: { ...counted(lost ? 1 : 8), timeout_ms: 300 } };
+    const result = await testUi(action);
+    try {
+      assert.equal(result.passed, false);
+      assert.equal(result.action_sent, true);
+      const ask = { action: "review", test_id, step: result.test_step, requirement: "Inspect original counter" };
+      if (lost) {
+        assert.equal(result.observation_error.code, "SCREENSHOT_FAILED");
+        await assert.rejects(testUi(ask), { code: "EVIDENCE_MISSING" });
+      } else {
+        const { review_id } = await testUi(ask);
+        await testUi({ action: "review", test_id, review_id, outcome: "passed", reason: "Fixture counter visible" });
+      }
+      const finished = await testUi({ action: "test_finish", test_id });
+      assert.equal(finished.status, lost ? "inconclusive" : "failed");
+      assert.equal(finished.checklist_coverage.completed, 0);
+      assert.deepEqual(f.clicks, [420]);
+      assert.equal(f.shots.length, 1);
+    } finally { if (result.session_id) await control(result.session_id, "stop"); }
+  }
+});
+
 test("smart pinch and rotate check the selected window and both pointer paths before injection", async () => {
   const selector = { id: "action", bundle: "example.application" };
   const pinch = { op: "pinch", selector, touch: { scale: 2, radius: 16 } };
@@ -1441,20 +1710,10 @@ test("smart pinch and rotate check the selected window and both pointer paths be
   const run = async (step, tree, change) => {
     reset([tree]);
     const calls = [];
-    const result = await m.withAgentSession("test", async session => {
-      session.driver = "Driver#1";
-      session.socket = Object.assign(new EventEmitter(), {
-        destroy() {},
-        write(message) {
-          const { api } = JSON.parse(message).params;
-          calls.push(api);
-          if (api === "PointerMatrix.setPoint" && change) f.frames = [change];
-          const result = api === "PointerMatrix.create" ? "PointerMatrix#1" : true;
-          this.emit("data", Buffer.from(JSON.stringify({ result })));
-        },
-      });
-      return taskCall({ ...step, assert: { visible: selector } });
-    });
+    const result = await withFixtureDriver(api => {
+      calls.push(api);
+      if (api === "PointerMatrix.setPoint" && change) f.frames = [change];
+    }, () => taskCall({ ...step, assert: { visible: selector } }));
     assert.deepEqual(f.inputs, []);
     return { result, injections: calls.filter(api => api === "Driver.injectMultiPointerAction").length };
   };
