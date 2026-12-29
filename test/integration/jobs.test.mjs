@@ -1038,6 +1038,22 @@ test("actual auto-deploy binds its baseline to every selected module target", as
     const ctx = { input: { project: projectRoot }, outputs: { target: { target: "offline", device_type: "phone" } }, signal: new AbortController().signal, log() {} };
     const select = async (modules) => { ctx.input.modules = modules; ctx.outputs.select = await step("select").run(ctx); };
     const file = hp.stateFile(out, projectRoot, "offline");
+    const build = definitions.get("build_run"), deploy = definitions.get("deploy");
+    for (const [input, reason] of [
+      [{ run_mode: "full" }, /run_mode=full/], [{ mode: "release" }, /only debug/],
+      [{ hot_reload: true }, /manual patch baseline/], [{ signing_config: "local" }, /signing_config/],
+      [{ uninstall_first: true }, /uninstall_first/], [{ debug_line: true }, /debug_line/],
+    ]) {
+      const request = { ...ctx, input: { ...ctx.input, ...input } };
+      assert.equal(step("hot").when(request), false);
+      const selection = await step("select").run(request);
+      const summary = build.summarize({ select: selection, hot: null }, request.input);
+      assert.equal(summary.path, "full");
+      assert.match(summary.selection_reason, reason);
+    }
+    const packages = await deploy.steps.find(s => s.id === "select").run(ctx);
+    assert.equal(deploy.summarize({ select: packages }, ctx.input).path, "deploy");
+    assert.match(packages.deployment.selection_reason, /existing packages/);
     for (const [before, after] of [
       [["entry"], ["entry", "feature"]], [["entry", "feature"], ["entry"]],
       [["entry", "feature@default"], ["entry", "feature@custom"]],
@@ -1046,7 +1062,10 @@ test("actual auto-deploy binds its baseline to every selected module target", as
       await step("baseline").run(ctx); assert.equal((await step("baseline").run(ctx)).recorded, true);
       const saved = hp.readState(file);
       assert.deepEqual(saved.modules.map((m) => `${m.name}@${m.target}`), before.map((name) => name.includes("@") ? name : `${name}@default`));
-      assert.equal((await step("hot").run(ctx)).path, "relaunch");
+      const unchanged = build.summarize({ ...ctx.outputs, hot: await step("hot").run(ctx), install: null }, ctx.input);
+      assert.equal(unchanged.path, "relaunch");
+      assert.match(unchanged.selection_reason, /unchanged/);
+      assert.equal(unchanged.installed, null);
       await select(after); ctx.outputs.hot = await step("hot").run(ctx);
       assert.equal(ctx.outputs.hot.path, "full"); assert.match(ctx.outputs.hot.selection_reason, /module selection/);
       assert.equal(step("build").when(ctx), true); assert.equal(step("install").when(ctx), true);

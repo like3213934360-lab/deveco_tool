@@ -170,11 +170,11 @@ const wantSchema = z.object({
 
 export const runTool = tool({
   name: "run",
-  focused: "build_run checks/builds/installs/launches. deploy built packages. Use smart=auto with reviewed then_flow or final assert. hot_reload saves baseline. uninstall erases data.",
+  focused: "build_run auto: read path and selection_reason (full/hot_reload/relaunch). deploy existing packages. Use smart=auto with reviewed then_flow or final assert. uninstall erases data.",
   title: "Deploy and launch",
   description: [
     "build_run: check edited files, build/install/launch/crash; no code check first. Restores signing_config.",
-    "run_mode=auto: first build_run on the same device deploys, then quick-fix. full deploys.",
+    "run_mode=auto: repeated full deployments can record a baseline. Check path, selection_reason and baseline.recorded. Later runs may patch or only relaunch. run_mode=full always builds and installs.",
     "then_flow=<id>: replay after launch; assert then verifies the final screen. Check ui_flow show before reuse. Use smart=auto only with then_flow and/or assert. deploy uses latest packages.",
     "launch: project/product/target/module/ability/want only; stop/uninstall: project/product/target. wait/request_key: build_run/deploy only. hot_reload=true saves baseline after successful launch. patch HQF: restart=auto keeps PID only for verified inline onClick literals. reset_patch restores baseline, keeps data, checks patch=0.",
   ].join(" "),
@@ -193,7 +193,7 @@ export const runTool = tool({
     assert: assertSchema.optional(),
     files: z.array(z.string().min(1)).min(1).max(500).optional().describe("patch: code/rawfile/resfile, omit for auto-detection"),
     restart: z.union([z.boolean(), z.literal("auto")]).optional().describe("patch: relaunch after patching (default false), or auto for verified click-handler edits"),
-    hot_reload: z.boolean().optional(),
+    hot_reload: z.boolean().optional().describe("Save a manual baseline for patch. Omit for automatic build_run selection."),
     hot_reload_module: z.union([z.string().min(1), z.array(z.string().min(1)).min(1).max(16)]).optional(),
     skip_build: z.boolean().optional().describe("build_run: latest packages without building (=deploy)"),
     uninstall_first: z.boolean().optional().describe("build_run/deploy: uninstall first (erases app data)"),

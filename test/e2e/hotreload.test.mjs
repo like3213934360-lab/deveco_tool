@@ -174,6 +174,8 @@ test("hot reload and deploy", async (t) => {
     try {
       const patched = await deploy();
       assert.equal(patched.path, "hot_reload");
+      assert.match(patched.selection_reason, /ArkTS sources/);
+      assert.equal(typeof patched.hot_reload.restarted, "boolean");
       assert.ok(!patched.installed && !patched.build);
       assert.equal(patched.launch.started, true);
       assert.deepEqual(patched.hot_reload.files, [path.relative(project, source)]);

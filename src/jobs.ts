@@ -277,7 +277,22 @@ const ITERATING_MS = 2 * 3600 * 1000;
 /** Test hosts and CI can disable the automatic quick-fix path entirely (DEVECO_AUTO_HOT=0). */
 const autoHotEnabled = () => process.env.DEVECO_AUTO_HOT !== "0";
 // Release/other build modes are never quick-fixed: only debug builds were baselined.
-const autoMode = (input: RunInput) => autoHotEnabled() && input.run_mode !== "full" && !input.signing_config && !input.debug_line && !input.hot_reload && !input.uninstall_first && !input.skip_build && (!input.mode || input.mode === "debug");
+function fullBuildReason(input: RunInput) {
+  if (input.run_mode === "full") return "run_mode=full requested";
+  if (input.uninstall_first) return "uninstall_first replaces the existing installation";
+  if (input.hot_reload) return "hot_reload=true creates a manual patch baseline";
+  if (input.signing_config) return "temporary signing_config requires a full build";
+  if (input.debug_line) return "debug_line requires a full build";
+  if (input.mode && input.mode !== "debug") return "only debug builds support automatic patches";
+  if (!autoHotEnabled()) return "automatic patches disabled by DEVECO_AUTO_HOT";
+}
+const autoMode = (input: RunInput) => !input.skip_build && !fullBuildReason(input);
+
+/** The selected path survives later assertion, replay or launch failures. */
+function deploymentSelection(outputs: Record<string, any>) {
+  const selected = outputs.hot ?? outputs.select?.deployment;
+  return selected && { path: selected.path, selection_reason: selected.selection_reason };
+}
 const wentHot = (ctx: { outputs: Record<string, any> }) => ctx.outputs.hot?.path === "hot_reload";
 const relaunchOnly = (ctx: { outputs: Record<string, any> }) => ctx.outputs.hot?.path === "relaunch";
 /** Wrap a deploy step so it is skipped when the quick fix already updated the app (or nothing changed). */
@@ -319,7 +334,8 @@ const hotStep = {
     const decision = hp.decideHot(state, { target, install, running: !!pid, ...observed, product: project.product, module: module.name, moduleTarget: module.target, modules, moduleRel: path.relative(project.root, module.root).replaceAll("\\", "/") });
     if (!decision.hot && decision.unchanged) {
       // Same code, same installed copy: skip build + install; the launch step restarts it (fresh state).
-      return { path: "relaunch", note: "No changes since the last deploy: relaunched the installed app" };
+      return { path: "relaunch", selection_reason: "same installation, unchanged sources and build inputs",
+        note: "No changes since the last deploy: relaunched the installed app" };
     }
     if (!decision.hot) return { path: "full", selection_reason: decision.reason };
     const started = Date.now();
@@ -332,8 +348,9 @@ const hotStep = {
       target, files: decision.files.map((f) => path.join(project.root, f)), restart: true, ability, process: { install, pid },
     });
     await hp.writeState(file, { ...state, sources: observed.sources });
-    const { files, patch_version, patch_sha256, launch } = applied;
-    return { path: "hot_reload", files, patch_version, patch_sha256, elapsed_ms: Date.now() - started, launch };
+    const { files, patch_version, patch_sha256, launch, restarted } = applied;
+    return { path: "hot_reload", selection_reason: "only existing ArkTS sources in the running module changed",
+      files, patch_version, patch_sha256, restarted, elapsed_ms: Date.now() - started, launch };
   },
 };
 
@@ -349,13 +366,13 @@ const baselineStep = {
       const iterating = !!previous?.last_full && Date.now() - previous.last_full < ITERATING_MS;
       const base = { product: project.product, moduleTarget: module.target, module: module.name, modules, moduleRoot: module.root, target, last_full: Date.now() };
       await hp.writeState(file, { ...base, install: "", sources: {}, inputs: {} });
-      if (!iterating) return { recorded: false, note: "next build_run records the quick-fix baseline" };
+      if (!iterating) return { recorded: false, note: "The next automatic full deployment within two hours records a baseline. Do not redeploy just to create one." };
       const started = Date.now();
       const { recordBaseline } = await import("./domains/hotreload.js");
       const receipt = await recordBaseline(project, module.name, project.bundleName, target, ctx.signal, ctx.outputs.install?.package_files,
         { installed: ctx.outputs.install?.stamp, launch: ctx.outputs.select.launch, automatic: true });
       await hp.writeState(file, { ...base, install: receipt.install, build_identity: receipt.identity, ...receipt.snapshot });
-      return { recorded: true, elapsed_ms: Date.now() - started, note: "later build_run calls quick-fix code changes of this module in seconds" };
+      return { recorded: true, elapsed_ms: Date.now() - started, note: "Use build_run again after edits. The installation, modules and changed files are rechecked." };
     } catch (error) {
       ctx.signal.throwIfAborted();
       const failure = errorResult(error);
@@ -403,7 +420,7 @@ const flowStep = {
         ...(typeof effect_verified === "boolean" && { effect_verified }),
         reason: (cause as { code?: string } | undefined)?.code } : failure.details;
       throw new ToolError(failure.code, failure.message, {
-        ...details, flow: ctx.input.then_flow, launched: true, installed: !!ctx.outputs.install, path: ctx.outputs.hot?.path,
+        ...details, flow: ctx.input.then_flow, launched: true, installed: !!ctx.outputs.install, ...deploymentSelection(ctx.outputs),
       }, "The app launched. Do not redeploy or replay completed steps. " + (failure.hint ?? "Inspect the current UI and progress."));
     }
   },
@@ -489,7 +506,9 @@ const baseRunSteps = (build: boolean): Step<RunInput>[] => [
       }
       const shared = build && project.modules.some((m) => m.type === "shared")
         ? [...roots, ...localModuleDependencies(project, [...roots], ["har", "shared"])].filter((m) => m.type === "shared").map((m) => m.name) : [];
+      const selection_reason = build ? fullBuildReason(ctx.input) : "deploy existing packages without building";
       return { modules: modules.map((m) => m.name), reason, device_type: ctx.outputs.target.device_type ?? null, shared, launch,
+        ...(selection_reason && { deployment: { path: build ? "full" : "deploy", selection_reason } }),
         ...(ctx.input.smart && { bundleName: project.bundleName }) };
     },
   },
@@ -539,7 +558,8 @@ const baseRunSteps = (build: boolean): Step<RunInput>[] => [
       const main = ctx.outputs.select.launch;
       invariant(main?.module && main.ability, "BASELINE_INCOMPATIBLE", "Deployment is missing its selected launch entry");
       const result = await launchAndCheck(ctx.outputs.target.target, project.bundleName, main.ability, main.module, ctx.signal);
-      await requireLaunch(result, ctx.outputs.target.target, project.bundleName, project.root, ctx.signal, { installed: true });
+      await requireLaunch(result, ctx.outputs.target.target, project.bundleName, project.root, ctx.signal,
+        { installed: !!ctx.outputs.install, ...deploymentSelection(ctx.outputs) });
       if (ctx.input.hot_reload) {
         const { recordBaseline } = await import("./domains/hotreload.js");
         try {
@@ -586,7 +606,7 @@ const baseRunSteps = (build: boolean): Step<RunInput>[] => [
         const failure = ctx.signal.aborted ? errorResult(ctx.signal.reason) : observed;
         const flow = ctx.outputs.flow;
         throw new ToolError(failure.code, failure.message, { session_id: observed.details?.session_id,
-          launched: true, installed: !!ctx.outputs.install,
+          launched: true, installed: !!ctx.outputs.install, ...deploymentSelection(ctx.outputs),
           ...(flow && { flow_completed: true, action_sent: flow.action_sent, progress: flow.progress }) },
         "Inspect the current UI. Do not redeploy or replay completed steps.");
       }
@@ -596,9 +616,10 @@ const baseRunSteps = (build: boolean): Step<RunInput>[] => [
 
 const runSummary = (o: Record<string, any>) => ({
   device: o.target?.target, modules: o.select?.modules, module_selection: o.select?.reason,
-  ...(o.hot ? { path: o.hot.path, ...(o.hot.selection_reason ? { selection_reason: o.hot.selection_reason } : {}), ...(o.hot.note ? { note: o.hot.note } : {}), ...(o.hot.path === "hot_reload" ? { hot_reload: {
-    files: o.hot.files, elapsed_ms: o.hot.elapsed_ms, patch_version: o.hot.patch_version, patch_sha256: o.hot.patch_sha256,
-  } } : {}) } : {}),
+  ...deploymentSelection(o), ...(o.hot?.note && { note: o.hot.note }),
+  ...(o.hot?.path === "hot_reload" && { hot_reload: {
+    files: o.hot.files, elapsed_ms: o.hot.elapsed_ms, patch_version: o.hot.patch_version, patch_sha256: o.hot.patch_sha256, restarted: o.hot.restarted,
+  } }),
   ...(o.baseline ? { baseline: o.baseline } : {}), build: o.build ? {
     artifacts: [...(o.build.artifacts ?? []), ...(o.shared_package?.artifacts ?? [])].map((a: { path: string }) => a.path),
     elapsed_ms: o.build.elapsed_ms + (o.shared_package?.elapsed_ms ?? 0), warnings: o.build.warnings,
