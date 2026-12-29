@@ -7,7 +7,7 @@
     "  '<tool> [param] [param=value] ...'  checked against the live tools/list schema. Dotted paths name nested fields. A nested field=value must advertise that enum value or constant.",
     "  'cli:<text>'  src/cli.ts must contain the text;  'prompt:<name>' / 'skill:<name>'  must be served by the MCP server"
   ],
-  "upstream_rev": {"deveco-code":"8025a9f8833c3a597133f6413b83ba260d7a87c2","deveco-cli":"d8570e54eb382fb829000128234557d0443d91a0"},
+  "upstream_rev": {"deveco-code":"9f581c5beaeb3510a0c6c5a6961e0e061725e6e9","deveco-cli":"0159ea5b26fa5416ff0b618122919b1cf20a1410"},
   "items": {
     "cli:cmd:check scan": {"status":"skip","reason":"The standalone Code Scanner static leak analysis engine and its configuration are not exposed by the project linter or runtime heap profiler."},
     "cli:cmd:check scan:arg:path": {"status":"skip","reason":"The standalone Code Scanner static leak analysis engine and its configuration are not exposed by the project linter or runtime heap profiler."},
@@ -130,7 +130,6 @@
     "code:tool:list_chat_sessions:param:search": {"status":"host","reason":"Session listing and goal state belong to the agent host."},
     "code:tool:update_goal:enum:status=active": {"status":"host","reason":"Session listing and goal state belong to the agent host."},
     "code:tool:update_goal:enum:status=cleared": {"status":"host","reason":"Session listing and goal state belong to the agent host."},
-    "cli:cmd:build:opt:--frontend-test": { "status":"skip","reason":"The upstream design run records the build in its own directory. MCP verification exports build and source identities." },
     "cli:cmd:design2arkts configure:choice:--source=lanhu": { "status":"skip","reason":"Upstream design run metadata. MCP takes an explicit source or reviewed import manifest in its plan." },
     "cli:cmd:design2arkts configure:choice:--source=mastergo": { "status":"skip","reason":"Upstream design run metadata. MCP takes an explicit source or reviewed import manifest in its plan." },
     "cli:cmd:design2arkts configure:choice:--source=others-html": { "status":"skip","reason":"Upstream design run metadata. MCP takes an explicit source or reviewed import manifest in its plan." },
@@ -203,7 +202,6 @@
     "cli:cmd:profiler mem-analyzer jsleak:opt:--sourcemap": {"status":"full","to":"device action=memory memory.kind=jsleak memory.sourcemap","reason":"memory.sourcemap supplies ArkTS source maps."},
     "cli:cmd:profiler mem-analyzer jsleak:opt:--namecache": {"status":"full","to":"device action=memory memory.kind=jsleak memory.namecache","reason":"memory.namecache supplies ArkTS name mappings."},
     "cli:cmd:run:opt:--d2a-deployment-receipt": { "status":"skip","reason":"The absolute calibration receipt path is specific to the upstream design workflow. MCP verifies the installation with UI evidence." },
-    "cli:cmd:run:opt:--frontend-test": { "status":"skip","reason":"The upstream directory belongs to its design workflow. MCP UI sessions bind evidence to the app installation." },
     "cli:cmd:ui cleartext:opt:--window": { "status":"full","to":"ui action=act op=clear_text window" },
     "cli:cmd:ui click:opt:--window": { "status":"full","to":"ui action=act op=click window" },
     "cli:cmd:ui diagnose": { "status":"full","to":"ui action=diagnose bundle window display","reason":"Captures screenshot, tree, windows, installed bundle metadata and app logs." },
@@ -956,7 +954,6 @@
   "rules": [
     { "match":"cli:cmd:workflow*","status":"host","reason":"YAML agent orchestration, model selection and human gates belong to the host. The deterministic quick-verify preset is mapped separately." },
     { "match":"cli:cmd:design2arkts batch*","status":"host","reason":"Multi-page acquisition and candidate generation belong to the host. Local conversion and evidence use project and UI operations." },
-    { "match":"cli:cmd:design2arkts frontend-test*","status":"host","reason":"Upstream stores agent-authored stage and case events in a design run. MCP binds platform test evidence to the app installation." },
     { "match":"cli:cmd:design2arkts stage-complete*","status":"host","reason":"An agent-owned stage decision. MCP exposes build, UI and visual evidence for explicit checks." },
     { "match":"cli:cmd:design2arkts workflow:*","status":"host","reason":"Upstream selects and explains an agent-led conversion workflow." },
     { "match":"cli:cmd:design2arkts:choice:--directory=*","status":"skip","reason":"Upstream directory names are internal to its design workspace. MCP uses explicit project, plan and output paths." },
