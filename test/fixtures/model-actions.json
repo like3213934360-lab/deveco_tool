@@ -119,6 +119,7 @@
   {"id":"job-release-idle","goal":"关闭这个 MCP 进程中空闲的后台工作进程，保留正在使用的会话。","expect":[{"tool":"job","arguments":{"action":"release_idle"}}]},
   {"id":"device-capabilities","goal":"在 device-1 只读探测可用的性能采样、合成器、内存分析和命令能力，不启动应用。","expect":[{"tool":"device","arguments":{"action":"capabilities","target":"device-1"}}]},
   {"id":"flow-check","goal":"离线检查 /workspace/Demo 中已保存的 checkout 流程能否执行，不连接设备。","expect":[{"tool":"ui_flow","arguments":{"action":"check","project":"/workspace/Demo","id":"checkout"}}]},
+  {"id":"flow-migrate","goal":"离线预览 /workspace/Demo 中 checkout 旧流程的新版格式迁移，不写文件或操作设备。","expect":[{"tool":"ui_flow","arguments":{"action":"migrate","project":"/workspace/Demo","id":"checkout"}}]},
   {"id":"job-metrics","goal":"查看当前 MCP 的调用耗时分位数、重复请求及错误统计。","expect":[{"tool":"job","arguments":{"action":"metrics"}}]},
   {"id":"skills-compare","goal":"只读对比 Codex 在 /workspace/Demo 内的技能副本与内置版本。","expect":[{"tool":"skills","arguments":{"action":"compare","host":"codex","scope":"project","project":"/workspace/Demo"}}]},
   {"id":"code-map","goal":"查看 /workspace/Demo 的工程结构和模块画像。","expect":[{"tool":"code","arguments":{"action":"map","project":"/workspace/Demo"}}]},
