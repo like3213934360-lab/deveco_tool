@@ -554,7 +554,6 @@ export const uiTool = tool({
         const flows = await import("../domains/flows.js");
         const recording = await flows.prepareRecording(target, input.steps ?? [{ op: input.op!, keys: input.keys, selector: input.selector }],
           !!(input.save_flow || input.learn_flow), input.window !== undefined || input.ref !== undefined);
-        invariant(!recording || !input.learn_flow, "CONFLICT", "Finish the active recording before learning a new route", { action_sent: false });
         invariant(!binding || !recording, "CONFLICT", "Complete the active flow recording before a linked test");
         if (input.steps || input.smart) {
           let app;

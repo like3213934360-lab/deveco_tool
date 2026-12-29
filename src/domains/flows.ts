@@ -552,6 +552,7 @@ const recordable = {
 export async function prepareRecording(target: string, steps: Pick<BatchStep, "op" | "keys" | "selector">[], save: boolean, scoped = false) {
   const current = await draft(target);
   if (!current && !save) return;
+  invariant(!current || !save, "CONFLICT", "Finish the active recording before saving or learning another flow", { action_sent: false });
   invariant(!scoped, "INVALID_INPUT", "Window IDs and snapshot references cannot be recorded");
   invariant(!current || current.flow.steps.length + steps.length <= 200, "INVALID_INPUT", "Recording exceeds 200 steps");
   for (const [index, step] of steps.entries()) {

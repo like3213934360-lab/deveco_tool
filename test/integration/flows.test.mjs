@@ -1246,6 +1246,23 @@ async function recordOneVisit(project, target, id) {
     async () => assert.fail("selector recording needs no display size"));
 }
 
+test("saving a different route cannot append to an active recording on the same device", async () => {
+  const { project, state } = await tapFlow("Done"), target = "test", signal = AbortSignal.timeout(5000);
+  const other = fs.mkdtempSync(path.join(out, "other-"));
+  await recordOneVisit(other, target, "active");
+  try {
+    const before = await flows.kvGet("recording:" + target);
+    const { learn_flow, ...request } = navigation(project);
+    await assert.rejects(flows.invokeTool("ui", { ...request, save_flow: { project, id: "separate" } }, signal),
+      e => e.code === "CONFLICT" && e.details.action_sent === false);
+    assert.equal(state.taps, 0);
+    assert.equal(await flows.kvGet("recording:" + target), before);
+    assert.equal(fs.existsSync(path.join(project, ".arkpilot/flows/separate.json")), false);
+  } finally {
+    await flows.stopRecording(target, { project: other, discard: true });
+  }
+});
+
 test("aliased projects share recording ownership and cannot replace files created during recording", async () => {
   const { project, state, write } = await tapFlow("Done"), signal = AbortSignal.timeout(5000);
   const alias = project + "-alias", target = "alias-recorder", id = "go-done";
