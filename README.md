@@ -177,13 +177,13 @@ MCP 运行时按文件到期时间清理；退出或电脑休眠期间不能执�
 
 选择器的 `state` 默认为 `visible`。`present` 包括树中的隐藏节点，`covered` 查找被已识别弹层遮住的中心点，`actionable` 还要求启用和可用边界。操作会拒绝已知被遮挡的中心点。`ui act` 和 `ui_flow replay` 可传 `manual_setup:true`，仅对本次调用关闭自动同意及引导操作。明确指定的步骤仍会执行。滚动后的 `motion` 描述实际观测到的变化，是否到达业务目标由断言验证。
 
-部署后接续已审核的流程可用 `run build_run` 或 `run deploy`，传 `smart=auto`、`then_flow` 和必要的 `flow_variables`。智能模式会核对应用、入口和提交时的流程内容，前台应用变化时不能凭同名控件或原控件消失通过断言。
+部署后接续已审核的流程可用 `run build_run` 或 `run deploy`，传 `smart=auto`、`then_flow` 和必要的 `flow_variables`。回放和部署会核对提交时的流程版本，排队后文件变动会阻止执行。智能模式还会核对应用和入口，前台应用变化时不能凭同名控件或原控件消失通过断言。
 
 构建期间可用 `ui_flow list`、`show` 和 `check` 查看流程。指定 `target` 的检查仍需独占对应设备。
 
 **复用与学习**　先用 `ui_flow list` 和 `show` 核对目标应用、起点、步骤和终点。已在终点就地检查。没有等效路线且允许写入时，从第一次纯导航起，在 `ui act smart=auto` 的顶层加 `"learn_flow":{"project":"/workspace/Demo","id":"open-theme","navigation_only":true}`。仅用唯一稳定的 `key` 或非数字 `id` 点击和等待，终点 `assert.visible` 在起点须不存在。个人文本、坐标、输入、授权和业务写入均不参与。
 
-第一次成功返回 `learned_flow.status=candidate`。同一任务确需再走这条路线时，在原 `learn_flow` 内补上返回的 `task_id` 和 `candidate_id`。MCP 复核应用、设备、起点、步骤和终点，确认第二次成功才保存。中断或写入冲突时只核实状态，不补走。不要跨任务续用编号。后续任务从项目查找已保存路线。
+第一次成功返回 `learned_flow.status=candidate`。同一任务确需再走这条路线时，在原 `learn_flow` 内补上返回的 `task_id` 和 `candidate_id`。MCP 复核应用、设备、起点、步骤和终点，确认第二次成功才保存。中断或写入冲突时只核实状态，不补走。这对编号只在当前 MCP 进程内有效，十分钟后过期。编号用于关联两次回执，无法独立确认宿主的用户任务身份。不要跨任务传递或续用编号。后续任务从项目查找已保存路线。
 
 `ui_flow migrate` 仅带 `project` 和可选 `id` 或 `ids` 时离线预览。复核 `flows` 中的变更并获准写入后，用相同选择和 `review_sha256` 执行。核对 `written`，单独处理 `blocked`。格式有效的流程仍需在实际应用验证。
 
@@ -256,7 +256,7 @@ MCP 运行时按文件到期时间清理；退出或电脑休眠期间不能执�
 
 `ui_flow record` 和 `ui act save_flow` 只记录可回放的步骤。等待请指定选择器，输入和追加文本通过变量回放。录制时遇到无法回放的步骤，会在整批操作开始前报错。`save_flow` 仅在执行和最终断言均通过后保存。回放时仅 `repair=true` 可检查已声明的备用选择器，隐藏断言只检查原选择器。旧草稿无法读取时，用 `ui_flow stop` 指定原项目、设备和 `discard=true` 丢弃。
 
-`ui perf` 只用主屏的逐帧时间戳判断滚动流畅度。采集命令失败时停止操作，返回 `PERF_CAPTURE_FAILED` 和诊断资料标识。采集成功但未确认移动、帧数不足或时间戳不连续时，返回 `inconclusive`。传入 `bundle` 可同时比较操作前后的内存。成对采集时加 `bundle` 和起点独有的可见 `selector`，每次恢复到相同位置。`device compare_perf` 核对起点、屏幕、手势与采样条件。旧报告缺少起点证据时只能分别描述。
+`ui perf` 只用主屏的逐帧时间戳判断滚动流畅度。采集命令失败时停止操作，返回 `PERF_CAPTURE_FAILED` 和诊断资料标识。采集成功但未确认移动、帧数不足或时间戳不连续时，返回 `inconclusive`。传入 `bundle` 可同时比较操作前后的内存。成对采集时加 `bundle` 和起点独有的可见 `selector`，每次恢复到相同位置。`device compare_perf` 核对可见控件、滚动区内容、屏幕、手势与采样条件。仅有像素差别的内容需另行查图。旧报告缺少起点证据时只能分别描述。
 
 需要原生手势的批量操作和流程回放会在本次调用内复用 UITest 连接。调用结束时仅清理本次创建的辅助程序、端口转发和临时文件。遇到 `action_completed=true` 或连接中断时，先观察现有界面再决定下一步，避免重复点击或输入。
 
