@@ -13,7 +13,7 @@ description: 需要操作鸿蒙真机或模拟器、打开某页、连续导航�
 - `tree`、`find`、`assert`、`observe` 都是只读操作，不传 `manual_setup` 或 `grant`。截图加控件树用 `ui observe`，只查控件用 `ui tree` 或 `ui find selectors=[...]`。只等一个条件用 `ui assert`，顶层传 `visible` 或 `hidden`。同一连接上由 MCP 控制的会话可在 `tree`、`find`、`assert` 加原 `session_id` 和 `target`，不传 `smart`、`manual_setup`、`window` 或 `display`，绑定 `tree` 不申请 `refs` 或 `all_windows`。读取不会推进暂停的操作。只读场景不发点击、授权或回放。
 - 用 `limit` 限制 `tree` 的节点数，被截断时按 `next_offset` 传 `offset` 续读。`ui` 中只有 `test_log` 接受 `grep` 和 `max_chars`。按文字正则找控件，用 `ui find` 的 `selector.regex.text`。每次都会重读屏幕，筛选条件不变且页面不动时才接着翻。新引用替换旧引用，页面变了就从头查。
 - 能从当前控件树、已有流程或源码确认的连续导航放进同一批 `steps`。用可见文字或实测的 `.id()` 定位。路径明确就执行，遇到要看图才能选择的分支再停。陌生页先看 `controls`，缺少定位依据时再查相关源码。用 `code query` 的 `text` 查非空白单行文字，`include_code=true` 附命中行，`module`、`file`、`files` 只选一个。读完整源码用宿主的只读文件工具。目标断言需要页面独有的证据。
-- 普通当前页布局用 `ui layout`。预计问题较多可一次加 `view=full` 或 `limit=1..200`。`more` 表示未列完，保持阈值，确认页面稳定再增加条数重采。结合原图核对背景页控件与前景内容，分别报告规则判定和肉眼可见的遮挡。查源码行号用 `source_lines=true`，以 Inspector 提供的信息为准。用 `ui displays all=true` 查 `vpr`，px 除以它得到 vp。多形态模拟器用 `project` 和 `forms`，不传 `target/bundle/window/display`。
+- 普通当前页布局用 `ui layout`。预计问题较多可一次加 `view=full` 或 `limit=1..200`。`more` 表示未列完，保持阈值，确认页面稳定再增加条数重采。结合原图核对背景页控件与前景内容，分别报告规则判定和肉眼可见的遮挡。页面叠加时，普通 `ui layout` 加 `selector` 指定唯一可见的页面根控件。`subtree.counts` 统计内部、跨边界和外部问题，`crossing` 只说明节点归属不同。保留整页 `passed`，用画面另验遮挡。查系统栏、源码行号和已存检查点时分开调用。查源码行号用 `source_lines=true`，以 Inspector 提供的信息为准。用 `ui displays all=true` 查 `vpr`，px 除以它得到 vp。多形态模拟器用 `project` 和 `forms`，不传 `target/bundle/window/display`。
 
 ## 已知路径一次执行
 
@@ -42,7 +42,7 @@ description: 需要操作鸿蒙真机或模拟器、打开某页、连续导航�
 - 有 `job_id` 且状态为 `queued/running` 时用原编号 `job wait wait=45000` 直到终态。静止页首帧可能需约一分钟，不能点击催图。投屏缺组件查 `doctor video=true`。
 - 只看动画时可加 `frame_mode=latest`，不加 `refs`。`frame.read_only=true` 的动态图不提供坐标操作凭据。要点图时重新取得默认稳定帧。
 - 优先用控件。确需坐标时，`ui act smart=frame` 带原 `session_id` 和最新 `frame_id`，按返回图像的像素传一个手势，如 `op=click` 与 `x,y`。按图滑动用 `op=swipe` 和 `x,y,x2,y2`，需要调速才加 `speed`（200–40000）。`duration_ms` 仅用于 `long_click`。
-- 列表中找无文字目标时，用容器的 `selector` 加 `op=scroll` 逐屏观察。`direction=up` 向上滑，查看后面的行，不传 `scroll_offset`。已知终点控件才用 `scroll_find`，向后查找传 `direction=down`，可加 `scroll_offset`。滚动条淡出也会使旧帧失效。`UI_FRAME_STALE` 且 `action_sent=false` 时丢弃旧坐标。若同一会话回执附带新图和新 `frame_id`，在新图重新定位。无图时先核实前台和控制权，再在原会话重新观察。连续失效时，用同一个 `session_id` 的 `find` 核对图中目标与唯一控件是否对应，能确认才按控件操作，不猜序号。普通截图不能代替。默认屏的 `refs=true` 短引用只用于单步 `ref`，不与 `frame_id` 混用。
+- `scroll_start`、`scroll_end` 和 `scroll_find` 会反复定位容器，用滚动后仍在的标识，避免用会滚出可视区的子项定位。容器丢失且 `gestures>0` 时先复核当前位置和目标，不重发原手势。列表中找无文字目标时，用容器的 `selector` 加 `op=scroll` 逐屏观察。`direction=up` 向上滑，查看后面的行，不传 `scroll_offset`。已知终点控件才用 `scroll_find`，向后查找传 `direction=down`，可加 `scroll_offset`。滚动条淡出也会使旧帧失效。`UI_FRAME_STALE` 且 `action_sent=false` 时丢弃旧坐标。若同一会话回执附带新图和新 `frame_id`，在新图重新定位。无图时先核实前台和控制权，再在原会话重新观察。连续失效时，用同一个 `session_id` 的 `find` 核对图中目标与唯一控件是否对应，能确认才按控件操作，不猜序号。普通截图不能代替。默认屏的 `refs=true` 短引用只用于单步 `ref`，不与 `frame_id` 混用。
 
 ## 权限和中断
 

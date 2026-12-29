@@ -547,10 +547,54 @@ test("live layout caps details without changing the verdict for non-strict small
   }
 });
 
-test("layout limits are specific to ordinary live checks and rejected before device access elsewhere", async () => {
+test("layout assigns identical labels and bounds by node identity in one tree before truncation", async () => {
+  const button = y => raw("Same", "Button", y, { clickable: true, bounds: `[0,${y}][200,${y + 80}]` });
+  const panel = { ...raw("NaN", "Column", 0, { key: "panel", bounds: "[0,0][400,800]" }),
+    children: [button(0), button(100), button(100), button(200)] };
+  reset([{ ...app(), children: [button(0), panel, button(200), button(300), button(300)] }]);
+  const plain = await liveLayout({ text_checks: true });
+  assert.deepEqual(plain.counts, { placeholder: 1, overlap: 4 });
+  assert.equal(plain.passed, false);
+  assert.equal("subtree" in plain, false);
+  const options = { text_checks: true, selector: { key: "panel" } };
+  const { subtree, issues, ...rest } = await liveLayout({ ...options, view: "full" });
+  assert.deepEqual(subtree, { root: 2, counts: { inside: 2, crossing: 2, outside: 1 } });
+  assert.deepEqual(issues.map(i => [i.subtree, i.inside]), [
+    ["inside", undefined], ["crossing", "other"], ["inside", undefined], ["crossing", "element"], ["outside", undefined],
+  ]);
+  assert.deepEqual({ ...rest, issues: issues.map(({ subtree, inside, ...issue }) => issue) }, plain);
+  const short = await liveLayout({ ...options, display: 0, limit: 1 });
+  assert.deepEqual(short.subtree, subtree);
+  assert.deepEqual(short.issues, issues.slice(0, 1));
+  assert.deepEqual([short.more, short.passed, short.checked, short.counts], [4, false, plain.checked, plain.counts]);
+  assert.equal(f.dumps.length, 3);
+});
+
+test("layout requires one visible root belonging to the checked bundle", async () => {
+  const tree = app();
+  tree.children.push(raw("Hidden", "Text", 0, { visible: false }), raw("Gone", "Text", 850),
+    raw("Other", "Text", 0, { bundleName: "other.app" }), raw("Same"), raw("Same"));
+  reset([tree]);
+  for (const text of ["Hidden", "Gone", "Other", "Missing"])
+    await assert.rejects(liveLayout({ selector: { text } }), { code: "UI_NOT_FOUND" });
+  await assert.rejects(liveLayout({ selector: { text: "Same" } }), { code: "UI_AMBIGUOUS" });
+  for (const selector of [{ bundle: "other.app" }, { regex: { bundle: "^other" } }])
+    await assert.rejects(liveLayout({ selector }), { code: "CONFLICT" });
+  await assert.rejects(liveLayout({ display: 0, selector: { text: "Other" } }), { code: "CONFLICT" });
+  reset([app()]);
+  const root = await liveLayout({ selector: { id: "action", state: "on_screen" } });
+  assert.deepEqual(root.subtree, { root: 1, counts: { inside: 1, crossing: 0, outside: 0 } });
+  assert.equal(root.passed, true, "tiny targets remain non-strict");
+});
+
+test("layout limits and root selectors are specific to ordinary live checks", async () => {
   reset([app()]);
   const limit = action => m.actionSchema(m.uiTool, action, [], true).properties.limit;
   assert.deepEqual([limit("layout").minimum, limit("layout").maximum, limit("tree").maximum], [1, 200, 2000]);
+  assert.match(m.actionSchema(m.uiTool, "layout", [], true).properties.selector.description, /inside, crossing or outside/);
+  for (const selector of [{}, { index: 0 }, { state: "present" }, { state: "covered" }, { bundle: "other.app" }])
+    await assert.rejects(liveLayout({ selector, bundle: "example.application" }), { code: "INVALID_INPUT", message: /selector/ });
+  await assert.rejects(liveLayout({ selector: { id: "action" }, bar_checks: true }), { code: "INVALID_INPUT", message: /bar_checks/ });
   for (const value of [0, 1.5, 201])
     await assert.rejects(liveLayout({ limit: value }), { code: "INVALID_INPUT", message: /limit/ });
   for (const options of [{ source_lines: true }, { test_id: "linked" }, { test_id: "saved", step: 0 },
@@ -558,6 +602,7 @@ test("layout limits are specific to ordinary live checks and rejected before dev
     const args = { action: "layout", ...options };
     assert.deepEqual(m.requestView("ui", { ...args, view: "full" }).args, args);
     await assert.rejects(m.invokeTool("ui", { ...args, limit: 21 }, ctx.signal), { code: "INVALID_INPUT", message: /limit/ });
+    await assert.rejects(m.invokeTool("ui", { ...args, selector: { key: "panel" } }, ctx.signal), { code: "INVALID_INPUT", message: /selector/ });
   }
   assert.deepEqual([f.dumps.length, f.screenQueries, f.contextReads], [0, 0, 0]);
 });

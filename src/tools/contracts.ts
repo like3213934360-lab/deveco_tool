@@ -1,4 +1,4 @@
-import { operations, debugContract, debugOps, lspOperations, layoutLimitExclusions, maxLayoutIssues, supportsLayoutLimit } from "../core/action-fields.js";
+import { operations, debugContract, debugOps, lspOperations, liveLayoutExclusions, maxLayoutIssues, supportsLiveLayoutDetails } from "../core/action-fields.js";
 import { toolProfile } from "../core/limits.js";
 import { z } from "zod";
 import { invariant } from "../core/errors.js";
@@ -72,7 +72,7 @@ export function requestView(name: string, input: Schema) {
   const view = supportsView(name) ? args.view : undefined;
   if (supportsView(name)) delete args.view;
   invariant(view === undefined || view === "normal" || view === "full" || view === "summary", "INVALID_INPUT", "view must be summary, normal or full");
-  if (name === "ui" && args.action === "layout" && view === "full" && args.limit === undefined && supportsLayoutLimit(args))
+  if (name === "ui" && args.action === "layout" && view === "full" && args.limit === undefined && supportsLiveLayoutDetails(args))
     args.limit = maxLayoutIssues;
   return { args, view };
 }
@@ -136,8 +136,12 @@ export function actionSchema(tool: ToolDef, action: string, required: string[], 
     if (action === "layout") {
       properties.limit = { ...properties.limit as Schema, maximum: maxLayoutIssues,
         description: `Live device issue details only. Default 20, view=full ${maxLayoutIssues}. Counts and verdict cover all issues.` };
-      conditions.if = { required: ["limit"] };
-      conditions.then = { not: { anyOf: layoutLimitExclusions.map(field => ({ required: [field] })) } };
+      properties.selector = { ...properties.selector as Schema, minProperties: 1,
+        not: { anyOf: [{ required: ["index"] }, { required: ["state"], properties: { state: { enum: ["present", "covered"] } } }] },
+        description: "One visible root in the layout bundle. Labels issues inside, crossing or outside its subtree on this tree. No filtering or proof of occlusion. Omit bar_checks." };
+      conditions.if = { anyOf: [{ required: ["limit"] }, { required: ["selector"] }] };
+      conditions.then = { not: { anyOf: liveLayoutExclusions.map(field => ({ required: [field] })) } };
+      conditions.not = { required: ["selector", "bar_checks"], properties: { bar_checks: { const: true } } };
     }
     // Match the action validator without making session_id mandatory for a status lookup.
     if (action === "session") conditions.anyOf = [

@@ -16,7 +16,11 @@ import type { UiNode, WindowInfo } from "./ui.js";
 // Previewer can report text presence without retaining the content in a job receipt.
 export type LayoutNode = Pick<UiNode, "i" | "parent" | "type" | "key" | "rect" | "clickable" | "visible" | "covered_by"> &
   { text: string | boolean; bundle?: string | null; window?: string | null; source?: Source };
-export interface LayoutIssue { source?: Source; other_source?: Source; rule: "offscreen" | "overlap" | "clipped" | "collapsed" | "tiny_target" | "placeholder" | "system_bar"; element: string; bounds: number[]; other?: string; other_bounds?: number[]; detail?: string }
+export interface LayoutIssue {
+  source?: Source; other_source?: Source; rule: "offscreen" | "overlap" | "clipped" | "collapsed" | "tiny_target" | "placeholder" | "system_bar";
+  element: string; bounds: number[]; other?: string; other_bounds?: number[]; detail?: string;
+  subtree?: "inside" | "crossing" | "outside"; inside?: "element" | "other";
+}
 
 const SCROLL = /^(Scroll|List|ListItem|ListItemGroup|Grid|GridItem|WaterFlow|FlowItem|Swiper|Tabs|TabContent|Refresh|ArcList)$/;
 export const isScrollContainer = (type: string) => SCROLL.test(type);
@@ -82,7 +86,10 @@ export async function readBars(target: string, scope: BarScope, screen: Display,
  * screen: window size in px; density: px per vp (deviceInfo VirtualPixelRatio, e.g. 3.5).
  * bundle: only the app's own elements (system bars and launcher are not the app's layout). Pure.
  */
-export function checkLayout(nodes: LayoutNode[], screen: { w: number; h: number; x?: number; y?: number }, options: { bundle?: string; density?: number; limit?: number; bars?: ReturnType<typeof barEvidence>; text_checks?: boolean; min_target_vp?: number; strict_targets?: boolean } = {}) {
+export function checkLayout(nodes: LayoutNode[], screen: { w: number; h: number; x?: number; y?: number }, options: {
+  bundle?: string; density?: number; limit?: number; bars?: ReturnType<typeof barEvidence>; text_checks?: boolean; min_target_vp?: number; strict_targets?: boolean;
+  subtree?: { root: number; nodes: ReadonlySet<number> };
+} = {}) {
   const byIndex = new Map(nodes.map((n) => [n.i, n]));
   const own = nodes.filter((n) => n.rect && n.covered_by?.extent !== "full" && n.visible !== false && (!options.bundle || n.bundle === options.bundle));
   const inScroll = (n: LayoutNode) => {
@@ -91,20 +98,27 @@ export function checkLayout(nodes: LayoutNode[], screen: { w: number; h: number;
   };
   const issues: LayoutIssue[] = [];
   const counts: Partial<Record<LayoutIssue["rule"], number>> = {};
+  const subtree = options.subtree && { root: options.subtree.root, counts: { inside: 0, crossing: 0, outside: 0 } };
   const limit = options.limit ?? 20;
   let total = 0;
   function report(rule: LayoutIssue["rule"], node: LayoutNode, other?: LayoutNode, detail?: string) {
     total++;
     counts[rule] = (counts[rule] ?? 0) + 1;
+    // Membership uses the same node identities as the finding, before the detail limit.
+    const inside = options.subtree?.nodes.has(node.i);
+    const relation = !options.subtree ? undefined : other && inside !== options.subtree.nodes.has(other.i)
+      ? "crossing" : inside ? "inside" : "outside";
+    if (subtree && relation) subtree.counts[relation]++;
     if (issues.length < limit || limit < 0)
       issues.push({ rule, element: rule === "placeholder" || rule === "system_bar" ? `${node.type} #${node.i}` : label(node), bounds: box(node), ...(node.source && { source: node.source }),
+        ...(relation && { subtree: relation }), ...(relation === "crossing" && { inside: inside ? "element" : "other" }),
         ...(other && { other: label(other), other_bounds: box(other), ...(other.source && { other_source: other.source }) }), ...(detail && { detail }) });
   }
   const interesting = own.filter((n) => n.text || n.clickable);
   const density = options.density && Number.isFinite(options.density) && options.density > 0 ? options.density : undefined;
   const { x = 0, y = 0 } = screen;
 
-  const barResult = options.bars && { bar_check: options.bars.summary };
+  const evidence = { ...(options.bars && { bar_check: options.bars.summary }), ...(subtree && { subtree }) };
   if (options.bars) {
     const { candidates, summary } = options.bars;
     for (const n of candidates) {
@@ -177,9 +191,9 @@ export function checkLayout(nodes: LayoutNode[], screen: { w: number; h: number;
   }
 
   // Nothing of the app on screen (covered by a system dialog, still starting, crashed): no verdict.
-  if (!interesting.length) return { ...barResult, passed: false, checked: 0, counts, issues, error: "No elements of the app on screen (covered by a dialog, still loading, or not in front): nothing was checked" };
+  if (!interesting.length) return { ...evidence, passed: false, checked: 0, counts, issues, error: "No elements of the app on screen (covered by a dialog, still loading, or not in front): nothing was checked" };
   const missingDensity = !density && interesting.some(n => n.clickable && n.type !== "Text");
-  return { ...barResult, passed: !options.bars?.summary.reason && !(missingDensity && options.strict_targets) && (total === 0 || (!options.strict_targets && total === counts.tiny_target)),
+  return { ...evidence, passed: !options.bars?.summary.reason && !(missingDensity && options.strict_targets) && (total === 0 || (!options.strict_targets && total === counts.tiny_target)),
     checked: interesting.length, checked_unit: "nodes", density_source: density ? "device" : "unavailable", counts,
     ...(missingDensity ? { skipped_rule: "tiny_target", hint: "Device density unavailable. Touch target size in vp could not be measured." } : {}),
     issues: limit < 0 ? issues : issues.slice(0, limit), ...(limit >= 0 && total > limit ? { more: total - limit } : {}) };

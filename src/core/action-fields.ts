@@ -14,9 +14,9 @@ export const debugOps = ["attach", "cpu_profile", "status", "stop", "threads", "
 export const lspOperations = ["hover", "definition", "declaration", "implementation", "references", "symbols", "workspace_symbols", "diagnostics", "completion", "signature", "call_hierarchy"] as const;
 
 export const maxLayoutIssues = 200;
-export const layoutLimitExclusions = ["source_lines", "project", "forms", "test_id", "step", "checklist_item"];
-export function supportsLayoutLimit(input: Record<string, unknown>) {
-  return layoutLimitExclusions.every(key => input[key] === undefined);
+export const liveLayoutExclusions = ["source_lines", "project", "forms", "test_id", "step", "checklist_item"];
+export function supportsLiveLayoutDetails(input: Record<string, unknown>) {
+  return liveLayoutExclusions.every(key => input[key] === undefined);
 }
 
 const source = ["project", "product", "target", "bundle", "module", "output_path"];

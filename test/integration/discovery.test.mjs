@@ -235,6 +235,7 @@ test("intent search distinguishes tasks and narrows nested operation enums", asy
     "check pages affected by my edits":"project.verify", "修改 ArkUI 页面后验证受影响的页面":"project.verify",
     "仅列出改动影响的文件":"code.impact", "只检查语法错误，不运行应用":"code.check",
     "在真机上从首页点进设置再打开主题，检查每一步布局":"ui.act", "检查手机当前页面是否越界":"ui.layout",
+    "检查真机当前页面与背景页的跨层重叠":"ui.layout",
     "看看之前保存的几张截图":"job.read", "已有截图，只看差异，别再操作手机":"job.read",
     "放大 a_894de12580c0aa11 的左上角":"job.read",
     "ArkUI 本地预览":"project.preview", "预览页面":"project.preview", "导入页面":"project.import_page",
