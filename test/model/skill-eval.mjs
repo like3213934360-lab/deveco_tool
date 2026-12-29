@@ -1,6 +1,6 @@
 // Grade observed, redacted Skill loads and MCP calls. Never start a model, tool handler or CLI host.
 import assert from "node:assert/strict";
-import { gradeWorkflows, workflows } from "./workflows.mjs";
+import { gradeWorkflows, serverOnly, workflows } from "./workflows.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,6 +9,17 @@ import { allTools, validateCalls, matches, routeCases, decodeReply, actionReceip
 
 export const skillCases = JSON.parse(fs.readFileSync(new URL("../fixtures/model-skills.json", import.meta.url), "utf8"));
 const names = new Set(skillCases.map(s => s.skill).filter(Boolean));
+
+// A delivered tool rejection may appear as both JSON text and structured
+// content. Both copies must agree. Each task still checks its exact error code.
+function returnedRejection(envelope, result) {
+  if (typeof result?.error?.code !== "string" || !result.error.code || envelope?.error ||
+    (envelope?.isError ?? envelope?.is_error) !== true || envelope.is_error === false) return false;
+  if (envelope.structured_content && !isDeepStrictEqual(result, envelope.structured_content)) return false;
+  return !envelope.content || envelope.content.every(block => block?.type !== "text" ||
+    isDeepStrictEqual(result, decodeReply({ content: [block] }).result));
+}
+
 // Keep transport IDs in memory for deduplication only. A fresh ID is another
 // operation even when its arguments match, e.g. two intentional taps.
 function observedEvents(trial) {
@@ -18,7 +29,7 @@ function observedEvents(trial) {
   for (const event of trial.events) {
     assert.ok(event && typeof event === "object" && !Array.isArray(event), "Expected an event object");
     const record = event.type === "event_msg" ? event.payload : event;
-    let call = event, id = event.call_id, envelope;
+    let call = event, id = event.call_id;
     if (record?.type === "mcp_tool_call_end" || record?.type === "item_completed") {
       thread ??= record.thread_id;
       assert.ok(!record.thread_id || record.thread_id === thread, "Mixed contexts in trial");
@@ -26,24 +37,22 @@ function observedEvents(trial) {
       const invocation = item ?? record.invocation;
       assert.ok((!item || item.type === "McpToolCall") && invocation?.server === "deveco", "Include only DevEco MCP events");
       id = item?.id ?? record.call_id;
-      envelope = item ? item.result : record.result?.Ok;
+      const envelope = item ? item.result : record.result?.Ok;
       const reply = decodeReply(envelope);
       call = { tool: invocation.tool, arguments: invocation.arguments ?? {}, ...reply };
-      // A structured rejection can supply evidence even if the host marks the item failed.
-      if (item?.status === "failed" && !item.error && !envelope?.error &&
-          (envelope?.isError || envelope?.is_error) && reply.result?.error?.code)
-        call.returnedError = true;
-      if (item && (item.status !== "completed" || item.error || !reply.result && !reply.image_count)) {
+      // Codex can mark a delivered rejection failed in item_completed while
+      // reporting it under result.Ok in mcp_tool_call_end for the same call.
+      const rejection = returnedRejection(envelope, reply.result);
+      if (record.error || record.result?.Err != null || item && (item.error || !reply.result && !reply.image_count ||
+          item.status !== "completed" && !(item.status === "failed" && rejection))) {
         call.succeeded = false;
         call.received = false;
-      }
+      } else if (rejection) call.returnedError = true;
     } else if (event.tool && (event.result?.structuredContent || event.result?.structured_content || Array.isArray(event.result?.content))) {
-      envelope = event.result;
-      const reply = decodeReply(envelope);
-      call = { ...event, ...reply, succeeded: event.succeeded === true && reply.succeeded };
-    }
-    if (call.received !== false && call.result?.error?.code === "UI_FRAME_STALE" && !envelope?.error &&
-        (envelope?.isError === true || envelope?.is_error === true)) call.returnedError = true;
+      const reply = decodeReply(event.result);
+      call = { ...event, ...reply, succeeded: event.succeeded === true && reply.succeeded,
+        returnedError: event.received !== false && !event.error && returnedRejection(event.result, reply.result) };
+    } else if (event.returnedError) call = { ...event, returnedError: false };
     if (id !== undefined) {
       assert.ok(typeof id === "string" && id, "Invalid call ID");
       const signature = [call.tool, call.arguments, call.succeeded, call.received !== false, !!call.protocol_error, !!call.returnedError, call.result, call.image_count ?? 0];
@@ -264,7 +273,7 @@ function adoptionTrial(trial, index) {
     const allowedBlock = tasks.consent && act && a.smart && permissionStop(call, steps.length);
     if (!success && !allowedBlock) unsuccessful++;
     if (op === "skills.read" && ok && !a.reference && names.has(a.name)) loaded.add(a.name);
-    const context = call.tool === "discover" || contextReads.has(op) && !a.output;
+    const context = call.tool === "discover" || contextReads.has(op) && !a.output || serverOnly(call);
     // Checking the foreground or session is safe around a prompt, but still touches a device.
     const inspect = op === "device.list" || op === "device.info" || op === "device.app" && a.operation === "foreground" ||
       op === "ui.session" && a.session_op === "status" ||

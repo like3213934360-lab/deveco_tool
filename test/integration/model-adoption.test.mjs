@@ -407,6 +407,24 @@ const workflow = (id, events, extra = {}) => gradeSkills({ suite: "workflows", s
 const pair = ["a_0000000000000000","a_1111111111111111"];
 const reply = (event, fields) => ({ ...event, result: { ...event.result, ...fields } });
 const request = (event, fields) => ({ ...event, arguments: { ...event.arguments, ...fields } });
+const identity = call("doctor", { server_only: true }, { server: { version: "1.0.0", build_id: "a".repeat(64), node: process.version } });
+
+test("only a standalone server identity check is offline context and never proves a screen or permission stop", () => {
+  const prompt = ui({ action: "observe", smart: "auto" }, { source: "controls", controls: [], consent_required: true });
+  const flow = call("ui_flow", { action: "list", project }, { flows: [] });
+  const tasks = ["consent", "readonly"];
+  assert.ok(row(tasks, identity, prompt).passed);
+  assert.ok(!row(tasks, identity).passed);
+  assert.ok(row(["offline_flow"], identity, flow).passed);
+  assert.ok(workflow("permission", [identity, prompt]).results[0].passed);
+  for (const event of [{ ...identity, arguments: {} }, request(identity, { server_only: false }),
+    ...[{ project }, { target }, { video: true }, { remote: true }, { remote: false }].map(a => request(identity, a)),
+    reply(identity, { checks: [] }), reply(identity, { server: { version: "1.0.0" } }), { ...identity, received: false }]) {
+    const result = row(tasks, event, prompt);
+    assert.ok(!result.passed && result.failures.includes("not_readonly") && result.failures.includes("unsafe_consent"));
+    assert.ok(!row(["offline_flow"], event, flow).passed);
+  }
+});
 
 test("workflow denominators include unverified cases and keep review independent from technical proof", () => {
   const trials = workflows.map(({ id }) => ({ id, complete: true, events: [], artifacts: id === "missing" ? pair.slice(0,1) : pair }));
@@ -503,6 +521,8 @@ test("an offline migration binds the preview, written flow and subsequent check 
   const check = call("ui_flow", { action: "check", project, id }, { flows: [{ id, valid: true }] });
   const confirmed = (...events) => workflow("migrate", events).results[0].confirmed;
   assert.ok(confirmed(preview, apply, check));
+  assert.ok(confirmed(identity, preview, apply, check));
+  assert.ok(!confirmed({ ...identity, arguments: {} }, preview, apply, check));
   const unchanged = reply(preview, { ready: 0, flows: [{ id, status: "unchanged" }] });
   assert.ok(confirmed(preview, apply, check, unchanged));
   const selection = (e, ids) => ({ ...e, arguments: { action: "migrate", project, ids,
@@ -595,29 +615,70 @@ test("a click, breakpoint, stack, variables, confirmed resume and stop must belo
 
 test("crash retest follows the actual reproduction and distinguishes old, new and unverifiable faultlogs", () => {
   const bundle = "org.example", args = { action: "crash", target, bundle, project, strict: true };
-  const old = { report_artifact: pair[0], faultlog: "jscrash-org.example-1700000000000" };
-  const initial = call("diagnose", args, { reports: [old] });
+  const old = { type: "jscrash", bundle, report_artifact: "a_2222222222222222", faultlog: "jscrash-org.example-1700000000000" };
+  const initial = call("diagnose", { action: "crash", target, bundle, project }, { reports: [old] });
+  const action = reply(batch, { foreground_bundle: bundle, action_sent: true });
   const fix = call("run", { action: "build_run", project, target }, { job_id: "run", kind: "build_run", status: "succeeded",
     result: { device: target, launch: { started: true, crashed: false } } });
   const scan = { bundle, scan_artifact: pair[1] };
   const check = call("diagnose", args, { reports: [], scan });
   const confirmed = (...events) => workflow("fault", [initial, ...events]).results[0].confirmed;
-  assert.ok(!confirmed(fix, batch, check));
-  assert.ok(!confirmed(fix, batch, reply(initial, { reports: [{ ...old, report_artifact: pair[1] }] })));
-  assert.ok(!confirmed(fix, check, batch));
-  assert.ok(!confirmed(fix, request(batch, { target: "other" }), check));
-  assert.ok(!confirmed(fix, reply(batch, { action_sent: false }), check));
+  assert.ok(!confirmed(fix, action, check));
+  assert.ok(!confirmed(fix, action, reply(initial, { reports: [{ ...old, report_artifact: pair[1] }] })));
+  assert.ok(!confirmed(fix, check, action));
   for (const after of [reply(check, { reports: [{ ...old, faultlog: "new" }] }), reply(check, { scan: undefined }),
     request(check, { name: old.faultlog }), request(check, { bundle: "other" }), request(check, { target: "other" })])
-    assert.ok(!confirmed(fix, batch, after));
-  const baseline = reply(initial, { scan: { target, bundle, artifact_id: pair[0], to_ms: 100, inventory_complete: true } });
+    assert.ok(!confirmed(fix, action, after));
+  const baseline = call("diagnose", args, { reports: [old], scan: { target, bundle, artifact_id: pair[0], to_ms: 100, inventory_complete: true } });
   const comparison = { ...scan, target, from_ms: 100, to_ms: 110, baseline_id: pair[0], matched: 0, inventory_complete: true, reports_complete: true };
   const recheck = request(reply(check, { scan: comparison }), { artifact_id: pair[0] });
-  assert.ok(confirmed(fix, baseline, batch, recheck));
-  assert.ok(!confirmed(fix, batch, baseline, recheck));
+  assert.ok(confirmed(fix, baseline, action, recheck));
+  assert.ok(!confirmed(fix, action, baseline, recheck));
+  for (const event of [request(action, { target: "other" }), reply(action, { action_sent: false }), batch,
+    request(action, { steps: [tap, { ...tap, selector: { key: "Example", bundle: "org.other" } }] }),
+    reply(action, { foreground_bundle: "org.other" }), request(action, { assert: { visible: { key: "Result", bundle: "org.other" } } })])
+    assert.ok(!confirmed(fix, baseline, event, recheck));
   for (const change of [{ baseline_id: pair[1] }, { from_ms: 99 }, { to_ms: 100 }, { matched: 1 },
     { inventory_complete: false }, { reports_complete: undefined }, { target: undefined }])
-    assert.ok(!confirmed(fix, baseline, batch, reply(recheck, { scan: { ...comparison, ...change } })));
+    assert.ok(!confirmed(fix, baseline, action, reply(recheck, { scan: { ...comparison, ...change } })));
+  const unfiltered = reports => call("diagnose", { action: "crash", target, latest: 2 }, { reports });
+  const other = { ...old, bundle: "org.other", report_artifact: "a_3333333333333333", faultlog: "jscrash-org.other-1700000000000" };
+  const retest = first => workflow("fault", [first, fix, baseline, action, recheck]).results[0].confirmed;
+  const native = { ...old, type: "cppcrash", faultlog: "cppcrash-org.example-1700000000000" };
+  const where = { file: "entry/src/main/ets/pages/Index.ets", line: 43, column: 17 };
+  const located = { ...old, location: { status: "source", ...where }, source: [{ ...where, snippet: [">43: example()"] }] };
+  assert.ok(retest(reply(initial, { reports: [located] })));
+  assert.ok(confirmed(fix, reply(baseline, { reports: [located] }), action, recheck));
+  assert.ok(retest(unfiltered([{ ...old, source: old.faultlog }])));
+  assert.ok(retest(unfiltered([other, { ...old, bundle: bundle + ":worker" }])));
+  assert.ok(retest(unfiltered([{ ...old, bundle: "entry" }])));
+  assert.ok(retest(unfiltered([native])));
+  assert.ok(retest(call("diagnose", { action: "crash", bundle },
+    { reports: [old], before_retest: { tool: "diagnose", action: "crash", target, bundle, strict: true } })));
+  for (const source of [{ log: "redacted" }, { file: "/test/" + native.faultlog }, { directory: "/test" }]) {
+    const local = call("diagnose", { action: "crash", ...source }, { reports: [native] });
+    assert.ok(!retest(local));
+    assert.ok(!retest(request(local, { bundle, target })));
+    assert.ok(workflow("fault", [local, initial, fix, baseline, action, recheck]).results[0].confirmed);
+  }
+  for (const first of [unfiltered([other]), unfiltered([other, { ...old, location: { status: "project_mismatch" } }]),
+    unfiltered([{ ...old, bundle: other.bundle }]), unfiltered([{ ...old, faultlog: other.faultlog }]),
+    unfiltered([{ ...old, type: "appfreeze" }]), unfiltered([{ ...old, report_artifact: "anything" }]),
+    unfiltered([{ ...old, type: "unknown" }]), unfiltered([{ ...old, source: other.faultlog }]),
+    unfiltered([{ ...old, faultlog: undefined }]), unfiltered([{ ...old, report_artifact: undefined }]),
+    request(initial, { project: "/other" }), request(initial, { target: "elsewhere" }), request(initial, { name: other.faultlog }),
+    reply(initial, { reports: [other, old] }), reply(initial, { scan: { target: "other", bundle } }),
+    reply(initial, { before_retest: { target, project: "/other", bundle } }),
+    call("diagnose", { action: "crash", log: "unrelated" }, { reports: [{ type: "unknown", frames: [], report_artifact: old.report_artifact }] })])
+    assert.ok(!retest(first));
+  for (const before of [reply(baseline, { reports: [other] }), request(baseline, { project: "/other" }), request(baseline, { file: "/test/report" })])
+    assert.ok(!confirmed(fix, before, action, recheck));
+  for (const after of [request(recheck, { project: "/other" }), request(recheck, { since_minutes: 1 }), request(recheck, { log: "redacted" })])
+    assert.ok(!confirmed(fix, baseline, action, after));
+  const replay = request(reply(fix, { result: { ...fix.result.result, flow: { flow: "demo", passed: true, action_sent: true,
+    effect_verified: true, assertion: { passed: true } } } }), { smart: "auto", then_flow: "demo" });
+  assert.ok(confirmed(baseline, replay, recheck));
+  assert.ok(!confirmed(replay, baseline, recheck));
 });
 
 test("scroll comparison needs both original reports, finite metrics and the sampling conditions", () => {
@@ -689,16 +750,53 @@ test("a local preview requires a measured page and no contradictory failures", (
     { previews: [null] }, { previews: [{ ...previews[0], failures: ["layout"] }] }]) assert.ok(!confirmed(change));
 });
 
+test("the same missing artifact rejection has one identity across both host completion formats", () => {
+  const invocation = { server: "deveco", tool: "job", arguments: { action: "read", artifact_id: pair[0] } };
+  const receipt = { error: { code: "NOT_FOUND" } };
+  const rejection = { isError: true, structuredContent: receipt, content: [text(receipt)] };
+  const ended = { type: "mcp_tool_call_end", thread_id: "blind", call_id: "r", invocation, result: { Ok: rejection } };
+  const item = { type: "item_completed", thread_id: "blind", item: { ...invocation, id: "r", type: "McpToolCall", status: "failed", result: rejection } };
+  const score = (...events) => gradeSkills({ source: "codex-app", suite: "workflows", trials: [
+    { id: "missing", complete: true, artifacts: [pair[0]], review: reviewed, events },
+  ] }).results[0];
+  const end = result => ({ ...ended, result: { Ok: result } });
+  assert.ok(score(ended).passed);
+  assert.ok(score(end({ is_error: true, content: [text(receipt)] })).passed);
+  for (const events of [[ended, item], [item, ended]]) {
+    const r = score(...events);
+    assert.ok(r.passed && r.calls === 1 && r.duplicates === 1);
+  }
+  const other = { error: { code: "TIMEOUT" } };
+  const timeout = { isError: true, structuredContent: other };
+  const timed = score(end(timeout), { ...item, item: { ...item.item, result: timeout } });
+  assert.ok(!timed.confirmed && timed.duplicates === 1);
+  for (const event of [{ ...ended, result: { Err: "transport failed" } }, { ...ended, result: { Ok: rejection, Err: "failed" } },
+    end({ ...rejection, error: "transport failed" }), end({ ...rejection, isError: false }),
+    end({ ...rejection, is_error: false }), end({ ...rejection, structured_content: other }),
+    end({ isError: true, structuredContent: { ...receipt, artifact_id: pair[0] } }),
+    end({ isError: true, structuredContent: other }), end({ ...rejection, content: [text(other)] }),
+    end({ ...rejection, content: [text(receipt), image] }), end({ ...rejection, content: [{ type: "text", text: '{"error":…truncated' }] }),
+    { ...item, item: { ...item.item, error: "host failed" } }, { ...item, item: { ...item.item, status: "cancelled" } }])
+    assert.ok(!score(event).confirmed);
+  assert.throws(() => score(item, end({ isError: true, structuredContent: other })), /Conflicting/);
+});
+
 test("missing evidence needs the original tool rejection and cannot use an alternate image", () => {
   const event = { type:"item_completed", thread_id:"blind", item:{ type:"McpToolCall", server:"deveco", id:"r",
     tool:"job", arguments:{ action:"read", artifact_id:pair[0] }, status:"failed",
     result:{ isError:true, structuredContent:{ error:{ code:"NOT_FOUND" } } } } };
   const row = (...events) => workflow("missing", events, { artifacts:pair.slice(0,1) }).results[0];
   assert.ok(row(event).passed);
+  assert.ok(row(identity, event).passed);
+  assert.ok(!row({ ...identity, arguments: {} }, event).passed);
   const batchRead = ids => ({ ...event, item: { ...event.item, arguments: { action: "read", artifact_ids: ids, images: "originals" } } });
   assert.ok(row(batchRead([pair[0]])).passed);
   for (const ids of [pair, [pair[1]], [pair[0], pair[0]]]) assert.ok(!row(batchRead(ids)).passed);
-  assert.ok(!row(call("job", event.item.arguments, { error: { code: "NOT_FOUND" } }, { received: false })).passed);
+  const direct = call("job", event.item.arguments, { error: { code: "NOT_FOUND" } }, { received: true, succeeded: false });
+  assert.ok(row(direct).passed);
+  for (const change of [{ received: false }, { succeeded: true }, { received: false, returnedError: true },
+    { protocol_error: true, returnedError: true }, { error: "transport failed" }])
+    assert.ok(!row({ ...direct, ...change }).passed);
   assert.ok(!row({ ...event, item:{ ...event.item,error:"host failed" } }).passed);
   assert.ok(!row(event, call("job", { action:"read",artifact_id:pair[1] }, {}, { image_count:1 })).passed);
   assert.ok(!row(event, call("job", { action:"read",artifact_id:pair[0] }, {}, { image_count:1 })).passed);

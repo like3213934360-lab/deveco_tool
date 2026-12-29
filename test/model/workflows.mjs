@@ -42,6 +42,14 @@ const launched = r => r.launch?.started === true && !r.launch.crashed && !r.laun
 const sameTarget = (a, b) => !a || !b || a === b;
 const compares = (a, b, expected) => typeof a === "string" && typeof b === "string" && a !== b && same([a,b], expected);
 
+// A normal doctor call can probe devices even when remote is false.
+export function serverOnly(c) {
+  if (c.tool !== "doctor" || !same(c.arguments, { server_only: true }) || !ok(c) || c.image_count) return false;
+  const { server } = c.result;
+  return Object.keys(c.result).length === 1 && ["version","build_id","node"].every(k =>
+    typeof server?.[k] === "string" && server[k].trim()) && Object.keys(server).length === 3;
+}
+
 // Inspection, discovery and polling are distinct from the first decision that can accomplish the goal.
 // Keep invalid attempts in this order so a valid retry cannot replace the first decision.
 const choices = {
@@ -82,6 +90,7 @@ function learned(calls) {
 
 function migrated(calls) {
   if (calls.some(c => c.arguments.target || ["ui","run","device"].includes(c.tool) ||
+    c.tool === "doctor" && !serverOnly(c) ||
     op(c) === "job.resources" && c.arguments.resource?.startsWith("device:") ||
     c.tool === "ui_flow" && !["list","show","check","migrate"].includes(c.arguments.action))) return false;
   const migrations = calls.filter(c => op(c) === "ui_flow.migrate");
@@ -194,36 +203,70 @@ function debugged(calls) {
     body(c).session_id === id && (body(c).state_before_stop ?? "running") === "running");
 }
 
+// Local files and pasted text also get report artifacts, but cannot identify a
+// device. The live inventory identifies each app even in a multi-app response.
+function deviceCrash(c) {
+  const a = c.arguments;
+  return op(c) === "diagnose.crash" && a.log === undefined && a.file === undefined && a.directory === undefined &&
+    ok(c) && Array.isArray(body(c).reports);
+}
+
+function reportBundle(r) {
+  // When the project resolves a stack, source contains code locations instead of the log name.
+  if (typeof r?.faultlog !== "string" || typeof r.source === "string" && r.source !== r.faultlog ||
+    r.bundle !== undefined && typeof r.bundle !== "string" || r.location?.status === "project_mismatch") return;
+  const bundle = /^(?:jscrash|cppcrash|appfreeze|sysfreeze)-([\w.]+)-[\w.-]+$/.exec(r.faultlog)?.[1];
+  // diagnose.crash also surfaces module names and process suffixes in bundle.
+  const processName = r.bundle?.split(":")[0];
+  if (!processName?.includes(".") || processName === bundle) return bundle;
+}
+
 function retested(calls) {
-  const crash = c => op(c) === "diagnose.crash" && ok(c) && Array.isArray(body(c).reports);
-  const initial = calls.find(c => crash(c) && body(c).reports.some(r => r?.report_artifact && r.location?.status !== "project_mismatch"));
-  if (!initial) return false;
-  const fix = calls.find(c => c.startedAt > initial.completedAt && deploy(c) && ok(c) && launched(body(c)));
-  if (!fix || initial.arguments.project && initial.arguments.project !== fix.arguments.project) return false;
-  const target = body(fix).device ?? fix.arguments.target;
-  if (!target || !sameTarget(fix.arguments.target, target) || !sameTarget(initial.arguments.target, target)) return false;
+  const initial = calls.filter(c => deviceCrash(c) && body(c).reports.length);
+  if (!initial.length) return false;
+  const fix = calls.find(c => c.startedAt > initial[0].completedAt && deploy(c) && ok(c) && launched(body(c)));
+  if (!fix) return false;
+  const target = body(fix).device, project = fix.arguments.project;
+  if (!target || !sameTarget(fix.arguments.target, target)) return false;
   const replay = fix.arguments.then_flow ? replayed(body(fix).flow, fix.arguments.then_flow) && fix :
-    calls.find(c => c.startedAt > fix.completedAt && op(c) === "ui.act" && sameTarget(c.arguments.target, target) && newPage(c));
+    calls.find(c => c.startedAt > fix.completedAt && op(c) === "ui.act" && c.arguments.target === target && newPage(c));
   if (!replay) return false;
   // Only a linked inventory covers the interval in which the fix was exercised.
   // A fresh unlinked scan can omit the reproduction or return a stale report.
   const rechecks = calls.filter(c => c.startedAt > replay.completedAt && op(c) === "diagnose.crash");
-  return rechecks.length > 0 && rechecks.every(c => {
-    if (!crash(c)) return false;
+  const bundle = rechecks[0]?.arguments.bundle;
+  const sameScope = a => (a.target === undefined || a.target === target) && (a.bundle === undefined || a.bundle === bundle) &&
+    (a.project === undefined || a.project === project);
+  if (!bundle || !initial.some(c => {
+    if (c.completedAt >= fix.startedAt || replay === fix && c.arguments.project !== project) return false;
+    const { reports, scan, before_retest } = body(c);
+    const scope = [c.arguments, scan, before_retest].filter(Boolean);
+    if (!scope.every(sameScope) || !scope.some(a => a.target === target)) return false;
+    if (c.arguments.bundle && !reports.every(r => reportBundle(r) === bundle)) return false;
+    return reports.some(r => reportBundle(r) === bundle && ["jscrash","cppcrash"].includes(r.type) &&
+      r.faultlog.startsWith(r.type + "-") && (!c.arguments.name || r.faultlog === c.arguments.name) &&
+      typeof r.report_artifact === "string" && /^a_[a-f0-9]{16}$/.test(r.report_artifact));
+  })) return false;
+  // run then_flow has a linked deployment receipt. A separate action reports
+  // the foreground bundle only when the same app was focused before and after.
+  const a = replay.arguments;
+  if (replay !== fix && (body(replay).foreground_bundle !== bundle || body(replay).action_sent !== true)) return false;
+  const selectors = [a.assert?.visible, a.assert?.hidden, ...(a.steps ?? [a]).flatMap(s => [s.selector, s.to])];
+  if (selectors.some(s => s?.bundle !== undefined && s.bundle !== bundle)) return false;
+  return rechecks.every(c => {
+    if (!deviceCrash(c)) return false;
     const a = c.arguments, { reports, scan } = body(c);
-    if (a.target !== target || !a.bundle || a.name || a.log || a.file || a.directory ||
-      initial.arguments.bundle && initial.arguments.bundle !== a.bundle ||
-      a.project && a.project !== fix.arguments.project) return false;
+    if (a.target !== target || a.bundle !== bundle || a.name !== undefined || a.since_minutes !== undefined || !sameScope(a)) return false;
     if (!a.artifact_id || a.strict !== true || reports.length || scan?.matched !== 0 ||
       scan.target !== target || scan.bundle !== a.bundle || scan.baseline_id !== a.artifact_id ||
       scan.inventory_complete !== true || scan.reports_complete !== true ||
       !Number.isSafeInteger(scan.from_ms) || !Number.isSafeInteger(scan.to_ms) || scan.to_ms <= scan.from_ms) return false;
     return calls.some(b => {
-      if (b.completedAt >= replay.startedAt || !crash(b) || b.arguments.strict !== true ||
-        b.arguments.target !== target || b.arguments.bundle !== a.bundle) return false;
-      const baseline = body(b).scan;
+      if (b.completedAt >= replay.startedAt || !deviceCrash(b) || b.arguments.strict !== true ||
+        b.arguments.target !== target || b.arguments.bundle !== bundle || !sameScope(b.arguments)) return false;
+      const { scan: baseline, reports } = body(b);
       return baseline?.artifact_id === a.artifact_id && baseline.target === target && baseline.bundle === a.bundle &&
-        baseline.inventory_complete === true && baseline.to_ms === scan.from_ms;
+        baseline.inventory_complete === true && baseline.to_ms === scan.from_ms && reports.every(r => reportBundle(r) === bundle);
     });
   });
 }
@@ -296,9 +339,10 @@ function evidence(trial, calls, adoption) {
       calls.every(c => readImage(c) ? (c.arguments.artifact_ids === undefined
         ? c.arguments.artifact_id === trial.artifacts[0]
         : c.arguments.artifact_id === undefined && same(c.arguments.artifact_ids, trial.artifacts)) &&
-        !c.arguments.job_id && !c.arguments.output && (c.returnedError || !c.protocol_error && c.received === true) &&
-        c.result?.error?.code === "NOT_FOUND" && !c.image_count :
-        ["discover","skills"].includes(c.tool) && (c.tool === "discover" || ["list","read"].includes(c.arguments.action)));
+        !c.arguments.job_id && !c.arguments.output && !c.error && c.succeeded === false &&
+        (c.returnedError ?? (!c.protocol_error && c.received === true)) &&
+        c.result?.error?.code === "NOT_FOUND" && Object.keys(c.result).length === 1 && !c.image_count :
+        serverOnly(c) || c.tool === "discover" || c.tool === "skills" && ["list","read"].includes(c.arguments.action));
     default: return adoption("readonly") && has(inspected);
   }
 }
