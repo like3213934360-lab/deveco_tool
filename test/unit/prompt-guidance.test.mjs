@@ -89,7 +89,7 @@ test("guidance covers discovery, standalone tools, safe continuation and evidenc
     assert.match(byName.knowledge.inputSchema.properties.check.description, /status: default true \(online\), false = offline; update: true = check only/);
     assert.match(byName.knowledge.description, /catalog: no parameters/);
     assert.match(byName.diagnose.description, /build: fix hints, diagnostics only \(no project\)/);
-    assert.match(byName.skills.inputSchema.properties.scope.description, /Default user; project scope requires scope=project \+ project/);
+    assert.match(byName.skills.inputSchema.properties.scope.description, /read: no scope\/project\. Default user\. scope=project needs project/);
     assert.match(byName.skills.inputSchema.properties.names.description, /export: skill names \(not name\); default all/);
 
     // A merged input schema must still explain which action consumes each ambiguous field.
@@ -145,7 +145,8 @@ test("focused tools expose navigation and safety decisions without loading full 
   assert.match(byName.ui_flow.description, /migrate.*review_sha256/);
   assert.match(instructions, /skill_read/);
   assert.match(byName.discover.description, /Skill name.*skill_read/);
-  assert.match(byName.skills.description, /read\(name\).*without installation/);
+  assert.match(byName.skills.description, /read\(name\) built-in without installation/);
+  assert.match(byName.skills.inputSchema.properties.scope.description, /read: no scope\/project/);
   assert.match(byName.skills.description, /compare\(host=codex,scope=project,project\) or path/);
   assert.match(byName.run.description, /path.*selection_reason/);
   assert.match(byName.run.description, /launch\(project,target\).*no wait\/restart/);
