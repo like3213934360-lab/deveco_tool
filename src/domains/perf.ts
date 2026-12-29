@@ -1,6 +1,7 @@
-import { hash } from "node:crypto";
+import { createHash } from "node:crypto";
 import { acceptAgreements, act, automaticActions, dumpTree, select, treeSignature, type Action, type ActionObservation, type Selector, type UiNode } from "./ui.js";
 import { focusedWindow, foregroundLayers } from "./ui-visibility.js";
+import { isScrollContainer } from "./layout.js";
 import { setupCandidate } from "./agreements.js";
 import { shell } from "./device.js";
 import { setTimeout as delay } from "node:timers/promises";
@@ -154,18 +155,45 @@ function checkWindow(nodes: UiNode[], bundle: string, originalWindow?: string) {
   return focused;
 }
 
-/** Window ids are local to one run. Compare visible content and position across runs without saving UI text. */
+/** A fixed toolbar or list can stay put while its rows change. Include the
+ * visible tree, excluding cached offscreen items and transient window IDs. */
+function viewport(nodes: UiNode[], window: string, screen: PerfOptions["screen"]) {
+  const display = { x1: 0, y1: 0, x2: screen.w, y2: screen.h };
+  const clips = new Map<number, typeof display | null>();
+  const visible = new Set<UiNode>();
+  // Both tree readers emit parents before children.
+  for (const n of nodes) {
+    if (n.window !== window) continue;
+    const clip = n.parent == null || !clips.has(n.parent) ? display : clips.get(n.parent);
+    if (!clip || n.visible === false || n.covered_by?.extent === "full") {
+      clips.set(n.i, null);
+      continue;
+    }
+    const r = n.rect;
+    if (!r) { clips.set(n.i, clip); continue; }
+    const bounds = { x1: Math.max(clip.x1, r.x1), y1: Math.max(clip.y1, r.y1),
+      x2: Math.min(clip.x2, r.x2), y2: Math.min(clip.y2, r.y2) };
+    const exposed = bounds.x2 > bounds.x1 && bounds.y2 > bounds.y1;
+    clips.set(n.i, n.scrollable || isScrollContainer(n.type) ? (exposed ? bounds : null) : clip);
+    if (!n.covered_by && exposed) visible.add(n);
+  }
+  return visible;
+}
+
+/** Only a digest of visible content is retained. */
 function startEvidence(nodes: UiNode[], bundle: string, selector: Selector, screen: PerfOptions["screen"]) {
   const focused = checkWindow(nodes, bundle);
-  const matches = select(nodes, { ...selector, bundle });
+  const visible = viewport(nodes, focused.window!, screen);
+  const matches = select(nodes, { ...selector, bundle }).filter(n => visible.has(n));
   const anchor = matches[0], r = anchor?.rect;
-  invariant(matches.length === 1 && anchor && anchor.window === focused.window && !anchor.covered_by && r &&
-    r.x2 > 0 && r.y2 > 0 && r.x1 < screen.w && r.y1 < screen.h,
+  invariant(matches.length === 1 && anchor && r,
     "PERF_CAPTURE_FAILED", "Use one visible, unobstructed start selector in the foreground app",
     { stage: "start", reason: "anchor_unverified", matches: matches.length });
-  const pages = [...new Set(nodes.filter(n => n.window === focused.window && n.page && n.visible !== false && !n.covered_by).map(n => n.page))].sort();
-  const fingerprint = hash("sha256", JSON.stringify([bundle, pages, anchor.type, anchor.key,
-    selector.id && anchor.id, anchor.text, anchor.description, anchor.checked, anchor.selected, r]));
+  const evidence = createHash("sha256").update(JSON.stringify([bundle, anchor.type, anchor.key, selector.id && anchor.id,
+    anchor.text, anchor.description, r]));
+  for (const n of visible) evidence.update(JSON.stringify([n.bundle, n.page, n.type, n.key, n.text,
+    n.description, n.checked, n.selected, n.rect]));
+  const fingerprint = evidence.digest("hex");
   return { window: focused.window!, start: { verified: true, fingerprint, bounds: r } };
 }
 

@@ -88,6 +88,36 @@ test("paired measurements check a unique visible start before sampling and again
       err.details.action_sent === true && err.details.completed_gestures === 1);
   assert.equal(f.gestures, 1);
 });
+test("a fixed list cannot conceal different initial rows or expose cached rows outside its viewport", async () => {
+  const list = (label, cached = "cached") => {
+    const [header, container] = page();
+    return [
+      { ...header, i: 0, parent: null },
+      { ...container, i: 1, parent: null, rect: { x1: 0, y1: 200, x2: 1080, y2: 1700 } },
+      { ...header, i: 2, parent: 1, focused: false, key: "row", text: label, rect: { x1: 0, y1: 200, x2: 400, y2: 300 } },
+      { ...header, i: 3, parent: 1, focused: false, key: "cached", text: cached, rect: { x1: 0, y1: 1750, x2: 400, y2: 1800 } },
+    ];
+  };
+  const opts = { ...anchored, selector: { type: "List" },
+    gestures: [{ action: "swipe", x: 530, y: 1400, x2: 530, y2: 480, speed: 3000 }] };
+  await assert.rejects(m.measureScroll("fixture", { ...opts, selector: { key: "cached" } }, reset({ page: () => list("a") })),
+    err => err.details.reason === "anchor_unverified" && err.details.action_sent === false);
+  assert.equal(f.commands.length, 0);
+  await assert.rejects(m.measureScroll("fixture", opts, reset({ page: () => list(f.baselineRead ? "b" : "a") })),
+    err => err.details.reason === "anchor_changed" && err.details.action_sent === false);
+  assert.equal(f.gestures, 0);
+  const stdout = Array.from({ length: 25 }, (_, i) => String(Math.round(1e12 + i * 1e9 / 60))).join("\n");
+  const measure = async (row, cached) => {
+    await m.measureScroll("fixture", opts, reset({ page: () => list(row, cached), composer: during(stdout) }));
+    assert.equal(JSON.stringify(f.artifact).includes("private"), false);
+    return f.artifact;
+  };
+  const initial = await measure("private first", "private cache");
+  const shifted = await measure("private second", "private cache");
+  assert.throws(() => m.compareReports(initial, shifted), /visible content/);
+  const refreshed = await measure("private first", "different cache");
+  assert.equal(m.compareReports(initial, refreshed).metrics.avg_fps.delta, 0);
+});
 test("same start across window recreation is comparable without persisting anchor text", async () => {
   const stdout = Array.from({ length: 25 }, (_, i) => String(Math.round(1e12 + i * 1e9 / 60))).join("\n");
   const measure = async window => {

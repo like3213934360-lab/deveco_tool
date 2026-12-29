@@ -86,10 +86,10 @@ export function compareReports(a: Evidence, b: Evidence) {
       "Report each measurement separately. No improvement or regression claim. Only if authorized, collect both with ui perf, bundle and a unique visible start selector.");
   }
   invariant(a.start.fingerprint === b.start.fingerprint, "INVALID_INPUT",
-    "The starting page, visible anchor or bounds differ. Restore the same visible start before measuring.");
+    "The starting page, visible content, anchor or bounds differ. Restore the same visible start before measuring.");
   return { ...common, gestures: a.gestures.length, refresh_hz: a.stats.refresh_hz,
     samples: [a, b].map(run => ({ frames: run.stats!.frames, active_ms: run.stats!.active_ms })), screen: a.screen,
-    start: a.start, scope: "Display composer. Same observed start and gesture sequence. Other rendering, temperature and background load are not isolated.",
+    start: a.start, scope: "Display composer. Same visible control tree and gesture sequence. Pixel-only changes are not checked. Other rendering, temperature and background load are not isolated.",
     metrics: {
       avg_fps: delta(a.stats.avg_fps, b.stats.avg_fps, "higher"),
       p95_frame_ms: delta(a.stats.frame_ms?.p95, b.stats.frame_ms?.p95, "lower"),
