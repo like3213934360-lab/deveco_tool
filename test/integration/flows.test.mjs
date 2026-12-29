@@ -901,7 +901,8 @@ test("live labels, ambiguous keys, original pages and concurrent writers are che
   const visit = ids => flows.invokeTool("ui", navigation(project, ids), signal);
   const tree = (key, extra = {}) => ({ attributes: { key, type: "Button", bundleName: state.bundle, focused: true,
     windowId: "1", bounds: "[0,0][400,800]", ...extra } });
-  for (const danger of [{ text: "确认支付" }, { checkable: true }, { type: "Toggle" }, { clickable: false },
+  for (const danger of [{ text: "确认支付" }, { text: "注销账号" }, { text: "加入购物车" }, { text: "Add to cart" },
+    { checkable: true }, { type: "Toggle" }, { clickable: false },
     { text: "Next", description: "Next", accessibilityText: "Delete" }, { text: "Next", content: "提交" }]) {
     state.tree = () => tree("Go", danger);
     const refused = await visit();
@@ -1098,20 +1099,32 @@ test("learned navigation guards the actual button, page and destination without 
   const { project, state, write } = await tapFlow("Done"), signal = AbortSignal.timeout(9000);
   const id = "go-done", file = path.join(project, ".arkpilot/flows", id + ".json");
   const image = { attributes: { type: "Image", key: "Go", clickable: false, bounds: "[0,0][100,100]" } };
-  let label = "确认支付", source = "first-private-page", destination = "last-private-page";
+  let label = "确认支付", source = "first-private-page", destination = "last-private-page", badge = "12";
   state.tree = count => ({
     attributes: { type: "Button", pagePath: count ? destination : source, bounds: "[0,0][400,800]", windowId: 1,
       clickable: true, bundleName: state.bundle, focused: true, ...(count && { key: "Done" }) },
-    children: count ? [] : [image, { attributes: { type: "Text", text: label, bounds: "[150,0][300,100]" } }],
+    children: count ? [] : [image, { attributes: { type: "Row" }, children: [
+      { attributes: { type: "Text", text: label, bounds: "[150,0][300,100]" } },
+      { attributes: { type: "Text", text: badge, bounds: "[300,0][350,100]" } },
+    ] }],
   });
   const visit = ids => flows.invokeTool("ui", navigation(project, ids), signal);
   const refused = await visit();
   assert.equal(refused.error?.code, "FLOW_PRECONDITION_FAILED");
   assert.equal(refused.action_sent, false);
   assert.equal(state.taps, 0);
+  label = "First title";
+  const receipt = (await visit()).learned_flow;
+  state.taps = 0;
   label = "private-label";
+  const changed = await visit({ task_id: receipt.task_id, candidate_id: receipt.candidate_id });
+  assert.equal(changed.error.code, "FLOW_PRECONDITION_FAILED");
+  assert.equal(changed.action_sent, false);
+  assert.equal(state.taps, 0);
+  assert.equal(fs.existsSync(file), false);
   const { task_id, candidate_id } = (await visit()).learned_flow;
   state.taps = 0;
+  badge = "13";
   assert.equal((await visit({ task_id, candidate_id })).learned_flow.status, "saved");
   const saved = flows.readFlow(project, id);
   assert.equal(saved.navigation.anchors.length, 1);
@@ -1128,10 +1141,12 @@ test("learned navigation guards the actual button, page and destination without 
   assert.equal(state.taps, 1);
   destination = "last-private-page";
   state.taps = 0;
-  label = "删除";
-  assert.equal((await inspect()).navigation_verified, false);
-  await assert.rejects(replay(), e => e.details.cause.code === "FLOW_PRECONDITION_FAILED" && !JSON.stringify(e).includes("删除"));
-  assert.equal(state.taps, 0);
+  for (const changed of ["删除", "注销账号", "加入购物车", "Another action"]) {
+    label = changed;
+    assert.equal((await inspect()).navigation_verified, false);
+    await assert.rejects(replay(), e => e.details.cause.code === "FLOW_PRECONDITION_FAILED" && !JSON.stringify(e).includes(changed));
+    assert.equal(state.taps, 0);
+  }
   label = "private-label";
   source = "other-private-page";
   assert.equal((await inspect()).ready, false);
@@ -1180,7 +1195,7 @@ test("learning and replay refuse a second control at the rounded tap point in th
   state.tree = n => n ? { attributes: { ...screen, type: "Text", key: "Done" } } : {
     attributes: { ...screen, type: "Stack", clickable: true }, children: [
       { attributes: { type: "Stack", clickable: true, bounds: screen.bounds } }, button,
-      { attributes: { type: "Image", clickable: false, bounds: screen.bounds } },
+      { attributes: { type: "Text", text: layer ? "Different page text" : "Page text", clickable: false, bounds: screen.bounds } },
       ...(layer ? [{ attributes: { type: "Stack" }, children: [{ attributes: layer }] }] : []),
     ] };
   const first = async () => {

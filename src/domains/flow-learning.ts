@@ -28,6 +28,7 @@ function liveAnchor(nodes: UiNode[], selector: Selector, bundle: string, tap = f
   const window = focusedWindow(nodes);
   const matches = select(nodes, anchorIdentity(selector, bundle));
   const node = matches[0], selected = select(nodes, selector);
+  const titles = new Set<string>();
   invariant(window?.bundle === bundle && matches.length === 1 && node && node.window === window.window && !node.covered_by &&
     selected.length === 1 && selected[0] === node && (!tap || usable(node)), "FLOW_PRECONDITION_FAILED",
     "Learning requires exactly one matching control in the focused app window", { matches: matches.length });
@@ -45,8 +46,23 @@ function liveAnchor(nodes: UiNode[], selector: Selector, bundle: string, tap = f
       risky = veto(n);
       if (n.clickable) receiver = n;
     }
+    // Bind short control titles to the structural digest. Avoid page text, counters
+    // and input values, and never persist a label or an independent text hash.
+    const title = (n: UiNode) => {
+      for (const raw of [n.text, n.description, n.attributes?.label, n.attributes?.content,
+        n.attributes?.accessibilityText, n.attributes?.accessibilityDescription]) {
+        if (typeof raw !== "string") continue;
+        const value = raw.normalize("NFKC").trim().replace(/\s+/g, " ");
+        if (value && value.length <= 64 && !/[\p{N}@]/u.test(value)) titles.add(value);
+      }
+    };
+    title(receiver);
     let end = receiver.i + 1;
-    while (!risky && nodes[end] && nodes[end]!.depth > receiver.depth) risky = veto(nodes[end++]!);
+    while (!risky && nodes[end] && nodes[end]!.depth > receiver.depth) {
+      const child = nodes[end++]!;
+      risky = veto(child);
+      if (child === node || child.type === "Text") title(child);
+    }
     invariant(!risky && receiver.clickable !== false && usable(receiver), "FLOW_PRECONDITION_FAILED",
       "This control is unavailable or may change state. Inspect it before continuing.", { action_sent: false });
     // A later branch of the same Stack can intercept a coordinate without being a modal.
@@ -70,7 +86,7 @@ function liveAnchor(nodes: UiNode[], selector: Selector, bundle: string, tap = f
     const id = identifier(n);
     if (id) controls.push(id);
   }
-  return digest([ancestors, controls]);
+  return digest(titles.size ? [ancestors, controls, [...titles]] : [ancestors, controls]);
 }
 
 /** Only generated routes carry structural evidence. Explicit business flows keep their original policy. */
