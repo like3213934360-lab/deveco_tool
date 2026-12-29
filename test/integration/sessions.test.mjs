@@ -70,7 +70,14 @@ test("a moving video frame is read-only, invalidates earlier input and still req
   const stable = await observe({});
   assert.equal(exports, 2);
   assert.equal(stable.frame.seq, 5);
-  assert.throws(() => video.requireFrame(first.frame.frame_id, 3), { code: "UI_FRAME_STALE" });
+  assert.throws(() => video.requireFrame(first.frame.frame_id, 3),
+    e => e.code === "UI_FRAME_STALE" && e.details.reason === "invalid_id" && !("observed_seq" in e.details));
+  assert.throws(() => video.requireFrame(stable.frame.frame_id, 4),
+    e => e.details.reason === "control_changed" && !("latest_seq" in e.details));
+  view.drawn--;
+  assert.throws(() => video.requireFrame(stable.frame.frame_id, 3),
+    e => e.details.reason === "picture_changed" && e.details.drawn_seq === 4 && e.details.latest_seq === 5);
+  view.drawn++;
   assert.ok(video.requireFrame(stable.frame.frame_id, 3));
   picture.seq = 4;
   await assert.rejects(observe({}), { code: "UI_FRAME_STALE" });
@@ -78,7 +85,9 @@ test("a moving video frame is read-only, invalidates earlier input and still req
   picture.seq = 5;
   view.latest++;
   assert.throws(() => video.requireFrame(stable.frame.frame_id, 3),
-    e => e.code === "UI_FRAME_STALE" && e.details.reason === "picture_changed" && e.details.action_sent === false && /ui find.*session_id/.test(e.hint));
+    e => e.code === "UI_FRAME_STALE" && e.details.reason === "picture_changed" && e.details.action_sent === false &&
+      e.details.observed_seq === 5 && e.details.drawn_seq === 5 && e.details.latest_seq === 6 &&
+      e.details.binding_age_ms >= 0 && /ui find.*session_id/.test(e.hint));
   await assert.rejects(observe({}), e => e.code === "UI_FRAME_UNAVAILABLE" && e.details.phase === "settle" && e.details.action_sent);
   const moving = await observe({ frame_mode: "latest" });
   assert.ok(moving.frame.read_only && moving.frame.after_dispatch);

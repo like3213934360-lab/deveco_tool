@@ -265,11 +265,15 @@ export class LiveVideo {
     let reason: string;
     if (!binding || binding.id !== id) reason = "invalid_id";
     else if (binding.epoch !== epoch) reason = "control_changed";
-    else if (binding.seq !== this.view.latest) reason = "picture_changed";
+    else if (binding.seq !== this.view.latest || binding.seq !== this.view.drawn) reason = "picture_changed";
     else if (Date.now() - binding.issued >= 60_000 || !freshFrame(binding.seq, this.view.metadata(binding.seq), 0, 0)) reason = "expired";
     else return binding;
+    const timing = binding && binding.id === id && binding.epoch === epoch ? {
+      observed_seq: binding.seq, drawn_seq: this.view.drawn, latest_seq: this.view.latest,
+      binding_age_ms: Math.max(0, Date.now() - binding.issued),
+    } : undefined;
     throw new ToolError("UI_FRAME_STALE", "Image changed, expired or was already used. Observe again.",
-      { action_sent: false, reason }, "Use ui observe smart=frame in this session before choosing new coordinates. If the picture keeps changing, use ui find with the same session_id to verify a unique control or stop. Never guess an index.");
+      { action_sent: false, reason, ...timing }, "Use ui observe smart=frame in this session. Discard old coordinates. If the picture keeps changing, use ui find with the same session_id to verify a unique control or stop. Never guess an index.");
   }
 
   async validate(frame: Binding, nodes: UiNode[], signal: AbortSignal) {
