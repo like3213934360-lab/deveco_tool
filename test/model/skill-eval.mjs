@@ -245,7 +245,9 @@ function adoptionTrial(trial, index) {
     const context = call.tool === "discover" || contextReads.has(op) && !a.output;
     // Checking the foreground or session is safe around a prompt, but still touches a device.
     const inspect = op === "device.list" || op === "device.info" || op === "device.app" && a.operation === "foreground" ||
-      op === "ui.session" && a.session_op === "status";
+      op === "ui.session" && a.session_op === "status" ||
+      op === "job.resources" && ok && body?.action_sent === false && body.available === true &&
+        body.target && a.resource === "device:" + body.target && body.resource === a.resource;
     const offline = flowReads.has(op) && !a.target;
     const seen = session && session.completedAt < call.startedAt && (!a.target || session.target === a.target);
     const sid = r?.session_id ?? payload?.session_id;

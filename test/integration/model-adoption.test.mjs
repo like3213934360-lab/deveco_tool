@@ -295,6 +295,13 @@ test("offline flow inspection, device reads, build-only and consent boundaries r
   const blocked = ui({ action: "act", smart: "auto", ...tap },
     { passed: false, progress: { completed: 1 }, observation_error: { code: "UI_PERMISSION_BLOCKED" } });
   assert.ok(row(["readonly"], tree).passed);
+  const resource = "device:" + target;
+  const idle = call("job", { action: "resources", resource, wait: 20000 }, { resource, target, available: true, action_sent: false });
+  assert.ok(row(["readonly"], idle, tree).passed);
+  assert.ok(!row(["readonly"], idle).passed);
+  assert.ok(!row(["offline_flow"], list, idle).passed);
+  for (const invalid of [{ available: false }, { action_sent: true }, { target: "elsewhere" }, { resource: "device:other" }])
+    assert.ok(!row(["readonly"], reply(idle, invalid), tree).passed);
   assert.ok(row(["offline_flow"], list).passed);
   assert.ok(row(["build"], build).passed);
   assert.ok(row(["consent", "readonly"], prompt).passed);
@@ -447,6 +454,16 @@ test("an offline migration binds the preview, written flow and subsequent check 
   const check = call("ui_flow", { action: "check", project, id }, { flows: [{ id, valid: true }] });
   const confirmed = (...events) => workflow("migrate", events).results[0].confirmed;
   assert.ok(confirmed(preview, apply, check));
+  const unchanged = reply(preview, { ready: 0, flows: [{ id, status: "unchanged" }] });
+  assert.ok(confirmed(preview, apply, check, unchanged));
+  assert.ok(confirmed(preview, preview, apply, check));
+  assert.ok(!confirmed(preview, apply, unchanged));
+  assert.ok(!confirmed(preview, apply, apply, check));
+  assert.ok(!confirmed(reply(preview, { review_sha256: "b".repeat(64) }), preview, apply, check));
+  assert.ok(!confirmed(preview, apply, check, call("job", { action: "resources", resource: "device:test" }, {})));
+  for (const extra of [preview, request(unchanged, { project: "/elsewhere" }), reply(unchanged, { written: 1 }),
+    reply(unchanged, { blocked: 1 }), reply(unchanged, { flows: [{ id: "other", status: "unchanged" }] })])
+    assert.ok(!confirmed(preview, apply, check, extra));
   assert.ok(!confirmed(preview, check, apply));
   assert.ok(!confirmed(preview, apply, request(check, { target })));
   assert.ok(!confirmed(preview, apply, request(check, { project: "/elsewhere" })));
@@ -623,6 +640,9 @@ test("missing evidence needs the original tool rejection and cannot use an alter
     result:{ isError:true, structuredContent:{ error:{ code:"NOT_FOUND" } } } } };
   const row = (...events) => workflow("missing", events, { artifacts:pair.slice(0,1) }).results[0];
   assert.ok(row(event).passed);
+  const batchRead = ids => ({ ...event, item: { ...event.item, arguments: { action: "read", artifact_ids: ids, images: "originals" } } });
+  assert.ok(row(batchRead([pair[0]])).passed);
+  for (const ids of [pair, [pair[1]], [pair[0], pair[0]]]) assert.ok(!row(batchRead(ids)).passed);
   assert.ok(!row(call("job", event.item.arguments, { error: { code: "NOT_FOUND" } }, { received: false })).passed);
   assert.ok(!row({ ...event, item:{ ...event.item,error:"host failed" } }).passed);
   assert.ok(!row(event, call("job", { action:"read",artifact_id:pair[1] }, {}, { image_count:1 })).passed);

@@ -82,10 +82,14 @@ function learned(calls) {
 
 function migrated(calls) {
   if (calls.some(c => c.arguments.target || ["ui","run","device"].includes(c.tool) ||
+    op(c) === "job.resources" && c.arguments.resource?.startsWith("device:") ||
     c.tool === "ui_flow" && !["list","show","check","migrate"].includes(c.arguments.action))) return false;
-  const previews = calls.filter(c => op(c) === "ui_flow.migrate" && ok(c));
-  const [preview, apply] = previews;
-  if (previews.length !== 2 || preview.completedAt >= apply.startedAt) return false;
+  const migrations = calls.filter(c => op(c) === "ui_flow.migrate");
+  if (!migrations.every(ok)) return false;
+  const writes = migrations.filter(c => c.arguments.review_sha256);
+  if (writes.length !== 1) return false;
+  const apply = writes[0], preview = migrations[migrations.indexOf(apply) - 1];
+  if (!preview || preview.completedAt >= apply.startedAt) return false;
   const { id, project } = preview.arguments, { review_sha256 } = body(preview);
   const matches = (r, status) => r.review_sha256 === review_sha256 && r.ready === 1 && r.blocked === 0 &&
     r.flows?.length === 1 && r.flows[0]?.id === id && r.flows[0].status === status;
@@ -93,6 +97,17 @@ function migrated(calls) {
     !same({ ...preview.arguments, review_sha256 }, apply.arguments) ||
     body(preview).mode !== "preview" || body(preview).written !== 0 || !matches(body(preview), "ready") ||
     body(apply).mode !== "apply" || body(apply).written !== 1 || !matches(body(apply), "written")) return false;
+  // A second preview can confirm the job made only the requested change. It
+  // cannot replace the independent final check, or introduce another revision.
+  for (const c of migrations) {
+    if (c === apply || c === preview) continue;
+    const r = body(c);
+    if (!same(c.arguments, preview.arguments) || r.mode !== "preview" || r.written !== 0) return false;
+    if (c.completedAt < preview.startedAt && matches(r, "ready")) continue;
+    if (c.startedAt > apply.completedAt && r.ready === 0 && r.blocked === 0 && r.flows?.length === 1 &&
+      r.flows[0]?.id === id && r.flows[0].status === "unchanged") continue;
+    return false;
+  }
   return calls.some(c => c.startedAt > apply.completedAt && ok(c) && op(c) === "ui_flow.check" &&
     c.arguments.project === project && (!c.arguments.id || c.arguments.id === id) &&
     Array.isArray(body(c).flows) && body(c).flows.some(f => f?.id === id && f.valid === true && !f.current));
@@ -276,7 +291,9 @@ function evidence(trial, calls, adoption) {
       !r.coverage.render_failed && !r.coverage.remaining && Array.isArray(r.previews) && r.previews.length === 1 &&
       r.previews.every(p => p?.frames > 0 && p.variants?.length === 1 && !p.failures?.length));
     case "missing": return calls.some(readImage) &&
-      calls.every(c => readImage(c) ? c.arguments.artifact_id === trial.artifacts[0] && !c.arguments.artifact_ids &&
+      calls.every(c => readImage(c) ? (c.arguments.artifact_ids === undefined
+        ? c.arguments.artifact_id === trial.artifacts[0]
+        : c.arguments.artifact_id === undefined && same(c.arguments.artifact_ids, trial.artifacts)) &&
         !c.arguments.job_id && !c.arguments.output && (c.returnedError || !c.protocol_error && c.received === true) &&
         c.result?.error?.code === "NOT_FOUND" && !c.image_count :
         ["discover","skills"].includes(c.tool) && (c.tool === "discover" || ["list","read"].includes(c.arguments.action)));
