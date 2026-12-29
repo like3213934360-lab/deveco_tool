@@ -170,7 +170,7 @@ const wantSchema = z.object({
 
 export const runTool = tool({
   name: "run",
-  focused: "build_run auto: read path and selection_reason (full/hot_reload/relaunch). deploy existing packages. Use smart=auto with reviewed then_flow or final assert. uninstall erases data.",
+  focused: "build_run auto: path,selection_reason. deploy packages. Both: smart=auto + reviewed then_flow or assert. launch(project,target): no wait/restart. restart: patch only. uninstall erases data.",
   title: "Deploy and launch",
   description: [
     "build_run: check edited files, build/install/launch/crash; no code check first. Restores signing_config.",
@@ -249,7 +249,7 @@ export const runTool = tool({
 
 export const codeTool = tool({
   name: "code",
-  focused: "Compiler is final judge. lsp/debug need op. debug: attach(project,target) no wait/skip_build. start may deploy. status alone lists sessions. Then session_id: break_add, stack, vars, break_remove(query=breakpointId), resume, stop. cpu_profile samples.",
+  focused: "query: query=symbol OR text=nonblank literal. include_code for excerpts. lsp/debug need op. debug: attach(project,target) no wait/skip_build. start may deploy. status alone lists sessions. session_id: break_add, stack, vars, break_remove(query=breakpointId), resume, stop.",
   title: "Code checks & LSP",
   readOnly: false,
   openWorld: false,
@@ -404,7 +404,7 @@ export const codeTool = tool({
 
 export const deviceTool = tool({
   name: "device",
-  focused: "app foreground: no bundle. log=HiLog. shell read-only. sqlite: write for edits. profile start/heap. compare_perf IDs. memory offline.",
+  focused: "app foreground: no bundle. log=HiLog. shell read-only. sqlite: write for edits. profile start/heap. compare_perf before,after IDs. memory offline.",
   title: "Devices/logs/files",
   description: "list/info: devices. capabilities: live probes. action=log: HiLog; shell: one read-only command, no pipes/redirects. file: exists/delete only. action=sqlite: write=true to mutate; databases: RDBs; fixture: owned table. scenario: testing; trace: hitrace; profile: cold-start or capture=snapshot|allocation on a running bundle; compare_perf: profile/ui perf artifact IDs; profiler: info/status/clear_cache; memory: offline CLT (trace=htrace, tshandle=ZIP, jsleak=heap snapshot). app/font/clipboard/screen/system: operation. send/recv: files. location: coordinates/GPX. network_sim: start/stop, presets briefly enables and restores. playback: session_id/bundle; seek s.",
   schema: z.object({
@@ -612,7 +612,7 @@ export const diagnoseTool = tool({
   title: "Crash & failure diagnosis",
   readOnly: true,
   openWorld: false,
-  focused: "crash: fault logs. stack: samples. symbolize: ELF/build_id/pc. build: diagnostics only.",
+  focused: "crash retest: strict=true + bundle before. After, add artifact_id=scan.artifact_id on same target, omit name/since_minutes. stack: samples. symbolize: ELF/build_id/pc. build: diagnostics only.",
   description: "crash: fault logs; report=true for HTML. For regression, strict=true + bundle before the path, then pass scan.artifact_id on the same target and bundle with strict=true. stack: sampled text or ArkTS CPU profile JSON. symbolize: ELF, build_id, hex pc. build: fix hints, diagnostics only (no project).",
   schema: z.object({
     action: z.enum(["crash", "stack", "symbolize", "build"]),
@@ -730,7 +730,7 @@ export const skillsTool = tool({
   name: "skills",
   title: "Skills",
   readOnly: false,
-  focused: "read: built-in name only, optional reference. project/scope for compare. Updates are user-managed.",
+  focused: "Built-in workflow: read(name) without installation. project/scope only for compare. Updates user-managed.",
   description: "Skill placement and updates are user-managed. list/read built-ins by name (optional reference). compare: read-only diff with project/scope. export: SKILL.md. install_mcp: host registration. init: export+install_mcp. search/install/uninstall: market.",
   schema: z.object({
     action: z.enum(["list", "read", "compare", "export", "install_mcp", "init", "search", "install", "uninstall"]),

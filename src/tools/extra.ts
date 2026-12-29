@@ -5,7 +5,7 @@ import { startAndWait } from "./jobs.js";
 
 export const signTool = tool({
   name: "sign",
-  focused: "verify: file. For 9568322 add same target and expected bundle to check debug profile membership and package identity. Local sign: file, out and project signingConfigs or explicit material. auto uses cloud credentials and quota, registers debug devices and writes config. Existing config needs force. Interrupted cloud mutations require reconciliation. TEAM_AMBIGUOUS: ask the user. Inspect discover before AGC writes.",
+  focused: "verify: file. For 9568322 add target + expected bundle to check profile and device. sign: file,out + project signingConfigs or keys. auto uses cloud credentials/quota, registers devices and writes config (force to replace). Reconcile interrupted writes. TEAM_AMBIGUOUS: ask user. Discover before AGC writes.",
   title: "App signing",
   description: [
     "auto: debug (default) registers connected devices; release skips them, writes <product>_release, keeps product default. Needs developer auth and free cert quota. Existing config needs force=true; old material retained. Interrupted cloud mutations require reconciliation.",
@@ -96,6 +96,7 @@ export const signTool = tool({
 export const emulatorTool = tool({
   name: "emulator",
   title: "Emulator",
+  focused: "list, start/stop. start: window=false headless, returns target. create: device_type,os_version,screen,memory,storage. images, install_image, remove_image. license accepts; license_view reads. start/create/install_image accept unless auto_accept_license=false. scenario: sensors/motion.",
   description: [
     "list; start/stop (waits for boot, returns target); create(device_type,os_version,screen_profile/screen,memory,storage); delete.",
     "start: boot_mode, hdc_port, window=false for headless.",

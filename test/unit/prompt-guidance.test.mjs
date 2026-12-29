@@ -142,7 +142,13 @@ test("focused tools expose navigation and safety decisions without loading full 
   assert.match(instructions, /wait=45000/);
   assert.match(instructions, /learn_flow.*ui test_start/);
   assert.match(byName.ui_flow.description, /migrate.*review_sha256/);
+  assert.match(instructions, /skill_read/);
+  assert.match(byName.discover.description, /Skill name.*skill_read/);
+  assert.match(byName.skills.description, /read\(name\).*without installation/);
   assert.match(byName.run.description, /path.*selection_reason/);
+  assert.match(byName.run.description, /launch\(project,target\).*no wait\/restart/);
+  assert.match(byName.code.description, /query=symbol OR text=nonblank literal.*include_code/);
+  assert.match(byName.diagnose.description, /strict=true.*bundle.*artifact_id=scan.artifact_id.*same target/);
   assert.match(byName.code.description, /attach.*break_add.*stack.*vars.*resume.*stop/);
   const ui = byName.ui, fields = ui.inputSchema.properties;
   assert.match(ui.description, /steps.*assert.*unique to destination/i);

@@ -15,8 +15,8 @@ function loadTools() { return loadedTools ??= readTools(); }
 
 // Some hosts repeat this text once per tool. Keep task-specific advice on its own tool.
 const instructions = [
-  "HarmonyOS/ArkTS. Path: ui act smart=auto steps+assert. Icons: ui observe smart=frame. Reuse: ui_flow list/show first. New navigation: learn_flow. Checklist: ui test_start.",
-  "discover query=<goal or tool.action>. doctor for unknown/failing setups. project run code knowledge device diagnose emulator auth sign skills.",
+  "HarmonyOS/ArkTS. ui act smart=auto steps+assert. Icons: ui observe smart=frame. Reuse ui_flow list/show. Learn routes: learn_flow. Checklist: ui test_start.",
+  "discover query=<goal|tool.action>. Multi-step? See skill_read. doctor for unknown/failing setup. run code knowledge device diagnose emulator auth sign skills.",
   "Use absolute project paths. job action=wait, never repeat. wait=45000 ms. Inspect needs_input before resume. DEVICE_AMBIGUOUS/TEAM_AMBIGUOUS: ask the user. Invalid parameters execute nothing. job action=read artifact_id=<id>.",
 ].join(" ");
 
