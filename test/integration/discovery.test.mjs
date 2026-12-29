@@ -69,6 +69,11 @@ for (const profile of ["focused", "full"]) test(profile + " discovery exposes ev
       });
       assert.deepEqual(expanded, detailed, id);
       assert.deepEqual(used, new Set(Object.keys($defs)), id);
+      if (id === "code.query") {
+        assert.equal(fields.files.maxItems, 200);
+        assert.ok(fields.file && hit.example.files.length);
+        assert.match(hit.note, /file .* or files .*1-200/);
+      }
       if (id === "ui.act") {
         assert.equal(fields.selector.$ref, "#/$defs/Selector");
         assert.equal(fields.steps.items.properties.selector.$ref, fields.selector.$ref);
@@ -462,7 +467,7 @@ test("retired options, reserved and misplaced keys are rejected before dispatch.
 });
 
 test("summary paging has no gaps and explicit top-level limits win", async t => {
-  const { directory:project, call } = await session(t);
+  const { directory:project, call, client } = await session(t);
   fs.mkdirSync(path.join(project,"AppScope"));
   fs.mkdirSync(path.join(project,"entry/src/main/ets"), { recursive:true });
   fs.writeFileSync(path.join(project,"build-profile.json5"), '{app:{products:[{name:"default"}]},modules:[{name:"entry",srcPath:"entry"}]}');
@@ -477,6 +482,13 @@ test("summary paging has no gaps and explicit top-level limits win", async t => 
   const full = await call("code", {...args,view:"full",include_code:true});
   assert.equal(full.hits.length,12);
   assert.deepEqual([...first.hits,...next.hits], full.hits);
+  const files = [full.hits.at(-1).file, full.hits[0].file];
+  const selected = await call("code", { ...args, files, view:"summary" });
+  assert.deepEqual(selected.hits.map(hit => hit.file), files);
+  for (const invalid of [{ files: [] }, { files: Array(201).fill(files[0]) }, { files, file: "entry" }, { files, fix: true }]) {
+    const result = await client.call("code", { ...args, ...invalid });
+    assert.equal(result.data.error?.code, "INVALID_INPUT");
+  }
 });
 
 test("Skill comparison is read-only and does not reveal local edits", async t => {

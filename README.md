@@ -89,7 +89,7 @@ MCP 运行时按文件到期时间清理；退出或电脑休眠期间不能执�
 
 工具参数全部平铺，例如向 `code` 传入 `{"action":"query","project":"/absolute/project","query":"HomePage","include_code":true}`。默认的 `DEVECO_TOOL_PROFILE=focused` 缩短工具清单，`full` 提供较完整的说明和约束。两种模式的字段和执行校验相同，均拒绝 `options` 包装。用 `discover` 查询具体操作的参数。[工程验收计划](docs/VERIFY.md)中的 `checks[].options` 属于计划文件格式。
 
-- `code map` 查模块、路径或文件大纲，`code query` 按符号、资源或字面文本搜索，`code impact` 查变更可能波及的导入方、测试和路径。静态匹配需复核，`code lsp op=status` 查当前语言服务和索引状态。
+- `code map` 查模块、路径或文件大纲。`code query` 按符号、资源或字面文本搜索，可用 `file` 限定模块或路径，也可用 `files` 一次指定 1 到 200 个文件，两者互斥。文件列表只接受当前产品下 `code map` 支持的普通文件，拒绝目录和符号链接。`code impact` 查变更可能波及的导入方、测试和路径。静态匹配需复核，`code lsp op=status` 查当前语言服务和索引状态。
 - `ui_flow list query=...` 筛选保存的路径，执行前用 `show`。默认屏幕的 `ui tree/observe refs=true` 可生成 60 秒有效的一次性引用。单步 `act` 用返回的 ref，失效后重新观察。持久化路径请用选择器。`ui test_start/test_step` 支持 limit，截断时用 elements_artifact 读取当时的完整匹配列表。用 `ui inspector` 检查调试源码行，`ui layout` 比较手机、平板和折叠屏，`ui test_export` 导出带截图的离线 HTML 报告。
 - `device profiler operation=info` 查分析器。`device profile` 传运行中的 bundle 和 `capture=snapshot`（API 24+）或 `allocation`（API 26+，仅 nativeheap，2 到 30 秒）。分析另用 `device memory`，采集文件可能含隐私。`device compare_perf` 的 before 和 after 接受两份同条件 v5 滑动诊断制品或冷启动报告。同速、同设备复测，差值不能证明因果。
 - 支持 `view` 的工具可选 `summary`、默认 `normal` 和 `full`。摘要压缩健康检查、任务详情和诊断，分页操作按新页长给出下一页位置。完整模式放大部分列表页，显式 limit 优先，仍保留安全上限。任务详情另用 `job status detail=true`。成功任务的 outputs 中，大于等于 4 KiB 且与 result 完全相同的重复块可显示为 `same_as`，按本次回复内的 JSON Pointer 读取。关键回执保留，详情截断看 `detail_omitted`，长制品用 `job read`。

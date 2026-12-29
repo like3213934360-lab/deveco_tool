@@ -3,7 +3,7 @@ import path from "node:path";
 import { setImmediate } from "node:timers/promises";
 import JSON5 from "json5";
 import { invariant } from "../core/errors.js";
-import { inside, readJson5, walk } from "../core/files.js";
+import { fileSnapshot, inside, readJson5, walk } from "../core/files.js";
 import { json5Locations } from "../core/json5-source.js";
 import { maskNonCode } from "./code.js";
 import { inspectProject, normalizeDeviceType, type Project, type Module } from "./project.js";
@@ -78,25 +78,34 @@ function scope(m: Model, file?: string) {
   return target;
 }
 
-async function inventory(m: Model, base: string, signal: AbortSignal) {
-  const files = new Set<string>();
+async function inventory(m: Model, base: string, signal: AbortSignal, paths?: string[]) {
   const app = path.join(m.project.root, "AppScope");
-  const roots = [...m.modules.map(mod => mod.root), app];
-  for (const name of ["build-profile.json5", "oh-package.json5", "hvigorfile.ts"]) {
-    const file = path.join(m.project.root, name);
+  const roots = [...m.modules.map(mod => mod.root), app].filter((dir, _, all) => !all.some(parent => dir !== parent && within(parent, dir)));
+  const projectFiles = ["build-profile.json5", "oh-package.json5", "hvigorfile.ts"].map(name => path.join(m.project.root, name));
+  const excluded = (dir: string, file: string) => relative(dir, file).split("/").some(part => skip.has(part));
+  const supported = (f: string) => codeFile.test(f) || media.test(f) || /[\\/](?:resources[\\/].*\.json5?|module\.json5|app\.json5|oh-package\.json5|build-profile\.json5)$/.test(f);
+  if (paths) return new Set(paths.map(file => {
+    const target = inside(m.project.root, file);
+    const allowed = projectFiles.includes(target) || supported(target) && roots.some(dir => within(dir, target) && !excluded(dir, target));
+    invariant(allowed && !file.includes("\0") && fs.lstatSync(target, { throwIfNoEntry: false })?.isFile() && fs.realpathSync(target) === target,
+      "INVALID_INPUT", "Expected a regular file from code.map for this product, without symbolic links", { file });
+    return target;
+  }));
+  const files = new Set<string>();
+  for (const file of projectFiles) {
     if (within(base, file) && fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) files.add(file);
   }
   let visited = 0;
   for (const dir of roots) {
-    if (!fs.existsSync(dir) || roots.some(parent => dir !== parent && within(parent, dir))) continue;
+    if (!fs.existsSync(dir)) continue;
     if (fs.realpathSync(dir) !== dir) { m.skipped.push(relative(m.project.root, dir)); continue; }
     if (!within(base, dir) && !within(dir, base)) continue;
     const start = within(dir, base) ? base : dir;
-    if (relative(dir, start).split("/").some(part => skip.has(part))) continue;
+    if (excluded(dir, start)) continue;
     for (const f of fs.statSync(start).isFile() ? [start] : walk(start, skip)) {
       if (++visited % 128 === 0) await setImmediate(undefined, { signal });
       if (visited > maxFiles) { m.skipped.push("inventory limit 20000"); return files; }
-      if (codeFile.test(f) || media.test(f) || /[\\/](?:resources[\\/].*\.json5?|module\.json5|app\.json5|oh-package\.json5|build-profile\.json5)$/.test(f)) files.add(f);
+      if (supported(f)) files.add(f);
     }
   }
   return files;
@@ -329,7 +338,7 @@ async function traceImports(m: Model, files: Set<string>, changed: Set<string>, 
   return { importers, affected, seen, keywords, reverse };
 }
 
-function sourceReader(m: Model) {
+function sourceReader(m: Model, explicit = false) {
   let bytes = 0;
   return (file: string) => {
     if (media.test(file)) return "";
@@ -339,7 +348,11 @@ function sourceReader(m: Model) {
       return "";
     }
     bytes += size;
-    return fs.readFileSync(file, "utf8");
+    if (!explicit) return fs.readFileSync(file, "utf8");
+    // An explicit path may have been redirected while the scan yielded.
+    const snapshot = fileSnapshot(file, size);
+    invariant(snapshot, "CONFLICT", "Selected file disappeared during query", { file });
+    return snapshot.bytes.toString("utf8");
   };
 }
 
@@ -449,6 +462,9 @@ async function impact(m: Model, files: Set<string>, changed: Set<string>, read: 
 /** Current on-disk files, bounded output and cancellation. Only explicit sys resources read the SDK. */
 export async function inspectCode(action: "map" | "query" | "impact", root: string, input: Options, signal: AbortSignal) {
   signal.throwIfAborted();
+  const paths = action === "query" ? input.files : undefined;
+  if (paths !== undefined) invariant(input.file === undefined && paths.length > 0 && paths.length <= 200,
+    "INVALID_INPUT", "For query, pass file or 1-200 explicit files");
   invariant(fs.statSync(root, { throwIfNoEntry: false })?.isDirectory(), "NOT_FOUND", "Project directory not found");
   const project = inspectProject(fs.realpathSync(root), input.product);
   const m = model(project);
@@ -473,10 +489,10 @@ export async function inspectCode(action: "map" | "query" | "impact", root: stri
     }
     hits.push(hit);
   }) : undefined;
+  const files = await inventory(m, base, signal, paths);
   const resource = action === "query" && input.query ? resourceKey(input.query) : undefined;
   const sdk_resource = resource?.[1]?.startsWith("sys.") ? await systemResource(resource) : undefined;
-  const files = await inventory(m, base, signal);
-  const read = sourceReader(m);
+  const read = sourceReader(m, paths !== undefined);
   if (action === "map") {
     const needle = input.query?.trim().toLowerCase();
     invariant(input.query === undefined || needle && needle.length <= 256, "INVALID_INPUT", "Use a path substring or glob up to 256 characters");

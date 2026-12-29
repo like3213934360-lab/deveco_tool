@@ -145,6 +145,7 @@ test("focused tools expose navigation and safety decisions without loading full 
   assert.match(instructions, /skill_read/);
   assert.match(byName.discover.description, /Skill name.*skill_read/);
   assert.match(byName.skills.description, /read\(name\).*without installation/);
+  assert.match(byName.skills.description, /compare\(host=codex,scope=project,project\) or path/);
   assert.match(byName.run.description, /path.*selection_reason/);
   assert.match(byName.run.description, /launch\(project,target\).*no wait\/restart/);
   assert.match(byName.code.description, /query=symbol OR text=nonblank literal.*include_code/);

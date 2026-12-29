@@ -249,19 +249,19 @@ export const runTool = tool({
 
 export const codeTool = tool({
   name: "code",
-  focused: "query: query=symbol OR text=nonblank literal. Expressions: text. include_code for excerpts. lsp/debug need op. debug: attach(project,target) no wait/skip_build. start may deploy. status alone lists sessions. session_id: break_add, stack, vars, break_remove(query=breakpointId), resume, stop.",
+  focused: "query: query=symbol OR text=nonblank literal/expression. file OR files[]. include_code excerpts. lsp/debug need op. debug: attach(project,target) no wait/skip_build. start may deploy. status alone lists sessions. session_id: break_add, stack, vars, break_remove(query=breakpointId), resume, stop.",
   title: "Code checks & LSP",
   readOnly: false,
   openWorld: false,
   description: [
-    "map: modules/paths/outline. query: query for one symbol/resource. Use text for a source expression or literal. impact lists importers/tests/flows. check: static files. For affected pages use project verify.",
+    "map: modules/paths/outline. query: query for one symbol/resource or text for a source expression or literal. Scope with file or files. impact lists importers/tests/flows. check: static files. For affected pages use project verify.",
     "origin: source candidates/Git blame. lint, api_scan, api_versions: compiler is the final judge. action=lsp requires op: status for indexing. lsp_restart resync=true.",
     "debug: start(project, module/ability); attach(project or bundle, target, optional pid), no wait/skip_build. Use session_id for break_add, stack, vars, resume, stop. cpu_profile: running main thread. output_path: NDJSON. break_add: file/line.",
   ].join(" "),
   schema: z.object({
     action: z.enum(["map", "query", "impact", "check", "lint", "api_scan", "api_versions", "lsp", "lsp_restart", "origin", "debug"]),
     project: fields.project.optional(),
-    files: z.array(z.string()).max(200).optional().describe("impact/check/api_scan/lsp diagnostics: check uses files, not file. Max 20 native files."),
+    files: z.array(z.string()).max(200).optional().describe("query: 1-200 exact file paths, omit file. impact/check/api_scan/lsp diagnostics: check uses files, not file. Max 20 native files."),
     fix: z.boolean().optional(),
     product: fields.product,
     op: z.enum([...lspOperations, "start", ...debugOps]).optional(),
@@ -330,7 +330,7 @@ export const codeTool = tool({
   }),
   params: {
     map: ["project", "product", "file", "query", "limit", "offset"],
-    query: ["project", "product", "file", "query", "text", "limit", "offset", "include_code"],
+    query: ["project", "product", "file", "files", "query", "text", "limit", "offset", "include_code"],
     impact: ["project", "product", "files", "limit", "offset"],
     origin: ["project", "key", "text", "file", "line"],
     check: ["project", "files", "fix", "product"],
@@ -730,8 +730,8 @@ export const skillsTool = tool({
   name: "skills",
   title: "Skills",
   readOnly: false,
-  focused: "Built-in workflow: read(name) without installation. project/scope only for compare. Updates user-managed.",
-  description: "Skill placement and updates are user-managed. list/read built-ins by name (optional reference). compare: read-only diff with project/scope. export: SKILL.md. install_mcp: host registration. init: export+install_mcp. search/install/uninstall: market.",
+  focused: "read(name) without installation. compare(host=codex,scope=project,project) or path. Updates user-managed.",
+  description: "Skill placement and updates are user-managed. list/read built-ins by name (optional reference). compare: read-only with host=codex,scope=project,project or absolute path. export: SKILL.md. install_mcp: host registration. init: export+install_mcp. search/install/uninstall: market.",
   schema: z.object({
     action: z.enum(["list", "read", "compare", "export", "install_mcp", "init", "search", "install", "uninstall"]),
     name: z.string().optional(),

@@ -77,6 +77,54 @@ test("symbol, caller and resource matches exclude generated files and distinguis
   assert.equal((await run("query", { query: "sum", offset: 1, limit: 1 })).hits[0].file, r.hits[1].file);
 });
 
+test("explicit query files share one search, preserve order and exclude unrelated matches", async () => {
+  const page = "app/src/main/Page.ets", source = "lib/src/Total.ets";
+  const files = [source, page, path.resolve(project, source)];
+  const symbols = await run("query", { files, query: "sum", include_code: true });
+  assert.equal(symbols.candidate_files, 2);
+  assert.deepEqual(symbols.counts, { definition: 1, reference: 1, call: 1, resource_use: 1 });
+  assert.match(symbols.hits[0].code, /export function sum/);
+  const literals = await run("query", { files, text: "sum(", offset: 2, limit: 1, include_code: true });
+  assert.equal(literals.total, 4);
+  assert.equal(literals.next_offset, 3);
+  assert.equal(literals.hits[0].file, source);
+  assert.match(literals.hits[0].code, /'sum\(1\)'/);
+  const resources = await run("query", { files: ["AppScope/app.json5", "app/src/main/resources/base/element/string.json"],
+    query: "app.string.sum", include_code: true });
+  assert.deepEqual(resources.counts, { resource_use: 1, resource: 1 });
+  assert.equal(resources.hits[1].value, "Sum");
+  assert.equal((await run("query", { files: ["app/src/main/resources/base/media/icon.png"], query: "app.media.icon" })).total, 1);
+  const manifest = await run("query", { files: ["build-profile.json5"], text: "products", include_code: true });
+  assert.ok(manifest.total && manifest.hits.every(h => !("code" in h)));
+});
+
+test("explicit query files reject the whole request for invalid or redirected paths", async t => {
+  const source = "lib/src/Total.ets", page = "app/src/main/Page.ets";
+  const link = path.join(project, "lib/alias.ets"), dir = path.join(project, "lib/alias");
+  fs.symlinkSync(path.join(project, source), link);
+  fs.symlinkSync(path.join(project, "lib/src"), dir, "junction");
+  t.after(() => { fs.unlinkSync(link); fs.unlinkSync(dir); });
+  write("outside.ets", "sum(1)");
+  write("lib/notes.txt", "sum(1)");
+  for (const bad of ["", " ", "../escape.ets", "outside.ets", "lib/notes.txt", "lib/src", "math", "lib/missing.ets",
+    "lib/build/ignored.ets", "lib/oh_modules/ignored.ets", "lib/alias.ets", "lib/alias/Total.ets"]) {
+    await assert.rejects(run("query", { query: "sum", files: [source, bad] }), { code: "INVALID_INPUT" }, bad);
+  }
+  for (const input of [{ files: [] }, { files: Array(201).fill(source) }, { files: [source], file: "entry" },
+    { files: [source, page], product: "watch" }, { files: [source], text: "sum" }]) {
+    await assert.rejects(run("query", { query: "sum", ...input }), { code: "INVALID_INPUT" });
+  }
+  assert.equal((await run("query", { query: "sum", files: [source], product: "watch" })).total, 1);
+
+  const file = "lib/replaced.ets", target = path.join(project, file);
+  write(file, "sum(0)");
+  const pending = run("query", { files: [file], text: "sum(", include_code: true });
+  fs.unlinkSync(target);
+  fs.symlinkSync(path.join(project, "outside.ets"), target);
+  t.after(() => fs.unlinkSync(target));
+  await assert.rejects(pending, { code: "INVALID_INPUT" });
+});
+
 test("literal code excerpts are opt-in, paged and limited to source lines", async t => {
   const file = "lib/src/Example.ets";
   const needle = "search here";
@@ -164,4 +212,8 @@ test("scope validation, cancellation, bounded files and fresh on-disk results", 
   const changed = await run("query", { query: "sum", file: "math" });
   assert.equal(changed.partial, true);
   assert.deepEqual(changed.skipped, ["lib/new.ets"]);
+  const selected = await run("query", { query: "sum", files: ["lib/new.ets", "lib/src/Total.ets"] });
+  assert.equal(selected.partial, true);
+  assert.deepEqual(selected.skipped, ["lib/new.ets"]);
+  assert.equal(selected.total, 1);
 });

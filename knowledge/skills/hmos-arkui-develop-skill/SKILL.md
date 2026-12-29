@@ -7,7 +7,7 @@ description: 编写或修改鸿蒙 ArkTS 与 ArkUI 页面、组件和状态，�
 
 ## 选取与改动相符的验证
 
-- 搜索源码用 `code action=query`。单个符号或资源名传 `query`，源代码表达式或页面文字传非空单行 `text`，二选一。需要命中行片段加 `include_code=true`。
+- 搜索源码用 `code action=query`。单个符号或资源名传 `query`，源代码表达式或页面文字传非空单行 `text`，二选一。需要命中行片段加 `include_code=true`。跨几个已知文件搜索时用一次 `files=[...]`，限定 1–200 个工程内文件。查单个目录或模块用 `file`，两者不同时传。
 - 同时检查改动源码与页面时，先用 `project action=verify` 传工程相对 `files` 或 `changed_only=true` 与实际 `base`，两种范围只选一种。核对 `result.verdict` 和 `result.coverage`，看实测页面与截图。按 `previews[].read` 取图，省略 `job_id` 或用预览子任务编号。只看影响用 `code impact`。
 - 样式、主题、响应式布局优先在电脑上用 SDK Previewer。`project action=preview` 传可信工程的绝对路径 `project` 和已注册的 `page="pages/Index"`。路径相对模块的 `src/main/ets`，省略 `.ets`。
 - 一起看多个页面、设备或尺寸时，用一次请求传 `variants` 和 `images=overview`。每个场景用唯一 `id`，每批至多 12 个。同产品、模块和构建目标共用编译。例中替换成实际页面，`device` 必须已在工程声明，`viewport={width,height,dpi}` 只改变视口。
