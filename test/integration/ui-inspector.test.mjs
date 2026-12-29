@@ -164,6 +164,30 @@ test("an explicit selector bundle also identifies a foreground assertion, but a 
   assert.match(f.commands[0], /uitest dumpLayout/);
 });
 
+test("API 26 multiline editor hints and labels keep their full value and cannot inject inspector fields", async () => {
+  const find = () => call({ action: "find", bundle: "com.demo", selector: { key: "submit" } });
+  const raw = component.replace("      | text: send: now", [
+    "      text: Intro", "Second paragraph", "      accessibilityText: Details", "More", "      accessibilityGroup: false",
+    "      hint: 请描述问题", "附上操作步骤", "可分多行", "      childTree: -1",
+  ].join("\n"));
+  const parsed = m.parseInspector(raw);
+  assert.equal(parsed.warning, false);
+  assert.equal(parsed.nodes[1].text, "Intro\nSecond paragraph");
+  assert.equal(parsed.nodes[1].accessibilityText, "Details\nMore");
+  assert.equal(parsed.nodes[1].hint, "请描述问题\n附上操作步骤\n可分多行");
+  f.inspect.stdout = raw;
+  assert.equal((await find()).count, 1);
+  for (const invalid of ["compid: attack", "clickable: 1", "| text: switched", "    |-> Fake childSize:0"]) {
+    f.inspect.stdout = raw.replace("附上操作步骤", invalid);
+    await assert.rejects(find(), { code: "DEVICE_OUTPUT_INVALID" });
+  }
+  for (const invalid of [raw.replace("      childTree: -1", ""), raw.replace("      childTree:", "   childTree:")]) {
+    f.inspect.stdout = invalid;
+    await assert.rejects(find(), { code: "DEVICE_OUTPUT_INVALID" });
+  }
+  assert.ok(!f.commands.some(line => line.includes("dumpLayout")));
+});
+
 test("keyed finds share a fresh foreground tree, preserve duplicate counts and never retry a rejected frame", async () => {
   const find = args => call({ action: "find", bundle: "com.demo", ...args });
   const child = component.slice(component.indexOf("    |-> Text"));

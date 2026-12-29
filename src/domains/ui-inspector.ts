@@ -39,6 +39,10 @@ const fields = new Map(Object.entries({
   accessibilityGroup: "accessibilityGroup", accessibilitySelected: "accessibilitySelected",
 }));
 const numeric = new Set(["ID", "top", "left", "width", "height", "childTree"]);
+// API 26 prints newlines in these values literally. A bare line belongs to the
+// value only when the next field resumes the expected layout at the same indent.
+const continuationEnd = new Map([["hint", "childTree"], ["text", "accessibilityText"], ["accessibilityText", "accessibilityGroup"]]);
+const attribute = /^(?:\|\s*)?([a-zA-Z]\w*)\s*:\s?(.*)$/;
 const flags = new Set(["visible", "clickable", "longclickable", "checkable", "scrollable", "checked", "accessibilityGroup", "accessibilitySelected"]);
 
 const optionKeys = new Set(["accessibilityTextPreferred", "stateControllerByType", "stateControllerByInspector",
@@ -57,8 +61,9 @@ export function parseInspector(raw: string) {
     const entry = stack.pop()!;
     invariant(entry.remaining === 0, "DEVICE_OUTPUT_INVALID", "Incomplete inspector tree", { index: entry.node.index, missing_children: entry.remaining });
   };
-  for (const line of raw.split(/\r?\n/)) {
-    const content = line.trimStart(), indent = line.length - content.length;
+  const lines = raw.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!, content = line.trimStart(), indent = line.length - content.length;
     if (!content) continue;
     if (content.startsWith("|->")) {
       const header = content.slice(3).trim(), marker = header.lastIndexOf("childSize:");
@@ -84,9 +89,21 @@ export function parseInspector(raw: string) {
       }
       continue;
     }
-    const field = /^(?:\|\s*)?([a-zA-Z]\w*)\s*:\s?(.*)$/.exec(content);
+    const field = attribute.exec(content);
     if (!field || (!content.startsWith("|") && indent <= current.indent)) { warning = true; continue; }
-    const key = field[1]!, value = field[2]!, dest = fields.get(key);
+    const key = field[1]!, dest = fields.get(key);
+    let value = field[2]!;
+    const end = continuationEnd.get(key);
+    if (end && indent > 0 && !content.startsWith("|")) {
+      let next = i + 1;
+      while (next < lines.length && !/^[\s|]/.test(lines[next]!) && !attribute.test(lines[next]!)) next++;
+      const resume = lines[next];
+      if (next > i + 1 && resume && resume.length - resume.trimStart().length === indent &&
+          attribute.exec(resume.trimStart())?.[1] === end) {
+        value += "\n" + lines.slice(i + 1, next).join("\n");
+        i = next - 1;
+      }
+    }
     if (key === "accessibilityOptions") {
       if (current.node.accessibilityOptions) { warning = true; continue; }
       current.node.accessibilityOptions = {};
