@@ -394,7 +394,8 @@ export const uiTool = tool({
       }
     }
     const target = await resolveTarget(binding?.target ?? input.target, ctx.signal, projectTypes);
-    const selected = !input.uri && input.window === undefined && input.display === undefined ? binding?.scope ?? input : input;
+    const selected = !input.uri && input.window === undefined && binding?.scope
+      ? { window: binding.scope.window, display: input.display ?? binding.scope.display } : input;
     const scope = { window: selected.window, bundle: binding?.bundle ?? input.bundle, display: selected.display };
     const inputWindow = () => scope.window === undefined ? undefined : ui.visibleWindow(target, scope.window, scope.display, ctx.signal);
     const inputDisplay = async () => (await inputWindow())?.display ?? scope.display;
@@ -484,7 +485,7 @@ export const uiTool = tool({
         invariant(binding, "INVALID_INPUT", "test_id is required");
         invariant((input.window === undefined || input.window === binding.scope?.window) &&
           (input.display === undefined || input.display === (binding.scope?.display ?? 0)), "CONFLICT", "Use the original test window and display");
-        return (await uitest()).review(binding, { ...input, display: await inputDisplay() }, ctx.signal);
+        return (await uitest()).review(binding, input, ctx.signal);
       }
       case "screenshot": {
         const shot = await media.screenshot(target, { format: input.format, width: input.width, display: await inputDisplay(), save_path: input.save_path }, ctx.signal);

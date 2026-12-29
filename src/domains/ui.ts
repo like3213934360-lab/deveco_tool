@@ -1004,8 +1004,8 @@ export function stateful(n: UiNode) {
 }
 
 /** Keep window identity, focus, usability and controls without labels in change evidence. */
-export function treeSignature(nodes: UiNode[]) {
-  const parts = nodes.filter(stateful).map(n => JSON.stringify([n.bundle, n.window, n.page, n.type, n.key, n.text, n.rect,
+export function treeSignature(nodes: UiNode[], includeLayout = false) {
+  const parts = (includeLayout ? nodes : nodes.filter(stateful)).map(n => JSON.stringify([n.bundle, n.window, n.page, n.type, n.key, n.text, n.rect,
     n.id, n.description, n.enabled, n.focused, n.checked, n.selected, n.visible, n.clickable, n.covered_by?.extent]));
   return crypto.createHash("sha1").update(parts.join("\n")).digest("hex").slice(0, 16);
 }

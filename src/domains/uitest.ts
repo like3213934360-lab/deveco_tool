@@ -13,7 +13,7 @@ import type { BatchStep } from "./ui-input.js";
 import { matchesBundle } from "./ui-query.js";
 import { task } from "./ui-task.js";
 import { focusedWindow } from "./ui-visibility.js";
-import { automaticResult, act, compact, compactTree, dumpTree, invalidate, treeSignature, waitFor, type Action, type ActionObservation, type AutomaticResult, type Selector, type UiNode } from "./ui.js";
+import { automaticResult, act, compact, compactTree, dumpTree, invalidate, treeSignature, visibleWindow, waitFor, type Action, type ActionObservation, type AutomaticResult, type Selector, type UiNode } from "./ui.js";
 
 /*
  * Host-driven UI test sessions (parity with deveco-code verify_ui / get_ui_verification_log /
@@ -101,7 +101,7 @@ function checklistItem(s: TestSession, item?: number) {
 const failedControl = (st: StepRecord) => st.kind !== "review" && st.passed === false;
 export function missingChecklist(s: Pick<TestSession, "checklist" | "steps" | "reviews">) {
   return s.checklist.map((requirement, index) => ({ checklist_item: index + 1, requirement })).filter(({ checklist_item }) =>
-    s.steps.some(st => st.checklist_item === checklist_item && failedControl(st)) ||
+    s.steps.some(st => st.checklist_item === checklist_item && (failedControl(st) || st.unconfirmed)) ||
     (!s.steps.some(st => st.checklist_item === checklist_item && (st.kind === "assert" || st.asserted) && st.passed === true && !st.unconfirmed)
       && !s.reviews.some(r => r.checklist_item === checklist_item && r.outcome === "passed" && !r.unconfirmed)));
 }
@@ -127,14 +127,53 @@ async function evidenceImage(id: string) {
   return { after: id, after_sha256: await imageDigest(id) };
 }
 
-async function shot(target: string, signal?: AbortSignal, display?: number) {
-  return (await screenshot(target, { width: 720, display, artifactOnly: true }, signal)).artifact_id;
-}
-
 function guardPrompt(nodes: UiNode[], effects?: Record<string, unknown>) {
   const decision = permissionDecision(nodes);
   if (decision && !decision.allowed) throw new ToolError("UI_PERMISSION_BLOCKED", "Resolve the prompt before continuing the test.",
     { reason: decision.reason, window: decision.window, ...effects }, "Inspect the prompt and prior action receipt. Do not repeat completed input.");
+}
+
+function guardScope(nodes: UiNode[], scope: TestScope) {
+  guardPrompt(nodes);
+  if (scope.window === undefined) return;
+  const window = String(scope.window);
+  invariant(nodes.some(n => n.window === window) && nodes.every(n => n.window === null || n.window === window),
+    "EVIDENCE_MISSING", "The scoped layout does not identify the selected window");
+}
+
+// A screenshot covers a display. A non-focused split-screen window is valid only
+// when its own layout is also exposed in that display's merged tree.
+function windowLayout(nodes: UiNode[], scope: TestScope) {
+  const owned = nodes.filter(n => n.window === String(scope.window) && (!scope.bundle || n.bundle === scope.bundle));
+  invariant(owned.some(n => n.visible !== false && !n.covered_by && n.rect && n.rect.x2 > n.rect.x1 && n.rect.y2 > n.rect.y1) &&
+    owned.every(n => n.attributes?.displayId == null || scope.display === undefined || String(n.attributes.displayId) === String(scope.display)),
+    "EVIDENCE_MISSING", "The selected window is not visibly identified on this display");
+  return treeSignature(owned, true);
+}
+
+async function captureWindow<T>(target: string, scope: TestScope, signal: AbortSignal, capture: () => Promise<T>,
+  observed?: UiNode[], displayTree?: UiNode[]) {
+  if (scope.window === undefined) return capture();
+  const read = async (scoped?: UiNode[], display?: UiNode[]) => {
+    scoped ??= await dumpTree(target, signal, scope);
+    display ??= await dumpTree(target, signal, { display: scope.display });
+    guardScope(scoped, scope);
+    guardPrompt(display);
+    const layout = windowLayout(scoped, scope);
+    invariant(layout === windowLayout(display, scope),
+      "EVIDENCE_MISSING", "The selected window layout does not match the display. Do not repeat input.");
+    return layout;
+  };
+  const before = await read(observed, displayTree);
+  const image = await capture();
+  invariant(before === await read(), "EVIDENCE_MISSING", "The selected window changed during capture. Do not repeat input.");
+  return image;
+}
+
+async function shot(target: string, signal: AbortSignal, scope: TestScope, observed?: UiNode[], displayTree?: UiNode[]) {
+  const image = await captureWindow(target, scope, signal,
+    () => screenshot(target, { width: 720, display: scope.display, artifactOnly: true }, signal), observed, displayTree);
+  return image.artifact_id;
 }
 
 // A digest protects a stored file. Independently bracket the actual capture
@@ -172,9 +211,10 @@ export async function startTest(target: string, input: { limit?: number; screens
     const visible = await waitFor(target, { bundle: input.bundle }, "visible", 10000, signal, { observation: { guard: guardPrompt } });
     invariant(visible.passed, "UI_NOT_FOUND", "The restarted app did not become visible", { bundle: input.bundle, observation: visible });
   }
+  const scope = input.scope ?? { bundle: input.bundle };
   const s: TestSession = {
     id: `t_${Date.now().toString(36)}${crypto.randomBytes(2).toString("hex")}`,
-    target, bundle: input.bundle, scope: input.scope ?? { bundle: input.bundle }, installation, plan: input.plan, checklist: items,
+    target, bundle: input.bundle, scope, installation, plan: input.plan, checklist: items,
     screenshots: input.screenshots ?? "final_and_issues", status: "running", started: Date.now(), steps: [], reviews: [], logs: [],
   };
   // App/window filters can hide an overlaid permission window. Only the scoped
@@ -183,12 +223,12 @@ export async function startTest(target: string, input: { limit?: number; screens
   if (displayTree) {
     guardPrompt(displayTree);
     const front = focusedWindow(displayTree)?.bundle;
-    invariant(s.screenshots !== "all" || !s.bundle || !front || front === s.bundle, "EVIDENCE_MISSING", "Cannot use another app's screenshot as the baseline");
+    invariant(s.scope?.window !== undefined || s.screenshots !== "all" || !s.bundle || !front || front === s.bundle, "EVIDENCE_MISSING", "Cannot use another app's screenshot as the baseline");
   }
   const owned = displayTree && s.bundle && s.scope?.window === undefined ? (await import("./uibatch.js")).observedAppWindow(displayTree, s.bundle) : undefined;
   const nodes = owned ?? await dumpTree(target, signal, s.scope);
-  guardPrompt(nodes);
-  const baseline = s.screenshots === "all" ? await evidenceImage(await shot(target, signal, s.scope?.display)) : undefined;
+  guardScope(nodes, scope);
+  const baseline = s.screenshots === "all" ? await evidenceImage(await shot(target, signal, scope, nodes, displayTree)) : undefined;
   if (baseline && s.bundle && s.scope?.window === undefined)
     await verifyCapturedScreen(target, displayTree!, s.bundle, signal, s.scope?.display);
   invariant(!input.bundle || await installStamp(target, input.bundle, signal) === installation, "EVIDENCE_MISSING", "Installed app changed during the UI baseline");
@@ -229,8 +269,9 @@ export async function testStep(s: TestSession, step: { capture?: boolean; limit?
   let errors: string[] = [];
   try {
     if (s.screenshots === "all" && (step.uri || step.command)) {
-      guardPrompt(await dumpTree(s.target, signal, { display: scope.display }));
-      record.before = await shot(s.target, signal, scope.display);
+      const displayTree = await dumpTree(s.target, signal, { display: scope.display });
+      guardPrompt(displayTree);
+      record.before = await shot(s.target, signal, scope, undefined, displayTree);
     }
     const prepared = step.command || step.uri || scope.bundle || scope.window !== undefined
       ? await dumpTree(s.target, signal, { display: scope.display }) : undefined;
@@ -280,9 +321,9 @@ export async function testStep(s: TestSession, step: { capture?: boolean; limit?
       Object.assign(record, automaticResult(record, verdict));
     }
     const nodes = frame.nodes ?? await dumpTree(s.target, signal, scope);
-    guardPrompt(nodes);
+    guardScope(nodes, scope);
     if (step.capture || !record.passed || s.screenshots === "all" || (actionCompleted && s.screenshots !== "issues")) {
-      const id = await shot(s.target, signal, scope.display);
+      const id = await shot(s.target, signal, scope, nodes);
       if (s.bundle && scope.window === undefined) await verifyCapturedScreen(s.target, nodes, s.bundle, signal, scope.display);
       Object.assign(record, await evidenceImage(id));
     }
@@ -302,7 +343,7 @@ export async function testStep(s: TestSession, step: { capture?: boolean; limit?
     record.passed = false;
     let captureError;
     if (step.command && !record.action && !signal.aborted && ["UI_NOT_FOUND", "UI_AMBIGUOUS"].includes(cause.code)) {
-      try { Object.assign(record, await evidenceImage(await shot(s.target, signal, scope.display))); }
+      try { Object.assign(record, await evidenceImage(await shot(s.target, signal, scope))); }
       catch (failure) { captureError = errorResult(failure); }
     }
     record.detail = {
@@ -488,19 +529,26 @@ export async function review(s: TestSession, input: { step?: number; checklist_i
     invariant(image_sha256 === record.after_sha256, "EVIDENCE_MISSING", "Changed step image");
     id = record.after; data = image.image; mime = image.mime;
   } else {
-    const display = input.display ?? s.scope?.display;
-    const nodes = await dumpTree(s.target, signal, { display });
-    if (s.bundle && s.scope?.window === undefined) requireTestScreen(nodes, s.bundle);
-    else {
-      guardPrompt(nodes);
-      if (s.scope?.window !== undefined) guardPrompt(await dumpTree(s.target, signal, s.scope));
+    const record: StepRecord = { n: step, kind: "observe", checklist_item: item, description: "live review", at: Date.now() };
+    try {
+      const scope = s.scope ?? { bundle: s.bundle };
+      const display = scope.window === undefined ? input.display ?? scope.display
+        : (await visibleWindow(s.target, scope.window, scope.display, signal)).display;
+      const nodes = await dumpTree(s.target, signal, { display });
+      if (s.bundle && scope.window === undefined) requireTestScreen(nodes, s.bundle);
+      else guardPrompt(nodes);
+      const shot = await captureWindow(s.target, { ...scope, display }, signal,
+        () => screenshot(s.target, { width: 1080, display }, signal), undefined, nodes);
+      if (s.bundle && scope.window === undefined) await verifyCapturedScreen(s.target, nodes, s.bundle, signal, display);
+      await checkInstallation(s, signal);
+      id = shot.artifact_id; data = shot.data; mime = shot.mime;
+      image_sha256 = sha256(Buffer.from(data, "base64"));
+    } catch (error) {
+      s.steps.push({ ...record, unconfirmed: true, detail: { error: errorResult(error).code } });
+      await save(s);
+      throw error;
     }
-    const shot = await screenshot(s.target, { width: 1080, display }, signal);
-    if (s.bundle && s.scope?.window === undefined) await verifyCapturedScreen(s.target, nodes, s.bundle, signal, display);
-    await checkInstallation(s, signal);
-    id = shot.artifact_id; data = shot.data; mime = shot.mime;
-    image_sha256 = sha256(Buffer.from(data, "base64"));
-    s.steps.push({ n: step, kind: "observe", description: "live review", after: id, after_sha256: image_sha256, at: Date.now() });
+    s.steps.push({ ...record, after: id, after_sha256: image_sha256 });
   }
   // A session-local array index can silently approve a different image from a parallel test.
   const review_id = crypto.randomInt(1, 2 ** 46);

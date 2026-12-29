@@ -532,9 +532,10 @@ test("UI test inherits the selected display and window for steps and capture", a
     assert.ok(f.dumps.every(dump => dump.includes("-d 2")));
     assert.equal(f.dumps.filter(dump => dump.includes("-w 123 -d 2")).length, 2, "only the selected window can supply the baseline and assertion");
     assert.equal(f.dumps.filter(dump => !dump.includes("-w ")).length, 2, "each read first checks the display for an overlaid permission prompt");
-    const review = await call({ action: "review", test_id, requirement: "Selected window screenshot" });
-    assert.ok(review._image?.data);
-    assert.ok(f.scopedCommands.every((command) => command.endsWith("-i 2")));
+    // Only -w can see the selected window here. The display screenshot cannot prove it.
+    await assert.rejects(call({ action: "review", test_id, requirement: "Selected window screenshot" }), { code: "EVIDENCE_MISSING" });
+    assert.deepEqual(f.shots, []);
+    assert.equal((await call({ action: "test_finish", test_id, preview: true })).projected_status, "inconclusive");
     await assert.rejects(call({ action: "review", test_id, window: 42, display: 0, requirement: "Different window" }), { code: "CONFLICT" });
     const mismatch = await call({ action: "test_step", test_id, window: 42, display: 0, hidden: { text: "Wrong window" }, timeout_ms: 150 });
     assert.equal(mismatch.passed, false, "an explicitly different window must still establish the app's identity");
@@ -544,6 +545,80 @@ test("UI test inherits the selected display and window for steps and capture", a
     assert.equal(blocked.detail.error.code, "UI_PERMISSION_BLOCKED");
     assert.deepEqual(f.clicks, []);
   } finally { delete f.chosenTree; delete f.scopedCommands; }
+});
+
+test("a non-focused split-screen window keeps its own baseline, assertion and live review on the selected display", async t => {
+  reset([]);
+  t.after(() => { delete f.chosenTree; delete f.scopedCommands; });
+  f.scopedCommands = [];
+  f.windowReply = { code: 0, stderr: "", stdout: "WindowName DisplayId Pid WinId Type\nLeft 2 7 123 1 [0 0 200 800]\nRight 2 8 42 1 [200 0 200 800]\nFocus window: 42" };
+  const left = raw("Selected", "Text", 0, { bundleName: "example.application", windowId: 123 });
+  const right = raw("Other", "root", 0, { bundleName: "other.application", windowId: 42, focused: true, bounds: "[200,0][400,800]" });
+  f.chosenTree = cmd => cmd.includes("-w 123") ? left : [right, left];
+  const { test_id, baseline_screenshot } = await appTest("Selected", { window: 123, screenshots: "all" });
+  assert.ok(baseline_screenshot);
+  const step = await testUi({ action: "test_step", test_id, display: 2, visible: { text: "Selected" } });
+  assert.equal(step.passed, true);
+  assert.ok(step.after_screenshot);
+  const request = { action: "review", test_id, requirement: "Selected window screenshot" };
+  for (const [source, artifact] of [[0, baseline_screenshot], [step.step, step.after_screenshot], [undefined, undefined]]) {
+    const view = await testUi({ ...request, step: source });
+    assert.ok(view._image?.data);
+    if (artifact) assert.equal(view.artifact_id, artifact);
+    await testUi({ action: "review", test_id, review_id: view.review_id, outcome: "passed", reason: "Left pane legible" });
+  }
+  assert.equal((await testUi({ action: "test_finish", test_id })).status, "passed");
+  assert.equal(f.shots.length, 3);
+  assert.ok(f.scopedCommands.every(command => command.endsWith("-i 2")));
+  assert.ok(f.dumps.every(command => command.includes("-d 2")));
+  assert.equal(f.dumps.filter(command => command.includes("-w 123")).length, 6);
+});
+
+test("a changed window cannot contribute a baseline, step image or live review, even after another check passed", async t => {
+  t.after(() => { delete f.chosenTree; });
+  for (const phase of ["baseline", "before", "after", "review"]) {
+    reset([]);
+    f.windowReply = { code: 0, stderr: "", stdout: "WindowName DisplayId Pid WinId Type\nApp 0 7 123 1 [0 0 400 800]\nFocus window: 123" };
+    const original = raw("Selected", "Text", 0, { bundleName: "example.application", windowId: 123 });
+    const changed = raw("Selected", "Text", 0, { bundleName: "example.application", windowId: 123, bounds: "[0,100][200,140]" });
+    const screenshots = phase === "baseline" || phase === "before" ? "all" : "issues";
+    f.chosenTree = () => f.shots.length > Number(phase === "before") ? changed : original;
+    const start = () => appTest("Selected", { window: 123, screenshots });
+    if (phase === "baseline") {
+      await assert.rejects(start(), { code: "EVIDENCE_MISSING" });
+      assert.equal(f.shots.length, 1);
+      continue;
+    }
+    const { test_id } = await start();
+    const check = { action: "test_step", test_id, visible: { text: "Selected" } };
+    if (phase === "review") {
+      assert.equal((await testUi(check)).passed, true);
+      const request = { action: "review", test_id, requirement: "Inspect the original window" };
+      await assert.rejects(testUi(request), { code: "EVIDENCE_MISSING" });
+      f.chosenTree = cmd => cmd.includes("-w 123") ? original : changed;
+      await assert.rejects(testUi(request), { code: "EVIDENCE_MISSING" });
+      assert.equal(f.shots.length, 1, "a known mismatch cannot trigger another screenshot");
+      f.chosenTree = cmd => cmd.includes("-w 123") || f.shots.length === 1 ? original
+        : [original, dialog("允许访问相机吗？", "仅本次允许", "example.application")];
+      await assert.rejects(testUi(request), { code: "UI_PERMISSION_BLOCKED" });
+      f.chosenTree = () => original;
+      assert.equal((await testUi(check)).passed, true);
+      const preview = await testUi({ action:"test_finish", test_id, preview:true });
+      assert.equal(preview.projected_status, "inconclusive");
+      assert.equal(preview.checklist_coverage.completed, 0);
+      assert.deepEqual(preview.pending_reviews, []);
+      assert.equal(preview.unconfirmed_steps.length, 3);
+    } else {
+      const step = await testUi({ ...check, op: "click", x: 50, y: 20, capture: true });
+      assert.equal(step.passed, false);
+      assert.equal(step.action_sent, phase === "after");
+      assert.equal(step.detail.error.code, "EVIDENCE_MISSING");
+      assert.equal(step.after_screenshot, undefined);
+      assert.equal(f.shots.length, phase === "before" ? 2 : 1);
+    }
+    assert.equal((await testUi({ action: "test_finish", test_id })).status, phase === "review" ? "inconclusive" : "failed");
+    assert.equal(f.inputs.length, phase === "after" ? 1 : 0);
+  }
 });
 
 test("a failed post-click screenshot stops the test step without repeating the action or passing the session", async () => {
