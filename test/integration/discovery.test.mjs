@@ -140,6 +140,7 @@ for (const profile of ["focused", "full"]) test(profile + " discovery exposes ev
         assert.equal(fields.action.const, action);
         assert.deepEqual(keys.sort(), [...actual.params[action]].sort(), id);
       }
+      if (id === "job.resources") assert.match(hit.note, /project:.*device:.*snapshot.*preview/);
       if (id === "job.release_resource") { assert.match(hit.note, /dead owner/); continue; }
       assert.ok(hit.example, id);
       for (const key of schema.required) assert.ok(Object.hasOwn(hit.example, key), id + " " + key);
@@ -167,6 +168,7 @@ test("intent search distinguishes tasks and narrows nested operation enums", asy
     "审看对应步骤的原图并记录视觉结论":"ui.review",
     "留存的两张截图只看有变化的区域":"job.read",
     "设备被占用，等它空闲":"job.resources",
+    "工程被占用，等待工程锁":"job.resources",
     "打断点看点击时的局部变量":"code.debug",
     "比较两次滑动的帧率、卡顿和样本可信度":"device.compare_perf",
     "画面已经变化了，不能重发旧坐标":"ui.observe",

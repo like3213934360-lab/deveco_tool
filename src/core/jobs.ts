@@ -4,7 +4,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { scheduleCleanup, saveArtifact } from "./artifacts.js";
 import { database, writeState } from "./db.js";
 import { errorResult, invariant, ToolError } from "./errors.js";
-import { jobWaitHint, MAX_WAIT_MS } from "./limits.js";
+import { jobWaitHint, MAX_WAIT_MS, resourceWaitHint } from "./limits.js";
 import { isRecord } from "../mcp.js";
 
 /**
@@ -209,12 +209,16 @@ function execute(id: string, temporaryInput?: string) {
           : { launched: true, installed: !!outputs.install, flow_completed: true }), ...failure.details };
       }
       if (smartStep === "replay" && failure.details) {
-        const { session_id, progress, failed_step, stopped_at, completed_steps, action_completed, action_sent, effect_verified, cause, next } = failure.details;
-        const blocking = failure.code === "RESOURCE_BUSY" && isRecord(next) && next.tool === "job" && next.action === "wait"
+        const { session_id, progress, failed_step, stopped_at, completed_steps, action_completed, action_sent, effect_verified, cause, next, resource } = failure.details;
+        const busy = failure.code === "RESOURCE_BUSY" && isRecord(next) && next.tool === "job";
+        const blocking = busy && next.action === "wait"
           && typeof next.job_id === "string" && /^j_[a-z0-9]+$/.test(next.job_id) && next.job_id !== id ? next.job_id : undefined;
+        const project = busy && next.action === "resources" && typeof resource === "string"
+          && resource.startsWith("project:") && next.resource === resource;
         failure.details = { session_id, progress, failed_step, stopped_at, completed_steps, action_completed, action_sent,
           ...(typeof effect_verified === "boolean" && { effect_verified }),
           ...(blocking && { next: jobWaitHint(blocking) }),
+          ...(project && { resource, next: resourceWaitHint(resource) }),
           ...(!!cause && { reason: (cause as { code?: string }).code }) };
       }
       const shutdown = (controller.signal.reason as ToolError | undefined)?.code === "SHUTDOWN";

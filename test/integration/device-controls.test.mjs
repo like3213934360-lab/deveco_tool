@@ -5,6 +5,7 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { after, test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { importFixture } from "../support/bundle.mjs";
@@ -251,9 +252,92 @@ test("UI metadata queues behind a device owner and waiting requests can be cance
   assert.deepEqual(executed.sort(), ["displays", "windows"]);
 });
 
+const resources = (args = {}, sig = signal) => m.jobTool.handler({ action: "resources", ...args }, { signal: sig });
+
+test("job resources bounds a cold project wait without cancelling another caller opening the coordinator", async () => {
+  await m.closeCoordination();
+  const directory = process.env.DEVECO_COORDINATION_DIR, resource = "project:" + work;
+  fs.mkdirSync(directory, { recursive: true });
+  const blocker = new DatabaseSync(path.join(directory, "resources.db"));
+  blocker.exec("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE");
+  const waiting = resources({ resource });
+  try {
+    const timeout = await resources({ resource, wait: 50 }, AbortSignal.timeout(1500));
+    assert.equal(timeout.reason, "timeout");
+    assert.equal(timeout.available, false);
+  } finally { blocker.close(); }
+  assert.equal((await waiting).available, true);
+});
+
+test("job resources tracks an offline project across processes, aliases, cancellation and owner death", async () => {
+  const project = fs.mkdtempSync(path.join(work, "工程 with spaces-")), alias = project + "-alias";
+  fs.symlinkSync(project, alias, "junction");
+  f.calls = [];
+  for (const resource of ["project:", "project:relative", "project:../relative", "project:" + project + "\0", "flows:" + project])
+    await assert.rejects(resources({ resource }), { code: "INVALID_INPUT" });
+  const script = `
+    import { withOperation } from ${JSON.stringify(pathToFileURL(bundle).href)};
+    import { once } from "node:events";
+    await withOperation("job:build", { project: ${JSON.stringify(project)}, _job_id: "j_private" }, AbortSignal.timeout(10000), async () => {
+      process.send("held");
+      await once(process, "message");
+      process.exit(0);
+    });
+  `;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
+    env: { ...process.env, DEVECO_STATE_DIR: path.join(work, "project-owner") },
+    stdio: ["ignore", "ignore", "inherit", "ipc"], timeout: 10000,
+  });
+  const exited = once(child, "close");
+  try {
+    assert.equal((await Promise.race([once(child, "message"), exited]))[0], "held");
+    const [held] = await resources(), { resource } = held;
+    assert.equal(held.pid, child.pid);
+    assert.equal(held.owner_alive, true);
+    const next = { tool: "job", action: "resources", resource, wait: 20000 };
+    const writer = () => m.withOperation("ui_flow", { project: alias, action: "delete" }, signal, () => assert.fail("write"));
+    await assert.rejects(writer(), e => {
+      assert.equal(e.code, "RESOURCE_BUSY");
+      assert.deepEqual(e.details.next, next);
+      assert.doesNotMatch(e.hint, /foreground/);
+      return true;
+    });
+    const ctrl = new AbortController();
+    const cancelled = assert.rejects(resources({ resource }, ctrl.signal), { name: "AbortError" });
+    const busy = await resources({ resource: "project:" + alias, wait: 60 });
+    ctrl.abort();
+    await cancelled;
+    assert.equal(busy.resource, resource);
+    assert.equal(busy.reason, "timeout");
+    assert.equal(busy.available, false);
+    assert.equal(busy.action_sent, false);
+    assert.deepEqual(busy.blocker.next, next);
+    assert.doesNotMatch(JSON.stringify(busy), /"token"|j_private|foreground/);
+    assert.deepEqual(await resources(), [held]);
+    fs.renameSync(project, project + "-old");
+    fs.symlinkSync(project + "-old", project, "junction");
+    const waiting = resources({ resource });
+    child.send("exit");
+    assert.equal((await exited)[0], 0);
+    const dead = await waiting;
+    assert.equal(dead.reason, "owner_exited");
+    assert.equal(dead.resource, resource);
+    assert.equal(dead.available, false);
+    assert.equal(dead.blocker.owner_alive, false);
+    assert.equal(dead.blocker.next, undefined);
+    assert.deepEqual(await resources(), [{ ...held, owner_alive: false }]);
+    await m.jobTool.handler({ action: "release_resource", resource, owner_pid: child.pid }, { signal });
+    assert.deepEqual(await resources(), []);
+    assert.equal((await resources({ resource })).available, true);
+    assert.deepEqual(f.calls, []);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await exited;
+  }
+});
+
 test("job resources waits without replay, honors cancellation and rechecks exactly the original foreground", async () => {
   const resource = "device:fixture";
-  const resources = (args = {}, sig = signal) => m.jobTool.handler({ action: "resources", ...args }, { signal: sig });
   f.calls = [];
   f.respond = args => args[0] === "list" ? reply("other\nfixture") :
     args[3] === "aa dump -l" ? reply("AbilityRecord ID #1\n state #FOREGROUND\n app name [com.example.app]\n main name [Main]") : assert.fail(args);

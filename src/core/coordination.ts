@@ -7,7 +7,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { processIsGone } from "./pid.js";
 import { invariant, ToolError } from "./errors.js";
-import { deviceWaitHint, jobWaitHint } from "./limits.js";
+import { jobWaitHint, resourceWaitHint } from "./limits.js";
 import { waitForSqlite, writeTransaction } from "./sqlite.js";
 
 interface Owner { token: string; keys: Set<string> }
@@ -77,6 +77,36 @@ export function withResourceSnapshot<T>(fn: (owners: Set<string>) => T): Promise
   });
 }
 
+function assertAvailable(db: DatabaseSync, key: string, topLevel: boolean, waitMs: number) {
+  const previous = db.prepare("SELECT pid,operation,acquired,token FROM locks WHERE resource=?").get(key);
+  if (!previous) return;
+  const { token, ...info } = previous;
+  const blocking = previous.pid === process.pid ? ownerJobs.get(String(token)) : undefined;
+  const ownerAlive = !processIsGone(Number(previous.pid));
+  const device = key.startsWith("device:"), project = key.startsWith("project:");
+  const next = blocking ? jobWaitHint(blocking) : ownerAlive && (device || project) ? resourceWaitHint(key) : undefined;
+  const recheck = project ? " Recheck the project version and preview before writing."
+    : device ? " Recheck the foreground and intent before input." : "";
+  const hint = !ownerAlive ? "The owner exited. Inspect effects first, then use job release_resource with the exact resource and owner_pid."
+    : (blocking ? "Wait on the blocking job." : `Wait for ${previous.operation} to finish. No operation started.`) + recheck;
+  throw new ToolError("RESOURCE_BUSY", `Resource is reserved: ${key}`, { resource: key, ...info, owner_alive: ownerAlive,
+    ...(topLevel && device && { action_sent: false }), ...(next && { next }) }, hint, waitMs > 0 && ownerAlive);
+}
+
+/** A project snapshot reads the exact reservation without competing for ownership. */
+export async function checkReservation(resource: string, signal: AbortSignal) {
+  // A cold coordinator may itself be waiting on SQLite. Stop this caller
+  // without cancelling the shared initialization for other requests.
+  signal.throwIfAborted();
+  const stopped = Promise.withResolvers<never>();
+  const stop = () => stopped.reject(signal.reason);
+  signal.addEventListener("abort", stop, { once: true });
+  try {
+    const db = await Promise.race([coordination(), stopped.promise]);
+    await waitForSqlite(() => assertAvailable(db, resource, true, 0), signal);
+  } finally { signal.removeEventListener("abort", stop); }
+}
+
 /** Acquire all resources atomically; nested operations inherit ownership, other requests do not. */
 export async function withResources<T>(keys: string[], operation: string, fn: () => Promise<T>, signal?: AbortSignal,
   { waitMs = 0, jobId, deviceAccess }: { waitMs?: number; jobId?: string; deviceAccess?: DeviceAccess } = {}): Promise<T> {
@@ -90,22 +120,7 @@ export async function withResources<T>(keys: string[], operation: string, fn: ()
     try {
       await coordinatorWrite((db) => {
         for (const key of acquired) {
-          const previous = db.prepare("SELECT pid,operation,acquired,token FROM locks WHERE resource=?").get(key);
-          if (previous) {
-            const { token, ...info } = previous;
-            const blocking = ownerJobs.get(String(token));
-            const ownerAlive = !processIsGone(Number(previous.pid));
-            const hint = blocking
-              ? "Wait on the blocking job. Recheck the foreground and intent before any input."
-              : ownerAlive
-              ? `Wait for ${previous.operation} to finish. No operation started. Recheck the foreground before input.`
-              : "The owner exited. Inspect effects first, then use job release_resource with the exact resource and owner_pid.";
-            const next = blocking ? jobWaitHint(blocking) : ownerAlive && key.startsWith("device:") ? deviceWaitHint(key) : undefined;
-            throw new ToolError("RESOURCE_BUSY", `Resource is reserved: ${key}`, { resource: key, ...info, owner_alive: ownerAlive,
-              ...(!inherited && key.startsWith("device:") && { action_sent: false }),
-              ...(next && { next }) },
-              hint, waitMs > 0 && ownerAlive);
-          }
+          assertAvailable(db, key, !inherited, waitMs);
           const label = !inherited && deviceAccess && key.startsWith("device:") ? deviceAccess : operation;
           db.prepare("INSERT INTO locks VALUES(?,?,?,?,?)").run(key, owner.token, process.pid, label, Date.now());
         }

@@ -96,7 +96,7 @@ export function actionReceipt(value: unknown) {
     else if (key === "next" && isRecord(value.error) && value.error.code === "RESOURCE_BUSY" && isRecord(details.next) &&
         details.next.tool === "job" && (details.next.action === "wait" && typeof details.next.job_id === "string" &&
         details.next.job_id !== value.job_id || details.next.action === "resources" && typeof details.resource === "string" &&
-        details.resource.startsWith("device:") && details.next.resource === details.resource)) out.next = details.next;
+        (details.resource.startsWith("device:") || details.resource.startsWith("project:")) && details.next.resource === details.resource)) out.next = details.next;
   }
   const { _checkpointImages: images, ...receipt } = value;
   if (Array.isArray(images)) {
@@ -297,7 +297,8 @@ export async function serve(generation?: URL) {
     const raw = params.arguments ?? {};
     const activity = metrics.counters();
     const finish = (value: unknown, code?: string) => {
-      const response = respond(name === "ui" && raw.action === "act" ? actionReceipt(value) : value, !!code);
+      const busy = isRecord(value) && isRecord(value.error) && value.error.code === "RESOURCE_BUSY";
+      const response = respond(busy || name === "ui" && raw.action === "act" ? actionReceipt(value) : value, !!code);
       const bytes = response.content.reduce((n,c) => n + Buffer.byteLength(c.type === "text" ? c.text : c.data), 0);
       activity.images_returned = response.content.filter(c => c.type === "image").length;
       metrics.record(tool, raw, started, bytes, code, activity);

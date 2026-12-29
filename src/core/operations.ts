@@ -2,10 +2,11 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { appendAudit, readAudit } from "./audit.js";
 import { buildInfo, flowDir } from "./config.js";
-import { activeControls, currentOwner, withResources } from "./coordination.js";
-import { invariant } from "./errors.js";
+import { activeControls, checkReservation, currentOwner, withResources } from "./coordination.js";
+import { invariant, ToolError } from "./errors.js";
 
 const deviceSelection = new AsyncLocalStorage<string>();
 const session = crypto.randomUUID();
@@ -14,13 +15,66 @@ const session = crypto.randomUUID();
 function resourcePath(project: string) {
   const full = path.resolve(project);
   let parent = full;
-  while (!fs.existsSync(parent)) parent = path.dirname(parent);
+  while (!fs.existsSync(parent)) {
+    const next = path.dirname(parent);
+    invariant(next !== parent, "INVALID_INPUT", "Project root is unavailable");
+    parent = next;
+  }
   const canonical = path.join(fs.realpathSync.native(parent), path.relative(parent, full));
   return process.platform === "win32" ? canonical.toLowerCase() : canonical;
 }
 
 export function projectResource(project: string) {
   return `project:${resourcePath(project)}`;
+}
+
+/** Wait for a snapshot only. Project waits never reserve a lock or contact a device. */
+export async function waitForResource(key: string, wait: number, signal: AbortSignal) {
+  signal.throwIfAborted();
+  const target = /^device:([^\s\x00-\x1f]{1,256})$/.exec(key)?.[1];
+  const project = key.startsWith("project:") ? key.slice("project:".length) : "";
+  invariant(wait > 0 && (target || path.isAbsolute(project) && !project.includes("\0")), "INVALID_INPUT",
+    "Use device:<exact connection> or project:<absolute path> with a positive wait in ms");
+  const start = performance.now();
+  const budget = AbortSignal.any([signal, AbortSignal.timeout(wait)]);
+  const resource = target ? key : projectResource(project);
+  const receipt = (held?: Record<string, unknown>) => ({ resource: held?.resource === key ? key : resource,
+    ...(target && { target }), elapsed_ms: Math.round(performance.now() - start), action_sent: false });
+  let blocker: Record<string, unknown> | undefined;
+  try {
+    for (;;) {
+      budget.throwIfAborted();
+      try {
+        if (!target) {
+          // A copied lock key can itself become a symlink after a directory swap.
+          if (key !== resource) await checkReservation(key, budget);
+          await checkReservation(resource, budget);
+          budget.throwIfAborted();
+          invariant(projectResource(project) === resource, "CONFLICT", "Project path changed during the wait. Inspect job resources again.");
+          return { ...receipt(), available: true, hint: "Snapshot only. Recheck the project version and preview before writing." };
+        }
+        const foreground = await withResources([resource], "job.resources", async () => {
+          blocker = undefined;
+          return (await import("../domains/ui-control.js")).deviceSnapshot(target, budget);
+        }, budget, { deviceAccess: "device.read" });
+        budget.throwIfAborted();
+        return { ...foreground, ...receipt(), available: true, next: { tool: "ui", action: "observe", target },
+          hint: "Snapshot only. Confirm the intended foreground and observe again before input. Do not reuse coordinates." };
+      } catch (e) {
+        if (!(e instanceof ToolError && e.code === "RESOURCE_BUSY")) throw e;
+        blocker = e.details;
+        if (blocker?.owner_alive === false) return { ...receipt(blocker), available: false, reason: "owner_exited", blocker,
+          hint: "Inspect effects and job resources before reconciling the dead owner's exact reservation." };
+        await delay(Math.min(600, 150 + performance.now() - start), undefined, { signal: budget });
+      }
+    }
+  } catch (e) {
+    signal.throwIfAborted();
+    if (!budget.aborted) throw e;
+    return { ...receipt(blocker), available: false, reason: "timeout", blocker,
+      hint: target ? "Availability or foreground unconfirmed. Inspect job resources. No input was queued."
+        : "Project availability unconfirmed. Inspect job resources. No write was queued." };
+  }
 }
 
 function flowQuery(action: string, input: Record<string, any>) {

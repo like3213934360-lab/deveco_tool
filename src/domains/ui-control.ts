@@ -1,9 +1,8 @@
 import { hash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
-import { activeControls, coordinationDirectory, reserveControl, withResources, type ControlPart, type DeviceAccess } from "../core/coordination.js";
-import { deviceWaitHint } from "../core/limits.js";
+import { activeControls, coordinationDirectory, reserveControl, type ControlPart, type DeviceAccess } from "../core/coordination.js";
+import { resourceWaitHint } from "../core/limits.js";
 import { processIsGone } from "../core/pid.js";
 import { invariant, ToolError } from "../core/errors.js";
 import { claimedDevice, hdc, shell } from "./device.js";
@@ -41,7 +40,7 @@ export async function guardControl(target: string, name: string, input: Record<s
   if (!live.length) return;
   const owner = live.find(x => x.resource === "ui-control:" + target) ?? live.find(x => x.operation !== "ui.session" && !(access && x.opening));
   const resource = "device:" + target;
-  const next = deviceWaitHint(resource);
+  const next = resourceWaitHint(resource);
   if (owner) {
     const owner_alive = !processIsGone(Number(owner.pid));
     throw new ToolError("RESOURCE_BUSY", "A smart task controls this device. Use its session or wait for it to finish.",
@@ -52,49 +51,20 @@ export async function guardControl(target: string, name: string, input: Record<s
     "Cannot prove that this connection is independent of an active control session", { resource, next, action_sent: false });
 }
 
-/** Wait for both ordinary writers and smart control. Never queue or replay an input. */
-export async function waitForDevice(resource: string, wait: number, signal: AbortSignal) {
-  const target = /^device:([^\s\x00-\x1f]{1,256})$/.exec(resource)?.[1];
-  invariant(target && wait > 0, "INVALID_INPUT", "Use device:<exact connection> with a positive wait in ms");
-  const start = performance.now();
-  const budget = AbortSignal.any([signal, AbortSignal.timeout(wait)]);
-  const receipt = () => ({ resource, target, elapsed_ms: Math.round(performance.now() - start), action_sent: false });
-  let blocker: Record<string, unknown> | undefined;
-  try {
-    for (;;) {
-      budget.throwIfAborted();
-      try {
-        const foreground = await withResources([resource], "job.resources", async () => {
-          blocker = undefined;
-          const before = await activeControls(budget);
-          await guardControl(target, "job", { action: "resources" }, budget, before);
-          const { listTargets } = await import("./device.js");
-          invariant((await listTargets(budget)).includes(target), "DEVICE_UNAVAILABLE",
-            "Original connection is unavailable. Do not substitute another device.", { resource, action_sent: false });
-          const { appControl } = await import("./device-controls.js");
-          const result = await appControl(target, { operation: "foreground" }, budget);
-          // Another transport may have claimed this phone during the foreground read.
-          invariant((await activeControls(budget)).every(row => before.some(prior => prior.token === row.token)),
-            "RESOURCE_BUSY", "Device control changed during the check", { resource, action_sent: false });
-          return result;
-        }, budget, { deviceAccess: "device.read" });
-        budget.throwIfAborted();
-        return { ...foreground, ...receipt(), available: true, next: { tool: "ui", action: "observe", target },
-          hint: "Snapshot only. Confirm the intended foreground and observe again before input. Do not reuse coordinates." };
-      } catch (e) {
-        if (!(e instanceof ToolError && e.code === "RESOURCE_BUSY")) throw e;
-        blocker = e.details;
-        if (blocker?.owner_alive === false) return { ...receipt(), available: false, reason: "owner_exited", blocker,
-          hint: "Inspect effects and job resources before reconciling the dead owner's exact reservation." };
-        await delay(Math.min(600, 150 + performance.now() - start), undefined, { signal: budget });
-      }
-    }
-  } catch (e) {
-    signal.throwIfAborted();
-    if (!budget.aborted) throw e;
-    return { ...receipt(), available: false, reason: "timeout", blocker,
-      hint: "Availability or foreground unconfirmed. Inspect job resources. No input was queued." };
-  }
+/** Check control and foreground while holding the ordinary device reservation. */
+export async function deviceSnapshot(target: string, budget: AbortSignal) {
+  const resource = "device:" + target;
+  const before = await activeControls(budget);
+  await guardControl(target, "job", { action: "resources" }, budget, before);
+  const { listTargets } = await import("./device.js");
+  invariant((await listTargets(budget)).includes(target), "DEVICE_UNAVAILABLE",
+    "Original connection is unavailable. Do not substitute another device.", { resource, action_sent: false });
+  const { appControl } = await import("./device-controls.js");
+  const result = await appControl(target, { operation: "foreground" }, budget);
+  // Another transport may have claimed this phone during the foreground read.
+  invariant((await activeControls(budget)).every(row => before.some(prior => prior.token === row.token)),
+    "RESOURCE_BUSY", "Device control changed during the check", { resource, action_sent: false });
+  return result;
 }
 
 export class DeviceClaim {

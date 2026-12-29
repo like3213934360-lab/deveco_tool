@@ -6,6 +6,7 @@ import { after, test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
 import { importFixture } from "../support/bundle.mjs";
+import { connect } from "../support/mcp.mjs";
 import { workspace } from "../support/workspace.mjs";
 
 const temporary = workspace("flows"), out = temporary.directory;
@@ -345,14 +346,21 @@ test("failed snapshots retain only the verified smart replay receipt", async () 
 
 test("busy reads can be cancelled or finish after release, writes never queue and only the exact owning job is suggested", async () => {
   const target = "reserved-device", signal = AbortSignal.timeout(5000);
+  const project = fs.mkdtempSync(path.join(out, "reserved-"));
   const hold = Promise.withResolvers(), acquired = Promise.withResolvers();
-  const locked = flows.withOperation("job:deploy", { target, _job_id: "j_known" }, signal, async () => {
+  const locked = flows.withOperation("job:deploy", { target, project, _job_id: "j_known" }, signal, async () => {
     acquired.resolve(); await hold.promise;
   });
   let invoked = 0;
   const run = (action, s = signal) => flows.withOperation("ui", { action, target }, s, async () => ++invoked);
   try {
     await Promise.race([acquired.promise, locked]);
+    await assert.rejects(flows.withOperation("ui_flow", { action: "delete", project }, signal, async () => ++invoked), error => {
+      assert.equal(error.code, "RESOURCE_BUSY");
+      assert.deepEqual(error.details.next, { tool: "job", action: "wait", job_id: "j_known", wait: 45000 });
+      assert.doesNotMatch(error.hint, /foreground/);
+      return true;
+    });
     await assert.rejects(run("act"), error => {
       assert.equal(error.code, "RESOURCE_BUSY");
       assert.deepEqual(error.details.next, { tool: "job", action: "wait", job_id: "j_known", wait: 45000 });
@@ -440,20 +448,25 @@ test("a failed post-action frame discards only a confirmed closed session and pr
   assert.equal(uncertain.session_closed, undefined);
 });
 
-test("a live build permits flow inspection but excludes writers before any device action", async () => {
+test("a live build permits flow inspection but excludes writers before any device action", async t => {
   const project = fs.mkdtempSync(path.join(out, "building-"));
   const { id } = loginFlow, target = "offline-target", signal = AbortSignal.timeout(5000);
   await flows.writeFlow(project, loginFlow);
   const flow = input => flows.invokeTool("ui_flow", { project, ...input }, signal);
+  const client = connect({ DEVECO_STATE_DIR: path.join(out, "migrate-client"), DEVECO_CONFIG: undefined });
+  t.after(() => client.close());
+  await client.initialize();
   const acquired = Promise.withResolvers(), release = Promise.withResolvers();
   const build = flows.withOperation("job:build", { project }, signal, async () => {
     acquired.resolve();
     await release.promise;
   });
+  let waiting;
   try {
     await Promise.race([acquired.promise, build]);
     const held = await flows.resourceStatus();
-    assert.ok(held.some(r => r.operation === "job:build" && r.owner_alive && r.resource.startsWith("project:")));
+    const { resource } = held.find(r => r.operation === "job:build" && r.owner_alive && r.resource.startsWith("project:"));
+    const next = { tool: "job", action: "resources", resource, wait: 20000 };
     assert.deepEqual((await flow({ action: "list" })).flows.map(f => f.id), [id]);
     assert.deepEqual(await flow({ action: "show", id }), loginFlow);
     assert.equal((await flow({ action: "check", id })).flows[0].valid, true);
@@ -467,11 +480,19 @@ test("a live build permits flow inspection but excludes writers before any devic
       assert.equal(e.details.operation, "job:build");
       assert.equal(e.details.owner_alive, true);
       assert.match(e.hint, /job:build/);
-      assert.doesNotMatch(e.hint, /release_resource/);
+      assert.doesNotMatch(e.hint, /release_resource|foreground/);
+      assert.deepEqual(flows.actionReceipt({ error: e }).next, next);
       return true;
     };
     await assert.rejects(flow({ action: "delete", id }), busy);
-    await assert.rejects(flow({ action: "migrate", id, review_sha256: preview.review_sha256 }), busy);
+    const migration = await client.call("ui_flow", { project, action: "migrate", id, review_sha256: preview.review_sha256 });
+    assert.ok(migration.isError);
+    assert.equal(migration.data.error.code, "RESOURCE_BUSY");
+    assert.deepEqual(migration.data.next, next);
+    const replay = await flow({ action: "replay", id, target, smart: "auto", wait: 2000,
+      variables: { user: "sensitive-user", password: "sensitive-password" } });
+    assert.deepEqual(flows.actionReceipt(replay).next, next);
+    assert.doesNotMatch(JSON.stringify(replay), /sensitive-|"token"/);
     await assert.rejects(flows.invokeTool("ui", navigation(project), signal), busy);
     for (const [name, input] of [
       ["ui_flow", { action: "record", project, id }],
@@ -485,10 +506,17 @@ test("a live build permits flow inspection but excludes writers before any devic
     }
     assert.deepEqual(await flows.resourceStatus(), held);
     assert.deepEqual(flows.readFlow(project, id), loginFlow);
+    const { tool, ...args } = migration.data.next;
+    waiting = client.call(tool, args);
+    await new Promise(resolve => setTimeout(resolve, 30));
   } finally {
     release.resolve();
     await build;
   }
+  const { data: free } = await waiting;
+  assert.ok(free.available && free.action_sent === false && !free.next);
+  assert.match(free.hint, /snapshot.*version.*preview/i);
+  assert.deepEqual(flows.readFlow(project, id), loginFlow);
   assert.deepEqual(await flow({ action: "delete", id }), { deleted: id });
   assert.deepEqual(await flows.resourceStatus(), []);
 });

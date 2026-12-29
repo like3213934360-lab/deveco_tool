@@ -6,7 +6,7 @@ export const FRAME_WAIT_MS = 20000;
 export function jobWaitHint(job_id: string) {
   return { tool: "job", action: "wait", job_id, wait: 45000 } as const;
 }
-export function deviceWaitHint(resource: string) {
+export function resourceWaitHint(resource: string) {
   return { tool: "job", action: "resources", resource, wait: 20000 } as const;
 }
 /** Budget of one synchronous UI call (assert, act steps): MAX_WAIT_MS minus room for the final dump/response. */
