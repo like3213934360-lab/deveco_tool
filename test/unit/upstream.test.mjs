@@ -85,6 +85,83 @@ program.action(() => program.addCommand(callbackOnly));
   }
 });
 
+test("registered CLI tables include platform branches and factories, excluding unused or callback-only commands", t => {
+  const work = workspace("upstream-tables");
+  t.after(work.remove);
+  const cli = work.directory, src = path.join(cli, "packages/cli/src");
+  fs.mkdirSync(src, { recursive: true });
+  const entry = path.join(src, "cli.ts");
+  fs.writeFileSync(entry, `
+import ui from './ui.js';
+import { createSkills, unused } from './commands.js';
+const registered: ReadonlyArray<[string, Command]> = [
+  ['ui', ui], ['skills', createSkills(new Adapter())],
+];
+const ignored = [['unused', unused]];
+for (const [path, command] of registered) {
+  if (supported(path)) program.addCommand(command);
+}
+program.action(() => program.addCommand(unused));
+`);
+  fs.writeFileSync(path.join(src, "commands.ts"), `
+export const click = new Command('click');
+export const scroll = new Command('scroll');
+export const unused = new Command('unused');
+export function createSkills(source) {
+  const skills = new Command('skills');
+  return skills;
+}
+`);
+  fs.writeFileSync(path.join(src, "ui.ts"), `
+import { click, scroll } from './commands.js';
+const ui = new Command('ui');
+ui.addCommand(click);
+if (isPC()) {
+  ui.addCommand(scroll);
+  for (const command of [click, scroll]) command.option('--bundle <id>');
+}
+export default ui;
+`);
+  assert.deepEqual(extract({ code: cli, cli }), [
+    "cli:cmd:skills", "cli:cmd:ui", "cli:cmd:ui click", "cli:cmd:ui click:opt:--bundle",
+    "cli:cmd:ui scroll", "cli:cmd:ui scroll:opt:--bundle",
+  ]);
+  fs.writeFileSync(entry, fs.readFileSync(entry, "utf8").replace("['ui', ui]", "['ui', unknown]"));
+  assert.throws(() => extract({ code: cli, cli }), /Unresolved CLI root: unknown/);
+});
+
+test("profiler dispatch follows telemetry handlers and resolves catalog parameters and shared help options", t => {
+  const work = workspace("upstream-profiler");
+  t.after(work.remove);
+  const cli = work.directory, src = path.join(cli, "packages/cli/src");
+  const catalog = path.join(src, "profiler/introspect/catalog.ts");
+  fs.mkdirSync(path.dirname(catalog), { recursive: true });
+  fs.writeFileSync(path.join(src, "cli.ts"), "import profiler from './profiler.js';\nprogram.addCommand(profiler);");
+  fs.writeFileSync(path.join(src, "profiler.ts"), `
+import stats from './stats.js';
+function dispatch(args) {
+  return withLocalProfilerTelemetry({}, async () => { await stats.parseAsync(args); })();
+}
+const profiler = new Command('profiler').action(args => dispatch(args));
+export default profiler;
+`);
+  fs.writeFileSync(path.join(src, "stats.ts"), `
+const help = { argument: { flags: '[extra...]' }, extraOptions: [{ flags: '--no-cache', hidden: true }] };
+const stats = assembleProfilerCommand<Options>('cache stats', { ...help, action: () => {} });
+export default stats;
+`);
+  fs.writeFileSync(catalog, `
+const params = [{ name: 'format' }];
+const NATIVE_COMMAND_CATALOG = [{ domain: 'cache', commands: [{ name: 'stats', params: params }] }];
+`);
+  assert.deepEqual(extract({ code: cli, cli }), [
+    "cli:cmd:profiler", "cli:cmd:profiler stats", "cli:cmd:profiler stats:arg:extra",
+    "cli:cmd:profiler stats:opt:--format", "cli:cmd:profiler stats:opt:--no-cache",
+  ]);
+  fs.writeFileSync(catalog, "const NATIVE_COMMAND_CATALOG = [];");
+  assert.throws(() => extract({ code: cli, cli }), /Unresolved profiler registration: stats/);
+});
+
 test("nested target fields and enum values must survive in the advertised schema", () => {
   for (const referenced of [false, true]) {
     const kind = { enum: ["trace", "jsleak"] };

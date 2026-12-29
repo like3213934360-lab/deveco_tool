@@ -340,25 +340,70 @@ export function cliCommands(cmdFiles, entryFile, sharedChoices = new Map()) {
 
   // Follow the static registration helpers used by the newer CLI. Inspect ASTs only:
   // do not load upstream modules or inspect action callbacks as registrations.
+  const constantsBySource = new Map();
+  const constantsOf = src => {
+    if (!constantsBySource.has(src)) {
+      const constants = new Map();
+      for (const statement of src.statements) if (ts.isVariableStatement(statement)) {
+        for (const d of statement.declarationList.declarations)
+          if (ts.isIdentifier(d.name) && d.initializer) constants.set(d.name.text, d.initializer);
+      }
+      constantsBySource.set(src, constants);
+    }
+    return constantsBySource.get(src);
+  };
+  const unwrap = (n) => n && (ts.isAsExpression(n) || ts.isParenthesizedExpression(n) || ts.isSatisfiesExpression(n) ? unwrap(n.expression) : n);
+  const literal = (n, values, depth = 0) => {
+    n = unwrap(n);
+    if (!n || depth > 8) return undefined;
+    if (ts.isStringLiteral(n)) return n.text;
+    if (ts.isIdentifier(n)) return values.has(n.text) ? values.get(n.text) : literal(constantsOf(n.getSourceFile()).get(n.text), values, depth + 1);
+    if (ts.isArrayLiteralExpression(n)) return n.elements.map((entry) => literal(entry, values, depth + 1));
+    if (ts.isObjectLiteralExpression(n)) {
+      const fields = Object.create(null);
+      for (const p of n.properties) {
+        if (ts.isPropertyAssignment(p)) fields[p.name.text] = literal(p.initializer, values, depth + 1);
+        if (ts.isSpreadAssignment(p)) Object.assign(fields, literal(p.expression, values, depth + 1));
+      }
+      return fields;
+    }
+    if (ts.isBinaryExpression(n)) {
+      const left = literal(n.left, values, depth + 1), right = literal(n.right, values, depth + 1);
+      if (n.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken) return left === undefined || right === undefined ? undefined : left === right;
+      if (n.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken) return left === undefined || right === undefined ? undefined : left !== right;
+      if (n.operatorToken.kind === ts.SyntaxKind.BarBarToken) return left === true || right === true ? true : left === false && right === false ? false : undefined;
+    }
+    return undefined;
+  };
+
+  // Resolve catalog commands before following imports, independent of file order.
+  let profilerCatalog;
+  for (const [file, src] of sources) {
+    for (const [name, init] of constantsOf(src)) {
+      if (!ts.isCallExpression(init) || init.expression.getText(src) !== "assembleProfilerCommand") continue;
+      if (!profilerCatalog) {
+        const catalog = path.join(path.dirname(entryFile), "profiler/introspect/catalog.ts");
+        const source = ts.createSourceFile(catalog, read(catalog), ts.ScriptTarget.Latest, true);
+        profilerCatalog = literal(constantsOf(source).get("NATIVE_COMMAND_CATALOG"), new Map());
+      }
+      const [route, spec] = init.arguments.map(arg => literal(arg, new Map()));
+      const [domain, leaf = domain] = route?.split(" ") ?? [];
+      const group = profilerCatalog?.find(d => d.domain === domain);
+      const command = group?.commands.find(c => c.name === leaf);
+      if (!command || !spec || command.params.some(p => !p?.name) ||
+          spec.extraOptions?.some(option => !option?.flags) || (spec.argument && !spec.argument.flags))
+        throw new Error(`Unresolved profiler registration: ${name}`);
+      const id = node(leaf);
+      vars.set(`${file}:${name}`, id);
+      for (const param of command.params) nodes.get(id).opts.add("--" + param.name);
+      for (const extra of spec.extraOptions ?? []) scanChain(file, `.option(${JSON.stringify(extra.flags)})`, id);
+      if (spec.argument) scanChain(file, `.argument(${JSON.stringify(spec.argument.flags)})`, id);
+    }
+  }
+
   for (const [file, src] of sources) {
     const functions = new Map(src.statements.filter(ts.isFunctionDeclaration).filter((fn) => fn.name && fn.body).map((fn) => [fn.name.text, fn]));
-    const constants = new Map(src.statements.filter(ts.isVariableStatement).flatMap((s) => [...s.declarationList.declarations]).filter((d) => ts.isIdentifier(d.name) && d.initializer).map((d) => [d.name.text, d.initializer]));
-    const unwrap = (n) => n && (ts.isAsExpression(n) || ts.isParenthesizedExpression(n) || ts.isSatisfiesExpression(n) ? unwrap(n.expression) : n);
-    const literal = (n, values, depth = 0) => {
-      n = unwrap(n);
-      if (!n || depth > 8) return undefined;
-      if (ts.isStringLiteral(n)) return n.text;
-      if (ts.isIdentifier(n)) return values.has(n.text) ? values.get(n.text) : literal(constants.get(n.text), values, depth + 1);
-      if (ts.isArrayLiteralExpression(n)) return n.elements.map((entry) => literal(entry, values, depth + 1));
-      if (ts.isObjectLiteralExpression(n)) return Object.fromEntries(n.properties.filter(ts.isPropertyAssignment).map((p) => [p.name.text, literal(p.initializer, values, depth + 1)]));
-      if (ts.isBinaryExpression(n)) {
-        const left = literal(n.left, values, depth + 1), right = literal(n.right, values, depth + 1);
-        if (n.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken) return left === undefined || right === undefined ? undefined : left === right;
-        if (n.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken) return left === undefined || right === undefined ? undefined : left !== right;
-        if (n.operatorToken.kind === ts.SyntaxKind.BarBarToken) return left === true || right === true ? true : left === false && right === false ? false : undefined;
-      }
-      return undefined;
-    };
+    const constants = constantsOf(src);
     const attached = (expr, bindings, values, depth, chains) => {
       expr = unwrap(expr);
       if (!expr || !ts.isCallExpression(expr)) return undefined;
@@ -401,35 +446,45 @@ export function cliCommands(cmdFiles, entryFile, sharedChoices = new Map()) {
       }
       else if (ts.isIfStatement(s)) {
         const test = literal(s.expression, values);
-        if (test !== false) visit(s.thenStatement, new Map(bindings), values, depth, chains);
-        if (s.elseStatement && test !== true) visit(s.elseStatement, new Map(bindings), values, depth, chains);
+        if (test !== false) visit(s.thenStatement, new Map(bindings), values, depth, true);
+        if (s.elseStatement && test !== true) visit(s.elseStatement, new Map(bindings), values, depth, true);
       }
       else if (ts.isForOfStatement(s) && ts.isVariableDeclarationList(s.initializer)) {
         const list = literal(s.expression, values), name = s.initializer.declarations[0]?.name;
         if (!Array.isArray(list) || !name || !list.length) return;
-        for (const item of list) {
+        for (const [loopIndex, item] of list.entries()) {
           const loop = new Map(values);
+          const nested = new Map(bindings);
+          const element = ts.isArrayLiteralExpression(s.expression) && s.expression.elements[loopIndex];
+          if (ts.isIdentifier(name) && element && ts.isIdentifier(element) && bindings.has(element.text))
+            nested.set(name.text, bindings.get(element.text));
           if (ts.isIdentifier(name)) loop.set(name.text, item);
           else for (const [i, element] of name.elements.entries()) if (ts.isBindingElement(element) && ts.isIdentifier(element.name)) {
             const key = ts.isArrayBindingPattern(name) ? i : element.propertyName?.text ?? element.name.text;
             loop.set(element.name.text, item?.[key]);
           }
-          visit(s.statement, new Map(bindings), loop, depth, true);
+          visit(s.statement, nested, loop, depth, true);
         }
       }
     };
     const top = new Map([...vars].filter(([key]) => key.startsWith(`${file}:`)).map(([key, id]) => [key.slice(file.length + 1), id]));
-    for (const s of src.statements) visit(s, top, new Map(), 0, false);
 
     // Some roots dispatch by argument shape. Only follow reachable parseAsync calls on
     // imported Commander instances. Other expressions inside action callbacks do not register tools.
     const imports = new Map();
     for (const s of src.statements) {
-      if (!ts.isImportDeclaration(s) || !s.importClause?.name || !ts.isStringLiteral(s.moduleSpecifier)) continue;
+      if (!ts.isImportDeclaration(s) || !s.importClause || !ts.isStringLiteral(s.moduleSpecifier)) continue;
       const target = files.get(path.resolve(path.dirname(file), s.moduleSpecifier.text.replace(/\.js$/, ".ts")));
       const def = target && exportsByFile.get(target)?.def;
-      if (def) imports.set(s.importClause.name.text, vars.get(target + ":" + def));
+      if (def && s.importClause.name) imports.set(s.importClause.name.text, vars.get(target + ":" + def));
+      const named = s.importClause.namedBindings;
+      if (target && named && ts.isNamedImports(named)) for (const spec of named.elements) {
+        const id = vars.get(target + ":" + (spec.propertyName ?? spec.name).text);
+        if (id !== undefined) imports.set(spec.name.text, id);
+      }
     }
+    const bindings = new Map([...imports, ...top]);
+    for (const s of src.statements) visit(s, bindings, new Map(), 0, false);
     for (const [name, init] of constants) {
       const parent = top.get(name);
       if (parent === undefined || !imports.size) continue;
@@ -437,6 +492,10 @@ export function cliCommands(cmdFiles, entryFile, sharedChoices = new Map()) {
       const routes = n => {
         if (ts.isCallExpression(n)) {
           const callee = n.expression;
+          if (ts.isIdentifier(callee) && callee.text === "withLocalProfilerTelemetry") {
+            const handler = n.arguments[1];
+            if (handler && (ts.isArrowFunction(handler) || ts.isFunctionExpression(handler))) routes(handler.body);
+          }
           if (ts.isIdentifier(callee) && functions.has(callee.text) && !visited.has(callee.text)) {
             visited.add(callee.text);
             routes(functions.get(callee.text).body);
@@ -484,12 +543,39 @@ export function cliCommands(cmdFiles, entryFile, sharedChoices = new Map()) {
   for (const n of nodes.values())
     n.children = n.children.map((c) => (typeof c === "number" ? c : resolveRef(c.ref, c.file))).filter((c) => c !== undefined);
 
-  // Roots: commands added to the program in the entry file.
-  const entry = registrationText(sources.get(entryFile) ?? ts.createSourceFile(entryFile, read(entryFile), ts.ScriptTarget.Latest, true));
-  const roots = [...entry.matchAll(/program\.addCommand\(/g)].map((m) => {
-    const open = m.index + m[0].length - 1, ref = reference(entry.slice(open + 1, matchBracket(entry, open)));
-    return ref === undefined ? undefined : resolveRef(ref, entryFile);
-  }).filter((x) => x !== undefined);
+  // Collect direct registrations and [path, command] tables before platform
+  // filtering. Do not count unused tables or registrations inside callbacks.
+  const entry = sources.get(entryFile) ?? ts.createSourceFile(entryFile, read(entryFile), ts.ScriptTarget.Latest, true);
+  const declarations = constantsOf(entry), roots = new Set();
+  const addRoot = expression => {
+    const ref = reference(expression.getText(entry));
+    const id = ref && resolveRef(ref, entryFile);
+    if (id === undefined) throw new Error(`Unresolved CLI root: ${expression.getText(entry)}`);
+    roots.add(id);
+  };
+  const register = (node, binding) => {
+    if (ts.isFunctionLike(node)) return;
+    if (ts.isForOfStatement(node) && ts.isVariableDeclarationList(node.initializer)) {
+      const pattern = node.initializer.declarations[0]?.name;
+      if (pattern && ts.isArrayBindingPattern(pattern) && ts.isIdentifier(node.expression)) {
+        const table = unwrap(declarations.get(node.expression.text));
+        if (table && ts.isArrayLiteralExpression(table)) return register(node.statement, { pattern, rows: table.elements });
+      }
+    }
+    if (ts.isCallExpression(node) && node.expression.getText(entry) === "program.addCommand") {
+      const arg = node.arguments[0];
+      const index = binding?.pattern.elements.findIndex(e => e.name?.text === arg.getText(entry)) ?? -1;
+      if (index < 0) return addRoot(arg);
+      for (const row of binding.rows) {
+        if (!ts.isArrayLiteralExpression(row) || !row.elements[index])
+          throw new Error(`Unresolved CLI registration: ${row.getText(entry)}`);
+        addRoot(row.elements[index]);
+      }
+      return;
+    }
+    ts.forEachChild(node, child => register(child, binding));
+  };
+  register(entry);
 
   const items = [];
   const visit = (id, prefix, seen) => {
@@ -603,7 +689,7 @@ function zodParams(def, prefix) {
 
 export function extract({ code, cli }) {
   // Every source file that defines a commander Command (commands/, arktscheck/, codelinter/, ...).
-  const cmdFiles = walk(path.join(cli, "packages/cli/src"), (p) => isSrc(p) && /new Command\(/.test(read(p)));
+  const cmdFiles = walk(path.join(cli, "packages/cli/src"), (p) => isSrc(p) && /new Command\(|\bassembleProfilerCommand[<(]/.test(read(p)));
   const manifest = path.join(cli, "packages/cli/skills.manifest.json");
   const engine = path.join(cli, "packages/design2arkts-engine/src");
   const sharedChoices = new Map();
