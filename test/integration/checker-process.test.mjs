@@ -27,6 +27,10 @@ fs.appendFileSync(${JSON.stringify(started)},process.pid+'\\n');
 const modeFile=${JSON.stringify(mode)};
 const startup=fs.readFileSync(modeFile,'utf8');
 require('node:assert/strict').deepEqual(process.argv.slice(2), [${JSON.stringify(loader)}]);
+if(startup==='startup-exit'){
+ fs.writeSync(2,'MODULE_NOT_FOUND private startup material');
+ process.exit(9);
+}
 if(startup!=='silent')console.log(JSON.stringify({ready:true,pid:startup==='foreign'?process.pid+1:process.pid,loader:startup==='wrong-sdk'?'other':process.argv[2]}));
 readline.createInterface({input:process.stdin}).on('line',line=>{
  const request=JSON.parse(line);
@@ -40,9 +44,19 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
  const behavior=fs.readFileSync(modeFile,'utf8');
  if(behavior==='exit'){
   fs.writeFileSync(require('node:path').join(request.scratch,'work'),'pending');
+  fs.writeSync(2,'source text mentions JavaScript heap out of memory');
   process.exit(1);
  }
- if(behavior==='malformed'){console.log(JSON.stringify({id:request.id,result:{summary:{errorCount:0}}}));return}
+ if(behavior==='heap'){
+  fs.writeSync(2,'private project path\\nFATAL ERROR: Ineffective mark-compacts near heap limit Allocation failed - Java');
+  setTimeout(()=>{
+   process.stderr.write('Script heap out of memory\\n'+'sensitive stack frame\\n'.repeat(6000),()=>process.exit(134));
+  },25);
+  return;
+ }
+ if(behavior==='signal'){process.kill(process.pid,'SIGTERM');return}
+ const memory={worker_peak_rss_kib:process.resourceUsage().maxRSS,heap_used_bytes:process.memoryUsage().heapUsed};
+ if(behavior==='malformed'){console.log(JSON.stringify({id:request.id,result:{summary:{errorCount:0}},memory}));return}
  const path=require('node:path'), files=request.files||[];
  const checkedFiles=files.map(file=>path.relative(request.project,file));
  const diag={file:checkedFiles[0],line:1,column:1,severity:'error',message:'fixture diagnostic',rule:'test'};
@@ -57,10 +71,11 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
    result.summary.errorCount++;result.success=false;
  }
  if(behavior==='missing-fixes')delete result.fixed;
- console.log(JSON.stringify({id:request.id,result}));
+ if(behavior==='memory')memory.heap_used_bytes=-1;
+ console.log(JSON.stringify({id:request.id,result,memory}));
 });`);
 await bundleInputScan(work);
-const m = await importFixture(bundle, { stdin: { contents: `export {apiScan,arktsCheck} from './src/domains/code.ts';export {scanInputs} from './src/domains/input-scan.ts';export {closeAllSessions} from './src/core/sessions.ts';export {stopCleanup} from './src/core/artifacts.ts';export {closeDatabase} from './src/core/db.ts';`, resolveDir: process.cwd() },
+const m = await importFixture(bundle, { stdin: { contents: `export {apiScan,arktsCheck,checkerHeapMiB} from './src/domains/code.ts';export {scanInputs} from './src/domains/input-scan.ts';export {closeAllSessions} from './src/core/sessions.ts';export {stopCleanup} from './src/core/artifacts.ts';export {closeDatabase} from './src/core/db.ts';`, resolveDir: process.cwd() },
   plugins: [{ name: "checker-sdk-boundary", setup(b) {
     b.onResolve({ filter: /toolchain\.js$/ }, () => ({ path: "toolchain", namespace: "fixture" }));
     b.onResolve({ filter: /core\/config\.js$/ }, (a) => a.importer.replaceAll("\\", "/").endsWith("/domains/code.ts") ? { path: "config", namespace: "fixture" } : undefined);
@@ -87,7 +102,9 @@ test("API scans remove only their own SDK scratch after success, failure and can
     const arg = (key) => process.argv[process.argv.indexOf(key) + 1];
     const source = arg('--arkTsFiles'), out = arg('--outputPath');
     const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'api-scan-'));
-    fs.writeFileSync(source + '.started', JSON.stringify({ out, scratch }));
+    // The parent starts reading as soon as .started exists.
+    fs.writeFileSync(source + '.tmp', JSON.stringify({ out, scratch }));
+    fs.renameSync(source + '.tmp', source + '.started');
     switch (path.basename(source, '.ets')) {
       case 'empty': fs.writeFileSync(path.join(out, 'result.csv'), ''); break;
       case 'invalid': fs.writeFileSync(path.join(out, 'result.csv'), 'error: scan failed'); break;
@@ -143,12 +160,51 @@ test("warm checker requests release abort listeners after every result", async (
   fs.writeFileSync(mode, "ready");
   const controller = new AbortController();
   for (let i = 0; i < 15; i++) {
-    assert.equal((await m.arktsCheck(project, ["Index.ets"], controller.signal, false, {}, false)).passed, true);
+    const result = await m.arktsCheck(project, ["Index.ets"], controller.signal, false, {}, false);
+    assert.equal(result.passed, true);
+    assert.equal(result.checker.state, i ? "warm" : "cold");
+    assert.ok(result.checker.worker_peak_rss_kib > 0 && result.checker.heap_used_bytes > 0);
     assert.equal(getEventListeners(controller.signal, "abort").length, 0);
   }
   assert.equal(fs.readFileSync(started, "utf8").trim().split("\n").length, 1);
   assert.equal(fs.readFileSync(requests, "utf8").trim().split("\n").length, 15);
   await m.closeAllSessions();
+});
+
+test("checker heap budget respects constrained hosts and caps large hosts", () => {
+  const gib = 1024 ** 3;
+  for (const [total, limit, expected] of [[8, 0, 2048], [12, 0, 3072], [64, 0, 4096], [32, 4, 2048], [32, 2, 1024]])
+    assert.equal(m.checkerHeapMiB(total * gib, limit * gib), expected);
+});
+
+test("checker exits report only bounded fatal evidence and never resubmit work", async (t) => {
+  const cases = [
+    ["startup-exit", "startup", "process_exit", 9, null],
+    ["exit", "check", "process_exit", 1, null],
+    ["heap", "check", "heap_out_of_memory", 134, null],
+  ];
+  if (process.platform !== "win32") cases.push(["signal", "check", "signal", null, "SIGTERM"]);
+  const calls = () => fs.readFileSync(requests, "utf8").split("\n").length - 1;
+  for (const [behavior, stage, reason, code, signal] of cases) {
+    fs.writeFileSync(mode, behavior);
+    const before = calls();
+    try {
+      await assert.rejects(m.arktsCheck(project, ["Index.ets"], t.signal, true), error => {
+        assert.equal(error.code, "CHECK_FAILED");
+        const d = error.details;
+        assert.equal(d.stage, stage);
+        assert.equal(d.reason, reason);
+        assert.equal(d.exit_code, code);
+        assert.equal(d.signal, signal);
+        assert.ok(d.old_space_limit_mib > 0 && d.old_space_limit_mib <= 4096);
+        assert.equal(d.stderr_marker, behavior === "heap" ? "JavaScript heap out of memory" : stage === "startup" ? "MODULE_NOT_FOUND" : undefined);
+        if (behavior === "heap") assert.ok(d.stderr_bytes > 100000);
+        assert.doesNotMatch(JSON.stringify(error), /private|sensitive|source text/);
+        return true;
+      });
+      assert.equal(calls(), before + Number(stage === "check"));
+    } finally { fs.writeFileSync(mode, "ready"); await m.closeAllSessions(); }
+  }
 });
 
 test("closing the checker waits for exit, including when the worker ignores shutdown", { timeout: 10000 }, async () => {
@@ -169,7 +225,7 @@ test("checker exits and malformed results never repeat a fix or certify success"
   const check = () => m.arktsCheck(project, ["Index.ets"], signal, true);
   const calls = () => fs.readFileSync(requests, "utf8").trim().split("\n").length;
   try {
-    for (const failure of ["exit", "malformed", "count", "conflict", "wrong-file", "missing-file", "legacy", "missing-fixes"]) {
+    for (const failure of ["exit", "malformed", "memory", "count", "conflict", "wrong-file", "missing-file", "legacy", "missing-fixes"]) {
       fs.writeFileSync(mode, "ready");
       assert.equal((await check()).passed, true);
       const before = calls();
@@ -237,6 +293,8 @@ test("read-only ArkTS checks reuse only unchanged inputs and give each call its 
   const first = await check(), second = await check();
   assert.equal(first.passed, true);
   assert.equal(second.passed, true);
+  assert.equal(first.checker.state, "cold");
+  assert.deepEqual(second.checker, { state: "cached" });
   assert.notEqual(first.report_artifact, second.report_artifact);
   assert.equal(calls(), offset + 1);
 
@@ -322,4 +380,74 @@ test("an aborted source scan does not block the next worker request", async () =
   controller.abort();
   await cancelled;
   assert.match(await m.scanInputs({ ...request, project }), /^[a-f0-9]{64}$/);
+});
+
+test("actual checker worker preserves multiline SDK diagnostics for cold, incremental, deleted and bulk inputs", async t => {
+  await m.closeAllSessions();
+  const script = path.join(work, "resources/vendor/arkts-check.cjs"), previousWorker = fs.readFileSync(script);
+  const fixture = path.join(work, "sample"), root = path.join(sdk, "default/openharmony");
+  const previousLoader = fs.readFileSync(loader);
+  t.after(async () => {
+    await m.closeAllSessions();
+    fs.writeFileSync(script, previousWorker);
+    fs.writeFileSync(loader, previousLoader);
+  });
+  fs.copyFileSync(path.resolve(import.meta.dirname, "../../resources/vendor/arkts-check.cjs"), script);
+  const write = (file, value) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, value);
+  };
+  write(path.join(root, "package.json"), '{"type":"commonjs"}');
+  write(path.join(root, "ets/oh-uni-package.json"), '{"apiVersion":26,"platformVersion":"26.0.0"}');
+  write(path.join(root, "previewer/common/resources/entry/resources.txt"), "id:1, 'example' 'valid_name'");
+  write(path.resolve(loader, "../../components/image.json"), '{"name":"Image","atomic":true}');
+  write(path.resolve(loader, "../../main.js"), "exports.partialUpdateConfig={};exports.projectConfig={};");
+  write(loader, `
+    const path=require('node:path');
+    exports.etsStandaloneChecker=(files,log)=>{
+      const main=Object.values(files).find(f=>path.basename(f)==='Main.ets');
+      if(!main)throw Error("importer missing from the check");
+      log.error('\\x1b[31mArkTS:ERROR File: '+main+':2:8\\x1b[0m');
+      console.warn('For details about the next message');
+      log.error('Invalid type (fixture-type)');
+      for(let i=0;i<512;i++) log.debug('compiler noise '.repeat(100));
+      log.warn('ArkTS:WARN File: '+main+':3:1\\nCheck this expression');
+    };`);
+  const helper = path.join(fixture, "Helper.ets"), extra = path.join(fixture, "Extra.ets");
+  write(path.join(fixture, "Main.ets"), "import { value } from './Helper'\nconst x = value\nexport const y = 1;");
+  write(helper, "export const value = 1;");
+  write(extra, "export const extra = 2;");
+  let previous;
+  async function check(expectedScope, expectedCount, expectedState) {
+    const scope = await m.scanInputs({ kind: "changed", project: fixture, maxFiles: 200, previous }, t.signal);
+    assert.deepEqual(scope.files, expectedScope);
+    const result = await m.arktsCheck(fixture, scope.files, t.signal, false, { expectedProjectFiles: scope.expectedProjectFiles }, false);
+    assert.equal(result.files, expectedCount);
+    assert.equal(result.checker.state, expectedState);
+    assert.ok(result.checker.worker_peak_rss_kib > 0 && result.checker.heap_used_bytes > 0);
+    assert.deepEqual(result.issues, [
+      { file: "Main.ets", line: 2, column: 8, severity: "error", message: "Invalid type", rule: "fixture-type" },
+      { file: "Main.ets", line: 3, column: 1, severity: "warning", message: "Check this expression", rule: "" },
+    ]);
+    previous = JSON.stringify({ snapshot: scope.snapshot, failing: [] });
+    return scope;
+  }
+  await check(undefined, 3, "cold");
+  write(helper, "export const value = 2;");
+  await check(["Helper.ets", "Main.ets"], 2, "warm");
+  fs.unlinkSync(extra);
+  await check(undefined, 2, "warm");
+  for (let i = 0; i <= 200; i++) write(path.join(fixture, "Item" + i + ".ets"), "export const value = 3;");
+  await check(undefined, 203, "warm");
+  const other = "entry/src/ohosTest/ets/Main.ets";
+  write(path.join(fixture, other), "export const testOnly = true;");
+  const scope = await check(undefined, 203, "warm");
+  assert.deepEqual(scope.source_scope.examples, [other]);
+  assert.equal(scope.source_scope.changed_outside_roots, 1);
+  const wrong = scope.expectedProjectFiles.map(file => file === "Main.ets" ? other : file);
+  await assert.rejects(m.arktsCheck(fixture, undefined, t.signal, false, { expectedProjectFiles: wrong }, false),
+    { code: "CHECK_FAILED", message: "ArkTS checker did not check the requested files" });
+  const explicit = await m.arktsCheck(fixture, [other], t.signal, false, {}, false);
+  assert.equal(explicit.files, 1);
+  assert.equal(explicit.issues[0].file, path.normalize(other), "explicit roots can include a test file");
 });

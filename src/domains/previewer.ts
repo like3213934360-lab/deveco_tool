@@ -40,6 +40,50 @@ function pipe(name: string) {
   return process.platform === "win32" ? "\\\\.\\pipe\\" + name : "/tmp/" + name;
 }
 
+type FrameSize = Pick<Viewport, "width" | "height">;
+export function previewFrameWait(viewport: FrameSize, frame: FrameSize | undefined, quietMs: number) {
+  if (!frame) return "no_frame";
+  if (frame.width !== viewport.width || frame.height !== viewport.height) return "viewport_mismatch";
+  if (!(quietMs >= 150)) return "frame_not_quiet";
+}
+
+export function previewSyncWait(sameFrame: boolean, sameTree: boolean, unverified: string[]) {
+  if (!sameFrame) return "frame_changed";
+  if (!sameTree) return "tree_changed";
+  if (unverified.includes("pending_render")) return "pending_render";
+}
+
+/** One observation includes both inspector receipts. Each new top-level wait gets its own budget. */
+export function previewWait(signal: () => AbortSignal, timeout: (phase: string) => ToolError) {
+  let phase = "start", deadline = Infinity;
+  const check = () => {
+    signal().throwIfAborted();
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) throw timeout(phase);
+    return remaining;
+  };
+  const pause = async (ms: number) => {
+    const stop = signal();
+    try { await delay(Math.min(ms, check()), undefined, { signal: stop }); }
+    catch (error) { stop.throwIfAborted(); throw error; } // Preserve the renderer failure behind AbortError.
+  };
+  const until = async <T>(read: () => T | Promise<T>, description: string) => {
+    const parent = phase, prior = deadline;
+    phase = description;
+    deadline = Math.min(prior, performance.now() + 6000);
+    try {
+      for (;;) {
+        check();
+        const value = await read();
+        check();
+        if (value) return value;
+        await pause(10);
+      }
+    } finally { phase = parent; deadline = prior; }
+  };
+  return { until, pause, check, get phase() { return phase; } };
+}
+
 export async function openPreviewer(file: string, args: string[],
   input: { id: string; device: string; theme: string; viewport: Viewport }, signal: AbortSignal, data?: DataCommand) {
   const started = performance.now();
@@ -49,16 +93,21 @@ export async function openPreviewer(file: string, args: string[],
   const peers = new Set<net.Socket>();
   const failure = new AbortController();
   let stop = AbortSignal.any([failure.signal, signal]);
-  let phase = "start", exception: string | undefined, missing: string | undefined;
-  const details = () => ({ variant: input.id, phase, ...(exception && { exception }), ...(missing && { native_module: missing }) });
+  let exception: string | undefined, missing: string | undefined;
+  const waits = previewWait(() => stop, timeout);
+  const details = () => ({ variant: input.id, phase: waits.phase, ...(exception && { exception }), ...(missing && { native_module: missing }) });
+  const hint = () => missing || exception
+    ? "The reported module or exception is a clue. Isolate the page in SDK Previewer and compare on the intended device before attributing the failure."
+    : undefined;
   const fail = (cause: unknown) => failure.abort(cause instanceof ToolError ? cause :
-    new ToolError("PREVIEW_FAILED", cause instanceof Error ? cause.message : String(cause), details(),
-      missing ? "The SDK Previewer reported a missing native module. Check this page on a matching device." : undefined));
+    new ToolError("PREVIEW_FAILED", cause instanceof Error ? cause.message : String(cause), details(), hint()));
   let command: net.Socket | undefined, images: WebSocket | undefined;
   let frame: ReturnType<typeof previewFrame> | undefined, changed = 0;
   let pending: string | undefined, tree: string | undefined;
   let ready = false;
   let announced = false, listening = false;
+  let viewport = input.viewport, syncWait: ReturnType<typeof previewSyncWait>, frameCount = 0;
+  const frameWait = () => previewFrameWait(viewport, frame, performance.now() - changed);
   const receive = (text: string) => {
     const message = JSON.parse(text);
     if (message.MessageType === "imageWebsocket") {
@@ -92,34 +141,31 @@ export async function openPreviewer(file: string, args: string[],
       });
     });
   }
-  // A command receipt does not prove that a new frame has arrived. Ignore transient resize frames.
-  const until = async <T>(read: () => T | Promise<T>, description: string) => {
-    phase = description;
-    const start = performance.now();
-    for (;;) {
-      stop.throwIfAborted();
-      invariant(performance.now() - start < 6000, "PREVIEW_TIMEOUT", "No " + description + " within 6 seconds", { ...details(), announced, listening });
-      const value = await read();
-      stop.throwIfAborted();
-      if (value) return value;
-      await delay(10);
-    }
-  };
+  function timeout(description: string) {
+    const reason = !announced ? "endpoint_not_announced" : !listening ? "listener_not_ready"
+      : pending || description.endsWith(" receipt") ? "command_receipt"
+      : data && !ready && description === "component data acknowledgement" ? "component_acknowledgement"
+      : frameWait() ?? syncWait ?? "observation_pending";
+    return new ToolError("PREVIEW_TIMEOUT", "No " + description + " within 6 seconds",
+      { ...details(), reason, announced, listening, pending, viewport, session_frames: frameCount,
+        ...(frame && { frame: { width: frame.width, height: frame.height, quiet_ms: Math.floor(performance.now() - changed) } }) }, hint());
+  }
+  const { until } = waits;
   const send = async (name: string, params: Record<string, unknown> = {}) => {
-    stop.throwIfAborted();
+    waits.check();
     invariant(command?.writable, "PREVIEW_FAILED", "Previewer command socket unavailable");
     pending = name;
     command.write(JSON.stringify({ version: "1.0.1", type: name === "ResolutionSwitch" ? "set" : "action", command: name, args: params }) + "\0");
     await until(() => !pending, name + " receipt");
   };
-  let viewport = input.viewport;
   let previous: Buffer | undefined, lastId: string | undefined;
   function lastImage() {
     invariant(previous && lastId, "EVIDENCE_MISSING", "No saved final preview image");
     return { id: lastId, digest: sha256(previous) };
   }
-  const settled = () => !!frame && frame.width === viewport.width && frame.height === viewport.height && performance.now() - changed >= 150;
+  const settled = () => !frameWait();
   const observe = (op: string) => {
+    syncWait = undefined;
     return until(async () => {
       if (!settled()) return;
       // The SDK also pushes unsolicited trees without request ids. Require two matching
@@ -128,15 +174,16 @@ export async function openPreviewer(file: string, args: string[],
       await send("inspector");
       const first = tree;
       await send("inspector");
-      const synchronized = stamp === changed && first === tree && settled();
+      const sameFrame = stamp === changed && settled(), sameTree = first === tree;
       let root: unknown;
       try { root = JSON.parse(tree!); }
       catch { throw new ToolError("PREVIEW_TREE_INVALID", "Invalid inspector JSON"); }
       tree = undefined;
-      const layout = checkPreviewLayout(root, viewport, synchronized);
+      const layout = checkPreviewLayout(root, viewport, sameFrame && sameTree);
       // A virtualized list can still be laying out rows after the image stops changing.
-      if (!synchronized || layout.unverified.includes("pending_render")) {
-        await delay(80);
+      syncWait = previewSyncWait(sameFrame, sameTree, layout.unverified);
+      if (syncWait) {
+        await waits.pause(80);
         return;
       }
       return { captured, layout, root, stamp };
@@ -231,11 +278,11 @@ export async function openPreviewer(file: string, args: string[],
         if (!data) {
           for (const match of part.matchAll(/(?:Throw error: |TypeError: )(Cannot read property [\w$]{1,100} of (?:undefined|null)|undefined is not callable|[\w$]{1,100} is not a function)/g))
             exception = match[1];
-          const native = /load \.\/module\/[\w./-]*\/([\w-]+)\.abc failed/.exec(part);
+          const native = /load \.\/module\/[\w./-]*\/([\w-]{1,100})\.abc failed/.exec(part);
           if (native) missing = native[1];
         }
-        const error = /\[FATAL\]|\[Engine Log\]Error message:[^\n]*/.exec(part);
-        if (error) fail(data ? "Preview component failed while using temporary data" : error[0].slice(0, 300));
+        if (/\[FATAL\]|\[Engine Log\]Error message:/.test(part))
+          fail(data ? "Preview component failed while using temporary data" : "SDK Previewer reported an engine error");
         if (part.includes("MCP_PREVIEW_DATA_READY")) ready = true;
         if (part.includes("Engine Websocket protocol init")) listening = true;
         tail = part.slice(-240);
@@ -249,6 +296,7 @@ export async function openPreviewer(file: string, args: string[],
       try {
         invariant(binary && Buffer.isBuffer(raw), "PREVIEW_FRAME_INVALID", "Expected a binary preview frame");
         const next = previewFrame(raw);
+        frameCount++;
         if (!frame || !frame.jpeg.equals(next.jpeg)) changed = performance.now();
         frame = next;
       } catch (error) { fail(error); }

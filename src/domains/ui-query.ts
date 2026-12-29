@@ -8,6 +8,13 @@ import type { Selector, UiNode } from "./ui.js";
 const query = new vm.Script("run()", { filename: "ui-selector" });
 const stringFields = new Set(["text", "description", "id", "key", "type", "bundle", "window", "page"]);
 
+/** Binding a contradictory selector would let a hidden assertion pass vacuously. */
+export function matchesBundle(selector: Selector, bundle: string) {
+  if (selector.bundle !== undefined && selector.bundle !== bundle) return false;
+  const pattern = selector.regex?.bundle;
+  return pattern === undefined || bounded(() => new RegExp(pattern, selector.regex_flags ?? "iu").test(bundle));
+}
+
 export function validateSelector(selector: Selector) {
   const parsed = selectorSchema.safeParse(selector);
   invariant(parsed.success, "INVALID_INPUT", "Invalid UI selector", { issues: parsed.error?.issues });

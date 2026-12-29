@@ -24,7 +24,7 @@ port.on("message", ({ id, input, cancel }: { id: number; input: InputScan; cance
       }
     }
     const snapshot = analysisInputs(input.project, input.selection, input.sdk, false, check);
-    return input.kind === "changed" ? comparePreflight(input.project, snapshot, input.previous, input.maxFiles, check) : sourceIdentity(snapshot);
+    return input.kind === "changed" ? comparePreflight(input.project, snapshot, input.previous, input.maxFiles, check, input.selection) : sourceIdentity(snapshot);
   };
   try {
     const value = scan();

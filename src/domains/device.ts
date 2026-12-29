@@ -142,7 +142,7 @@ export async function deviceInfo(target: string, signal?: AbortSignal, display?:
 
 /* ------------------------------ install / launch ------------------------------ */
 
-interface InstallOptions { user?: number; install_timeout?: number }
+interface InstallOptions { user?: number; install_timeout?: number; bundle?: string }
 export function validatePackages(packages: string[], options: InstallOptions = {}) {
   invariant(packages.length > 0, "INVALID_INPUT", "No packages to install");
   invariant(options.install_timeout === undefined || Number.isInteger(options.install_timeout) && options.install_timeout >= 180 && options.install_timeout <= 600, "INVALID_INPUT", "bm install wait must be 180..600 seconds");
@@ -156,7 +156,7 @@ export async function install(target: string, packages: string[], signal: AbortS
   validatePackages(packages, options);
   if (packages.length === 1 && options.user === undefined && options.install_timeout === undefined) {
     const result = await hdc(["-t", target, "install", ...(replace ? ["-r"] : []), packages[0]!], signal, 300000, true);
-    confirmInstall(result);
+    confirmInstall(result, target, packages, options.bundle);
     return { installed: packages.map((p) => path.basename(p)), method: "hdc install" };
   }
   // Multi-HAP/HSP apps must be installed atomically in one bm call.
@@ -171,7 +171,7 @@ export async function install(target: string, packages: string[], signal: AbortS
     }
     const result = await shell(target, ["bm", "install", "-p", dir, ...(replace ? ["-r"] : []),
       ...(options.user !== undefined ? ["-u", String(options.user)] : []), ...(options.install_timeout !== undefined ? ["-w", String(options.install_timeout)] : [])], signal, Math.max(300000, (options.install_timeout ?? 0) * 1000 + 10000));
-    confirmInstall(result);
+    confirmInstall(result, target, packages, options.bundle);
     return { installed: packages.map((p) => path.basename(p)), user: options.user, method: "bm install" };
   } catch (error) { failure = error; throw error;
   } finally {
@@ -182,20 +182,34 @@ export async function install(target: string, packages: string[], signal: AbortS
 
 const installHints: [RegExp, string][] = [
   [/9568265|install param error/i, "Use files for HAPs and intra-app HSPs from one app together. Inter-app HSP installation is not supported for third-party applications."],
-  [/9568322|signature.*(verif|invalid)|no signature/i, "Package is unsigned or the signature does not match this device. Configure signing (sign action=auto) or use an emulator."],
-  [/sign info inconsistent/i, "The installed copy of this app was signed with a different certificate (e.g. before the debug certificate was renewed). Reinstall with run uninstall_first=true — this deletes the app's data on the device, so confirm with the user first."],
-  [/9568332|version.*(downgrade|lower)/i, "Installed version is newer. Reinstall with run uninstall_first=true, or increase versionCode."],
+  [/sign info inconsistent/i, "Compare the installed and incoming signing identities. Preserve app data. Uninstalling requires explicit authorization."],
+  [/9568332|version.*(downgrade|lower)/i, "Check the installed version and incoming versionCode. Preserve app data. Uninstalling requires explicit authorization."],
   [/9568289|9568297|incompatible|apiVersion|compatible|older sdk version/i, "Device API level is lower than the app's compatibleSdkVersion. Lower compatibleSdkVersion (project create compatible_api) or use a newer device image (doctor shows the compatibility check)."],
   [/9568305|dependent module does not exist|HSP/i, "A shared module (HSP) the app depends on is missing. Build and install it together (run action=deploy installs all packages)."],
   [/9568278|bundleName.*(different|inconsistent)/i, "Packages have different bundle names; install packages from one app together."],
 ];
 const packageFailure = /\[fail\]|\bfailed\b|\berror:|permission denied/i;
-function confirmInstall(result: RunResult) {
+const signingFailure = /\b(?:invalid|missing|no)\s+signature\b|\bsignature\s+(?:(?:verif\w*|check)\s+)?(?:is\s+)?(?:invalid|missing|not\s+(?:found|trusted)|fail\w*)\b/i;
+function confirmInstall(result: RunResult, target: string, packages: string[], bundle?: string) {
   const text = (result.stdout + "\n" + result.stderr).trim();
   invariant(text && !result.truncated, "INSTALL_FAILED", "No complete installation receipt",
     { outcome: "unknown", exit_code: result.code }, "Check the installed package on the selected device before another install");
-  if (result.code === 0 && /\binstall bundle successfully\b/i.test(text) && !packageFailure.test(text)) return;
-  const code = /code:?\s*(\d{7,8})/i.exec(text)?.[1] ?? /error:?\s*(\d{7,8})/i.exec(text)?.[1];
+  // A success line and unrelated codes can precede a signing rejection on stderr.
+  let code: string | undefined;
+  for (const match of text.matchAll(/\b(?:error[ _-]?code|code|error)\b["']?\s*[:=]?\s*["']?(\d{7,8})\b/gi)) {
+    code ??= match[1];
+    if (match[1] === "9568322") { code = match[1]; break; }
+  }
+  const success = /\binstall bundle successfully\b/i.test(text);
+  if (code === "9568322" || signingFailure.test(text)) {
+    // A rejection cannot establish which package or signing condition caused it.
+    const next = { tool: "sign", action: "verify", file: packages[0], target, ...(bundle && { bundle }) };
+    throw new ToolError("INSTALL_FAILED", "Device reported a signing failure" + (code ? " (" + code + ")" : ""),
+      { outcome: success ? "unknown" : "rejected", device_code: code, exit_code: result.code, next,
+        ...(packages.length > 1 && { remaining_packages: packages.slice(1) }) },
+      "Verify each package on this same target before retrying. Compare bundle, profile validity and debug device membership. Do not switch devices, uninstall or replace signing automatically.");
+  }
+  if (result.code === 0 && success && !packageFailure.test(text)) return;
   const hint = installHints.find(([pattern]) => pattern.test(text))?.[1];
   throw new ToolError("INSTALL_FAILED", `Install failed${code ? ` (${code})` : ""}`, { output: clip(text.trim(), 1500) }, hint);
 }
@@ -366,7 +380,6 @@ export async function launchAndCheck(target: string, bundle: string, ability: st
   observeMs = 3000, want?: Parameters<typeof wantArgs>[0], prior?: { names: string[]; source: string }) {
   const before = prior ?? await scanFaultlogs(target, signal);
   await launch(target, bundle, ability, module, signal, { restart: true, want });
-  (await import("./repeat.js")).noteLaunch(target);
   await delay(observeMs, undefined, { signal });
   // One post-launch sample, after the full observation interval. Keep the PID exit code separate.
   const sample = await shell(target, [
@@ -390,6 +403,9 @@ export async function launchAndCheck(target: string, bundle: string, ability: st
   const overlap = blank?.blank ? undefined : layout;
   const smoke = crashes.length ? "FAIL_CRASH" : !after ? "FAIL_NO_PROCESS" : blank?.blank ? "FAIL_BLANK" :
     overlap?.status === "failed" ? "FAIL_UI_OVERLAP" : !blank || overlap?.status !== "passed" ? "INCONCLUSIVE" : "PASS";
+  const paths = await import("./repeat.js");
+  if (!want && !smoke.startsWith("FAIL_")) paths.noteLaunch(target, bundle);
+  else paths.breakPath(target);
   return {
     started: ok, pid: after, crashed: crashes.length > 0, new_crash_logs: crashes, smoke,
     ...(blank ? { screen_uniformity: blank.uniform } : {}),

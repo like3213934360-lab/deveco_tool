@@ -1,6 +1,8 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
+import { assetRoot } from "../core/config.js";
 import { kvGet, kvSet } from "../core/db.js";
 import { readJson5, sha256 } from "../core/files.js";
 import type { Toolchain } from "../core/toolchain.js";
@@ -42,20 +44,25 @@ const resourcePath = /(?:^|\/)(?:src\/main|AppScope)\/resources(?:\/|$)/;
 /** Deliberate cache limits. I/O and parsing failures still abort the scan. */
 export class UncacheableInputs extends Error {}
 
-/** Source, module and package inputs to the checker. Generated profiles participate only in result reuse. */
-export function analysisInputs(root: string, selection: AnalysisSelection = {}, sdk?: Toolchain, reuse = false, check?: () => void): SourceSnapshot {
-  const result: SourceSnapshot = Object.create(null);
-  const buffer = Buffer.allocUnsafe(64 * 1024), base = path.resolve(root);
+function projectSelection(base: string, selection: AnalysisSelection) {
   const profileFile = path.join(base, "build-profile.json5");
   const profile = fs.existsSync(profileFile) ? readJson5(profileFile) as {
     app?: { products?: { name: string }[] };
     modules?: { name: string; srcPath: string; targets?: { name: string; applyToProducts?: string[] }[] }[];
   } : undefined;
   const product = selection.product ?? (profile?.app?.products?.find((p) => p.name === "default") ?? profile?.app?.products?.[0])?.name ?? "default";
+  return { product, modules: profile?.modules ?? [] };
+}
+
+/** Source, module and package inputs to the checker. Generated profiles participate only in result reuse. */
+export function analysisInputs(root: string, selection: AnalysisSelection = {}, sdk?: Toolchain, reuse = false, check?: () => void): SourceSnapshot {
+  const result: SourceSnapshot = Object.create(null);
+  const buffer = Buffer.allocUnsafe(64 * 1024), base = path.resolve(root);
+  const { product, modules } = projectSelection(base, selection);
   const targets = Object.entries(selection.targets ?? {}).sort(([a], [b]) => a.localeCompare(b));
   const relevantFiles = new Set<string>([base]);
   const generatedFiles: string[] = [];
-  for (const module of profile?.modules ?? []) {
+  for (const module of modules) {
     if (typeof module.srcPath !== "string") continue;
     const moduleRoot = path.resolve(base, module.srcPath);
     relevantFiles.add(moduleRoot);
@@ -64,7 +71,8 @@ export function analysisInputs(root: string, selection: AnalysisSelection = {}, 
     if (reuse && target) generatedFiles.push(path.join(moduleRoot, "build", product, "generated", "profile", target, "BuildProfile.ets"));
   }
   const stack = [...relevantFiles];
-  const scope = JSON.stringify([product, selection.modules?.slice().sort() ?? null, targets, sdk?.sdk, sdk?.version, sdk?.components.etsLoader]);
+  // Old baselines could include explicit checks of non-project roots. Re-establish them once.
+  const scope = JSON.stringify(["project-roots", product, selection.modules?.slice().sort() ?? null, targets, sdk?.sdk, sdk?.version, sdk?.components.etsLoader]);
   result[""] = sha256(scope);
   const relative = (file: string) => path.relative(base, file).replaceAll("\\", "/");
   const seen = new Set<string>(), visited = new Set<string>();
@@ -167,19 +175,54 @@ export async function changedSources(root: string, maxFiles = 200, selection?: A
   return scanInputs({ kind: "changed", project: root, previous: await kvGet(key(root)), maxFiles, selection, sdk }, signal);
 }
 
-export function comparePreflight(root: string, snapshot: SourceSnapshot, raw: string | undefined, maxFiles: number, check?: () => void) {
-  if (raw === undefined) return { files: undefined, snapshot };
+function previousInputs(raw: string) {
   const previous = JSON.parse(raw) as { snapshot: SourceSnapshot; failing: string[] };
   if (!previous?.snapshot || typeof previous.snapshot !== "object" || Array.isArray(previous.snapshot)
     || Object.values(previous.snapshot).some((value) => typeof value !== "string")
     || !Array.isArray(previous.failing) || previous.failing.some((file) => typeof file !== "string")) {
     throw new Error("Invalid ArkTS preflight baseline");
   }
-  const changed = [...new Set([...diffSources(previous.snapshot, snapshot), ...previous.failing])];
-  if (changed.length > maxFiles || changed.some((file) => !Object.hasOwn(snapshot, file) || !trackedSource(file))) return { files: undefined, snapshot };
-  // A changed export breaks its importers although they did not change: check those too.
-  const importers = importersOf(root, changed, Object.keys(snapshot).filter(trackedSource), 50, check);
-  return { files: [...new Set([...changed, ...importers])].sort(), snapshot, ...(importers.length ? { importers: importers.length } : {}) };
+  return previous;
+}
+
+/** Use the checker's own traversal and product exclusions. A hashed dependency
+ * (test, tooling, metadata, etc.) is not automatically a production input root. */
+function projectSources(base: string, selection: AnalysisSelection, check?: () => void) {
+  const { product, modules } = projectSelection(base, selection);
+  const checker = createRequire(import.meta.url)(path.join(assetRoot, "resources/vendor/arkts-check.cjs"));
+  const selected: { modules: { root: string }[]; excluded: Set<string> } = checker.selectModules(base, modules, product, selection.targets);
+  const dirs = [base, ...selected.modules.map(m => m.root)];
+  const files: string[] = checker.collectProjectEtsFiles(dirs, selected.excluded, undefined, check);
+  return new Set(files.map(file => path.relative(base, file).replaceAll("\\", "/")));
+}
+
+export function comparePreflight(root: string, snapshot: SourceSnapshot, raw: string | undefined, maxFiles: number,
+  check?: () => void, selection: AnalysisSelection = {}) {
+  const previous = raw === undefined ? undefined : previousInputs(raw);
+  const changes = previous ? diffSources(previous.snapshot, snapshot) : [];
+  const roots = projectSources(path.resolve(root), selection, check);
+  // Sibling module paths start with "../". Strip it only for source classification.
+  const outside = (file: string) => !roots.has(file) && trackedSource(file.replace(/^(?:\.\.\/)+/, ""));
+  const otherSources = Object.keys(snapshot).filter(outside);
+  const otherChanges = changes.filter(file => Object.hasOwn(snapshot, file) && outside(file));
+  const source_scope = {
+    project_roots: roots.size, outside_roots: otherSources.length, changed_outside_roots: otherChanges.length,
+    ...(otherSources.length && { examples: (otherChanges.length ? otherChanges : otherSources).slice(0, 3) }),
+    note: "Project roots cover src/main/ets and project/module top-level sources. Other inputs can be dependencies. Use code check files for explicit roots or project test for tests.",
+  };
+  const project = () => ({ files: undefined, snapshot, source_scope, expectedProjectFiles: [...roots] });
+  if (!previous) return project();
+  const changed = [...new Set([...changes, ...previous.failing])];
+  // Keep external modules in whole-project checks. The relative-import scan
+  // below does not see a consumer importing a sibling HAR by its package name.
+  if (changed.length > maxFiles || changed.some(file => !Object.hasOwn(snapshot, file) || !trackedSource(file) || !roots.has(file))) return project();
+  // A changed export can break unchanged importers. Probe one past the shared
+  // budget so an oversized set gets a full check instead of a truncated prefix.
+  const remaining = maxFiles - changed.length;
+  const importers = importersOf(root, changed, [...roots], remaining + 1, check);
+  if (importers.length > remaining) return project();
+  return { files: [...new Set([...changed, ...importers])].sort(), snapshot, source_scope, expectedProjectFiles: undefined,
+    ...(importers.length ? { importers: importers.length } : {}) };
 }
 
 /**
@@ -206,7 +249,7 @@ export function importersOf(root: string, changed: string[], all: string[], limi
   return out;
 }
 
-/** Keep the full snapshot to detect deletions, and recheck files with unresolved errors. */
+/** Retain input identity (including dependencies), never a claim of per-file coverage. */
 export async function rememberSources(root: string, snapshot: SourceSnapshot, failing: string[] = []) {
   await kvSet(key(root), JSON.stringify({ snapshot, failing: [...new Set(failing.map((file) => file.replaceAll("\\", "/")))] }));
 }

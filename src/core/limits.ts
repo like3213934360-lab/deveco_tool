@@ -1,5 +1,11 @@
 /** Shared wait/timeout limits and build metadata kept dependency-free so server startup never loads zod or json5 eagerly. */
 export const MAX_WAIT_MS = 55000;
+/** Keep a cold video start in one call. A second model turn may invalidate the frame. */
+export const FRAME_WAIT_MS = 20000;
+/** Long poll within the host timeout. A finished job returns immediately. */
+export function jobWaitHint(job_id: string) {
+  return { tool: "job", action: "wait", job_id, wait: 45000 } as const;
+}
 /** Budget of one synchronous UI call (assert, act steps): MAX_WAIT_MS minus room for the final dump/response. */
 export const SYNC_WAIT_MS = MAX_WAIT_MS - 3000;
 

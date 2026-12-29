@@ -82,7 +82,6 @@ export class VideoStream {
   private readonly channel: ClientHttp2Session;
   private closing = false;
   private failed = false;
-  private reply?: number;
   constructor(port: number, private readonly failure: (error: unknown) => void) {
     this.channel = connect(`http://127.0.0.1:${port}`);
     this.channel.on("error", e => this.fail(e));
@@ -97,10 +96,11 @@ export class VideoStream {
   }
 
   private call(method: "onStart" | "onEnd" | "onRequestIDRFrame", accept?: (packet: VideoPacket) => void) {
-    return new Promise<void>((resolve, reject) => {
+    return new Promise<number>((resolve, reject) => {
       const stream = this.channel.request({ ":method": "POST", ":path": "/ScrcpyService/" + method,
         "content-type": "application/grpc", te: "trailers" });
-      let status: string | string[] | undefined, ok = false, received = false;
+      // Concurrent keyframe requests can receive their trailers in any order.
+      let status: string | string[] | undefined, ok = false, received = false, reply = 0;
       const read = records(body => {
         if (accept) accept(videoPacket(body));
         // The reply integer varies even on success. Preserve it as telemetry only.
@@ -108,7 +108,7 @@ export class VideoStream {
         else fields(body, (id, value) => {
           invariant(id === 1 && typeof value === "number" && value <= 0x7fffffff,
             invalid, `HOScrcpy rejected ${method}`, { result: typeof value === "number" ? value : undefined });
-          this.reply = value;
+          reply = value;
         });
         received = true;
       });
@@ -121,7 +121,7 @@ export class VideoStream {
       });
       stream.once("error", reject);
       stream.once("close", () => {
-        if (ok && received && read.complete() && status === "0") resolve();
+        if (ok && received && read.complete() && status === "0") resolve(reply);
         else reject(new ToolError("UI_VIDEO_LOST", `Incomplete HOScrcpy ${method}`, { status }));
       });
       stream.end(Buffer.alloc(5));
@@ -131,7 +131,7 @@ export class VideoStream {
   start(accept: (packet: VideoPacket) => void) {
     void this.call("onStart", accept).then(() => this.fail(new ToolError("UI_VIDEO_LOST", "Video ended")), e => this.fail(e));
   }
-  async requestKey() { this.reply = undefined; await this.call("onRequestIDRFrame"); return this.reply ?? 0; }
+  requestKey() { return this.call("onRequestIDRFrame"); }
   async close() {
     this.closing = true;
     try { if (!this.channel.destroyed && !this.failed) await this.call("onEnd"); }

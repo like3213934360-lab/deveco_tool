@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { after, test } from "node:test";
 import { pathToFileURL } from "node:url";
+import { gzipSync } from "node:zlib";
 import { importFixture } from "../support/bundle.mjs";
 import { workspace } from "../support/workspace.mjs";
 
@@ -13,17 +14,33 @@ const bundle = path.join(out, "flows.mjs");
 const flows = await importFixture(bundle, {
   stdin: { contents: `
     export * from "./src/domains/flows.ts";
-    export { closeDatabase, kvGet, kvSet } from "./src/core/db.ts";
+    export { device } from "flow:device";
+    export { closeDatabase, database, kvGet, kvSet } from "./src/core/db.ts";
+    export { resumeJob } from "./src/core/jobs.ts";
     export { stopCleanup } from "./src/core/artifacts.ts";
     export { closeCoordination, resourceStatus } from "./src/core/coordination.ts";
     export { withOperation } from "./src/core/operations.ts";
-    export { invokeTool } from "./src/server.ts";
+    export { invokeTool, actionReceipt } from "./src/server.ts";
   `, resolveDir: process.cwd() },
   plugins: [{ name: "offline-target", setup(build) {
+    const device = { path: "target", namespace: "offline" };
+    build.onResolve({ filter: /^flow:device$/ }, () => device);
     build.onResolve({ filter: /\/device\.js$/ }, ({ importer }) =>
-      path.basename(importer) === "operations.ts" ? { path: "target", namespace: "offline" } : undefined);
+      ["operations.ts", "jobs.ts", "flows.ts", "ui-control.ts", "ui-agent.ts", "ui.ts", "device-resources.ts"]
+        .includes(path.basename(importer)) ? device : undefined);
     build.onLoad({ filter: /.*/, namespace: "offline" }, () => ({
-      contents: 'export function resolveTarget(target) { if (!target) throw Error("Unexpected device lookup"); return target; }',
+      contents: `
+        import { AsyncLocalStorage } from "node:async_hooks";
+        export const device = {}, claimedDevice = new AsyncLocalStorage();
+        export function resolveTarget(target) { if (!target) throw Error("Unexpected device lookup"); return target; }
+        export function deviceInfo(target) { return { target, device_type: "phone", model: "test", screen: { width: 400, height: 800 } }; }
+        export const hdc = () => { throw Error("Unexpected HDC call"); }, launch = hdc, deviceScreen = hdc;
+        export const shell = (target, args, signal) => device.shell(args.join(" "), signal);
+        export const uninstall = () => device.effects.push("uninstall"), installStamp = () => "1:2";
+        export function install() { device.effects.push("install"); return { installed: ["entry.hap"] }; }
+        export function launchAndCheck() { device.effects.push("launch"); return { started: true }; }
+        export const requireLaunch = result => result;
+      `,
     }));
   } }],
 });
@@ -45,6 +62,331 @@ const loginFlow = {
   ],
   assert: { visible: { text: "首页", text_match: "contains" }, timeoutMs: 5000 },
 };
+
+test("read-only migration distinguishes rename candidates from lost constraints without revealing input", async () => {
+  const project = fs.mkdtempSync(path.join(out, "migration-"));
+  const file = path.join(project, ".arkpilot/flows/login-flow.json");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const examine = async (version, selector) => {
+    const data = JSON.stringify({ ...loginFlow, version,
+      steps: [{ id: "old", action: "input", value: "sensitive-input", selector }],
+      assert: { visible: { text: "Done", textMode: "exact" } } });
+    fs.writeFileSync(file, data);
+    const result = await flows.checkFlows(project, { id: loginFlow.id }, AbortSignal.timeout(3000));
+    assert.equal(result.invalid, 1);
+    assert.doesNotMatch(JSON.stringify(result), /sensitive-input/);
+    assert.equal(fs.readFileSync(file, "utf8"), data);
+    assert.throws(() => flows.readFlow(project, loginFlow.id), { code: "FLOW_INVALID" });
+    return result.flows[0].error.details.migration;
+  };
+  const proposal = await examine(1, { node_id: "a", clickableOnly: true, bundle_name: "app" });
+  assert.equal(proposal.written, false);
+  assert.equal(proposal.schema_valid_after_changes, true);
+  assert.deepEqual(proposal.fields, { textMode: "text_match", node_id: "id", bundle_name: "bundle", clickableOnly: "clickable" });
+  for (const [field, selector] of [
+    ["textMode", { text: "go", textMode: "exact", text_match: "contains" }],
+    ["clickableOnly", { clickableOnly: false }], ["displayId", { displayId: 0 }], ["limit", { limit: 1 }],
+    ["onScreenOnly", { onScreenOnly: true }], ["bundle_name", { bundle_name: "old", bundle: "new" }],
+  ]) {
+    const blocked = await examine(2, selector);
+    assert.equal(blocked.schema_valid_after_changes, false);
+    assert.ok(blocked.review.includes(field));
+  }
+  assert.equal(await examine(3, { text: "go" }), undefined);
+});
+
+test("a reviewed deployment cannot use a different app, entry, variables or edited path", async () => {
+  const project = fs.mkdtempSync(path.join(out, "bound-"));
+  const { id, app } = loginFlow;
+  await flows.writeFlow(project, loginFlow);
+  const values = { user: "name", password: "private-value" };
+  const revision = flows.prepareReplay(project, id, values);
+  assert.equal(flows.prepareReplay(project, id, values, app, revision), revision);
+  for (const field of Object.keys(app))
+    assert.throws(() => flows.prepareReplay(project, id, values, { ...app, [field]: "other" }, revision), { code: "CONFLICT" });
+  assert.throws(() => flows.prepareReplay(project, id, {}, app, revision), { code: "INVALID_INPUT" });
+  await flows.writeFlow(project, { ...loginFlow, name: "edited while building" });
+  assert.throws(() => flows.prepareReplay(project, id, values, app, revision), { code: "CONFLICT" });
+  await assert.rejects(flows.replayFlow(project, id, "no-device", values, { attach: true, expectedHash: revision },
+    AbortSignal.timeout(500), () => assert.fail("no action expected")), { code: "CONFLICT" });
+  const hidden = { key: "Login", regex: { bundle: "^COM[.]EXAMPLE[.]APP$" } };
+  await flows.writeFlow(project, { ...loginFlow, assert: { hidden } });
+  assert.ok(flows.prepareReplay(project, id, values, app), "default regex flags ignore case");
+  await flows.writeFlow(project, { ...loginFlow, assert: { hidden: { ...hidden, regex_flags: "u" } } });
+  assert.throws(() => flows.prepareReplay(project, id, values, app), { code: "CONFLICT" });
+});
+
+// Exercise the job runner, session ownership, tap and assertion paths with a single offline display.
+async function tapFlow(goal) {
+  const project = fs.mkdtempSync(path.join(out, "tap-"));
+  const write = (file, value) => {
+    const dest = path.join(project, file);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.writeFileSync(dest, JSON.stringify(value));
+  };
+  const { app } = loginFlow;
+  write("build-profile.json5", { app: { products: [{ name: "default" }] }, modules: [{ name: "entry", srcPath: "entry" }] });
+  write("AppScope/app.json5", { app: { bundleName: app.bundleName } });
+  write("entry/src/main/module.json5", { module: { name: "entry", type: "entry", abilities: [{ name: app.ability }] } });
+  write("entry/build/default/outputs/default/entry-signed.hap", {});
+  const id = "tap";
+  await flows.writeFlow(project, { version: 2, app, id, name: id, start: { mode: "attach" },
+    steps: [{ id, action: "tap", selector: { key: "Go" } }], assert: { visible: { key: goal }, timeoutMs: 10000 } });
+  const state = { taps: 0, shots: 0, waiting: Promise.withResolvers(), bundle: app.bundleName };
+  flows.device.effects = [];
+  flows.device.shell = (command, signal) => {
+    const ok = stdout => ({ code: 0, stdout, stderr: "" });
+    if (command.startsWith("ln -sT ")) return ok("CLAIMED");
+    if (command.includes("echo RELEASED")) {
+      if (state.release) {
+        state.waiting.resolve();
+        return state.release.promise.then(() => ok("RELEASED"));
+      }
+      return ok(state.failRelease ? "UNCONFIRMED" : "RELEASED");
+    }
+    if (command.includes("snapshot_display")) { state.shots++; return ok("CAPTURE_UNAVAILABLE"); }
+    if (command.startsWith("rm ")) return ok("");
+    assert.match(command, /dumpLayout/);
+    const click = command.includes("uiInput click");
+    if (click) state.taps++;
+    signal?.throwIfAborted();
+    if (click && state.holdAck) {
+      state.waiting.resolve();
+      return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+    }
+    if (state.taps && !click && !state.release) state.waiting.resolve();
+    const layout = Buffer.from(JSON.stringify({ attributes: { bundleName: state.bundle, type: "Button",
+      focused: true, windowId: "1", bounds: "[0,0][400,800]", key: state.taps ? "Done" : "Go", text: "private-screen" } }));
+    return ok((click ? "INPUT_DONE\n" : "") + "LAYOUT_BYTES " + layout.length + "\n" + gzipSync(layout).toString("base64") + "\nLAYOUT_DONE");
+  };
+  return { project, id, state, write };
+}
+
+test("resumed smart deployment rechecks the saved selection before each effect and keeps assertions on the launched app", async () => {
+  const { project, id, state, write } = await tapFlow("Done");
+  const signal = AbortSignal.timeout(5000);
+  const crossApp = { project, target: "test", smart: "auto", assert: { hidden: { key: "Go", regex: { bundle: "^other[.]app$" } } } };
+  const conflict = await flows.invokeTool("run", { action: "deploy", ...crossApp, wait: 2000 }, signal);
+  assert.equal(conflict.error?.code, "CONFLICT");
+  assert.deepEqual(flows.device.effects, [], "reject contradictory app assertions before installing");
+  const deployed = await flows.invokeTool("run", { action: "deploy", target: "test", project, smart: "auto",
+    then_flow: id, wait: 3000 }, signal);
+  assert.equal(deployed.status, "succeeded", JSON.stringify(deployed));
+  assert.deepEqual(flows.device.effects, ["install", "launch"]);
+  flows.device.effects.length = 0;
+  const db = await flows.database();
+  const row = db.prepare("SELECT input,outputs FROM jobs WHERE id=?").get(deployed.job_id);
+  const input = JSON.parse(row.input), { target, select, install, launch } = JSON.parse(row.outputs);
+  assert.equal(select.bundleName, loginFlow.app.bundleName);
+  const resume = async (name, request, completed, step, code) => {
+    const job_id = "j_drift_" + name;
+    db.prepare("INSERT INTO jobs(id,kind,status,input,outputs,created,updated) VALUES(?,'deploy','interrupted',?,?,?,?)")
+      .run(job_id, JSON.stringify(request), JSON.stringify({ target, select, ...completed }), Date.now(), Date.now());
+    await flows.resumeJob(job_id);
+    const result = await flows.invokeTool("job", { action: "wait", job_id, wait: 2000 }, signal);
+    assert.equal(result.status, "failed", JSON.stringify(result));
+    assert.equal(result.step, step);
+    assert.equal(result.error.code, code);
+    assert.deepEqual(flows.device.effects, []);
+    assert.equal(state.taps, 1);
+  };
+  state.bundle = "other.application";
+  write("AppScope/app.json5", { app: { bundleName: state.bundle } });
+  await resume("app", { ...input, uninstall_first: true }, {}, "uninstall", "CONFLICT");
+  await resume("assert", { project, target: "test", smart: "auto", assert: { visible: { key: "Done" }, timeout_ms: 100 } },
+    { uninstall: null, install, launch }, "assert", "ASSERTION_FAILED");
+  write("AppScope/app.json5", { app: { bundleName: select.bundleName } });
+  await resume("crossApp", { ...crossApp, uninstall_first: true }, {}, "uninstall", "CONFLICT");
+  await resume("revision", { ...input, _flow_hash: undefined }, { uninstall: null }, "install", "CONFLICT");
+  await resume("unbound", { ...input, _flow_hash: undefined }, { uninstall: null, install, launch }, "flow", "CONFLICT");
+  await flows.writeFlow(project, { ...flows.readFlow(project, id), name: "Edited after selection" });
+  await resume("flow", input, { uninstall: null }, "install", "CONFLICT");
+  await resume("destructive", { ...input, uninstall_first: true }, {}, "uninstall", "CONFLICT");
+  write("entry/src/main/module.json5", { module: { name: "entry", type: "entry", abilities: [{ name: "OtherAbility" }] } });
+  await resume("entry", { project, target: "test", smart: "auto", assert: { visible: { key: "Done" } } },
+    { uninstall: null, install }, "launch", "CONFLICT");
+});
+
+for (const phase of ["dispatch", "flow", "assert"]) test(`cancelling deployed smart input during ${phase} preserves its receipt`, { timeout: 8000 }, async () => {
+  const { project, id, state } = await tapFlow(phase === "assert" ? "Done" : "Missing");
+  state.holdAck = phase === "dispatch";
+  const signal = AbortSignal.timeout(6000);
+  const run = await flows.invokeTool("run", { action: "deploy", target: "test", project, smart: "auto", then_flow: id,
+    ...(phase === "assert" && { assert: { visible: { key: "Missing" }, timeout_ms: 10000 } }), wait: 0 }, signal);
+  await Promise.race([state.waiting.promise, flows.invokeTool("job", { action: "wait", job_id: run.job_id, wait: 3000 }, signal)]);
+  const result = await flows.invokeTool("job", { action: "cancel", job_id: run.job_id }, signal);
+  assert.equal(result.status, "cancelled", JSON.stringify(result));
+  const pending = phase !== "assert" && await flows.invokeTool("ui", { action: "session", session_op: "status", target: "test" }, signal);
+  try {
+    assert.equal(result.error.code, "CANCELLED");
+    const proof = result.error.details;
+    assert.ok(proof.launched && proof.installed);
+    assert.equal(proof.action_sent, state.holdAck ? null : true);
+    assert.equal(proof.progress.completed, state.holdAck ? 0 : 1);
+    assert.equal(state.taps, 1);
+    assert.doesNotMatch(JSON.stringify(result), /private-screen/);
+    if (pending) {
+      assert.equal(pending.session_id, proof.session_id);
+      assert.equal(pending.owner, "paused");
+    } else assert.equal(proof.flow_completed, true);
+  } finally {
+    if (pending) await flows.invokeTool("ui", { action: "session", session_op: "stop", session_id: pending.session_id }, signal);
+  }
+  assert.deepEqual(await flows.resourceStatus(), []);
+});
+
+test("cancellation during final release keeps the completed smart replay receipt", { timeout: 8000 }, async () => {
+  const { project, id, state } = await tapFlow("Done");
+  state.release = Promise.withResolvers();
+  const signal = AbortSignal.timeout(5000);
+  const run = await flows.invokeTool("ui_flow", { action: "replay", target: "test", project, id, smart: "auto", wait: 0 }, signal);
+  await Promise.race([state.waiting.promise, flows.invokeTool("job", { action: "wait", job_id: run.job_id, wait: 3000 }, signal)]);
+  const cancel = flows.invokeTool("job", { action: "cancel", job_id: run.job_id }, signal);
+  state.release.resolve();
+  const result = await cancel;
+  assert.equal(result.status, "cancelled", JSON.stringify(result));
+  const proof = result.error.details;
+  assert.ok(proof.action_completed && proof.action_sent && proof.effect_verified);
+  assert.equal(proof.progress.completed, 1);
+  assert.equal(state.taps, 1);
+  assert.deepEqual(await flows.resourceStatus(), []);
+});
+
+test("deployed smart flow and follow-up assertion report their own released sessions", async () => {
+  const { project, id, state } = await tapFlow("Done");
+  const signal = AbortSignal.timeout(5000);
+  const run = await flows.invokeTool("run", { action: "deploy", target: "test", project, smart: "auto", then_flow: id,
+    assert: { visible: { key: "Done" } }, wait: 3000 }, signal);
+  assert.equal(run.status, "succeeded", JSON.stringify(run.error));
+  for (const receipt of [run.result.flow, run.result.assert]) {
+    assert.equal(receipt.session_closed, true);
+    assert.equal(receipt.session_id, undefined);
+    assert.equal(receipt.effect_verified, true);
+  }
+  assert.equal(state.taps, 1);
+  assert.doesNotMatch(JSON.stringify(run), /private-screen/);
+  assert.deepEqual(await flows.resourceStatus(), []);
+});
+
+test("cleanup failure after a successful deployed tap retains the verified receipt and session", async () => {
+  const { project, id, state } = await tapFlow("Done");
+  state.failRelease = true;
+  const signal = AbortSignal.timeout(5000);
+  const result = await flows.invokeTool("run", { action: "deploy", target: "test", project, smart: "auto", then_flow: id, wait: 3000 }, signal);
+  const pending = await flows.invokeTool("ui", { action: "session", session_op: "status", target: "test" }, signal);
+  try {
+    assert.equal(result.error.code, "DEVICE_CLEANUP_FAILED");
+    const proof = result.error.details;
+    assert.ok(proof.action_sent && proof.effect_verified);
+    assert.equal(proof.progress.completed, 1);
+    assert.equal(proof.session_id, pending.session_id);
+    assert.equal(proof.session_closed, undefined);
+    assert.doesNotMatch(JSON.stringify(result), /private-screen/);
+  } finally {
+    state.failRelease = false;
+    await flows.invokeTool("ui", { action: "session", session_op: "stop", session_id: pending.session_id }, signal);
+  }
+  assert.equal(state.taps, 1);
+  assert.deepEqual(await flows.resourceStatus(), []);
+});
+
+test("failed snapshots retain only the verified smart replay receipt", async () => {
+  const { project, id, state } = await tapFlow("Done");
+  const result = await flows.invokeTool("ui_flow", { action: "replay", target: "test", project, id, smart: "auto",
+    snapshot: true, wait: 4000 }, AbortSignal.timeout(5000));
+  assert.equal(result.status, "failed", JSON.stringify(result));
+  assert.equal(result.error.code, "UI_OBSERVATION_FAILED");
+  const proof = result.error.details;
+  assert.ok(proof.action_completed && proof.action_sent && proof.effect_verified);
+  assert.equal(proof.reason, "CAPABILITY_UNAVAILABLE");
+  assert.equal(proof.progress.completed, 1);
+  assert.deepEqual([state.taps, state.shots], [1, 1]);
+  const stored = (await flows.database()).prepare("SELECT * FROM jobs WHERE id=?").get(result.job_id);
+  assert.doesNotMatch(JSON.stringify(stored), /private-screen/);
+  await assert.rejects(flows.resumeJob(result.job_id, true), /cannot replay inputs/);
+});
+
+test("busy reads can be cancelled or finish after release, writes never queue and only the exact owning job is suggested", async () => {
+  const target = "reserved-device", signal = AbortSignal.timeout(5000);
+  const hold = Promise.withResolvers(), acquired = Promise.withResolvers();
+  const locked = flows.withOperation("job:deploy", { target, _job_id: "j_known" }, signal, async () => {
+    acquired.resolve(); await hold.promise;
+  });
+  let invoked = 0;
+  const run = (action, s = signal) => flows.withOperation("ui", { action, target }, s, async () => ++invoked);
+  try {
+    await Promise.race([acquired.promise, locked]);
+    await assert.rejects(run("act"), error => {
+      assert.equal(error.code, "RESOURCE_BUSY");
+      assert.deepEqual(error.details.next, { tool: "job", action: "wait", job_id: "j_known", wait: 45000 });
+      assert.ok(!Object.hasOwn(error.details, "token"));
+      return true;
+    });
+    const timeout = AbortSignal.timeout(40);
+    await assert.rejects(run("tree", timeout), error => timeout.aborted &&
+      (error === timeout.reason || error.name === "AbortError" && error.cause === timeout.reason));
+    const pending = run("find");
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.equal(invoked, 0);
+    hold.resolve();
+    assert.equal(await pending, 1);
+  } finally { hold.resolve(); await locked; }
+  assert.equal(invoked, 1);
+});
+
+test("smart operations blocked by a job name that job without persisting replay or deployment secrets", async () => {
+  const project = fs.mkdtempSync(path.join(out, "reserved-"));
+  const target = "busy-target", signal = AbortSignal.timeout(6000);
+  await flows.writeFlow(project, loginFlow);
+  const acquired = Promise.withResolvers(), release = Promise.withResolvers();
+  const hold = flows.withOperation("job:deploy", { target, _job_id: "j_blocking" }, signal, async () => {
+    acquired.resolve(); await release.promise;
+  });
+  try {
+    await Promise.race([acquired.promise, hold]);
+    const variables = { user: "sensitive-user", password: "sensitive-password" };
+    const base = { project, target, smart: "auto", wait: 4000 };
+    for (const [tool, input] of [
+      ["ui_flow", { action: "replay", id: loginFlow.id, variables }],
+      ...["deploy", "build_run"].map(action => ["run", { action, then_flow: loginFlow.id, flow_variables: variables }]),
+    ]) {
+      const result = await flows.invokeTool(tool, { ...base, ...input }, signal);
+      assert.equal(result.status, "failed");
+      assert.equal(result.error.code, "RESOURCE_BUSY");
+      assert.notEqual(result.job_id, "j_blocking");
+      assert.deepEqual(flows.actionReceipt(result).next, { tool: "job", action: "wait", job_id: "j_blocking", wait: 45000 });
+      const stored = (await flows.database()).prepare("SELECT * FROM jobs WHERE id=?").get(result.job_id);
+      assert.doesNotMatch(JSON.stringify(stored), /sensitive-/);
+      await assert.rejects(flows.resumeJob(result.job_id, true), /cannot replay inputs/);
+    }
+  } finally { release.resolve(); await hold; }
+});
+
+test("deployment rejects malformed selectors before creating a job with effects", async () => {
+  const project = fs.mkdtempSync(path.join(out, "invalid-assert-"));
+  const count = (await flows.database()).prepare("SELECT count(*) AS n FROM jobs");
+  const before = count.get().n;
+  for (const visible of [{ regex: { text: "[" } }, { xpath: "count(//Button)" }, { text: "ok", regex_flags: "i" }]) {
+    await assert.rejects(flows.invokeTool("run", { project, action: "deploy", target: "offline", smart: "auto",
+      uninstall_first: true, assert: { visible } }, AbortSignal.timeout(500)), { code: "INVALID_INPUT" });
+  }
+  assert.equal(count.get().n, before);
+});
+
+test("short host previews keep action state, the matching job and useful recovery before large lists", () => {
+  const payload = { steps: [{ data: "x".repeat(4000) }], controls: ["First"], passed: true, action_sent: true,
+    effect_verified: false, progress: { completed: 1 }, session_id: "s", job_id: "j",
+    status: "running", next: { tool: "job", action: "wait", job_id: "j" } };
+  const ordered = flows.actionReceipt(payload);
+  assert.deepEqual(ordered, payload);
+  const head = JSON.stringify(ordered).slice(0, 320);
+  for (const key of ["action_sent", "effect_verified", "progress", "session_id", "job_id", "next"]) assert.ok(head.includes(key));
+  assert.equal(flows.actionReceipt({ error: { details: { action_sent: null } } }).action_sent, null);
+  const busy = (code, next) => flows.actionReceipt({ job_id: "j_failed", error: { code, details: { next } } }).next;
+  assert.equal(busy("INVALID_INPUT", payload.next), undefined);
+  assert.equal(busy("RESOURCE_BUSY", { ...payload.next, job_id: "j_failed" }), undefined);
+  assert.equal(busy("RESOURCE_BUSY", { ...payload.next, action: "resume" }), undefined);
+});
 
 test("a live build permits flow inspection but excludes writers before any device action", async () => {
   const project = fs.mkdtempSync(path.join(out, "building-"));
@@ -323,6 +665,9 @@ test("flow search ranks labels, steps and assertions, discloses invalid files an
   assert.equal(result.total, 2);
   assert.equal(result.truncated, true);
   assert.deepEqual(result.invalid_ids, ["invalid"]);
+  assert.match(result.next, /check\(project,id\) offline.*Omit target and repair/);
+  assert.match(flows.matchFlows(project).next, /show\(project,id\) only/);
+  assert.match(flows.matchFlows(project).next, /check\(project,id\).*Omit smart, wait and repair on check/);
   assert.equal(result.flows[0].id, "home");
   assert.equal(result.flows[0].start, "attach");
   assert.deepEqual(result.flows[0].match.fields, ["name", "assert"]);
@@ -332,4 +677,11 @@ test("flow search ranks labels, steps and assertions, discloses invalid files an
   assert.equal(flows.matchFlows(project, "NeverIndexThis").total, 0);
   assert.equal(flows.matchFlows(project, "登录", 5, "another.app").total, 0);
   assert.ok(!JSON.stringify(match).includes("NeverIndexThis"));
+  await flows.writeFlow(project, { ...loginFlow, id: "tabs", name: "我的标签管理" });
+  assert.equal(flows.matchFlows(project, "我的收藏").total, 0);
+  assert.match(flows.matchFlows(project, "我的收藏").next, /ui_flow check/);
+  assert.doesNotMatch(flows.matchFlows(project, "我的收藏").next, /Valid candidates/);
+  assert.equal(flows.matchFlows(project, "我的").flows[0].id, "tabs");
+  await flows.writeFlow(project, { ...loginFlow, id: "favorite", name: "打开收藏" });
+  assert.deepEqual(flows.matchFlows(project, "我的收藏").flows.map(f => f.id), ["favorite"]);
 });

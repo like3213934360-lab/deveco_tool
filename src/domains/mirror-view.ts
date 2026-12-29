@@ -45,15 +45,16 @@ export class MirrorView {
   private config?: Buffer;
   private backlog: Buffer[] = [];
   private buffered = 0;
-  private lastRequest = 0;
+  private lastRequest = -Infinity;
   private seq = 0;
   private rendered = 0;
   private size?: { width: number; height: number };
   private lastPts = 0;
   private readonly frames = new Map<number, { pts: number; at: number }>();
   private readonly started = performance.now();
-  readonly stats = { video_bytes: 0, frames: 0, drawn: 0, dropped: 0, max_queue_bytes: 0, key_requests: 0, last_key_reply: 0,
-    first_key_ms: 0, first_draw_ms: 0, visible_draws: 0, stale_packets: 0, exports: 0, export_bytes: 0 };
+  readonly stats = { video_bytes: 0, frames: 0, drawn: 0, dropped: 0, max_queue_bytes: 0,
+    key_requests: 0, key_replies: 0, last_key_reply: 0, first_packet_ms: 0, first_key_ms: 0, first_draw_ms: 0,
+    visible_draws: 0, stale_packets: 0, exports: 0, export_bytes: 0 };
 
   constructor(private readonly control: ViewControl, private readonly key: () => Promise<number>,
     private readonly fail: (error: unknown) => void) {}
@@ -237,11 +238,15 @@ export class MirrorView {
     if (this.stopped || performance.now() - this.lastRequest < 450) return;
     this.lastRequest = performance.now();
     this.stats.key_requests++;
-    void this.key().then(reply => { this.stats.last_key_reply = reply; }).catch(e => { if (!this.stopped) this.fail(e); });
+    void this.key().then(reply => {
+      this.stats.key_replies++;
+      this.stats.last_key_reply = reply;
+    }).catch(e => { if (!this.stopped) this.fail(e); });
   }
 
   push({ data, type, pts }: VideoPacket) {
     if (this.stopped) return;
+    if (!this.stats.video_bytes) this.stats.first_packet_ms = Math.round(performance.now() - this.started);
     this.stats.video_bytes += data.length;
     if (type === 7) {
       invariant(data.length >= 8 && data.length < 65536, "UI_VIDEO_INVALID", "Invalid H.264 configuration");

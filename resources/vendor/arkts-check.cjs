@@ -31,12 +31,13 @@ function sourceText(file) {
   return text;
 }
 
-function collectProjectEtsFiles(roots, excluded, requested) {
+function collectProjectEtsFiles(roots, excluded, requested, check) {
   // HAR exports may live at the module root. Include declared siblings as well
   // as nested src/main/ets directories, visiting overlapping module roots once.
   const modules = new Set(roots);
   const results = new Set(requested), visited = new Set(excluded);
   function walk(dir, source = false) {
+    check?.();
     if (visited.has(dir)) return;
     visited.add(dir);
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -2413,12 +2414,33 @@ function runChecker(files, env) {
   const fileMap = {};
   files.forEach((f, i) => { fileMap[`file_${i}`] = f; });
 
-  const captured = [];
+  // Consume each logger call immediately. Keep only parsed diagnostics and a
+  // pending location, not a second copy of the SDK's entire compiler output.
+  const diagnostics = [];
+  let current = null;
+  function capture(...args) {
+    for (const line of args.map(String).join(' ').split('\n')) {
+      const clean = line.replace(/\x1b\[\d+m/g, '').replace(/\[(\d+)m/g, '');
+      const loc = parseDiagnosticLine(clean);
+      if (loc) { current = loc; continue; }
+      if (current && clean.trim() && !clean.includes('ArkTS:') && !clean.includes('For details about')) {
+        const { message, rule } = parseMessageLine(clean);
+        diagnostics.push({
+          file: path.relative(projectPath, current.file),
+          line: current.line,
+          column: current.column,
+          severity: current.severity === 'error' ? 'error' : 'warning',
+          message,
+          rule,
+        });
+        current = null;
+      }
+    }
+  }
   const cachePath = fs.mkdtempSync(path.join(env.scratch, 'pass-'));
   const origLog = console.log;
   const origError = console.error;
   const origWarn = console.warn;
-  const capture = (...a) => { captured.push(a.map(String).join(' ')); };
   console.log = capture;
   console.error = capture;
   console.warn = capture;
@@ -2499,28 +2521,6 @@ function runChecker(files, env) {
     console.error = origError;
     console.warn = origWarn;
     fs.rmSync(cachePath, { recursive: true, force: true });
-  }
-
-  const diagnostics = [];
-  let current = null;
-  const lines = captured.flatMap(entry => entry.split('\n'));
-
-  for (const line of lines) {
-    const clean = line.replace(/\x1b\[\d+m/g, '').replace(/\[(\d+)m/g, '');
-    const loc = parseDiagnosticLine(clean);
-    if (loc) { current = loc; continue; }
-    if (current && clean.trim() && !clean.includes('ArkTS:') && !clean.includes('For details about')) {
-      const { message, rule } = parseMessageLine(clean);
-      diagnostics.push({
-        file: path.relative(projectPath, current.file),
-        line: current.line,
-        column: current.column,
-        severity: current.severity === 'error' ? 'error' : 'warning',
-        message,
-        rule,
-      });
-      current = null;
-    }
   }
 
   diagnostics.push(...env.projectDiagnostics);
@@ -2986,7 +2986,8 @@ function handleRequest(line, etsLoaderPath) {
     }
   })();
 
-  process.stdout.write(JSON.stringify({ id: req.id, result }) + '\n');
+  const memory = { worker_peak_rss_kib: process.resourceUsage().maxRSS, heap_used_bytes: process.memoryUsage().heapUsed };
+  process.stdout.write(JSON.stringify({ id: req.id, result, memory }) + '\n');
 
   // Each `etsStandaloneChecker` call rebuilds the program and leaves the previous
   // one (~125MB of AST and type objects) unreferenced but uncollected, so an

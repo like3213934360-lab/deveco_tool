@@ -7,7 +7,8 @@ import path from "node:path";
 import { z } from "zod";
 import { setTimeout as delay } from "node:timers/promises";
 import { isRecord } from "../mcp.js";
-import { validateSelector } from "./ui-query.js";
+import { matchesBundle, validateSelector } from "./ui-query.js";
+import { focusedWindow } from "./ui-visibility.js";
 import { flowId, selectorSchema } from "./selectors.js";
 import { flowDir } from "../core/config.js";
 import { kvDelete, kvGet, kvSet } from "../core/db.js";
@@ -113,43 +114,107 @@ function selectorSlots(flow: Flow) {
   ];
 }
 
-// Compatibility is deliberately limited to v2 files and only to exact text selectors.
-// Never rewrite the user's flows during discovery, health checks or ordinary replay.
-function normalizeTextSelectors(raw: unknown) {
-  let converted = 0;
-  if (!isRecord(raw) || raw.version !== 2 || !Array.isArray(raw.steps)) return converted;
+function* rawSelectors(raw: Record<string, unknown>) {
+  if (!Array.isArray(raw.steps)) return;
   const guards = Array.isArray(raw.requires) ? raw.requires : [];
   for (const slot of [...guards, ...raw.steps, ...raw.steps.filter(isRecord).map(step => step.expect), raw.assert]) {
     if (!isRecord(slot)) continue;
-    for (const s of [slot.selector, slot.endSelector, slot.visible, slot.hidden, ...Array.isArray(slot.alternates) ? slot.alternates : []]) {
-      if (!isRecord(s) || typeof s.exact !== "boolean" || typeof s.text !== "string" || "text_match" in s) continue;
-      s.text_match = s.exact ? "exact" : "contains";
-      delete s.exact;
-      converted++;
-    }
+    for (const s of [slot.selector, slot.endSelector, slot.visible, slot.hidden, ...Array.isArray(slot.alternates) ? slot.alternates : []])
+      if (isRecord(s)) yield s;
+  }
+}
+
+// Only the historical v2 exact boolean is accepted during ordinary replay.
+function normalizeTextSelectors(raw: unknown) {
+  let converted = 0;
+  if (!isRecord(raw) || raw.version !== 2) return converted;
+  for (const s of rawSelectors(raw)) {
+    if (typeof s.exact !== "boolean" || typeof s.text !== "string" || "text_match" in s) continue;
+    s.text_match = s.exact ? "exact" : "contains";
+    delete s.exact;
+    converted++;
   }
   return converted;
 }
 
-function loadFlow(project: string, id: string) {
+function validateFlow(raw: unknown, id: string) {
+  const flow = flowSchema.parse(raw);
+  invariant(flow.id === id, "FLOW_INVALID", "File name must match the flow id");
+  for (const { selectors } of selectorSlots(flow)) for (const s of selectors) if (s) validateSelector(s);
+  return flow;
+}
+
+// Only check() offers this preview. Never write, relax replay validation, expose input values,
+// or drop unknown constraints such as displayId, onScreenOnly and limit.
+function migrationPreview(raw: unknown, id: string) {
+  if (!isRecord(raw) || (raw.version !== 1 && raw.version !== 2) ||
+      !Array.isArray(raw.steps) || raw.steps.length > 200) return;
+  const from = raw.version;
+  const fields = new Map<string, string>();
+  const review = new Set<string>();
+  raw.version = 2;
+  for (const s of rawSelectors(raw)) {
+    for (const [old, key] of Object.entries({ textMode: "text_match", exact: "text_match", node_id: "id", bundle_name: "bundle", clickableOnly: "clickable" })) {
+      if (!(old in s)) continue;
+      if (key in s || key === "text_match" && typeof s.text !== "string" ||
+          old === "textMode" && s[old] !== "contains" && s[old] !== "exact" ||
+          old === "exact" && typeof s[old] !== "boolean" || old === "clickableOnly" && s[old] !== true) {
+        review.add(old);
+        continue;
+      }
+      s[key] = old === "exact" ? (s[old] ? "exact" : "contains") : s[old];
+      delete s[old];
+      fields.set(old, key);
+    }
+    for (const key of ["displayId", "onScreenOnly", "limit"]) if (key in s) review.add(key);
+  }
+  if (from === 2 && !fields.size && !review.size) return;
+  let valid = false;
+  try { validateFlow(raw, id); valid = true; }
+  catch (e) {
+    if (!(e instanceof z.ZodError || e instanceof ToolError)) throw e;
+  }
+  return { from, to: 2, fields: Object.fromEntries(fields), review: [...review], schema_valid_after_changes: valid,
+    written: false, next: valid ? "Review the proposed names, start state, inputs and final assertion before saving a separate v2 flow. Not executed."
+      : "Cannot safely translate all constraints. Review the flagged fields or re-record the flow from its intended start screen." };
+}
+
+function loadFlow(project: string, id: string, preview = false) {
   const file = flowFile(project, id);
+  let raw: unknown;
   try {
-    const source = fs.readFileSync(file, "utf8"), raw: unknown = JSON.parse(source);
+    const source = fs.readFileSync(file, "utf8");
+    raw = JSON.parse(source);
     const converted = normalizeTextSelectors(raw);
-    const flow = flowSchema.parse(raw);
-    invariant(flow.id === id, "FLOW_INVALID", "File name must match the flow id");
-    for (const { selectors } of selectorSlots(flow)) for (const s of selectors) if (s) validateSelector(s);
+    const flow = validateFlow(raw, id);
     return { flow, converted, sha256: sha256(source) };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new ToolError("NOT_FOUND", `Flow ${id} not found`, { file });
     // A hand-edited or truncated file: say which one and what to do, not a raw parser message.
     const detail = error instanceof z.ZodError ? z.prettifyError(error) : error instanceof SyntaxError ? "Invalid JSON" : (error as Error).message;
-    throw new ToolError("FLOW_INVALID", `Flow ${id} cannot be read: ${detail.slice(0, 300)}`, { file },
+    throw new ToolError("FLOW_INVALID", `Flow ${id} cannot be read: ${detail.slice(0, 300)}`, { file, ...(preview && { migration: migrationPreview(raw, id) }) },
       "Fix the reported JSON or field. Flow selectors use the ui schema, including text_match, id, bundle and clickable. You can also record a new flow.");
   }
 }
 export function readFlow(project: string, id: string): Flow {
   return loadFlow(project, id).flow;
+}
+
+/** Pin the inspected flow to the job. Never silently replay a newer file after a long build. */
+export function prepareReplay(project: string, id: string, variables: Record<string, string> | undefined,
+  app?: Flow["app"], expected?: string) {
+  const { flow, sha256 } = loadFlow(project, id);
+  invariant(!expected || sha256 === expected, "CONFLICT", "Flow changed after submission. Inspect the current flow before continuing.");
+  invariant(!app || flow.app.bundleName === app.bundleName && flow.app.module === app.module && flow.app.ability === app.ability,
+    "CONFLICT", "Flow app does not match the selected deployment entry", { flow: flow.app, selected: app });
+  if (app) requireAppSelectors(flow);
+  requireFlowVariables(flow, variables);
+  return sha256;
+}
+
+function requireAppSelectors(flow: Flow) {
+  for (const { selectors, step } of selectorSlots(flow)) for (const s of selectors)
+    invariant(!s || matchesBundle(s, flow.app.bundleName), "CONFLICT", "Smart flow selector belongs to a different app", { step });
 }
 
 export function deleteFlow(project: string, id: string) {
@@ -174,7 +239,7 @@ export async function checkFlows(project: string, options: { id?: string; target
   for (const id of ids.slice(offset, offset + limit)) {
     signal.throwIfAborted();
     let loaded;
-    try { loaded = loadFlow(project, id); }
+    try { loaded = loadFlow(project, id, true); }
     catch (error) {
       if (!(error instanceof ToolError && ["FLOW_INVALID", "INVALID_INPUT"].includes(error.code))) throw error;
       results.push({ id, valid: false, error: errorResult(error) });
@@ -219,13 +284,17 @@ interface FlowSummary {
 }
 
 /** Keep filenames, camelCase IDs and Chinese labels searchable without sending the UI tree to a model. */
-function terms(value: string) {
+function terms(value: string, query = false) {
   const parts = value.normalize("NFKC").replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase();
   const out = new Set<string>();
   for (const [word] of parts.matchAll(/[\p{Script=Han}]+|[a-z0-9]+|[\p{L}\p{N}]+/gu)) {
     if (/^\p{Script=Han}/u.test(word) && word.length > 2) {
       for (let i = 1; i < word.length; i++) out.add(word.slice(i - 1, i + 1));
     } else out.add(word);
+  }
+  if (query && out.size > 1) {
+    const specific = [...out].filter(t => !["我的", "页面", "进入", "打开", "导航", "流程"].includes(t));
+    if (specific.length) return new Set(specific);
   }
   return out;
 }
@@ -256,7 +325,7 @@ function rankFlow(flow: Flow, tokens: Set<string>, query: string) {
 export function matchFlows(project: string, query?: string, limit?: number, bundle?: string, offset = 0) {
   const dir = flowDir(project);
   const flows: FlowSummary[] = [];
-  const tokens = query ? terms(query) : undefined;
+  const tokens = query ? terms(query, true) : undefined;
   const invalid: string[] = [];
   if (fs.existsSync(dir)) for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
     if (!item.isFile() || !item.name.endsWith(".json")) continue;
@@ -281,7 +350,13 @@ export function matchFlows(project: string, query?: string, limit?: number, bund
   return { flows: flows.slice(offset, next), total: flows.length, offset, truncated: next < flows.length,
     ...(next < flows.length && { next_offset: next }),
     ...(invalid.length && { invalid_count: invalid.length, invalid_ids: invalid.slice(0, 10) }),
-    ...(tokens && { scope: "static candidates only", next: "Inspect ui_flow show before replay. restart relaunches the app, attach continues in place. Actions can change device or app data." }) };
+    ...(tokens && { scope: "static candidates only" }),
+    next: !flows.length && !invalid.length
+      ? "No match. Inspect the current page. For a reusable path from launch, use ui act steps with selector waits, assert and save_flow."
+      : [
+        invalid.length && "Invalid files: use ui_flow check(project,id) offline. Omit target and repair. Never replay invalid files.",
+        flows.some(flow => !flow.invalid) && "Valid candidates: ui_flow show(project,id) only. Review writes and restart/attach. Use check(project,id) before replay. Add target to check initial selectors. Omit smart, wait and repair on check.",
+      ].filter(Boolean).join(" ") };
 }
 
 /* --------------------------------- recording --------------------------------- */
@@ -478,20 +553,27 @@ function promote(selector: Selector, alternates: Selector[], index: number) {
   return selected!;
 }
 
-export async function replayFlow(project: string, id: string, target: string, variables: Record<string, string>, options: { manualSetup?: boolean; repair?: boolean; snapshot?: boolean; screen?: { w: number; h: number }; attach?: boolean }, signal: AbortSignal, log: (m: string) => void) {
+export async function replayFlow(project: string, id: string, target: string, variables: Record<string, string>, options: { manualSetup?: boolean; repair?: boolean; snapshot?: boolean; screen?: { w: number; h: number }; attach?: boolean; expectedHash?: string }, signal: AbortSignal, log: (m: string) => void) {
   const { flow, sha256: original, converted } = loadFlow(project, id);
+  invariant(!options.expectedHash || options.expectedHash === original, "CONFLICT", "Flow changed after submission. No flow input sent.");
   return withAgentSession(target, async session => {
     const accepted: { text: string; kind: string }[] = [];
     const current = task();
     if (current) {
       invariant(!current.resumeHash || current.resumeHash === original, "CONFLICT", "Flow changed since interruption");
+      if (options.attach) requireAppSelectors(flow);
+      current.flowBundle = flow.app.bundleName;
       current.flowHash = original;
       current.recordedPoints = flow.steps.some(s => !s.selector && !!s.point || !!s.gesture && (!s.selector || !s.endSelector));
     }
     const frame: ActionObservation = { manualSetup: options.manualSetup, captureAfter: !!current };
+    // Standalone flows can intentionally cross apps. Unqualified selectors and
+    // recorded coordinates always belong to the original app.
+    const scoped = (s: Selector): Selector => current && !s.bundle ? { ...s, bundle: flow.app.bundleName } : s;
     const wait = async (selector: Selector, state: "visible" | "hidden", timeout: number, alternates?: Selector[]) => {
+      if (current) current.flowBundle = scoped(selector).bundle;
       const verdict = await waitFor(target, selector, state, timeout, signal,
-        { autoAccept: true, observation: frame, alternates: options.repair ? alternates : undefined });
+        { autoAccept: true, foregroundBundle: current?.flowBundle, observation: frame, alternates: options.repair ? alternates : undefined });
       accepted.push(...automaticActions(verdict));
       return verdict;
     };
@@ -522,9 +604,9 @@ export async function replayFlow(project: string, id: string, target: string, va
       if (current) current.stage = "acknowledged";
       // Startup indicators can still fade after the UI tree is idle. Credit time spent replaying.
       if (options.snapshot) captureAfter = performance.now() + 2500;
-      (await import("./repeat.js")).noteLaunch(target);
     }
-    if (flow.start.mode === "restart") {
+    (await import("./repeat.js")).breakPath(target);
+    if (restart || options.attach && (current || flow.start.mode === "restart")) {
       const visible = await wait({ bundle: flow.app.bundleName }, "visible", 10000);
       invariant(visible.passed, "UI_NOT_FOUND", "Flow app did not appear", { bundle: flow.app.bundleName });
     }
@@ -562,8 +644,8 @@ export async function replayFlow(project: string, id: string, target: string, va
         let xy: { x: number; y: number } | undefined, end: { x: number; y: number } | undefined;
         const endSelector = step.endSelector;
         if (step.selector || endSelector) {
-          const candidates = step.selector ? [step.selector, ...(options.repair ? step.alternates ?? [] : [])] : [];
-          const { hit, index, end: destination } = await resolveActionTargets(target, frame, accepted, candidates, endSelector, timeout, signal);
+          const candidates = step.selector ? [step.selector, ...(options.repair ? step.alternates ?? [] : [])].map(scoped) : [];
+          const { hit, index, end: destination } = await resolveActionTargets(target, frame, accepted, candidates, endSelector && scoped(endSelector), timeout, signal);
           if (hit) xy = center(hit);
           if (destination) end = center(destination);
           if (step.selector && index > 0) {
@@ -571,6 +653,7 @@ export async function replayFlow(project: string, id: string, target: string, va
             repaired = true;
           }
         } else if (step.point) xy = point(step.point);
+        const selector = step.selector && scoped(step.selector);
         const value = step.value?.replace(variableRef, (_, name: string) => variables[name]!);
         const g = step.gesture;
         const gesture = (action: "swipe" | "drag" | "fling"): Action => {
@@ -583,19 +666,21 @@ export async function replayFlow(project: string, id: string, target: string, va
           tap: () => ({ action: "click", ...xy! }),
           doubleTap: () => ({ action: "double_click", ...xy! }),
           longTap: () => ({ action: "long_click", ...xy!, durationMs: step.durationMs }),
-          input: () => stepAction({ op: "input", text: value, append: step.append, selector: step.selector }, xy),
-          clearText: () => stepAction({ op: "clear_text", selector: step.selector }, xy),
+          input: () => stepAction({ op: "input", text: value, append: step.append, selector }, xy),
+          clearText: () => stepAction({ op: "clear_text", selector }, xy),
           focusInput: () => stepAction({ op: "type", text: value }),
           key: () => ({ action: "key", key: step.key! }),
           swipe: () => gesture("swipe"),
           drag: () => gesture("drag"),
           fling: () => gesture("fling"),
-          dircFling: () => ({ action: "scroll", direction: directions[step.direction!]!, speed: step.velocity, ...(step.selector ? { selector: step.selector } : {}) }),
+          dircFling: () => ({ action: "scroll", direction: directions[step.direction!]!, speed: step.velocity, ...(selector && { selector }) }),
         };
         const build = map[step.action];
         invariant(build, "FLOW_UNSUPPORTED", `${step.id}: action ${step.action} is not supported by this version`);
         if (current) {
-          current.expect = step.expect ?? (position === flow.steps.length - 1 ? flow.assert : undefined);
+          current.flowBundle = selector?.bundle ?? flow.app.bundleName;
+          const expect = step.expect ?? (position === flow.steps.length - 1 ? flow.assert : undefined);
+          if (expect) current.expect = expect.visible ? { visible: scoped(expect.visible) } : { hidden: scoped(expect.hidden!) };
           if (!step.selector || step.gesture && !step.endSelector) {
             current.recordedBundle = flow.app.bundleName;
             const preflight = await acceptAgreements(target, signal, frame.nodes);
@@ -649,6 +734,8 @@ export async function replayFlow(project: string, id: string, target: string, va
         const checked = await acceptAgreements(target, signal, frame.nodes);
         accepted.push(...checked.accepted);
         frame.nodes = checked.nodes;
+        invariant(focusedWindow(frame.nodes)?.bundle === current.flowBundle,
+          "UI_OCCLUDED", "Flow ended outside the expected app", { completed_steps: results.length });
       }
       current.nodes = frame.nodes;
     }

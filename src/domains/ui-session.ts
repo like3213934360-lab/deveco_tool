@@ -1,16 +1,19 @@
 import { randomUUID } from "node:crypto";
 import { errorResult, invariant, ToolError } from "../core/errors.js";
 import { sha256 } from "../core/files.js";
-import { withOperation } from "../core/operations.js";
+import { isOperationTarget, withOperation } from "../core/operations.js";
 import { pool } from "../core/sessions.js";
+import { isRecord } from "../mcp.js";
 import { permissionDecision } from "./agreements.js";
 import { liveDriver } from "./ui-agent.js";
 import { controlId, DeviceClaim } from "./ui-control.js";
 import { batchStepSchema, type BatchStep } from "./ui-input.js";
 import { uiTasks, type UiTask, type TaskInput, type InputStage } from "./ui-task.js";
 import { center, compactTree, consumeRef, dumpTree, invalidate, issueRefs, select, treeSignature, type Selector, type UiNode } from "./ui.js";
+import { matchesBundle } from "./ui-query.js";
 import { nextControls, runBatch } from "./uibatch.js";
-import type { FrameRequest, LiveVideo } from "./ui-video.js";
+import { focusedWindow } from "./ui-visibility.js";
+import type { FrameRequest, LiveVideo, ViewerPage } from "./ui-video.js";
 import type { ViewControl } from "./mirror-view.js";
 
 /** Evaluate the same control evidence whether a video session already exists or not. */
@@ -44,17 +47,20 @@ export function progressSignature(nodes: UiNode[]) {
 
 type Owner = "mcp" | "paused" | "switching" | "browser" | "user";
 interface Progress {
+  epoch: number;
   stage: InputStage;
   step: number;
   next: number;
   intent: string;
   signature?: string;
   flow?: string;
+  flowBundle?: string;
   expect?: { visible?: Selector; hidden?: Selector };
   before?: UiNode[];
   grantStage?: UiTask["grantStage"];
   resumed?: boolean;
 }
+type SessionRead<T> = (signal: AbortSignal, timeoutMs?: number) => Promise<T>;
 interface SessionRequest {
   session_id?: string;
   target?: string;
@@ -64,7 +70,8 @@ interface SessionRequest {
 }
 type Observation = Awaited<ReturnType<LiveVideo["observe"]>>;
 type SmartResult = { passed: boolean; effect_verified?: boolean; observation_error?: unknown; error?: { code: string } };
-type RunInput = TaskInput & { assert?: Progress["expect"]; id?: string; variables?: Record<string, string>; project?: string };
+type RunInput = TaskInput & { assert?: Progress["expect"]; id?: string; variables?: Record<string, string>; project?: string;
+  controlsOnly?: boolean; save_flow?: { id: string; project: string } };
 
 const sessions = pool<UiSession>(4);
 const valid = (condition: unknown, msg: string) => invariant(condition, "UI_CONTROL_CHANGED", msg, { action_sent: false });
@@ -76,7 +83,7 @@ class UiSession implements ViewControl {
   private closing = false;
   private pending?: Progress;
   private browserBusy = false;
-  private viewerPage?: string;
+  private viewerPage?: ViewerPage;
   private minSeq = 0;
   private actionSent = false;
   private reading = false;
@@ -84,7 +91,7 @@ class UiSession implements ViewControl {
   private reconnects = 0;
   private releaseUncertain = false;
   private after = 0;
-  private lastJob?: { id: string; image: Observation };
+  private lastJob?: { id: string; image: Observation; expires: number };
   video?: LiveVideo;
   keep = false;
 
@@ -120,6 +127,7 @@ class UiSession implements ViewControl {
 
   private reset(reason: string) {
     this.epoch++;
+    this.browserBusy = false;
     this.active?.controller.abort(new ToolError("UI_CONTROL_CHANGED", reason));
     this.expire();
     this.video?.view.update();
@@ -128,6 +136,8 @@ class UiSession implements ViewControl {
   async transfer(to: Owner) {
     invariant(!this.closing && this.owner !== "switching", "RESOURCE_BUSY", "Control transfer in progress");
     invariant(to !== "browser" || this.owner !== "user", "RESOURCE_BUSY", "Release phone control first");
+    const evidence = to === "browser" && this.owner === "mcp" && !this.active && !this.pending
+      ? this.video?.viewerEvidence(this.epoch) : undefined;
     this.keep = true;
     this.owner = "switching";
     this.reset("Control transferred. Inspect progress before resuming.");
@@ -140,23 +150,28 @@ class UiSession implements ViewControl {
       throw new ToolError("EFFECT_UNCERTAIN", "Touch release unconfirmed. Check the device before taking control.");
     }
     this.owner = to;
-    if (to === "browser" && !this.driver) {
-      // Starting UITest can itself cause a screen refresh. Finish the
-      // handshake before the page accepts a pointer, never after binding it.
+    if (to === "browser") {
+      // Starting UITest can refresh the screen. Sample after the handshake,
+      // also when reusing a driver from before this ownership change.
       this.browserBusy = true;
       try {
         const timeout = AbortSignal.timeout(16000);
+        const video = this.video;
+        invariant(video, "UI_VIDEO_LOST", "Viewer has no video");
         await this.use(timeout, async controller => {
           const signal = AbortSignal.any([timeout, controller.signal]);
           await this.claim.verify(signal);
-          this.driver = liveDriver(this.claim.target);
-          await this.claim.run(() => this.driver!.run(signal, async () => signal.throwIfAborted()));
+          const driver = this.driver ??= liveDriver(this.claim.target);
+          const page = await this.claim.run(() => driver.run(signal, () => video.viewerBaseline(signal, evidence)));
+          signal.throwIfAborted();
+          valid(this.epoch === epoch && this.video === video && this.owner === "browser" && !this.closing, "Control transfer superseded");
+          this.viewerPage = page;
         });
         valid(this.epoch === epoch, "Control transfer superseded");
       } catch (error) {
         if (this.epoch === epoch) this.owner = "paused";
         throw error;
-      } finally { this.browserBusy = false; }
+      } finally { if (this.epoch === epoch) this.browserBusy = false; }
     }
     this.video?.view.update();
   }
@@ -171,21 +186,35 @@ class UiSession implements ViewControl {
     const epoch = this.epoch;
     const pending = this.pending;
     await this.claim.verify(signal);
+    // A fresh UITest handshake can redraw the display. Renew a previously used
+    // driver before checking the page, not between observation and the next tap.
+    const renew = this.driver && this.video && !this.video.failure;
     await this.closeDriver();
-    const nodes = await this.claim.run(() => dumpTree(this.claim.target, signal));
+    signal.throwIfAborted();
+    if (renew) this.driver = liveDriver(this.claim.target);
+    const read = () => dumpTree(this.claim.target, signal);
+    const nodes = await this.claim.run(() => this.driver ? this.driver.run(signal, read) : read());
     valid(this.owner === "paused" && epoch === this.epoch, "Control changed while verifying progress");
     invariant(!permissionDecision(nodes), "UI_PERMISSION_BLOCKED", "Resolve consent manually before resuming. No input sent.");
     const uncertain = pending && pending.stage !== "not_sent" && pending.stage !== "verified";
     const proof = uncertain && pending?.expect || assertion;
+    const requested = proof?.visible ?? proof?.hidden;
+    const bundle = pending?.flowBundle
+      ? (pending.expect?.visible ?? pending.expect?.hidden)?.bundle ?? pending.flowBundle
+      : requested?.bundle;
+    invariant(!bundle || focusedWindow(nodes)?.bundle === bundle, "EFFECT_UNCERTAIN", "Resume requires the original foreground app. No input was repeated.");
     if (uncertain || proof) {
-      const selector = proof?.visible ?? proof?.hidden;
+      invariant(!bundle || !requested || matchesBundle(requested, bundle), "CONFLICT", "Resume assertion targets a different app");
+      const selector = requested && bundle ? { ...requested, bundle } : requested;
       const identifying = selector && (selector.text || selector.id || selector.key || selector.description || selector.xpath || selector.regex);
       const hits = selector ? select(nodes, selector) : [];
       const before = selector && pending?.before ? select(pending.before, selector) : undefined;
       const changed = !uncertain || before && (proof?.visible ? !before.length : before.some(hit => !hit.covered_by));
       invariant(identifying && changed && (proof?.visible ? hits.length === 1 && !hits[0]!.covered_by : !hits.length &&
         !!selector.bundle && nodes.some(n => n.bundle === selector.bundle && n.focused && !n.covered_by)),
-        "EFFECT_UNCERTAIN", "A matching independent assertion is required before continuing. No input was repeated.");
+        "EFFECT_UNCERTAIN", uncertain && pending.expect
+          ? "The original assertion must prove a change. A new assertion cannot replace it on resume. Verify the current page separately. If the original goal was wrong, stop this session and plan only the remaining work. No input was repeated."
+          : "A matching independent assertion is required before continuing. No input was repeated.");
     }
     if (pending) {
       invariant(uncertain || !pending.signature || pending.signature === progressSignature(nodes) || proof,
@@ -227,6 +256,38 @@ class UiSession implements ViewControl {
     return this.video;
   }
 
+  async readCurrent<T extends object>(target: string, timeoutMs: number | undefined, signal: AbortSignal, read: SessionRead<T>) {
+    invariant(this.claim.target === target && isOperationTarget(target), "CONFLICT", "Session read requires the original device reservation");
+    // A failed MCP action may need independent evidence. Any handoff or manual pause
+    // changes the epoch. This read cannot reconcile the pending plan or send input.
+    const epoch = this.epoch;
+    invariant(this.keep && (this.owner === "mcp" || this.owner === "paused" && this.pending?.epoch === epoch),
+      "RESOURCE_BUSY", "This session is not under MCP control", { action_sent: false });
+    valid(!this.releaseUncertain && !this.video?.failure, "Verify the original device and video first");
+    return this.use(signal, async controller => {
+      const scoped = AbortSignal.any([signal, controller.signal]);
+      const deadline = timeoutMs === undefined ? undefined : performance.now() + timeoutMs;
+      try {
+        await this.claim.verify(scoped, timeoutMs);
+        scoped.throwIfAborted();
+        const remaining = deadline === undefined ? undefined : Math.floor(deadline - performance.now());
+        invariant(remaining === undefined || remaining > 0, "TIMEOUT", "Device verification exceeded the query deadline");
+        const result = await this.claim.run(() => read(scoped, remaining));
+        scoped.throwIfAborted();
+        valid(this.epoch === epoch, "Control changed during the query");
+        return { ...result, session_id: this.id, epoch, owner: this.owner, action_sent: false };
+      } catch (error) {
+        if (error instanceof ToolError ? error.code === "CANCELLED" : error instanceof Error && error.name === "AbortError")
+          scoped.throwIfAborted();
+        if (this.epoch === epoch && error instanceof ToolError && (error.code === "UI_DEVICE_CHANGED" || error.code === "DEVICE_UNAVAILABLE")) {
+          this.owner = "paused";
+          this.reset("Original connection lost");
+        }
+        throw error;
+      }
+    });
+  }
+
   async controls(input: FrameRequest, signal: AbortSignal) {
     return this.use(signal, async controller => {
       const budget = AbortSignal.any([signal, controller.signal]);
@@ -261,7 +322,7 @@ class UiSession implements ViewControl {
             });
             budget.throwIfAborted();
             this.keep = true;
-            this.lastJob = job ? { id: job, image: result } : undefined;
+            this.lastJob = job ? { id: job, image: result, expires: Date.now() + 60_000 - result.frame.age_ms } : undefined;
             return { ...this.status(false), ...result };
           } catch (e) {
             // Only a read may reconnect. Never re-enter perform() or replay a command.
@@ -280,12 +341,15 @@ class UiSession implements ViewControl {
 
   jobImage(job: string) {
     invariant(this.lastJob?.id === job && this.video, "UI_FRAME_STALE", "Observation expired, session closed or owned by another process");
-    this.video.requireFrame(this.lastJob.image.frame.frame_id, this.epoch);
+    const { frame } = this.lastJob.image;
+    if ("frame_id" in frame) this.video.requireFrame(frame.frame_id, this.epoch);
+    else invariant(frame.read_only && !this.video.failure && Date.now() < this.lastJob.expires,
+      "UI_FRAME_STALE", "Read-only observation expired or the video disconnected");
     return this.lastJob.image;
   }
 
   async perform<T extends SmartResult>(input: RunInput, steps: BatchStep[], signal: AbortSignal,
-    work: (steps: BatchStep[]) => Promise<T>, browser?: () => boolean, observed?: UiNode[]) {
+    work: (steps: BatchStep[]) => Promise<T>, browser?: () => boolean, observed?: { nodes: UiNode[]; seq: number }) {
     const target = this.claim.target, owner = browser ? "browser" : "mcp";
     invariant(this.owner === owner && !this.closing, "RESOURCE_BUSY", "Task does not own control", this.status());
     invariant(!this.releaseUncertain && !this.video?.failure, "UI_CONTROL_CHANGED", "Verify device and video before issuing input");
@@ -294,6 +358,9 @@ class UiSession implements ViewControl {
     if (!browser && pending) {
       invariant(pending.resumed && pending.intent === intent, "CONFLICT",
         "Resume only the same verified plan, or stop this session before starting a new task", this.status());
+      // The batch returns only actions performed on this call. Saving that suffix would silently lose the start.
+      invariant(!pending.next || !input.save_flow, "CONFLICT", "Cannot save a partial resumed path as a complete flow",
+        this.status(), "Omit save_flow and continue the same plan in this session. Do not repeat completed steps.");
     }
     return this.use(signal, async controller => {
       const epoch = this.epoch, scoped = AbortSignal.any([controller.signal, signal]);
@@ -331,13 +398,14 @@ class UiSession implements ViewControl {
       const current: UiTask = {
         input, target, check, signal: scoped, stage: "not_sent", index: resumeAt, progress: resumeAt,
         readOnly: steps.slice(resumeAt).every(s => s.op === "wait"),
-        referenced: referenced?.nodes ?? (frame ? observed : undefined), resumeAt, resumeHash: browser ? undefined : pending?.flow, grantStage: browser ? undefined : pending?.grantStage,
+        referenced: referenced?.nodes ?? (frame ? observed?.nodes : undefined), resumeAt, resumeHash: browser ? undefined : pending?.flow, grantStage: browser ? undefined : pending?.grantStage,
         verifyDevice: async inline => {
           // A shell command verifies the device in the same request. With video,
           // also take a device-clock fence to reject delayed pre-action packets.
           if (inline && !video) return 0;
-          const time = await this.claim.verify(scoped);
-          if (frame && current.dispatchTime === undefined) video!.requireFrame(frame.id, epoch);
+          const time = video && current.dispatchTime === undefined
+            ? await video.verifyInput(scoped, epoch, frame?.id, observed?.seq)
+            : await this.claim.verify(scoped);
           // Decoder packets may arrive while the driver is starting or a
           // selector is waiting. Fence at the last actual send, not at entry.
           prior = video?.view.latest ?? 0;
@@ -346,8 +414,8 @@ class UiSession implements ViewControl {
         checkFrame: async nodes => {
           if (frame) await video!.validate(frame, nodes, scoped);
           if (browser && !frame) {
-            invariant(observed && nodes.some(n => n.focused && n.window && n.bundle && !n.covered_by) &&
-              treeSignature(observed) === treeSignature(nodes), "UI_FRAME_STALE",
+            invariant(observed && video?.view.metadata(observed.seq) && nodes.some(n => n.focused && n.window && n.bundle && !n.covered_by) &&
+              treeSignature(observed.nodes) === treeSignature(nodes), "UI_FRAME_STALE",
             "Viewer focus or controls changed before input", { action_sent: false });
           }
           if (!browser && pending?.signature && current.dispatchTime === undefined)
@@ -357,6 +425,9 @@ class UiSession implements ViewControl {
       this.active!.task = current;
       const receipt = () => ({ stage: current.stage, completed: current.progress, step: current.index,
         permission: current.grantStage, command_started_at: current.commandStartedAt });
+      // Dispatch can outlive its RPC acknowledgement. Unknown is never permission to resend.
+      const sent = () => current.dispatchTime === undefined ? false :
+        current.stage === "sent_unconfirmed" || current.grantStage === "sent_unconfirmed" ? null : true;
       const pause = () => {
         this.keep = true;
         // A timeout or lost RPC during a gesture cannot be treated as a finger-up receipt.
@@ -365,8 +436,9 @@ class UiSession implements ViewControl {
           // An incompatible flow must not replace the previous hash or cursor.
           if (pending && current.dispatchTime === undefined && current.progress === resumeAt) {
             pending.resumed = false;
-          } else this.pending = { stage: current.stage, step: current.index, next: current.progress,
-            intent, flow: current.flowHash, before: current.before, grantStage: current.grantStage,
+            pending.epoch = epoch;
+          } else this.pending = { epoch, stage: current.stage, step: current.index, next: current.progress,
+            intent, flow: current.flowHash, flowBundle: current.flowBundle, before: current.before, grantStage: current.grantStage,
             signature: current.nodes && progressSignature(current.nodes),
             expect: current.expect ?? (current.index === steps.length - 1 ? input.assert : undefined) };
         }
@@ -388,7 +460,7 @@ class UiSession implements ViewControl {
         }
         if (this.keep) {
           const cause = errorResult(e);
-          throw new ToolError(cause.code, cause.message, { ...cause.details, ...this.status(), progress: receipt() }, cause.hint);
+          throw new ToolError(cause.code, cause.message, { ...cause.details, ...this.status(), progress: receipt(), action_sent: sent() }, cause.hint);
         }
         throw e;
       } finally {
@@ -399,13 +471,14 @@ class UiSession implements ViewControl {
           this.expire();
         }
       }
-      if (browser && result.passed && current.nodes && !scoped.aborted) this.viewerPage = treeSignature(current.nodes);
+      if (browser && result.passed && current.nodes && !scoped.aborted) this.viewerPage = { signature: treeSignature(current.nodes) };
       const controls = current.nodes && nextControls(current.nodes);
-      const evidence = { progress: receipt(), ...(controls && { controls }) };
-      const wantFrame = result.passed && (input.smart === "frame" ||
+      const evidence = { action_sent: sent(), progress: receipt(), ...(controls && { controls }) };
+      const wantFrame = result.passed && !input.controlsOnly && (input.smart === "frame" ||
         input.smart === "auto" && !result.effect_verified && controls &&
         (controls.some(c => c.needs_frame) || !controls.length && current.nodes?.some(n => n.focused && n.window && !n.covered_by)));
-      if (!wantFrame || browser || scoped.aborted) return { ...result, ...evidence, ...(this.keep && this.status(false)) };
+      if (!wantFrame || browser || scoped.aborted)
+        return { ...result, ...evidence, ...(this.keep ? this.status(false) : { session_closed: true }) };
       this.keep = true;
       if (!video || input.id || startBeforeInput) return { ...result, ...evidence, ...this.status(false), prepare_frame: true };
       try {
@@ -435,7 +508,7 @@ class UiSession implements ViewControl {
       invariant(parsed.success && ["click", "long_click", "swipe", "drag", "key", "type"].includes(parsed.data.op)
         && !parsed.data.selector && !parsed.data.to && !parsed.data.keys && (parsed.data.op !== "key" || parsed.data.key === "back")
         && (parsed.data.duration_ms ?? 0) <= 5000, "INVALID_INPUT", "Invalid browser gesture");
-      const video = this.video, target = this.claim.target;
+      const video = this.video, target = this.claim.target, epoch = this.epoch;
       this.browserBusy = true;
       this.video.view.update();
       try {
@@ -446,11 +519,11 @@ class UiSession implements ViewControl {
           const frame = await video.bindViewer(seq, this.epoch, signal, this.after, this.minSeq, parsed.data, this.viewerPage);
           valid(active(), "Page changed during gesture");
           const result = await this.perform({ smart: "auto", frame_id: frame.id,
-            manual_setup: true }, [frame.step], signal, steps => runBatch(target, steps, { manualSetup: true }, signal), active, frame.nodes);
+            manual_setup: true }, [frame.step], signal, steps => runBatch(target, steps, { manualSetup: true }, signal), active, { nodes: frame.nodes, seq });
           if (!result.passed) throw new ToolError(result.error?.code ?? "UI_ACTION_FAILED", "Browser input failed",
             { action_sent: result.progress.command_started_at !== undefined });
         });
-      } finally { this.browserBusy = false; }
+      } finally { if (this.epoch === epoch) this.browserBusy = false; }
     });
   }
 
@@ -490,8 +563,10 @@ async function useSession<T>(target: string, session: string | undefined, signal
     finally {
       if (!s.keep) try { await sessions.close(id); }
       catch (cleanup) {
+        const { action_sent, progress, effect_verified }: Record<string, unknown> = isRecord(result) ? result : {};
         throw new ToolError("DEVICE_CLEANUP_FAILED", "Smart task cleanup incomplete", { session_id: id,
-          ...(failure ? { original: errorResult(failure) } : { completed: !!result }), cleanup: errorResult(cleanup) });
+          ...(failure ? { original: errorResult(failure) } : { completed: !!result, action_sent, progress, effect_verified }),
+          cleanup: errorResult(cleanup) }, "Inspect the receipt and retry session stop only. Do not repeat the input.");
       }
     }
   });
@@ -504,6 +579,10 @@ export async function smartRun<T extends SmartResult>(target: string, input: Run
 
 export async function observeLive(input: FrameRequest, signal: AbortSignal, job?: string) {
   return useSession(input.target, input.session_id, signal, s => s.observe(input, signal, job));
+}
+
+export function readSession<T extends object>(id: string, target: string, timeoutMs: number | undefined, signal: AbortSignal, read: SessionRead<T>) {
+  return sessions.use(id, undefined, s => s.readCurrent(target, timeoutMs, signal, read));
 }
 
 /** A slow read must run only after the outer operation has released the

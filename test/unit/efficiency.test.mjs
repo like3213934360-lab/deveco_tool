@@ -23,7 +23,7 @@ fs.writeFileSync(entry, [
   `export { saveExecutedFlow, readFlow } from ${src("domains/flows.ts")};`,
   `export { parseSourceRefs, resolveRef, locate, snippet, mapPosition, mapBreakpoint } from ${src("domains/sourcemap.ts")};`,
   `export { BuildOutputParser } from ${src("domains/project.ts")};`,
-  `export { noteLaunch, noteTaps, repeatSuggestion } from ${src("domains/repeat.ts")};`,
+  `export { batchAdvice, noteLaunch, repeatHint } from ${src("domains/repeat.ts")};`,
   `export { decideHot, buildSnapshot } from ${src("domains/hotpath.ts")};`,
   `export { encodePng, compareGray, settledFrame, annotate, baselinePath } from ${src("domains/visual.ts")};`,
   `export { pngGray } from ${src("domains/ui-media.ts")};`,
@@ -33,7 +33,7 @@ fs.writeFileSync(entry, [
   `export { designSkeleton } from ${src("domains/design-skeleton.ts")};`,
   `export { parseComposerFps, mergeFrames, frameStats, perfVerdict, parsePss, composerCoverage } from ${src("domains/perf.ts")};`,
   `export { buildFailureHints, parseCrash } from ${src("domains/diagnose.ts")};`,
-  `export { artifactHint, artifactIds, validateTool } from ${src("server.ts")};`,
+  `export { actionReceipt, artifactHint, artifactIds, validateTool } from ${src("server.ts")};`,
 ].join("\n"));
 await bundleInputScan(out);
 fs.symlinkSync(path.join(root, "node_modules"), path.join(out, "node_modules"), "junction");
@@ -164,6 +164,7 @@ test("stepAction: selector point wins; missing inputs are reported by op", () =>
   }
   assert.deepEqual(m.stepAction({ op: "key", keys: ["ctrl", "a"] }), { action: "keys", keys: ["ctrl", "a"] });
   assert.deepEqual(m.stepAction({ op: "scroll", direction: "down" }), { action: "scroll", direction: "down", speed: undefined });
+  assert.throws(() => m.stepAction({ op: "scroll", direction: "down", scroll_offset: 1300 }), /Only scroll_find uses scroll_offset/);
   assert.deepEqual(m.stepAction({ op: "scroll", direction: "up", selector: { key: "nested" } }), { action: "scroll", direction: "up", speed: undefined, selector: { key: "nested" } });
   assert.throws(() => m.stepAction({ op: "click" }), /click needs selector or x,y/);
   assert.throws(() => m.stepAction({ op: "swipe", x: 1, y: 2 }), /x,y,x2,y2/);
@@ -371,25 +372,91 @@ test("build parser: a failed signing step reports the signer's cause, not just '
   assert.deepEqual(q.finish().diagnostics.map((d) => d.message), ["Tools execution failed. (phone:default@SignHap)"]);
 });
 
+test("a live frame never replaces checkpoint images or reuses their gallery position", () => {
+  const overview = { data: "gallery", mime: "image/png" }, live = { data: "frame", mime: "image/jpeg" };
+  const receipt = { gallery: [{ image: 1, tile: 1 }, { image: 1, tile: 2 }], _checkpointImages: [overview] };
+  const combined = m.actionReceipt({ ...receipt, _image: live, frame: { frame_id: "current" } });
+  assert.deepEqual(combined._image, [overview, live]);
+  assert.equal(combined.frame.image, 2);
+  assert.equal(combined.gallery[0].image, 1);
+  assert.ok(!("_checkpointImages" in combined));
+  assert.deepEqual(m.actionReceipt({ ...receipt, status: "running" })._image, [overview]);
+  assert.deepEqual(m.actionReceipt({ ...receipt, observation_error: {} })._image, [overview]);
+});
+
+test("warm screens get one batching hint after repeated singles or a fixed sleep without learning a path", () => {
+  const tap = { op: "click", selector: { text: "private-label" } };
+  const single = (target = "warm", bundle = "app") => m.batchAdvice(target, bundle, [tap]);
+  assert.equal(m.batchAdvice("warm", undefined, [tap]), undefined);
+  assert.equal(m.batchAdvice("warm", "app", [tap, { op: "wait", selector: tap.selector }]), undefined);
+  assert.equal(single(), undefined);
+  assert.equal(single("other"), undefined);
+  const hint = single();
+  assert.match(hint, /smart=auto.*assert.*manual_setup.*Do not repeat/);
+  assert.match(hint, /checkpoints.*screenshots=all/);
+  assert.doesNotMatch(hint, /private-label/);
+  assert.equal(single(), undefined);
+  const repeated = [tap, tap].map(({ selector }) => ({ action: { action: "click" }, selector }));
+  assert.equal(m.repeatHint("warm", "app", repeated), undefined);
+  m.noteLaunch("warm", "app");
+  assert.equal(m.repeatHint("warm", "app", repeated), undefined);
+  assert.equal(single("warm", "newapp"), undefined);
+  assert.match(m.batchAdvice("other", "app2", [tap, { op: "wait", ms: 300 }, tap]), /selector waits/);
+  const point = { op: "click", x: 0, y: 2345 }, timed = [point, { op: "wait", ms: 200 }, tap];
+  assert.equal(m.batchAdvice("warm", "newapp", [point]), undefined);
+  const visual = m.batchAdvice("warm", "newapp", timed);
+  assert.match(visual, /observe smart=frame.*act smart=frame.*session_id.*frame_id.*image pixels/);
+  assert.doesNotMatch(visual, /2345|private-label/);
+  assert.equal(m.batchAdvice("warm", "newapp", timed), undefined);
+  assert.equal(m.batchAdvice("warm", undefined, timed), undefined);
+  const swipe = [{ op: "swipe", x: 200, y: 600, x2: 200, y2: 100 }, { op: "wait", ms: 300 }];
+  assert.match(m.batchAdvice("swipe", "app", swipe), /observe smart=frame.*manual_setup on act only/);
+  assert.equal(m.batchAdvice("swipe", "app", swipe), undefined);
+  assert.equal(m.batchAdvice("swipe", "app", timed), undefined, "same visual guidance was already sent");
+});
+
 test("repeat detection: the same opening taps after a relaunch are suggested once, with exact selectors", () => {
   const tools = { text: "工具", text_match: "exact", clickable: true }, gif = { text: "视频转 GIF", text_match: "exact" };
-  m.noteLaunch("d1");
-  assert.equal(m.noteTaps("d1", [tools, gif]), undefined, "first walk: nothing to compare with");
-  m.noteLaunch("d1");
-  assert.equal(m.noteTaps("d1", [tools]), undefined, "one tap is not a path");
-  assert.deepEqual(m.noteTaps("d1", [gif]), [tools, gif], "same 2 taps after a relaunch (across calls)");
-  assert.equal(m.noteTaps("d1", []), undefined, "suggested only once");
-  // Another device has its own history; a coordinate tap breaks the path.
-  m.noteLaunch("d2");
-  assert.equal(m.noteTaps("d2", [tools, gif]), undefined);
-  m.noteLaunch("d2");
-  assert.equal(m.noteTaps("d2", [tools, undefined, gif]), undefined);
-  // A different start is not a repeat.
-  m.noteLaunch("d1");
-  assert.equal(m.noteTaps("d1", [{ text: "我的" }, gif]), undefined);
-  const s = m.repeatSuggestion([tools, gif]);
+  const click = selector => ({ action: { action: "click" }, selector });
+  const taps = (target, path) => m.repeatHint(target, "app", path.map(click));
+  m.noteLaunch("d1", "app");
+  assert.equal(taps("d1", [tools, gif]), undefined, "first walk: nothing to compare with");
+  m.noteLaunch("d1", "app");
+  assert.equal(taps("d1", [tools]), undefined, "one tap is not a path");
+  const s = taps("d1", [gif]);
   assert.deepEqual(s.steps, [{ op: "click", selector: tools }, { op: "click", selector: gif }]);
   assert.match(s.note, /then_flow/);
+  m.noteLaunch("d1", "app");
+  assert.equal(taps("d1", [tools, gif]), undefined, "suggested only once");
+  m.noteLaunch("d2", "app");
+  assert.equal(taps("d2", [tools, gif]), undefined);
+  m.noteLaunch("d2", "app");
+  assert.equal(taps("d2", [tools, undefined, gif, tools, gif]), undefined, "do not learn a suffix");
+  m.noteLaunch("d1", "app");
+  assert.equal(taps("d1", [{ text: "我的" }, gif]), undefined);
+});
+
+test("reusable prefixes preserve selector waits and stop at app changes or any text action", () => {
+  const tap = key => ({ action: { action: "click" }, selector: { key } });
+  const wait = { action: { action: "wait" }, selector: { key: "Ready" }, timeoutMs: 1280 };
+  const path = [tap("Open"), wait, tap("Next")];
+  for (const action of ["input", "type", "clear_text", "key", "swipe"]) {
+    m.noteLaunch(action, "app");
+    assert.equal(m.repeatHint(action, "app", path), undefined);
+    m.noteLaunch(action, "app");
+    assert.equal(m.repeatHint(action, "app", [{ action: { action, text: "secret" } }, ...path]), undefined);
+    assert.equal(m.repeatHint(action, "app", path), undefined);
+    m.noteLaunch(action, "app");
+    const suggestion = m.repeatHint(action, "app", path);
+    assert.deepEqual(suggestion.steps[1], { op: "wait", selector: { key: "Ready" }, timeout_ms: 1280 });
+    assert.equal(JSON.stringify(suggestion).includes("secret"), false);
+  }
+  m.noteLaunch("phone", "first");
+  m.repeatHint("phone", "first", path);
+  m.noteLaunch("phone", "first");
+  assert.equal(m.repeatHint("phone", "second", path), undefined);
+  m.noteLaunch("phone", "second");
+  assert.equal(m.repeatHint("phone", "second", path), undefined);
 });
 
 test("auto hot reload: only provably equivalent changes are quick-fixed; every other case says why", () => {
@@ -846,6 +913,95 @@ test("preflight detects a changed source with identical legacy timestamps and si
   assert.deepEqual((await m.changedSources(project)).files, []);
 });
 
+test("preflight checks every direct importer up to its shared file budget and switches to full on overflow", async () => {
+  const project = fs.mkdtempSync(path.join(out, "preflight-fanout-"));
+  const source = path.join(project, "Shared.ets");
+  const add = index => fs.writeFileSync(path.join(project, "Page" + index + ".ets"), "import { value } from './Shared';");
+  fs.writeFileSync(source, "export const value = 0;");
+  for (let i = 0; i < 199; i++) add(i);
+  await m.rememberSources(project, m.analysisInputs(project));
+  fs.writeFileSync(source, "export const value = 1;");
+  const exact = await m.changedSources(project);
+  assert.deepEqual(exact.files, fs.readdirSync(project).sort());
+  assert.equal(exact.importers, 199);
+  add(199);
+  await m.rememberSources(project, m.analysisInputs(project));
+  fs.writeFileSync(source, "export const value = 2;");
+  assert.equal((await m.changedSources(project)).files, undefined, "the 201st file must force a complete check");
+});
+
+test("preflight keeps non-main inputs outside the project root budget even across a 200-importer change", async () => {
+  const project = fs.mkdtempSync(path.join(out, "preflight-sets-"));
+  const write = (file, content) => {
+    const absolute = path.join(project, file);
+    fs.mkdirSync(path.dirname(absolute), { recursive: true });
+    fs.writeFileSync(absolute, content);
+  };
+  const main = "entry/src/main/ets/Main.ets", testDir = "entry/src/ohosTest/ets", helper = testDir + "/Shared.ets";
+  write(main, "export const value = 1;");
+  write(helper, "export const shared = 1;");
+  for (let i = 0; i < 200; i++) write(testDir + "/Case" + i + ".ets",
+    "import { shared } from './Shared';\nimport { value } from '../../main/ets/Main';");
+  await m.rememberSources(project, m.analysisInputs(project));
+  write(main, "export const value = 2;");
+  const edit = await m.changedSources(project);
+  assert.deepEqual(edit.files, [main], "test-only importers must not force a full production check");
+  await m.rememberSources(project, edit.snapshot);
+  write(helper, "export const shared = 2;");
+  const tests = await m.changedSources(project);
+  assert.equal(tests.files, undefined);
+  assert.deepEqual(tests.expectedProjectFiles, [main]);
+  assert.equal(tests.source_scope.project_roots, 1);
+  assert.equal(tests.source_scope.outside_roots, 201);
+  assert.equal(tests.source_scope.changed_outside_roots, 1);
+  assert.deepEqual(tests.source_scope.examples, [helper]);
+  await m.rememberSources(project, tests.snapshot);
+  const unchanged = await m.changedSources(project);
+  assert.deepEqual(unchanged.files, []);
+  assert.equal(unchanged.source_scope.outside_roots, 201);
+  assert.equal(unchanged.source_scope.changed_outside_roots, 0);
+  write(testDir + "/Case0.ets", "export const changed = true;");
+  const isolated = await m.changedSources(project);
+  assert.equal(isolated.files, undefined, "one changed test must not become an explicit production root");
+  assert.deepEqual(isolated.expectedProjectFiles, [main]);
+});
+
+test("preflight matches product selection, module exports and external roots", async () => {
+  const project = fs.mkdtempSync(path.join(out, "preflight-products-"));
+  const external = fs.mkdtempSync(path.join(out, "preflight-library-"));
+  const excluded = "car/src/main/ets/Main.ets", exported = "entry/Index.ets";
+  fs.writeFileSync(path.join(project, "build-profile.json5"), JSON.stringify({
+    app: { products: [{ name: "phone" }, { name: "car" }] },
+    modules: [{ name: "entry", srcPath: "entry" }, { name: "library", srcPath: external },
+      { name: "car", srcPath: "car", targets: [{ name: "default", applyToProducts: ["car"] }] }],
+  }));
+  for (const file of [excluded, exported, "entry/tools/Generate.ts", "entry/src/test/ets/Unit.ets"]) {
+    fs.mkdirSync(path.dirname(path.join(project, file)), { recursive: true });
+    fs.writeFileSync(path.join(project, file), "export const original = true;");
+  }
+  fs.writeFileSync(path.join(project, exported), "import { value } from 'library';\nexport const current: number = value;");
+  fs.writeFileSync(path.join(external, "Index.ets"), "export const value = 1;");
+  const select = { product: "phone" }, library = path.relative(project, path.join(external, "Index.ets")).replaceAll("\\", "/");
+  const cold = await m.changedSources(project, 200, select);
+  assert.deepEqual(cold.expectedProjectFiles.sort(), [library, exported].sort());
+  await m.rememberSources(project, cold.snapshot);
+  fs.appendFileSync(path.join(project, excluded), "\n// not in phone");
+  const other = await m.changedSources(project, 200, select);
+  assert.equal(other.files, undefined);
+  assert.deepEqual(other.source_scope.examples, [excluded]);
+  await m.rememberSources(project, other.snapshot);
+  fs.writeFileSync(path.join(external, "Index.ets"), "export const renamed = 1;");
+  const changed = await m.changedSources(project, 200, select);
+  assert.equal(changed.files, undefined, "relative imports do not cover package consumers of an external module");
+  assert.deepEqual(changed.expectedProjectFiles.sort(), [library, exported].sort());
+  await m.rememberSources(project, changed.snapshot);
+  const testFile = path.join(external, "src/ohosTest/ets/Case.ets");
+  fs.mkdirSync(path.dirname(testFile), { recursive: true });
+  fs.writeFileSync(testFile, "export const testOnly = true;");
+  const testChange = await m.changedSources(project, 200, select);
+  assert.deepEqual(testChange.source_scope.examples, [path.relative(project, testFile).replaceAll("\\", "/")]);
+});
+
 test("a missing preflight baseline allows a first scan, damaged baselines stop it", () => {
   const snapshot = { "": "selection", "Index.ets": "source" };
   assert.equal(m.comparePreflight(out, snapshot, undefined, 200).files, undefined);
@@ -898,6 +1054,22 @@ test("artifact read hints: every artifact id in any response shape gets a job re
   assert.match(saved, /artifact_ids=.*overview.*images=originals/);
   assert.ok(saved.includes(c) && !saved.includes(a) && !saved.includes(b));
   assert.match(m.artifactHint("ui", { frames, gallery: frames, _image: [{}] }, "act"), /artifact_ids=/);
+  const attached = { kind: "preview", result: { frames }, gallery: frames.map((f, i) => ({ ...f, image: i + 1 })), _image: [{}, {}] };
+  assert.equal(m.artifactHint("job", attached, "wait"), undefined);
+  const tiles = frames.map((f, i) => ({ ...f, image: 1, tile: i + 1 }));
+  for (const images of [{ _image: [{}] }, { _checkpointImages: [{}], _image: {} }]) {
+    const hint = m.artifactHint("ui", { frames, gallery: tiles, ...images }, "act");
+    assert.match(hint, /Only for finer detail.*artifact_ids=.*images=originals.*crop.*overview is already attached/);
+    assert.doesNotMatch(hint, /unshown|other saved/i);
+  }
+  assert.equal(m.artifactHint("ui", { frames, gallery: attached.gallery, _image: [{}, {}] }, "act"), undefined);
+  assert.match(m.artifactHint("ui", { frames, gallery: tiles.slice(0, 1), _image: [{}] }, "act"), /Other saved frames/);
+  assert.equal(m.artifactHint("job", { frames, gallery: tiles, _image: [{}] }, "read"), undefined);
+  assert.equal(m.artifactHint("project", { ...attached, gallery: frames.map(f => ({ ...f, image: 1 })), _image: [{}] }), undefined);
+  assert.match(m.artifactHint("job", { ...attached, result: { frames, result_artifact: c } }, "wait"), /result_artifact/);
+  const missing = { ...attached, omitted_artifact_ids: [a], gallery: [{ artifact_id: b, image: 1 }], _image: [{}] };
+  assert.match(m.artifactHint("project", missing), /omitted_artifact_ids.*artifact_ids=.*up to 12/);
+  assert.match(m.artifactHint("project", { ...attached, _image: [{}] }), /artifact_ids=/);
   assert.equal(m.artifactHint("ui", { artifact_id: a, _image: {} }, "review"), undefined);
   assert.match(m.artifactHint("ui", { after_screenshot: a, step: 2 }, "test_step"), /review.*step=2/);
   // bounded: many ids -> 3 listed + count

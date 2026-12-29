@@ -18,6 +18,8 @@ test("guidance covers discovery, standalone tools, safe continuation and evidenc
     assert.ok(byName.project.description.includes("@Env(SystemProperties.WINDOW_AVOID_AREA)"));
     assert.match(byName.project.description, /window_setup/);
     const uiOps = byName.ui.inputSchema.properties.op;
+    assert.match(byName.ui.inputSchema.properties.all.description, /windows\(target,all\?\)/);
+    assert.match(byName.ui.inputSchema.properties.bundle.description, /act:.*assert selectors.*Omit for windows/);
     assert.equal(uiOps.$ref, undefined);
     assert.ok(uiOps.enum.includes("click") && uiOps.enum.includes("key"));
     assert.ok(!uiOps.enum.includes("tap") && !uiOps.enum.includes("back") && !uiOps.enum.includes("recent"));
@@ -127,6 +129,45 @@ test("guidance covers discovery, standalone tools, safe continuation and evidenc
     await client.close();
     fs.rmSync(state, { recursive: true, force: true });
   }
+});
+
+test("focused tools expose navigation and safety decisions without loading full discovery", async t => {
+  const state = temporaryDirectory("deveco-focused-");
+  const client = connect({ DEVECO_TOOL_PROFILE: "focused", DEVECO_STATE_DIR: state, DEVECO_CONFIG: undefined });
+  t.after(async () => { try { await client.close(); } finally { fs.rmSync(state, { recursive:true, force:true }); } });
+  const { instructions } = (await client.initialize()).result;
+  const { tools } = (await client.request("tools/list")).result;
+  const byName = Object.fromEntries(tools.map(t => [t.name, t]));
+  assert.match(instructions.slice(0, 180), /ui act smart=auto steps\+assert.*ui observe smart=frame.*ui_flow list\/show/);
+  assert.match(instructions, /wait=45000/);
+  const ui = byName.ui, fields = ui.inputSchema.properties;
+  assert.match(ui.description, /steps.*assert.*unique to destination/i);
+  assert.match(ui.description, /Entry may remain/);
+  assert.match(ui.description, /bundle in selectors.*op=wait.*Top-level act wait/);
+  assert.match(ui.description, /wait.*selector.*standalone timed long press.*extended scroll/);
+  assert.match(ui.description, /observe smart=frame.*no manual_setup.*session_id\+frame_id/);
+  assert.match(ui.description, /act smart=frame session_id\+frame_id/);
+  assert.match(ui.description, /effect_verified/);
+  assert.match(ui.description, /Consent: smart=auto stops/);
+  assert.match(ui.description, /direction=up for later rows.*scroll_offset only scroll_find/);
+  assert.match(ui.description, /swipe uses speed.*duration_ms for long_click only/);
+  assert.match(ui.description, /tree\/find\/assert allow session_id/);
+  assert.match(ui.description, /tree: limit,offset.*grep\/max_chars only for test_log/);
+  assert.match(ui.description, /windows: target,all only/);
+  assert.match(fields.manual_setup.description, /act only.*excludes grant.*Omit on all reads/);
+  assert.match(fields.grant.description, /explicit user permission.*10 min/i);
+  assert.match(fields.checkpoints.description, /0-based.*screenshots=all/);
+  assert.match(fields.frame_mode.description, /observe smart=frame.*read-only.*no refs/);
+  assert.match(fields.session_op.description, /session_id required except status by exact target/);
+  assert.match(byName.ui_flow.description, /list.*show.*check.*replay smart=auto.*save_flow/);
+  assert.match(byName.ui_flow.description, /show\(project,id\) only.*repair writes on replay only/);
+  assert.match(byName.ui_flow.description, /check: no smart\/wait/);
+  assert.match(byName.run.description, /smart=auto.*then_flow.*assert/);
+  assert.match(byName.device.description, /app foreground: no bundle/);
+  assert.match(byName.project.description, /keep preflight on/);
+  assert.match(byName.project.inputSchema.properties.timeout_ms.description, /test only/);
+  assert.match(byName.job.description, /same job_id wait=45000.*never resubmit.*status AND result/);
+  assert.match(byName.skills.description, /user-managed/);
 });
 
 test("prompt budgets count UTF-8 bytes and every repeated prefix", () => {

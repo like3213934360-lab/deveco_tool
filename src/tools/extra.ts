@@ -5,11 +5,11 @@ import { startAndWait } from "./jobs.js";
 
 export const signTool = tool({
   name: "sign",
-  focused: "verify: file. Local sign: file, out and project signingConfigs or explicit material. auto uses cloud credentials and quota, registers debug devices and writes config. Existing config needs force. Interrupted cloud mutations require reconciliation. TEAM_AMBIGUOUS: ask the user. Inspect discover before AGC writes.",
+  focused: "verify: file. For 9568322 add same target and expected bundle to check debug profile membership and package identity. Local sign: file, out and project signingConfigs or explicit material. auto uses cloud credentials and quota, registers debug devices and writes config. Existing config needs force. Interrupted cloud mutations require reconciliation. TEAM_AMBIGUOUS: ask the user. Inspect discover before AGC writes.",
   title: "App signing",
   description: [
     "auto: debug (default) registers connected devices; release skips them, writes <product>_release, keeps product default. Needs developer auth and free cert quota. Existing config needs force=true; old material retained. Interrupted cloud mutations require reconciliation.",
-    "sign: file+out and project signingConfigs or all keystore/password/alias/cert/profile fields; verify: file. certificates/devices/register_device/delete_certificate: AGC.",
+    "sign: file+out and project signingConfigs or all keystore/password/alias/cert/profile fields; verify: file. For 9568322 add target and expected bundle. verified covers SDK signature only; inspect checks for profile validity, package identity and debug device membership. certificates/devices/register_device/delete_certificate: AGC.",
     "Steps: keypair(out+keystore_password>=6 chars, optional key_alias) -> csr(keystore+keystore_password+out) -> certificate_create(csr+name+out) -> profile_create(id=certificate ID,out,bundle or project); profile_delete(id=numeric AGC console profile ID). wait: auto only.",
     "Multi-team AGC create/delete needs team; TEAM_AMBIGUOUS: ask the user.",
   ].join(" "),
@@ -24,7 +24,7 @@ export const signTool = tool({
     project: z.string().optional(),
     product: fields.product,
     team: z.string().optional().describe("ID from auth teams"),
-    target: fields.target.describe("register_device only: serial/name; multiple devices: ask user"),
+    target: fields.target.describe("verify (read only) or register_device: serial/name; multiple devices: ask user"),
     file: z.string().optional(),
     out: z.string().optional(),
     keystore: z.string().optional(), keystore_password: z.string().optional(),
@@ -38,7 +38,7 @@ export const signTool = tool({
   params: {
     auto: ["project", "product", "team", "acl", "force", "type", "wait"],
     sign: ["file", "out", "project", "product", "keystore", "keystore_password", "key_alias", "key_password", "cert", "profile"],
-    verify: ["file"],
+    verify: ["file", "target", "bundle"],
     certificates: ["team"], devices: ["team"], register_device: ["team", "target"], delete_certificate: ["team", "id"],
     keypair: ["out", "keystore_password", "key_alias"],
     csr: ["keystore", "keystore_password", "key_password", "key_alias", "out", "subject"],
@@ -57,7 +57,9 @@ export const signTool = tool({
       case "sign":
         invariant(input.file && input.out, "INVALID_INPUT", "file and out are required");
         return sign.signPackage({ ...input, file: input.file, out: input.out }, ctx.signal);
-      case "verify": invariant(input.file, "INVALID_INPUT", "file is required"); return sign.verifyPackage(input.file, ctx.signal);
+      case "verify":
+        invariant(input.file && (input.bundle === undefined || input.bundle.trim()), "INVALID_INPUT", "verify requires file and a non-empty bundle if supplied");
+        return sign.verifyPackage(input.file, ctx.signal, { target: input.target, bundle: input.bundle });
       case "certificates": return { certificates: await sign.listCertificates(await team("read"), ctx.signal) };
       case "devices": return { devices: await sign.listDevices(await team("read"), ctx.signal) };
       case "register_device": {

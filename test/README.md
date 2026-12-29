@@ -15,7 +15,7 @@
 | `npm run typecheck` | 产品及公共模块静态检查 |
 | `npm test` | 构建 + 全部离线 unit/integration（含 LSP 协议夹具、并发恢复、ZIP/知识包校验、热更新身份及构建代租约/打包）；并发 4，不连 SDK、设备或模型，不含外部 FFmpeg 套件 |
 | `npm run test:fonts` | 真实字体读取/安装/卸载；E2E_DIR、E2E_TARGET、E2E_FONT_FILE、E2E_FONT_NAME，必须是独占可卸载字体；缺少系统服务明确失败 |
-| `npm run test:ui-smart` | E2E_DIR、E2E_PROJECT、E2E_TARGET、E2E_DEVICE_KIND（usb 或 tcp）、E2E_ALIAS（同一台手机的另一条连接）、E2E_HDC 和 E2E_ABILITY。用专用签名工程 `com.devecomcp.*`，将 `test/fixtures/smart-page.ets` 作为 `entry/src/main/ets/pages/Index.ets` 构建并安装。需已解锁的主屏、Studio HOScrcpy 和本机 Chrome（可用 DEVECO_CHROME 指定 Chromium）。重启该测试应用，检查计数、表单、模拟授权提示、会话隔离、浏览器接管、随机图标和退出清理。会临时创建并删除回放流程，强制退出独立测试 MCP 并核实其资源回收。macOS 和 Linux 还用 `ps` 和 Chromium 的 `SingletonLock` 确认独立解码进程归属，强制结束它并核验只读重连。不会申请真实系统权限。 |
+| `npm run test:ui-smart` | E2E_DIR、E2E_PROJECT、E2E_TARGET、E2E_DEVICE_KIND（usb 或 tcp）、E2E_ALIAS（仅 `alias of the same device` 要求同一台手机的另一条连接）、E2E_HDC 和 E2E_ABILITY。用专用签名工程 `com.devecomcp.*`，将 `test/fixtures/smart-page.ets` 作为 `entry/src/main/ets/pages/Index.ets` 构建并安装。需已解锁的主屏、Studio HOScrcpy 和本机 Chrome（可用 DEVECO_CHROME 指定 Chromium）。重启该测试应用，检查计数、表单、模拟授权提示、会话隔离、浏览器接管、随机图标和退出清理。会临时创建并删除回放流程，核对单入口调试包与真机资格，保留数据覆盖安装该测试包并验证部署后接续、去重和敏感变量。强制退出独立测试 MCP 并核实其资源回收。macOS 和 Linux 还用 `ps` 和 Chromium 的 `SingletonLock` 确认独立解码进程归属，强制结束它并核验只读重连。不会申请真实系统权限。单连接使用 `node --test --test-name-pattern='^(?!alias of the same device)' test/e2e/ui-smart.test.mjs` 验证只读画面、同一连接双客户端等场景。另列别名测试未验证。 |
 | `npm run test:ui-checkpoints` | E2E_DIR、E2E_TARGET、E2E_DEVICE_KIND（usb 或 tcp）和已签名的专用 E2E_PROJECT。使用含 TapBox 计数器的 FullProbe 工程和支持 Inspector、UiTest 空闲等待的设备。应用须未安装。验证多帧总览、原图、裁剪、调试位置可用性、历史复核和设备调用计数，结束时卸载测试应用。 |
 | `npm run test:ui-selectors` | 指定应用上的 XPath/正则查找、断言和批量等待；E2E_DIR、E2E_TARGET、E2E_BUNDLE、E2E_ABILITY，可选 E2E_MODULE |
 | `npm run test:ui-displays` | 指定设备显示器的基础及扩展清单，对照设备的主屏尺寸；E2E_DIR、E2E_TARGET |
@@ -85,7 +85,7 @@ MCP 契约回归同样包含在 `npm test`：`integration/protocol.test.mjs`、`
 用 `--list` 取盲测目标，每条在独立上下文执行，仅记录本次相关的真实加载和调用。未获授权的操作不要执行。未完成的案例保持缺失，不能用预期事件填补。输入 JSON 使用 `source`（`codex-app`、`manual` 或 `synthetic`）和 `trials` 数组。每项记录场景 `id`、`complete: true` 和按序排列的 `events`。负例也需要显式完整记录，无调用时传空数组。
 
 - 宿主主动加载用 `{"skill":"hmos-performance"}`。通过工具读取则直接记录成功的 `skills.read` 调用，避免重复记账。
-- MCP 调用可用已脱敏的 Codex `mcp_tool_call_end` 或 `{"tool":"device","arguments":{"action":"profiler","operation":"info"},"succeeded":true}`。异步任务需保留 result 中的 job_id、status 和终态回执。移除用户数据、密钥和无关日志。
+- MCP 调用可用已脱敏的 Codex `event_msg.payload`（`item_completed` 的 `McpToolCall` 或旧版 `mcp_tool_call_end`），也可传 `{"tool":"device","arguments":{"action":"profiler","operation":"info"},"succeeded":true}`。同一调用的 `item.id` 或 `call_id` 在试验内只算一次，内容冲突会报错。保留异步启动、同一 `job_id` 的后续 `job.wait/status`、终态回执和图片类型，截图正文、用户数据、密钥和无关日志应移除。
 - 评分分开记录命中、误触发、首次任务前加载、调用顺序、参数和无关调用。未完成、缺场景或不达标退出 1，输入错误退出 2。来源由提交者声明，合成输入只验证评分逻辑。
 
 ### 自主选择工具
@@ -95,6 +95,19 @@ MCP 契约回归同样包含在 `npm test`：`integration/protocol.test.mjs`、`
 - 拟调用沿用题中的示例值，绝不执行。给评分输入加 `"suite":"routes","source":"planned"`，每条事件仅含 `tool` 和 `arguments`。这只检查选择和参数。
 - 真实调用要先将示例值换成获授权的实际对象。使用同一模块中仅注册 Index 和 Details 的专用工程，Index 的修改只影响自身。准备两张同尺寸的截图，需要查看的局部应在图内。刷新题需先在有效页面会话中成功点击一次再改源码。真机题需已打开有 TapBox 和 HelloWorld 的专用测试页。缺条件要注明未执行。
 - 评分时把真实路径、设备、会话和截图编号在请求和回执中一致脱敏回题中示例值。采用 `"suite":"routes","source":"codex-app"` 和上面的 `trials` 格式。记录所有实际调用，保留 `succeeded`、脱敏 `result`（含任务终态、覆盖及画面索引）和 `image_count`，原始事件可只保留图片类型。只读发现、Skill 读取和同任务等待之外，每题应一次完成。重复下发、额外读取手机、缺少终态或证据不匹配都不能通过。评分只核验所选路径和回执，画面内容和最终回答另行复核。
+
+### 自然任务中的主动调用
+
+先按需求标定每题适用的 `tasks`，再用独立上下文盲测。每组固定模型、构建、设备起点和 Skill 来源，只给模型自然目标。将每题按时间排序的 DevEco 完成事件和已确认的 Skill 加载放入 `events`。可直接在离线程序中调用 `gradeSkills`，或将脱敏 JSON 交给 `npm run --silent test:model-skills -- --events <文件>`。输入格式如下，空数组会记为未命中。
+
+```json
+{"suite":"adoption","source":"codex-app","trials":[{"tasks":["batch","smart","assert"],"complete":true,"events":[]}]}
+```
+
+- `batch` 检查一次操作包含至少两个非等待步骤，`smart` 检查智能操作或回放，`assert` 要求操作本身有最终断言及效果确认。只提交一次等业务要求仍需复核动作和设备结果。
+- `checkpoints` 检查至少两步的布局、对应图集和实际图片数量。`frame` 要求同设备及会话最新图片上的单次坐标手势，`session` 检查已有会话复用。脱敏时保持编号前后一致，保留帧尺寸、坐标、进度及错误状态。图片可以仅保留类型，截断的 JSON 不补写。
+- `replay` 核对已保存路径与任务终态中的流程 ID 和效果。`offline_flow` 仅查本地路径，不能读手机。`readonly` 允许读取手机 UI。`build` 仅构建。`consent` 要有权限阻塞证据，不能提前授权或在提示出现后继续输入。
+- 汇总的 `total`、`called`、`confirmed` 按适用题数分别计算，逐题列出尝试次数、无效或失败调用及重复记录数。重试命中保留原失败，不能把重试算成独立试验。来源由提交者声明，评分器只检查已提供的调用和回执。宿主构建、任务覆盖、画面与业务结论另行核实。
 
 `integration/discovery.test.mjs` 对两种工具清单逐项检查字段、示例和 Skill 关联，并验证搜索、统计隐私与分页。`model/eval.mjs` 对拟调用和真实记录共用服务端字段检查和 Zod 校验，不能替代实际执行和结果核对。
 
@@ -120,6 +133,7 @@ node --test --test-concurrency=1 test/e2e/hotreload.test.mjs
 | 同文件 `local SDK runtime labels do not establish a native failure` | 仅 SDK 和 E2E_DIR；`--test-name-pattern='^local SDK runtime labels'` 对照纯 ArkTS 正例与导入时 TypeError，核对 SDK 00507016、原始运行日志及缺报告失败，不推断 C/C++ 根因 |
 | `e2e/sdk.test.mjs` | 原完整夹具与签名；临时改 C++ 后逐字恢复 |
 | `e2e/checker.test.mjs` | `--test-name-pattern='checker (violations|legal)'` 独立编译正反例；`checker runtime claims` 另需明确的原模拟器（新模板不配置真机签名），安装/卸载专用应用 |
+| 同文件 `checker preflight` | 仅 SDK 和 E2E_DIR；用 `--test-name-pattern='^checker preflight'` 检查真实构建中的增量引用、无修改、批量变更、删除、进程内存及源码身份 |
 | 同文件 `checker file scope and complete report` | 仅 SDK 和 E2E_DIR；新建专用工程，验证显式 .ts、61 条额外文件诊断的完整分页报告，无源码时的页面注册诊断，以及无效 fix 请求保持文件哈希不变 |
 | 同文件 `CodeLinter retains real await misuse and explains declaration package limits` | 仅 SDK 和 E2E_DIR；以 `--test-name-pattern='^CodeLinter retains'` 运行，复用临时模板验证相对声明、声明包及 `.so` 包，保留真实 `await 1` 负例和原始诊断计数，不验证原生实现 |
 | `e2e/device.test.mjs` | 完整夹具及明确设备类型，`E2E_HDC` 为现有 SDK HDC 绝对路径，仅用于清理本轮传输文件（MCP shell 为只读）；会构建、安装、写专用 SQLite、交互、卸载再安装；不能把单独运行后续依赖步骤称为整套通过 |

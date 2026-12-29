@@ -6,6 +6,10 @@ type Item = Pick<UiNode, "i" | "parent" | "rect" | "type" | "visible" | "clickab
   Partial<Pick<UiNode, "window" | "bundle" | "attributes" | "covered_by" | "depth" | "enabled" | "focused">>;
 const modal = /^(SheetPage|SheetWrapper|Dialog|AlertDialog|CustomDialog|ActionSheet|Menu|Popup)$/;
 
+export function focusedWindow(nodes?: UiNode[]) {
+  return nodes?.find(n => n.focused && n.window && n.visible !== false && !n.covered_by);
+}
+
 /** Both SDK readers emit preorder. A later modal can intercept an earlier sibling's
  * tap, never a child of its own. A transparent wrapper only blocks input. */
 export function foregroundLayers<T extends Item>(nodes: T[]) {

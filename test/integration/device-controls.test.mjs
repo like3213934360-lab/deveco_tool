@@ -446,6 +446,53 @@ test("lost or contradictory install receipts never confirm success or cause a se
   await assert.rejects(m.uninstall("target", "com.test.probe", signal), { code: "UNINSTALL_FAILED" });
 });
 
+test("9568322 points to same-target read-only verification without guessing a cause or reinstalling", async () => {
+  const hap = path.join(work, "entry.hap"), hsp = path.join(work, "shared.hsp");
+  fs.writeFileSync(hap, "entry"); fs.writeFileSync(hsp, "shared");
+  const errorText = "error: failed to install bundle. code:9568322 error: signature verification failed. private material";
+  for (const packages of [[hap], [hap, hsp]]) {
+    const bundle = "com.example.probe";
+    f.calls = [];
+    f.respond = args => args[2] === "install" || args[3] === "bm" ? reply("", 1, errorText)
+      : args[2] === "file" ? reply("FileTransfer finish") : reply("success");
+    await assert.rejects(m.install("target", packages, signal, true, { bundle }), error => {
+      assert.equal(error.code, "INSTALL_FAILED");
+      assert.equal(error.retryable, false);
+      assert.equal(error.details.device_code, "9568322");
+      assert.deepEqual(error.details.next, { tool: "sign", action: "verify", file: hap, target: "target", bundle });
+      assert.deepEqual(error.details.remaining_packages ?? [], packages.slice(1));
+      assert.doesNotMatch(JSON.stringify(error), /private|sign action=auto|uninstall_first/);
+      return true;
+    });
+    assert.equal(f.calls.filter(args => args.includes("install")).length, 1);
+    assert.ok(f.calls.every(args => args[1] === "target" && !args.includes("uninstall")));
+  }
+});
+
+test("mixed signing receipts override an exit-zero installation success and withhold automatic retries", async t => {
+  const hap = path.join(work, "mixed.hap");
+  fs.writeFileSync(hap, "entry");
+  for (const stderr of ["code=9568322", "errorCode:9568322", '{"errorCode":9568322}', "error_code = 9568322",
+    "version code: 1234567\nerrorCode: 9568322", "invalid signature", "no signature", "signature is invalid",
+    "signature verification failed", "signature verification invalid", "signature is not trusted"]) {
+    await t.test(stderr.replace("\n", " / "), async () => {
+      f.calls = [];
+      f.respond = () => reply("install bundle successfully.", 0, stderr);
+      await assert.rejects(m.install("target", [hap], signal), error => {
+        assert.equal(error.code, "INSTALL_FAILED");
+        assert.equal(error.details.outcome, "unknown");
+        assert.equal(error.details.device_code, stderr.includes("9568322") ? "9568322" : undefined);
+        assert.deepEqual(error.details.next, { tool: "sign", action: "verify", file: hap, target: "target" });
+        assert.equal(error.retryable, false);
+        return true;
+      });
+      assert.equal(f.calls.length, 1);
+    });
+  }
+  f.respond = () => reply("install bundle successfully.", 0, "signature verification succeeded. errorCode:0");
+  assert.deepEqual((await m.install("target", [hap], signal)).installed, ["mixed.hap"]);
+});
+
 test("package install shares HAP/HSP staging and cleans it once on failure or cancellation", async () => {
   const hap = path.join(work, "a package.hap"), hsp = path.join(work, "shared.hsp");
   fs.writeFileSync(hap, "fixture"); fs.writeFileSync(hsp, "fixture");

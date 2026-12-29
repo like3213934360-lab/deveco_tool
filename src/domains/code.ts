@@ -19,9 +19,13 @@ import { scanInputs } from "./input-scan.js";
 
 interface CheckIssue { file: string; line: number; column: number; severity: string; message: string; rule?: string }
 
+const workerMemory = z.strictObject({ worker_peak_rss_kib: z.int().nonnegative(), heap_used_bytes: z.int().nonnegative() });
+type CheckerRun = { state: "cached" } | ({ state: "cold" | "warm"; old_space_limit_mib: number } & z.infer<typeof workerMemory>);
+interface CheckerReply { result: unknown; memory?: unknown }
 interface CheckerProcess {
   child: ReturnType<typeof spawnManaged>;
-  pending: Map<number, (value: unknown) => void>;
+  oldSpaceMiB: number;
+  pending: Map<number, (value: CheckerReply | ToolError) => void>;
   nextId: number;
   close(): Promise<void>;
 }
@@ -29,29 +33,48 @@ interface CheckerProcess {
 // Keep the SDK type graph warm for this loader until the idle timeout.
 const checkers = pool<CheckerProcess>(1, () => Math.min(config().session_idle_minutes, 1) * 60000, "arkts_checker");
 
+/** A ceiling, not a reservation. Leave room for native allocations, hvigor and other MCP processes. */
+export function checkerHeapMiB(total: number, constrained: number) {
+  const memory = Math.min(total, constrained > 0 ? constrained : total) / (1024 * 1024);
+  // Keep the previous 2 GiB budget on 4–8 GiB hosts. Larger machines can use up to one quarter.
+  return Math.max(128, Math.floor(Math.min(4096, memory / 2, Math.max(2048, memory / 4))));
+}
+
 function startChecker(node: string, loader: string, signal: AbortSignal): Promise<CheckerProcess> {
   signal.throwIfAborted();
   const script = path.join(assetRoot, "resources/vendor/arkts-check.cjs");
+  const oldSpaceMiB = checkerHeapMiB(os.totalmem(), process.constrainedMemory());
   const child = spawnManaged({
     file: node,
-    args: ["--max-old-space-size=2048", "--expose-gc", script, loader],
+    args: ["--max-old-space-size=" + oldSpaceMiB, "--expose-gc", script, loader],
   });
   const waitForClose = watchClose(child, "CHECK_CLEANUP_FAILED");
   const proc: CheckerProcess = {
-    child, pending: new Map(), nextId: 1,
+    child, oldSpaceMiB, pending: new Map(), nextId: 1,
     close() {
-      if (child.stdin?.writable) child.stdin.end(JSON.stringify({ shutdown: true }) + "\n");
+      if (child.exitCode === null && child.signalCode === null && child.stdin?.writable)
+        child.stdin.end(JSON.stringify({ shutdown: true }) + "\n");
       return waitForClose(2000);
     },
   };
   return new Promise((resolve, reject) => {
     let buffer = "";
     let ready = false;
+    // Compiler stderr may contain source text and user paths. Export only fixed
+    // fatal markers and counters. Keep a short overlap for split stream chunks.
+    let overlap = "", stderrBytes = 0, stderrMarker: string | undefined;
+    child.stderr!.setEncoding("utf8").on("data", (chunk: string) => {
+      const text = overlap + chunk;
+      stderrBytes += Buffer.byteLength(chunk);
+      if (/FATAL ERROR:[^\r\n]{0,200}JavaScript heap out of memory/i.test(text)) stderrMarker = "JavaScript heap out of memory";
+      else stderrMarker ??= /\b(?:ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND|ENOMEM|EACCES|Maximum call stack size exceeded)\b/.exec(text)?.[0];
+      overlap = text.slice(-256);
+    });
     const clearStartup = () => { clearTimeout(timer); signal.removeEventListener("abort", onAbort); };
     const fail = (error: ToolError) => {
       clearStartup();
       killTree(child, "SIGKILL");
-      for (const done of proc.pending.values()) done({ error: error.message, errorCode: error.code });
+      for (const done of proc.pending.values()) done(error);
       proc.pending.clear();
       reject(error);
     };
@@ -70,7 +93,7 @@ function startChecker(node: string, loader: string, signal: AbortSignal): Promis
         const line = buffer.slice(0, index).trim();
         buffer = buffer.slice(index + 1);
         if (!line) continue;
-        let message: { ready?: boolean; pid?: number; loader?: string; id?: number; result?: unknown; shutdown?: boolean };
+        let message: { ready?: boolean; pid?: number; loader?: string; id?: number; result?: unknown; memory?: unknown; shutdown?: boolean };
         try {
           message = JSON.parse(line);
           if (!message || typeof message !== "object") throw new Error("Expected an object");
@@ -90,18 +113,28 @@ function startChecker(node: string, loader: string, signal: AbortSignal): Promis
           fail(new ToolError("CHECK_FAILED", "Unmatched ArkTS checker response"));
           return;
         }
-        proc.pending.get(message.id)!(message.result);
+        proc.pending.get(message.id)!({ result: message.result, memory: message.memory });
         proc.pending.delete(message.id);
+        overlap = ""; stderrBytes = 0; stderrMarker = undefined;
       }
     });
-    child.stderr?.resume();
     child.once("exit", () => {
-      clearStartup();
       // A dead daemon must leave the pool, or every later check would write into a closed pipe and wait forever.
       void checkers.closeIf(loader, proc);
-      for (const done of proc.pending.values()) done({ error: "ArkTS checker exited" });
+    });
+    // "exit" may precede the last bytes of stderr and the response pipe.
+    child.once("close", (exit_code, signal) => {
+      clearStartup();
+      const heapFailure = stderrMarker === "JavaScript heap out of memory";
+      const reason = heapFailure ? "heap_out_of_memory" : signal ? "signal" : "process_exit";
+      const error = new ToolError("CHECK_FAILED", heapFailure ? "ArkTS checker exhausted the JavaScript heap" :
+        ready ? "ArkTS checker exited" : "ArkTS checker failed to start",
+        { stage: ready ? "check" : "startup", reason, exit_code, signal, old_space_limit_mib: oldSpaceMiB,
+          stderr_bytes: stderrBytes, stderr_marker: stderrMarker },
+        heapFailure ? "Check available memory and concurrent builds. Do not skip preflight. Inspect any requested edits before rerunning." : undefined);
+      for (const done of proc.pending.values()) done(error);
       proc.pending.clear();
-      if (!ready) reject(new ToolError("CHECK_FAILED", "ArkTS checker failed to start"));
+      if (!ready) reject(error);
     });
     if (signal.aborted) onAbort();
   });
@@ -128,7 +161,7 @@ const report = z.strictObject({
 type CheckReport = z.infer<typeof report>;
 const recentChecks = new Map<string, CheckReport>();
 
-function checkReport(raw: unknown, request: CheckerRequest): CheckReport {
+function checkReport(raw: unknown, request: CheckerRequest, expectedProjectFiles?: string[]): CheckReport {
   if (raw && typeof raw === "object" && "error" in raw) {
     const error = raw as { error: string; errorCode?: string; details?: Record<string, unknown> };
     throw new ToolError(error.errorCode ?? "CHECK_FAILED", `ArkTS check could not run: ${error.error}`, error.details);
@@ -137,9 +170,13 @@ function checkReport(raw: unknown, request: CheckerRequest): CheckReport {
   invariant(parsed.success, "CHECK_FAILED", "Incomplete ArkTS checker response", { field: parsed.error?.issues[0]?.path });
   const result = parsed.data, { summary } = result;
   const checked = new Set(result.checkedFiles.map((file) => path.resolve(request.project, file)));
-  const requested = request.files && new Set(request.files);
+  // A project pass must independently return precisely the roots selected by
+  // preflight, including the empty set. Keep project-level rules enabled.
+  const expected = request.files ?? expectedProjectFiles?.map(file => path.resolve(request.project, file));
+  const requested = expected && new Set(expected);
   invariant(checked.size === result.checkedFiles.length && summary.fileCount === checked.size
-    && (!requested || (requested.size > 0 && requested.size === checked.size && [...requested].every((file) => checked.has(file)))),
+    && (!request.files || request.files.length > 0)
+    && (!requested || (requested.size === checked.size && [...requested].every((file) => checked.has(file)))),
     "CHECK_FAILED", "ArkTS checker did not check the requested files");
   const errors = result.errors.filter((issue) => issue.severity === "error").length;
   invariant(result.success === (errors === 0) && summary.errorCount === errors && summary.warnCount === result.errors.length - errors
@@ -148,35 +185,38 @@ function checkReport(raw: unknown, request: CheckerRequest): CheckReport {
   return result;
 }
 
-export async function arktsCheck(projectRoot: string, files: string[] | undefined, signal: AbortSignal, fix = false, selection: Pick<CheckerRequest, "product" | "targets"> = {}, reuse = true) {
+export async function arktsCheck(projectRoot: string, files: string[] | undefined, signal: AbortSignal, fix = false,
+  selection: Pick<CheckerRequest, "product" | "targets"> & { expectedProjectFiles?: string[] } = {}, reuse = true) {
   signal.throwIfAborted();
   const tc = toolchain();
   const loader = component("etsLoader", tc);
   const root = path.resolve(projectRoot);
-  const request = { project: root, files: files?.map((f) => path.resolve(root, f)), fix, ...selection };
+  const { expectedProjectFiles, ...sdkSelection } = selection;
+  const request = { project: root, files: files?.map((f) => path.resolve(root, f)), fix, ...sdkSelection };
   if (fix) recentChecks.clear();
   const checkKey = () => scanInputs({ kind: "key", project: root, files: request.files, selection: request, sdk: tc }, signal);
-  const key = !fix && reuse ? await checkKey() : undefined;
+  const key = !fix && reuse && !expectedProjectFiles ? await checkKey() : undefined;
   if (key && recentChecks.has(key)) {
     const result = recentChecks.get(key)!;
     recentChecks.delete(key);
     recentChecks.set(key, result);
-    return formatCheck(result, root, false, files !== undefined);
+    return formatCheck(result, root, false, files !== undefined, { state: "cached" });
   }
   // A checker may have already applied fixes when it exits. Never resend this request.
-  const result = checkReport(await checkOnce(component("node", tc), loader, request, signal), request);
+  const { raw, checker } = await checkOnce(component("node", tc), loader, request, signal);
+  const result = checkReport(raw, request, expectedProjectFiles);
   if (key && Buffer.byteLength(JSON.stringify(result)) <= 256 * 1024 && key === await checkKey()) {
     recentChecks.set(key, result);
     if (recentChecks.size > 4) recentChecks.delete(recentChecks.keys().next().value!);
   }
-  return formatCheck(result, root, fix, files !== undefined);
+  return formatCheck(result, root, fix, files !== undefined, checker);
 }
 
-function checkOnce(node: string, loader: string, request: CheckerRequest, signal: AbortSignal): Promise<unknown> {
+function checkOnce(node: string, loader: string, request: CheckerRequest, signal: AbortSignal) {
   signal.throwIfAborted();
   // The parent also owns cleanup when a cancelled or crashed checker cannot run its finally block.
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "deveco-arkts-"));
-  return checkers.use(loader, () => startChecker(node, loader, signal), (proc) => new Promise<unknown>((resolve, reject) => {
+  return checkers.use(loader, () => startChecker(node, loader, signal), (proc) => new Promise<{ raw: unknown; checker: CheckerRun }>((resolve, reject) => {
     signal.throwIfAborted();
     if (proc.child.exitCode !== null || proc.child.signalCode !== null || !proc.child.stdin?.writable) {
       void checkers.closeIf(loader, proc);
@@ -195,14 +235,20 @@ function checkOnce(node: string, loader: string, request: CheckerRequest, signal
     const cleanup = () => { clearTimeout(timer); signal.removeEventListener("abort", onAbort); };
     const timer = setTimeout(() => abandon(new ToolError("TIMEOUT", "ArkTS check timed out after 180s")), 180000);
     signal.addEventListener("abort", onAbort, { once: true });
-    proc.pending.set(id, (value) => { cleanup(); resolve(value); });
+    proc.pending.set(id, (value) => {
+      cleanup();
+      if (value instanceof ToolError) return reject(value);
+      const memory = workerMemory.safeParse(value.memory);
+      if (!memory.success) return reject(new ToolError("CHECK_FAILED", "Invalid ArkTS checker memory receipt"));
+      resolve({ raw: value.result, checker: { state: id === 1 ? "cold" : "warm", old_space_limit_mib: proc.oldSpaceMiB, ...memory.data } });
+    });
     proc.child.stdin!.write(JSON.stringify({ id, ...request, scratch }) + "\n", (error) => {
       if (error) abandon(new ToolError("CHECK_FAILED", `ArkTS checker write failed: ${error.message}`));
     });
   })).finally(() => fs.rmSync(scratch, { recursive: true, force: true }));
 }
 
-export async function formatCheck(result: CheckReport, root: string, fix: boolean, explicit: boolean) {
+export async function formatCheck(result: CheckReport, root: string, fix: boolean, explicit: boolean, checker?: CheckerRun) {
   const issues = result.errors.map((issue) => ({
     ...issue, file: issue.file ? path.relative(root, path.resolve(root, issue.file)) : "",
   }));
@@ -214,6 +260,7 @@ export async function formatCheck(result: CheckReport, root: string, fix: boolea
     errors: result.summary.errorCount,
     warnings: result.summary.warnCount,
     files: result.summary.fileCount,
+    checker,
     scope: {
       mode: explicit ? "files" : "project",
       requested_files: explicit ? checked.size : null,

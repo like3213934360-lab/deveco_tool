@@ -3,13 +3,14 @@ import { setTimeout as delay } from "node:timers/promises";
 import { errorResult, invariant, ToolError } from "../core/errors.js";
 import { readDisplays } from "./device.js";
 import { ScreenSource } from "./mirror-device.js";
-import { MirrorView, type ViewControl } from "./mirror-view.js";
+import { MirrorView, type Capture, type ViewControl } from "./mirror-view.js";
 import { compactTree, dumpTree, issueRefs, treeSignature, type UiNode } from "./ui.js";
 import { usable } from "./ui-visibility.js";
 import type { BatchStep } from "./ui-input.js";
 import type { DeviceClaim } from "./ui-control.js";
 
 export interface ObserveOptions {
+  frame_mode?: "latest";
   refs?: boolean;
   limit?: number;
   depth?: number;
@@ -21,6 +22,10 @@ export interface FrameRequest extends ObserveOptions {
   session_id?: string;
   after?: number;
   epoch?: number;
+}
+export interface ViewerPage {
+  signature: string;
+  seq?: number;
 }
 
 type Display = Awaited<ReturnType<typeof primary>>;
@@ -127,6 +132,11 @@ export class LiveVideo {
     const after = options.after ?? 0, minSeq = options.minSeq ?? 0;
     const requests = [0, 550, 1600, 4000, 9000, 19000, 35000, 53000];
     const view = this.view;
+    const latest = input.frame_mode === "latest";
+    if (latest) {
+      invariant(!input.refs, "INVALID_INPUT", "A moving image cannot issue control references");
+      this.binding = undefined;
+    }
     while (true) {
       this.check();
       signal.throwIfAborted();
@@ -142,38 +152,68 @@ export class LiveVideo {
       options.nodes && performance.now() - start < 250 ? options.nodes : dumpTree(target, signal),
       primary(target, signal), this.claim.verify(signal),
     ]));
-    // A drawing burst can outlive the tree read. Wait briefly for the decoder
-    // to catch up. Encode the settled picture only, never an intermediate frame.
+    // A control picture needs a quiet decoder. A requested moving picture is
+    // evidence of one instant only and cannot grant an input capability.
     const settleUntil = performance.now() + 550;
-    while (view.drawn !== view.latest || Date.now() - (view.metadata(view.drawn)?.at ?? Date.now()) < 80) {
+    let exportStart: number, picture: Capture | null;
+    while (true) {
       this.check();
+      signal.throwIfAborted();
+      const candidate = view.drawn;
+      if (latest || (candidate === view.latest && Date.now() - (view.metadata(candidate)?.at ?? Date.now()) >= 80)) {
+        exportStart = performance.now();
+        picture = await view.capture();
+        this.check();
+        signal.throwIfAborted();
+        invariant(picture?.image && picture.width && picture.height, "UI_FRAME_UNAVAILABLE", "Decoder did not export a frame",
+          { action_sent: !!options.actionSent, phase: "export" });
+        if (latest || view.latest === candidate) break;
+        // A packet arrived during JPEG export. Only repeat observation, within
+        // the original settle budget. Never bind a picture we did not settle.
+      }
       invariant(performance.now() < settleUntil, "UI_FRAME_UNAVAILABLE", "No settled frame yet. Observe again without repeating input.",
-        { action_sent: !!options.actionSent });
+        { action_sent: !!options.actionSent, phase: "settle", drawn: view.drawn, latest: view.latest },
+        "Observe again only. For moving content use ui observe smart=frame frame_mode=latest (read-only). Never repeat the input.");
       await delay(15, undefined, { signal });
     }
-    const exportStart = performance.now();
-    const picture = await view.capture();
-    this.check();
-    signal.throwIfAborted();
-    invariant(picture?.image && picture.width && picture.height, "UI_FRAME_UNAVAILABLE", "Decoder did not export a frame");
     const { seq, width, height, image } = picture;
     const meta = view.metadata(seq);
-    invariant(meta && seq === view.latest && freshFrame(seq, meta, minSeq, after) && deviceTime - meta.pts < 60_000 && meta.pts - deviceTime < 3000,
+    invariant(meta && (latest || seq === view.latest && seq === view.drawn) && freshFrame(seq, meta, minSeq, after) && deviceTime - meta.pts < 60_000 && meta.pts - deviceTime < 3000,
       "UI_FRAME_STALE", "The decoder did not confirm a current image from this device", { action_sent: !!options.actionSent });
     invariant(Math.abs(width * display.height - height * display.width) <= 4 * Math.max(display.width, display.height),
-      "UI_FRAME_STALE", "Video dimensions do not match the current display");
-    const id = randomUUID();
-    this.binding = { id, seq, epoch, display, width, height, issued: Date.now(), signature: treeSignature(nodes) };
+      "UI_FRAME_STALE", "Video dimensions do not match the current display", { action_sent: !!options.actionSent });
+    const id = latest ? undefined : randomUUID();
+    if (id) this.binding = { id, seq, epoch, display, width, height, issued: Date.now(), signature: treeSignature(nodes) };
     const { tree, ...summary } = compactTree(nodes, { refs: input.refs ? issueRefs(target, nodes) : undefined,
       interactive: input.interactive ?? true, limit: input.limit ?? 48, bundle: input.bundle, depth: input.depth });
-    const frame = { frame_id: id, source: "hoscrcpy", seq, width, height, display, age_ms: Date.now() - meta.at,
+    const frame = { ...(id ? { frame_id: id, gesture: "ui act smart=frame with session_id and frame_id for one authorized gesture in image pixels" }
+      : { read_only: true, mode: "latest" }), source: "hoscrcpy", seq, width, height, display, age_ms: Date.now() - meta.at,
       after_dispatch: options.actionSent ? meta.pts > after : undefined, association: "same_device_and_display", controls_matched: "not_pixel_verified",
       export_ms: Math.round(performance.now() - exportStart), image_bytes: Buffer.byteLength(image, "base64") };
     return { frame, elements: tree, nodes: nodes.length, ...summary, _image: { data: image, mime: "image/jpeg" } };
   }
 
+  /** Only the control signature can survive handoff. Never pass the input handle. */
+  viewerEvidence(epoch: number): ViewerPage | undefined {
+    const b = this.binding;
+    if (b && b.epoch === epoch && b.seq === this.view.drawn && b.seq === this.view.latest &&
+        freshFrame(b.seq, this.view.metadata(b.seq), 0, 0)) return { seq: b.seq, signature: b.signature };
+  }
+
+  /** Establish named controls for the first tap only on the frame sampled at takeover. */
+  async viewerBaseline(signal: AbortSignal, evidence?: ViewerPage): Promise<ViewerPage | undefined> {
+    this.check();
+    const seq = this.view.drawn;
+    if (seq !== this.view.latest || !freshFrame(seq, this.view.metadata(seq), 0, 0)) return;
+    if (evidence?.seq === seq) return evidence;
+    const nodes = await dumpTree(this.claim.target, signal);
+    this.check();
+    if (seq === this.view.latest && seq === this.view.drawn && this.view.metadata(seq))
+      return { seq, signature: treeSignature(nodes) };
+  }
+
   /** A viewer already decoded this picture. Bind it without exporting another JPEG. */
-  async bindViewer(seq: number, epoch: number, signal: AbortSignal, after: number, minSeq: number, step: BatchStep, previous?: string) {
+  async bindViewer(seq: number, epoch: number, signal: AbortSignal, after: number, minSeq: number, step: BatchStep, previous?: ViewerPage) {
     this.check();
     const size = this.view.dimensions, meta = this.view.metadata(seq);
     invariant(size && meta && this.view.latest === seq && this.view.drawn === seq && freshFrame(seq, meta, minSeq, after),
@@ -183,13 +223,14 @@ export class LiveVideo {
       dumpTree(target, signal), primary(target, signal), this.claim.verify(signal),
     ]));
     this.check();
-    invariant(freshFrame(seq, meta, minSeq, after) && now - meta.pts < 60_000 && meta.pts - now < 3000 &&
+    invariant(freshFrame(seq, this.view.metadata(seq), minSeq, after) && now - meta.pts < 60_000 && meta.pts - now < 3000 &&
       Math.abs(size.width * display.height - size.height * display.width) <= 4 * Math.max(display.width, display.height),
       "UI_FRAME_STALE", "Viewer picture changed or expired", { action_sent: false });
     // A caret can blink during the tree read. Focus and named controls
     // are revalidated as controls. Only an unchanged frame authorizes pixels.
     if (step.op === "type" || step.op === "key") return { id: undefined, nodes, step };
-    const button = viewerButton(mapPoints(step, size, display), nodes, previous);
+    const button = viewerButton(mapPoints(step, size, display), nodes,
+      previous?.seq === undefined || previous.seq === seq ? previous?.signature : undefined);
     if (button) return { id: undefined, nodes, step: button };
     invariant(this.view.latest === seq && this.view.drawn === seq, "UI_FRAME_STALE",
       "Viewer picture changed during gesture", { action_sent: false });
@@ -198,13 +239,29 @@ export class LiveVideo {
     return { id, nodes, step };
   }
 
+  /** The decoder may lose its reference while the transport verifies the phone. */
+  async verifyInput(signal: AbortSignal, epoch: number, frameId?: string, viewerSeq?: number) {
+    const time = await this.claim.verify(signal);
+    if (frameId) this.requireFrame(frameId, epoch);
+    else if (viewerSeq !== undefined) {
+      this.check();
+      invariant(freshFrame(viewerSeq, this.view.metadata(viewerSeq), 0, 0),
+        "UI_FRAME_STALE", "Viewer picture expired before input", { action_sent: false });
+    }
+    return time;
+  }
+
   requireFrame(id: string | undefined, epoch: number) {
     this.check();
     const binding = this.binding;
-    invariant(binding && binding.id === id && binding.epoch === epoch && binding.seq === this.view.latest &&
-      Date.now() - binding.issued < 60_000 && freshFrame(binding.seq, this.view.metadata(binding.seq), 0, 0),
-      "UI_FRAME_STALE", "Image changed, expired or was already used. Observe again.", { action_sent: false });
-    return binding;
+    let reason: string;
+    if (!binding || binding.id !== id) reason = "invalid_id";
+    else if (binding.epoch !== epoch) reason = "control_changed";
+    else if (binding.seq !== this.view.latest) reason = "picture_changed";
+    else if (Date.now() - binding.issued >= 60_000 || !freshFrame(binding.seq, this.view.metadata(binding.seq), 0, 0)) reason = "expired";
+    else return binding;
+    throw new ToolError("UI_FRAME_STALE", "Image changed, expired or was already used. Observe again.",
+      { action_sent: false, reason }, "Use ui observe smart=frame in this session before choosing new coordinates. If the picture keeps changing, use ui find with the same session_id to verify a unique control or stop. Never guess an index.");
   }
 
   async validate(frame: Binding, nodes: UiNode[], signal: AbortSignal) {

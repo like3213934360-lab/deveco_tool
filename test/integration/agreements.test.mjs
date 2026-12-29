@@ -1,6 +1,7 @@
 import { temporaryDirectory } from "../support/workspace.mjs";
 // Actual tool, UI, batch and replay code; only device transport is simulated.
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import { after, test } from "node:test";
@@ -23,8 +24,10 @@ const reset = (frames) => { f.frames = frames; f.clicks = []; f.taps = 0; f.cont
 const bundle = path.join(work, "deveco-consent-integration.mjs");
 const m = await importFixture(bundle, { stdin: { contents: `
   export {stopCleanup} from "./src/core/artifacts.ts";
+  export {invokeTool} from "./src/server.ts";
   export {withResources,activeControls,closeCoordination} from "./src/core/coordination.ts";
   export {smartRun} from "./src/domains/ui-session.ts";
+  export {withAgentSession} from "./src/domains/ui-agent.ts";
   export {reconcileControl} from "./src/domains/ui-control.ts";
   export {screenshot, grayShot} from "./src/domains/ui-media.ts";
   export {encodePng} from "./src/domains/visual.ts";
@@ -35,7 +38,7 @@ const m = await importFixture(bundle, { stdin: { contents: `
   export {resetConfig} from ${JSON.stringify(path.join(root, "src/core/config.ts"))};
   export {closeDatabase} from ${JSON.stringify(path.join(root, "src/core/db.ts"))};
 `, resolveDir: root }, plugins: [{ name: "transport", setup(b) {
-  b.onResolve({ filter: /device\.js$/ }, (a) => /(?:domains\/(?:ui|uibatch|ui-media|ui-agent|ui-control|device-resources|flows|uitest|project)\.ts|tools\/ui\.ts)$/.test(a.importer.replaceAll("\\", "/")) ? { path: "device", namespace: "fixture" } : undefined);
+  b.onResolve({ filter: /device\.js$/ }, (a) => /(?:domains\/(?:ui|uibatch|ui-media|ui-agent|ui-control|ui-inspector|device-resources|flows|uitest|project)\.ts|tools\/ui\.ts|core\/operations\.ts)$/.test(a.importer.replaceAll("\\", "/")) ? { path: "device", namespace: "fixture" } : undefined);
   b.onLoad({ filter: /.*/, namespace: "fixture" }, () => ({ contents: `import fs from 'node:fs';import {setTimeout as pause} from 'node:timers/promises';const f=()=>globalThis.__devecoConsent;export async function resolveTarget(){return 'test'};export async function forceStop(){};export async function launch(){};export async function launchDeepLink(){};export async function installStamp(){return '1:2'};export async function pidOf(){return undefined};
     import {AsyncLocalStorage} from "node:async_hooks";
     export const claimedDevice = new AsyncLocalStorage();
@@ -109,6 +112,7 @@ const m = await importFixture(bundle, { stdin: { contents: `
         return {stdout:receipt, stderr:'fixture observation unavailable', code:1};
       }
       f().dumps.push(command);
+      f().onDump?.(claimedDevice.getStore());
       if (f().dumpDelay) {
         // A timer can fire early. Honor the simulated read latency on the same monotonic clock as the action.
         const end = performance.now() + f().dumpDelay;
@@ -281,6 +285,14 @@ test("tree tool reports filtering counts without promoting descendants to roots"
   assert.match(result.hint,/interactive=false/);
   const rootOnly=await m.uiTool.handler({action:'tree',target:'test',depth:1,interactive:false},ctx);
   assert.equal(rootOnly.shown_nodes,1); assert.doesNotMatch(rootOnly.tree,/Ready/);
+  const tree = { action: "tree", target: "test", interactive: false, limit: 1 };
+  const page = await m.uiTool.handler(tree, ctx);
+  assert.equal(page.next_offset, 1);
+  assert.doesNotMatch(page.tree, /Ready/);
+  const end = await m.uiTool.handler({ ...tree, offset: page.next_offset }, ctx);
+  assert.equal(end.next_offset, null);
+  assert.match(end.tree, /#1 .*Ready/);
+  assert.equal(end.shown_nodes, 1);
 });
 
 test("replacement reuses one focused editor, checks every key release and never repeats a partial edit", async (t) => {
@@ -716,6 +728,46 @@ test("ordinary UI selector resolves after unrelated agreements, and read-only ob
   const result = await m.uiTool.handler({ action: "act", target: "test", op: "click", selector: { id: "action" }, diff: false }, ctx);
   assert.deepEqual(f.clicks, [220, 220, 420]); assert.equal(result.agreements_accepted.length, 2); assert.equal(f.taps, 1);
 });
+
+test("legacy wait receipts include automatic setup even when the requested selector is missing", async () => {
+  for (const setup of [false, true]) for (const found of [false, true]) {
+    reset(setup ? [dialog("请阅读服务条款和隐私政策", "同意", "terms.vendor"), app()] : [app()]);
+    const result = await m.uiTool.handler({ action: "act", target: "test",
+      steps: [{ op: "wait", selector: { id: found ? "action" : "missing" }, timeout_ms: 100 }] }, ctx);
+    assert.equal(result.passed, found);
+    assert.deepEqual(f.clicks, setup ? [220] : []);
+    assert.equal(result.action_sent, setup);
+  }
+  reset([dialog("请阅读服务条款和隐私政策", "同意", "terms.vendor"), app()]);
+  await assert.rejects(m.uiTool.handler({ action: "act", target: "test", op: "click", selector: { id: "missing" } }, ctx),
+    e => e.code === "UI_NOT_FOUND" && e.details.action_sent === true && e.details.agreements_accepted.length === 1);
+  assert.deepEqual(f.clicks, [220]);
+});
+
+test("legacy wait receipts survive a late consent click and a failed observation", async () => {
+  const selector = { id: "destination" };
+  for (const phase of ["assert", "wait"]) for (const sent of [true, null, false]) {
+    reset([dialog("请阅读服务条款和隐私政策", "同意", "terms.vendor")]);
+    f.chosenTree = () => {
+      if (f.dumps.length === 1) return app();
+      if (sent === false || f.clicks.length) throw new Error("layout unavailable");
+      return f.frames[0];
+    };
+    if (sent === null) f.inputReply = { code: 1, stdout: "", stderr: "lost receipt" };
+    try {
+      const steps = [{ op: "wait", ms: 0 }];
+      if (phase === "wait") steps.push({ op: "wait", selector });
+      const result = await m.uiTool.handler({ action: "act", target: "test", steps,
+        ...(phase === "assert" && { assert: { visible: selector } }) }, ctx);
+      assert.equal(result.passed, false);
+      assert.ok(result.observation_error);
+      assert.equal(f.inputs.length, sent === false ? 0 : 1);
+      assert.deepEqual(f.clicks, sent === true ? [220] : []);
+      assert.equal(result.action_sent, sent, phase);
+    } finally { delete f.chosenTree; delete f.inputReply; }
+  }
+});
+
 test("a short policy link can be reported as a possible prompt without authorizing a tap", async () => {
   const n = (text, i) => ({ text, i, type: i ? "Button" : "Text", parent: null, bundle: "sample", window: "1",
     rect: { x1: 0, x2: 100, y1: i * 40, y2: i * 40 + 35 } });
@@ -757,6 +809,7 @@ test("manual setup leaves permission dialogs untouched before, between and after
         const result = await m.uiTool.handler({ action: "act", target: "test", manual_setup: true,
           steps: [click, { ...click, timeout_ms: 100 }] }, ctx);
         assert.equal(result.passed, false);
+        assert.equal(result.action_sent, true);
       }
       if (mode === "flow") {
         const id = "manual-test";
@@ -925,6 +978,16 @@ test("replay handles consent at startup and in final assertion without recording
   assert.deepEqual(f.clicks, [220, 420, 220]);
   assert.deepEqual([f.metadataQueries, f.screenQueries], [0, 0]);
 });
+test("a matching entry and destination proves only the final state and never resends the tap", async () => {
+  for (const goal of [{ visible: { id: "action" } }, { hidden: { id: "absent" } }]) {
+    reset([app()]);
+    const result = await m.runBatch("test", [{ op: "click", selector: { id: "action" } }], { assert: goal }, ctx.signal);
+    assert.equal(result.assert.passed, true);
+    assert.equal(result.assert.already_satisfied, true);
+    assert.match(result.hint, /does not prove a transition/);
+    assert.deepEqual(f.clicks, [420]);
+  }
+});
 test("a short final assertion never waits for a screen arriving past its own deadline", async () => {
   reset([app()]);
   const selector = { id: "action" };
@@ -932,6 +995,17 @@ test("a short final assertion never waits for a screen arriving past its own dea
   assert.equal(result.assert.passed, false);
   assert.equal(result.passed, false);
   assert.equal(f.dumps.length, 1, "no extra poll after the 100 ms budget");
+});
+
+test("a retained entry after navigation calls for a distinct visible goal without a second click", async () => {
+  reset([app()]);
+  const selector = { id: "action" };
+  const result = await m.uiTool.handler({ target: "test", action: "act", manual_setup: true, steps: [{ op: "click", selector }],
+    assert: { hidden: selector, timeout_ms: 200 } }, ctx);
+  assert.equal(result.passed, false);
+  assert.equal(result.action_sent, true);
+  assert.match(result.hint, /remain in the tree.*unique visible.*Do not repeat input/);
+  assert.deepEqual(f.clicks, [420]);
 });
 
 test("a fixed wait that cannot fit stops before the step and never sends a later gesture", async () => {
@@ -1003,6 +1077,41 @@ test("configuration opt-out leaves consent untouched", async () => {
   const result = await m.acceptAgreements("test", ctx.signal); assert.deepEqual(result.accepted, []); assert.deepEqual(f.clicks, []);
 });
 
+test("legacy scroll receipts distinguish a visible target, a confirmed swipe and a missing receipt", async t => {
+  const frame = text => ({ attributes: { type: "Scroll", key: "list", bounds: "[0,0][400,800]", scrollable: true, visible: true },
+    children: [raw(text, "Text", 200)] });
+  const find = { op: "scroll_find", selector: { key: "list" }, to: { text: "goal" } };
+  const run = args => m.uiTool.handler({ action: "act", target: "test", manual_setup: true, ...args }, ctx);
+  t.after(() => { delete f.swipes; delete f.inputReply; });
+  for (const batch of [false, true]) {
+    const call = () => run(batch ? { steps: [find] } : { ...find, diff: false });
+    for (const swipe of [false, true]) {
+      reset(swipe ? [frame("first"), frame("goal")] : [frame("goal")]);
+      f.swipes = [];
+      const result = await call();
+      assert.equal(f.swipes.length, Number(swipe));
+      assert.equal(result.action_sent, swipe);
+      if (!batch) {
+        assert.equal(result.effect_verified, true);
+        if (!swipe) assert.equal(result.note, undefined);
+      }
+    }
+    for (const [tree, sent] of [[app(), false], [frame("first"), true], [frame("first"), null]]) {
+      reset([tree]);
+      if (sent === null) f.inputReply = { code: 1, stdout: "", stderr: "receipt lost" };
+      if (batch) {
+        const result = await call();
+        assert.equal(result.passed, false);
+        assert.equal(result.action_sent, sent);
+      } else {
+        await assert.rejects(call(), e => e.code === (sent === null ? "UI_ACTION_FAILED" : "UI_NOT_FOUND") && e.details.action_sent === sent);
+      }
+      assert.equal(f.inputs.length, sent === false ? 0 : 1);
+      delete f.inputReply;
+    }
+  }
+});
+
 test('scroll keeps the nested selector through tool, batch and flow; missing/ambiguous targets never gesture', async () => {
   const frame = (text, count = 1) => ({ attributes: { bundleName: 'example.application', bounds: '[0,0][1000,1800]' }, children: Array.from({ length: count }, () => ({ attributes: { type: 'Scroll', key: 'nested', bounds: '[100,200][500,800]', visible: true }, children: [raw(text)] })) });
   for (const mode of ['tool', 'batch', 'flow']) {
@@ -1034,6 +1143,7 @@ test("a missing batch target returns the observed controls without another devic
     { op: "click", selector: { id: "action" } }], {}, ctx.signal);
   assert.equal(result.error.code, "UI_NOT_FOUND");
   assert.equal(result.failed_step, 0);
+  assert.equal(result.action_sent, false);
   assert.ok(result.visible.length);
   assert.equal(result.executed.length, 0);
   assert.equal(f.taps, 0);
@@ -1071,6 +1181,7 @@ test("batch observation failure retains executed actions without claiming an unc
     try {
       const result = await m.runBatch("test", [{ op: "click", selector: { id: "action" } }], {}, ctx.signal);
       assert.equal(result.passed, false);
+      assert.equal(result.action_sent, true);
       assert.equal(result.steps[0].ok, true);
       assert.equal(result.executed.length, 1);
       assert.equal(result.steps.length, 1);
@@ -1091,6 +1202,7 @@ test("an unconfirmed input stops a batch without a second injection or a layout 
       const click = { op: "click", selector: { id: "action" } };
       const result = await m.runBatch("test", [click, click], {}, ctx.signal);
       assert.equal(result.error.code, "UI_ACTION_FAILED");
+      assert.equal(result.action_sent, null);
       assert.equal(result.executed.length, 0);
       assert.equal(f.inputs.length, 1);
       assert.equal(f.dumps.length, 1);
@@ -1186,6 +1298,7 @@ test("without automatic setup a failed post-action diff is reported and the acti
     await assert.rejects(m.uiTool.handler({ action: "act", target: "test", op: "click", x: 100, y: 420 }, ctx), error => {
       assert.equal(error.code, "UI_OBSERVATION_FAILED");
       assert.equal(error.details.action_completed, true);
+      assert.equal(error.details.action_sent, true);
       assert.match(error.details.observation_error.message, /fixture observation unavailable/);
       return true;
     });
@@ -1313,6 +1426,216 @@ const taskCall = input => m.withResources(["device:test"], "ui", () =>
   m.uiTool.handler({ target: "test", action: "act", smart: "auto", ...input }, ctx));
 const control = (session_id, session_op, extra) => m.uiTool.handler({ action: "session", session_id, session_op, ...extra }, ctx);
 
+test("smart pinch and rotate check the selected window and both pointer paths before injection", async () => {
+  const selector = { id: "action", bundle: "example.application" };
+  const pinch = { op: "pinch", selector, touch: { scale: 2, radius: 16 } };
+  const rotate = { op: "rotate", selector, touch: { degrees: 180, radius: 16 } };
+  const background = smartApp(), other = smartApp();
+  background.attributes.focused = false;
+  Object.assign(other.attributes, { windowId: "second", bundleName: "other.application", bounds: "[200,0][400,800]" });
+  other.children = [];
+  const keyboard = { attributes: { windowId: "ime", bundleName: "example.inputmethod" },
+    children: [raw("key", "Button", 0, { clickable: true, bounds: "[98,402][103,408]" })] };
+  const moved = smartApp();
+  moved.children[0].attributes.bounds = "[0,500][200,540]";
+  const run = async (step, tree, change) => {
+    reset([tree]);
+    const calls = [];
+    const result = await m.withAgentSession("test", async session => {
+      session.driver = "Driver#1";
+      session.socket = Object.assign(new EventEmitter(), {
+        destroy() {},
+        write(message) {
+          const { api } = JSON.parse(message).params;
+          calls.push(api);
+          if (api === "PointerMatrix.setPoint" && change) f.frames = [change];
+          const result = api === "PointerMatrix.create" ? "PointerMatrix#1" : true;
+          this.emit("data", Buffer.from(JSON.stringify({ result })));
+        },
+      });
+      return taskCall({ ...step, assert: { visible: selector } });
+    });
+    assert.deepEqual(f.inputs, []);
+    return { result, injections: calls.filter(api => api === "Driver.injectMultiPointerAction").length };
+  };
+  for (const step of [pinch, rotate]) {
+    const { result, injections } = await run(step, smartApp());
+    assert.ok(result.passed && result.action_sent);
+    assert.equal(injections, 1);
+  }
+  for (const [step, before, after, code] of [
+    [pinch, [other, background], undefined, "UI_OCCLUDED"],
+    [rotate, [smartApp(), keyboard], undefined, "UI_OCCLUDED"],
+    [pinch, smartApp(), [other, background], "UI_OCCLUDED"],
+    [rotate, smartApp(), moved, "UI_STALE_REF"],
+    [rotate, smartApp(), dialog("允许访问相机吗？", "仅本次允许", selector.bundle), "UI_PERMISSION_BLOCKED"],
+  ]) {
+    const { result, injections } = await run(step, before, after);
+    assert.equal(result.error?.code, code);
+    assert.equal(result.action_sent, false);
+    assert.equal(injections, 0);
+  }
+});
+
+async function failedHide() {
+  reset([]);
+  f.frames = [smartApp()];
+  f.onTap = () => { f.frames = [smartApp()]; };
+  try {
+    const failed = await taskCall({ ...smartTap, assert: { hidden: { id: "action", bundle: "example.application" }, timeout_ms: 100 } });
+    assert.ok(!failed.passed && failed.owner === "paused" && failed.pending && failed.session_id);
+    return failed.session_id;
+  } finally { delete f.onTap; }
+}
+
+const sessionCheck = (session_id, args) => m.invokeTool("ui", { action: "assert", session_id, ...args }, ctx.signal);
+
+test("independent session evidence preserves the failed assertion and checks the original foreground without input", async () => {
+  const id = await failedHide(), bundle = "example.application";
+  const check = args => sessionCheck(id, { timeout_ms: 300, ...args });
+  try {
+    const before = await control(id, "status");
+    const dumps = f.dumps.length;
+    await assert.rejects(check({ ...counted(1), target: "alias" }), { code: "CONFLICT" });
+    for (const extra of [{ window: 1 }, { display: 0 }, { smart: "auto" }, { frame_id: id }, { manual_setup: true },
+      { bundle: "" }, { bundle, visible: { id: "action", bundle: "other.app" } }])
+      await assert.rejects(check({ ...counted(1), ...extra }), { code: "INVALID_INPUT" });
+    assert.equal(f.dumps.length, dumps);
+    f.onDump = claim => assert.equal(claim?.target, "test");
+    const result = await check({ target: "test", bundle, ...counted(1) });
+    assert.equal(result.passed, true);
+    assert.equal(result.session_id, id);
+    assert.equal(result.action_sent, false);
+    assert.equal(result.effect_verified, undefined);
+    assert.equal((await check({ hidden: { id: "missing", bundle } })).passed, true);
+    assert.deepEqual(await control(id, "status"), before);
+    await assert.rejects(control(id, "resume", { assert: counted(1) }), { code: "EFFECT_UNCERTAIN" });
+    const other = smartApp(), original = smartApp();
+    Object.assign(other.attributes, { bundleName: "other.app", windowId: "second" });
+    original.attributes.focused = false;
+    f.frames = [[other, original]];
+    assert.equal((await check({ visible: { id: "action", bundle } })).passed, false);
+    assert.equal((await check({ bundle, hidden: { id: "missing" } })).passed, false);
+    f.frames = [dialog("允许访问相机吗？", "仅本次允许", bundle)];
+    assert.ok((await check({ visible: { text: "仅本次允许" } })).passed);
+    assert.deepEqual(f.clicks, [420]);
+    assert.deepEqual(await control(id, "status"), before);
+  } finally {
+    delete f.onDump;
+    await control(id, "stop");
+  }
+  await assert.rejects(check(counted(1)), { code: "NOT_FOUND" });
+  assert.deepEqual(await m.activeControls(), []);
+});
+
+test("session tree and find inspect fresh controls without issuing references or changing pending work", async () => {
+  const session_id = await failedHide(), bundle = "example.application";
+  const query = args => m.invokeTool("ui", { session_id, ...args }, ctx.signal);
+  const tree = { action: "tree", node: "action", interactive: false, bundle };
+  const find = { action: "find", selector: { id: "action", bundle }, timeout_ms: 500 };
+  const batch = { action: "find", selectors: [find.selector, counted(1).visible] };
+  try {
+    const before = await control(session_id, "status"), dumps = f.dumps.length;
+    for (const args of [tree, find, batch]) {
+      await assert.rejects(query({ ...args, target: "alias" }), { code: "CONFLICT" });
+      for (const extra of [{ window: 1 }, { display: 0 }, { smart: "auto" }, { frame_id: session_id }, { manual_setup: true }])
+        await assert.rejects(query({ ...args, ...extra }), { code: "INVALID_INPUT" });
+    }
+    for (const args of [{ ...tree, refs: true }, { ...tree, all_windows: true }, { ...batch, timeout_ms: 500 }, { ...batch, bundle: "other.app" }])
+      await assert.rejects(query(args), { code: "INVALID_INPUT" });
+    assert.equal(f.dumps.length, dumps);
+    f.onDump = claim => assert.equal(claim?.target, "test");
+    const view = await query({ ...tree, target: "test" }), one = await query(find), many = await query(batch);
+    assert.equal(view.nodes, 1);
+    assert.match(view.tree, /taps:1/);
+    assert.equal(view.snapshot, undefined);
+    assert.equal(one.matches[0].text, "taps:1");
+    assert.deepEqual(many.results.map(row => row.count), [1, 1]);
+    assert.equal(f.dumps.length, dumps + 3);
+    for (const result of [view, one, many]) {
+      assert.equal(result.session_id, session_id);
+      assert.equal(result.action_sent, false);
+      assert.equal(result.passed, undefined);
+    }
+    assert.deepEqual(await control(session_id, "status"), before);
+    await control(session_id, "takeover");
+    for (const args of [tree, find, batch]) await assert.rejects(query(args), { code: "RESOURCE_BUSY" });
+    assert.equal(f.dumps.length, dumps + 3);
+    assert.deepEqual(f.clicks, [420]);
+  } finally {
+    delete f.onDump;
+    await control(session_id, "stop");
+  }
+  for (const args of [tree, find]) await assert.rejects(query(args), { code: "NOT_FOUND" });
+});
+
+for (const args of [
+  { action: "assert", hidden: { id: "action", bundle: "example.application" } },
+  { action: "find", selector: { type: "root" } },
+  { action: "tree", interactive: false },
+]) test(`session ${args.action} holds the device lock, respects cancellation and loses access after handoff`, async () => {
+  const id = await failedHide();
+  const read = (signal = ctx.signal) => m.invokeTool("ui", { session_id: id, ...args }, signal);
+  try {
+    f.frames[0].children = [];
+    const resumed = await control(id, "resume");
+    assert.equal(resumed.owner, "mcp");
+    const result = await read();
+    assert.equal(result.owner, "mcp");
+    if (args.action === "assert") assert.ok(result.passed);
+    else assert.equal(result.count ?? result.nodes, 1);
+    f.dumpDelay = 3000;
+    for (const handoff of [false, true]) {
+      const started = Promise.withResolvers(), controller = new AbortController();
+      f.onDump = started.resolve;
+      const reading = read(controller.signal);
+      await Promise.race([started.promise, reading]);
+      await assert.rejects(read(AbortSignal.timeout(1500)),
+        error => error.code === "RESOURCE_BUSY" && error.details?.resource === "device:test");
+      const rejected = assert.rejects(reading, handoff ? { code: "UI_CONTROL_CHANGED" } : { name: "AbortError" });
+      if (handoff) assert.equal((await control(id, "takeover")).owner, "user");
+      else controller.abort();
+      await rejected;
+      assert.equal((await control(id, "status")).in_flight, false);
+    }
+    const dumps = f.dumps.length;
+    await assert.rejects(read(), { code: "RESOURCE_BUSY" });
+    await control(id, "release");
+    await assert.rejects(read(), { code: "RESOURCE_BUSY" });
+    assert.equal(f.dumps.length, dumps);
+    assert.deepEqual(f.clicks, [420]);
+  } finally {
+    delete f.dumpDelay;
+    delete f.onDump;
+    await control(id, "stop");
+  }
+});
+
+test("session assertions surface timeouts, read errors, cleanup failures and lost device identity", async () => {
+  const id = await failedHide(), read = () => sessionCheck(id, { ...counted(1), timeout_ms: 100 });
+  try {
+    f.dumpDelay = 2000;
+    await assert.rejects(read(), { code: "TIMEOUT" });
+    delete f.dumpDelay;
+    f.dumpFailure = true;
+    await assert.rejects(read(), /fixture observation unavailable/);
+    f.cleanupFailure = true;
+    await assert.rejects(read(), e => e.code === "DEVICE_CLEANUP_FAILED" && /observation unavailable/.test(e.details.original.message));
+    delete f.cleanupFailure;
+    delete f.dumpFailure;
+    const dumps = f.dumps.length;
+    f.changedDevice = true;
+    await assert.rejects(read(), { code: "UI_DEVICE_CHANGED" });
+    delete f.changedDevice;
+    await assert.rejects(read(), { code: "RESOURCE_BUSY" });
+    assert.equal(f.dumps.length, dumps);
+    assert.deepEqual(f.clicks, [420]);
+  } finally {
+    delete f.dumpDelay; delete f.dumpFailure; delete f.cleanupFailure; delete f.changedDevice;
+    await control(id, "stop");
+  }
+});
+
 test("smart input and waits require explicit task grants, without accepting new scopes, apps or a later task", async () => {
   const prompt = (body = "允许访问相机吗？", button = "仅本次允许") => dialog(body, button, "example.application");
   const grant = { source: "user", permission: "ohos.permission.CAMERA", bundle: "example.application",
@@ -1339,6 +1662,8 @@ test("smart input and waits require explicit task grants, without accepting new 
     assert.ok(result.effect_verified);
     assert.deepEqual(f.clicks, [220, 420]);
     assert.equal(result.session_id, undefined);
+    assert.equal(result.session_closed, true);
+    assert.deepEqual(await m.activeControls(), []);
     reset([prompt()]);
     await assert.rejects(taskCall(smartTap), { code: "UI_PERMISSION_BLOCKED" });
     assert.deepEqual(f.clicks, []);
@@ -1363,6 +1688,7 @@ test("lost input receipt and failed observation reconcile the independent count 
       assert.ok(id);
       assert.equal(failed.passed, false);
       assert.equal(failed.owner, "paused");
+      assert.match(failed.hint, /resume.*complete original plan/);
       if (loss === "observation") {
         assert.ok(failed.observation_error);
         assert.equal(failed.stopped_at, 1);
@@ -1376,12 +1702,16 @@ test("lost input receipt and failed observation reconcile the independent count 
       delete f.changedDevice;
       f.frames = [app()];
       f.frames[0].children[0].attributes.text = "taps:0";
-      await assert.rejects(control(id, "resume", { assert: counted(0) }), { code: "EFFECT_UNCERTAIN" });
+      await assert.rejects(control(id, "resume", { assert: counted(0) }),
+        error => error.code === "EFFECT_UNCERTAIN" && /original assertion.*cannot replace.*stop this session/.test(error.message));
       f.frames = [smartApp()];
       const resumed = await control(id, "resume");
       assert.equal(resumed.inputs_replayed, 0);
       assert.equal(resumed.pending.next, 1);
       await assert.rejects(taskCall({ ...plan, session_id: id, assert: counted(2) }), { code: "CONFLICT" });
+      await assert.rejects(m.smartRun("test", { smart: "auto", session_id: id, assert: plan.assert,
+        save_flow: { project: work, id: "partial" } }, [smartTap], ctx.signal, () => assert.fail("A partial path cannot be saved")),
+      error => error.code === "CONFLICT" && /Omit save_flow/.test(error.hint));
       const result = await taskCall({ ...plan, session_id: id });
       assert.equal(result.effect_verified, true);
       assert.deepEqual(result.steps, []);
@@ -1402,10 +1732,17 @@ test("a cleanup failure retains the device claim and actionable session until re
   try {
     await assert.rejects(taskCall(smartTap), e => {
       id = e.details?.session_id;
+      assert.equal(e.details?.action_sent, true);
+      assert.equal(e.details?.progress?.completed, 1);
+      assert.equal(e.details?.effect_verified, false);
+      assert.ok(!e.details?.controls && !e.details?.steps);
       return e.code === "DEVICE_CLEANUP_FAILED" && !!id && e.details.completed === true;
     });
     assert.equal((await m.activeControls()).length, 1);
     assert.equal(f.taps, 1);
+    const dumps = f.dumps.length;
+    await assert.rejects(sessionCheck(id, counted(1)), { code: "RESOURCE_BUSY" });
+    assert.equal(f.dumps.length, dumps);
     await assert.rejects(taskCall(smartTap), { code: "RESOURCE_BUSY" });
     assert.equal(f.taps, 1);
   } finally {
@@ -1511,6 +1848,142 @@ test("a control already present before a lost dispatch is not independent eviden
   }
 });
 
+test("standalone smart replay follows an explicit second app while deployment stays in its own app", async () => {
+  const bundle = "other.application", foreign = { id: "action", bundle };
+  const flow = { version: 2, id: "switch", name: "switch",
+    app: { bundleName: "example.application", ability: "EntryAbility", module: "entry" },
+    start: { mode: "attach" }, variables: {},
+    steps: [{ id: "open", action: "tap", selector: { id: "action" }, alternates: [foreign], expect: { visible: foreign } }],
+    assert: { visible: { ...counted(1).visible, bundle } } };
+  const play = (attach = false) => m.withResources(["device:test"], "job:flow_replay", () =>
+    m.smartRun("test", { project: work, id: flow.id, smart: "auto", controlsOnly: true }, [], ctx.signal,
+      () => m.replayFlow(work, flow.id, "test", {}, { attach }, ctx.signal, () => {})));
+  await m.writeFlow(work, flow);
+  reset([smartApp()]);
+  await assert.rejects(play(true), { code: "CONFLICT" });
+  assert.deepEqual(f.clicks, []);
+  f.onTap = () => {
+    const other = smartApp();
+    other.attributes.bundleName = bundle;
+    f.frames = [other];
+  };
+  try {
+    const result = await play();
+    assert.equal(result.effect_verified, true);
+    assert.deepEqual(f.clicks, [420]);
+    await m.writeFlow(work, { ...flow, steps: [{ id: "choose", action: "tap", selector: foreign }],
+      assert: { visible: { ...counted(2).visible, bundle } } });
+    assert.equal((await play()).effect_verified, true);
+    assert.deepEqual(f.clicks, [420, 420]);
+  } finally { delete f.onTap; }
+});
+
+test("smart replay scopes a container swipe to its app before resolving the final coordinates", async () => {
+  const tree = { attributes: {}, children: [
+    { attributes: { type: "root", windowId: "second", bundleName: "other.application", bounds: "[0,0][200,800]" },
+      children: [raw("Foreign", "Scroll", 0, { bounds: "[10,100][190,700]", id: "list" })] },
+    { attributes: { type: "root", windowId: "first", bundleName: "example.application", focused: true, bounds: "[200,0][400,800]" },
+      children: [raw("First", "Scroll", 0, { bounds: "[210,100][390,700]", id: "list" })] },
+  ] };
+  const flow = { version: 2, id: "scrollscope", name: "scroll scope",
+    app: { bundleName: "example.application", ability: "EntryAbility", module: "entry" },
+    start: { mode: "attach" }, variables: {},
+    steps: [{ id: "scroll", action: "dircFling", selector: { id: "list", index: 0 }, direction: 2 }] };
+  await m.writeFlow(work, flow);
+  reset([tree]);
+  f.swipes = [];
+  const result = await m.withResources(["device:test"], "job:flow_replay", () =>
+    m.smartRun("test", { project: work, id: flow.id, smart: "auto", controlsOnly: true }, [], ctx.signal,
+      () => m.replayFlow(work, flow.id, "test", {}, {}, ctx.signal, () => {})));
+  assert.equal(result.passed, true);
+  assert.equal(f.swipes.length, 1);
+  assert.match(f.swipes[0], /swipe 300 580 300 220/);
+});
+
+test("smart waits and final checks with an explicit app require that app in the foreground, including on resume", async () => {
+  const bundle = "example.application";
+  const switched = (split) => {
+    const other = smartApp(), original = smartApp();
+    Object.assign(other.attributes, { bundleName: "other.app", windowId: "second" });
+    if (!split) return other;
+    Object.assign(original.attributes, { focused: false, bounds: "[0,0][200,800]" });
+    other.attributes.bounds = "[200,0][400,800]";
+    other.children[0].attributes.bounds = "[200,400][400,440]";
+    return [other, original];
+  };
+  for (const split of [false, true]) {
+    reset([]);
+    f.frames = [smartApp()];
+    f.onTap = () => { f.frames = [switched(split)]; };
+    const goal = split ? { visible: { ...counted(1).visible, bundle } } : { hidden: { id: "action", bundle } };
+    let result;
+    try {
+      result = await taskCall({ ...smartTap, assert: { ...goal, timeout_ms: 100 } });
+      assert.equal(result.action_sent, true);
+      assert.equal(result.assert.passed, false);
+      assert.equal(result.effect_verified, false);
+      assert.equal(result.passed, false);
+      assert.equal(result.session_closed, undefined);
+      const hits = m.select(await m.dumpTree("test", ctx.signal), goal.visible ?? goal.hidden);
+      assert.equal(hits.length, split ? 1 : 0, "selector alone would pass without the foreground check");
+      if (split) assert.ok(!hits[0].covered_by);
+      await assert.rejects(control(result.session_id, "resume", { assert: goal }), { code: "EFFECT_UNCERTAIN" });
+      assert.deepEqual(f.clicks, [420]);
+    } finally {
+      delete f.onTap;
+      if (result?.session_id) await control(result.session_id, "stop");
+    }
+  }
+  reset([switched(true)]);
+  const wait = { op: "wait", selector: { id: "action", bundle }, timeout_ms: 100 };
+  const blocked = await taskCall({ steps: [wait, { op: "key", key: "back" }] });
+  try {
+    assert.equal(blocked.failed_step, 0);
+    assert.equal(blocked.action_sent, false);
+    assert.deepEqual(f.inputs, []);
+  } finally { if (blocked.session_id) await control(blocked.session_id, "stop"); }
+  reset([]);
+  f.frames = [smartApp()];
+  f.onTap = () => { f.frames = [smartApp()]; };
+  let same;
+  try {
+    same = await taskCall({ steps: [wait, smartTap], assert: { visible: { ...counted(1).visible, bundle }, timeout_ms: 200 } });
+    assert.equal(same.effect_verified, true);
+    assert.deepEqual(f.clicks, [420]);
+  } finally {
+    delete f.onTap;
+    if (same?.session_id) await control(same.session_id, "stop");
+  }
+});
+
+test("smart flow rejects a matching title or a missing control after another app takes focus", async () => {
+  const flow = { version: 2, id: "ownership", name: "ownership",
+    app: { bundleName: "example.application", ability: "EntryAbility", module: "entry" },
+    start: { mode: "attach" }, variables: {}, steps: [{ id: "tap", action: "tap", selector: { id: "action" } }] };
+  for (const check of [counted(1), { hidden: counted(0).visible }]) {
+    await m.writeFlow(work, { ...flow, assert: { ...check, timeoutMs: 0 } });
+    reset([smartApp()]);
+    f.onTap = () => {
+      const other = smartApp();
+      other.attributes.bundleName = "other.application";
+      f.frames = [other];
+    };
+    let session_id;
+    try {
+      await assert.rejects(m.withResources(["device:test"], "job:deploy", () =>
+        m.smartRun("test", { project: work, id: flow.id, smart: "auto", controlsOnly: true }, [], ctx.signal,
+          () => m.replayFlow(work, flow.id, "test", {}, { attach: true }, ctx.signal, () => {}))), e => {
+        session_id = e.details?.session_id;
+        return e.code === "ASSERTION_FAILED" && e.details?.action_sent === true && e.details?.progress.completed === 1;
+      });
+      assert.equal(f.taps, 1);
+    } finally {
+      delete f.onTap;
+      if (session_id) await control(session_id, "stop");
+    }
+  }
+});
+
 test("smart replay refuses recorded permission coordinates, then preserves the original plan across edits and recovery", async () => {
   const flow = { version: 2, id: "smartreplay", name: "smartreplay",
     app: { bundleName: "example.application", ability: "EntryAbility", module: "entry" },
@@ -1534,6 +2007,10 @@ test("smart replay refuses recorded permission coordinates, then preserves the o
       session_id = e.details?.session_id;
       return !!session_id && e.code === "FLOW_STEP_FAILED";
     });
+    f.frames = [smartApp()];
+    f.frames[0].attributes.bundleName = "different.application";
+    await assert.rejects(control(session_id, "resume"), { code: "EFFECT_UNCERTAIN" });
+    assert.equal(f.taps, 1);
     f.frames = [smartApp()];
     await control(session_id, "resume");
     await m.writeFlow(work, { ...flow, name: "edited" });
@@ -1586,6 +2063,9 @@ test("smart drag without a transport receipt cannot hand over an unconfirmed tou
     assert.equal(result.passed, false);
     assert.equal(result.touch_release, "unconfirmed");
     assert.equal(result.owner, "paused");
+    const dumps = f.dumps.length;
+    await assert.rejects(sessionCheck(id, counted(0)), { code: "UI_CONTROL_CHANGED" });
+    assert.equal(f.dumps.length, dumps);
     await assert.rejects(control(id, "takeover"), { code: "EFFECT_UNCERTAIN" });
     await assert.rejects(control(id, "resume"), { code: "EFFECT_UNCERTAIN" });
     assert.equal(f.inputs.length, 1);

@@ -5,15 +5,84 @@ import fs from "node:fs";
 import path from "node:path";
 import { after, test } from "node:test";
 import { importFixture } from "../support/bundle.mjs";
+import { zipFixture } from "../support/zip.mjs";
 
 const root = path.resolve(import.meta.dirname, "../.."), work = temporaryDirectory("deveco-signing-");
 const bundle = path.join(work, "deveco-signing.mjs"), cli = path.join(work, "signer.cjs");
-fs.writeFileSync(cli, `const fs=require('node:fs');const args=process.argv.slice(2);fs.writeFileSync(args[args.indexOf('-outFile')+1],JSON.stringify(args));`);
-const m = await importFixture(bundle, { stdin: { contents: `export * from ${JSON.stringify(path.join(root, "src/domains/sign.ts"))};`, resolveDir: root }, plugins: [{ name: "local-signer", setup(b) {
-    b.onResolve({ filter: /toolchain\.js$/ }, (a) => a.importer.replaceAll("\\", "/").endsWith("/domains/sign.ts") ? { path: "toolchain", namespace: "fixture" } : undefined);
-    b.onLoad({ filter: /.*/, namespace: "fixture" }, () => ({ contents: `export function toolCommand(_,args){return {file:process.execPath,args:[${JSON.stringify(cli)},...args]}};export function toolchain(){throw new Error('unexpected SDK lookup')}` }));
+const udid = "AB".repeat(32), commands = path.join(work, "hdc.calls");
+fs.writeFileSync(cli, `
+  const fs=require('node:fs'), [tool,...args]=process.argv.slice(2);
+  const arg=name=>args[args.indexOf(name)+1];
+  if(tool==='hdc'){
+    fs.appendFileSync(${JSON.stringify(commands)},args.join(' ')+'\\n');
+    if(args.join(' ')==='list targets')console.log("target-1\\ntarget-2");
+    else if(args.join(' ')==='-t target-1 shell bm get -u && param get const.product.devicetype')
+      console.log('udid of current device is :\\n'+'ab'.repeat(32)+'\\nphone');
+    else throw new Error('unexpected device command');
+  } else if(args[0]==='verify-app'){
+    const file=arg('-inFile'), data=JSON.parse(fs.readFileSync(file+'.json','utf8'));
+    console.log('verify-app success');
+    if(data.error)console.error('ERROR - '+data.error);
+    if(data.profile)fs.writeFileSync(arg('-outProfile'), JSON.stringify(data.profile));
+    if(data.mutate)fs.appendFileSync(file,'changed');
+  } else fs.writeFileSync(arg('-outFile'),JSON.stringify(args));`);
+const m = await importFixture(bundle, { stdin: { contents: `export * from './src/domains/sign.ts';export {signTool} from './src/tools/extra.ts';`, resolveDir: root }, plugins: [{ name: "local-signer", setup(b) {
+    b.onResolve({ filter: /toolchain\.js$/ }, (a) => /\/domains\/(sign|device)\.ts$/.test(a.importer.replaceAll("\\", "/")) ? { path: "toolchain", namespace: "fixture" } : undefined);
+    b.onLoad({ filter: /.*/, namespace: "fixture" }, () => ({ contents: `export function toolCommand(name,args){return {file:process.execPath,args:[${JSON.stringify(cli)},name,...args]}};export function toolchain(){throw new Error('unexpected SDK lookup')}` }));
   } }] });
 after(() => { fs.rmSync(bundle, { force: true }); fs.rmSync(work, { recursive: true, force: true }); });
+
+test("verify compares the signed payload, profile, expected bundle and selected debug device without disclosing IDs", async t => {
+  const file = path.join(work, "probe.hap"), bundle = "com.example.probe";
+  const profile = { "version-name": "2", type: "debug", "bundle-info": { "bundle-name": bundle },
+    "debug-info": { "device-id-type": "udid", "device-ids": [udid] }, validity: { "not-before": 1, "not-after": 4102444800 } };
+  const write = (data, manifest = { app: { bundleName: bundle } }) => {
+    fs.writeFileSync(file, zipFixture({ "module.json": JSON.stringify(manifest) }));
+    fs.writeFileSync(file + ".json", JSON.stringify(data));
+  };
+  const verify = (extra = { target: "target-1", bundle }) =>
+    m.signTool.handler(m.signTool.schema.parse({ action: "verify", file, ...extra }), { signal: t.signal });
+  assert.deepEqual(m.signTool.params.verify, ["file", "target", "bundle"]);
+  write({ profile });
+  assert.equal((await verify({})).verified, true);
+  assert.equal(fs.existsSync(commands), false);
+  const result = await verify();
+  assert.equal(result.verified, true);
+  assert.match(result.sha256, /^[0-9a-f]{64}$/);
+  assert.deepEqual(result.checks, { package_bundle: bundle, profile_bundle: "match", profile_validity: "valid",
+    expected_bundle: "match", debug_device: "listed", device_trust: "not_verified" });
+  assert.doesNotMatch(JSON.stringify(result), new RegExp(udid, "i"));
+  write({ profile: { ...profile, "debug-info": { "device-ids": ["EF".repeat(32)] }, validity: { "not-after": 1 } } },
+    { app: { bundleName: "com.example.other" } });
+  const other = await verify();
+  assert.equal(other.verified, true, "signature verification stays separate from device and app checks");
+  assert.equal(other.checks.debug_device, "not_listed");
+  assert.equal(other.checks.expected_bundle, "mismatch");
+  assert.equal(other.checks.profile_bundle, "mismatch");
+  assert.equal(other.checks.profile_validity, "expired");
+  const before = fs.readFileSync(commands, "utf8");
+  assert.equal(before.split("bm get -u").length, 3);
+  for (const [details, expected] of [[{ ...profile, type: "release" }, "not_applicable"], [null, "unknown"],
+    [{ ...profile, "debug-info": { "device-ids": ["malformed"] } }, "unknown"]]) {
+    write({ profile: details });
+    assert.equal((await verify()).checks.debug_device, expected);
+  }
+  write({ error: udid, profile });
+  const invalid = await verify();
+  assert.equal(invalid.verified, false);
+  assert.doesNotMatch(JSON.stringify(invalid), new RegExp(udid, "i"));
+  write({ error: "signature not found", profile });
+  assert.match((await verify()).reason, /missing signature/);
+  for (const error of ["signature not found", "invalid signature"]) {
+    write({ error, profile, mutate: true });
+    await assert.rejects(verify(), { code: "CONFLICT" });
+  }
+  write({ profile }, {});
+  await assert.rejects(verify(), { code: "SIGN_MATERIAL_INVALID" });
+  write({ profile, mutate: true });
+  await assert.rejects(verify({ bundle }), { code: "CONFLICT" });
+  assert.equal(fs.readFileSync(commands, "utf8"), before, "no implicit device lookup, AGC write or installation");
+});
 
 function project(products = [{ name: "phone", signingConfig: "debug" }], configs) {
   const dir = fs.mkdtempSync(path.join(work, "project-")), keystore = path.join(dir, "debug.p12");

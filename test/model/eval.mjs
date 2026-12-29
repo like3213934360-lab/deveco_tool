@@ -48,8 +48,93 @@ const readEvents = (file) => fs.readFileSync(file, "utf8").split("\n").filter((s
 const canonical = (v) => Array.isArray(v) ? v.map(canonical) : v && typeof v === "object"
   ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, canonical(v[k])])) : v;
 export const callSet = (calls) => calls.map((c) => JSON.stringify(canonical([toolName(c.tool), c.arguments]))).sort();
-export const unfinishedJobs = (calls) => calls.filter((c) => c.pending && !calls.some((done) => done.succeeded && !done.pending
-  && done.result?.job_id === c.result?.job_id && done.result?.status === "succeeded")).map((c) => c.result?.job_id);
+const pending = call => call.pending === true || ["running", "queued"].includes(call.result?.status);
+const failed = result => result?.error || result?.observation_error || result?.recording_error ||
+  result?.action_sent === null || result?.progress?.stage === "sent_unconfirmed" || result?.progress?.permission === "sent_unconfirmed" ||
+  result?.passed === true && Array.isArray(result.steps) && result.steps.some(step => step?.ok === false) ||
+  result?.passed !== undefined && result.passed !== true || result?.checked === false || result?.supported === false ||
+  ["failed", "cancelled", "interrupted", "needs_input", "inconclusive", "blocked", "unsupported", "unverified", "not_run"].includes(result?.status);
+
+// A ui_frame job observes an already completed input. Other act jobs execute the input themselves.
+export const actionReceipt = call => call.inputReceipt?.result ??
+  (call.result?.job_id && call.result.kind !== "ui_frame" ? call.result.result : call.result);
+
+export function successful(call) {
+  if (call.succeeded !== true || call.received === false || call.protocol_error || failed(call.result) ||
+    call.result?.job_id && failed(call.result.result)) return false;
+  const args = call.arguments;
+  if (args?.action !== "act" || typeof call.tool !== "string" || toolName(call.tool) !== "ui") return true;
+  const receipt = actionReceipt(call);
+  if (!isRecord(receipt)) return !receipt && pending(call);
+  const requested = Array.isArray(args.steps) ? args.steps : [args];
+  const { action_sent, progress, steps } = receipt;
+  if (call.inputReceipt && failed(receipt) || receipt.assert?.passed === false || receipt.stopped_at !== undefined || receipt.failed_step !== undefined ||
+    progress !== undefined && progress?.completed !== requested.length) return false;
+  if (steps !== undefined && (!Array.isArray(steps) || steps.length !== requested.length ||
+    !steps.every((step, i) => step?.ok === true && (step.i === undefined || step.i === i) &&
+      (step.op === undefined || step.op === requested[i]?.op)))) return false;
+  // Older replies omit action_sent. An explicit false must agree with every operation,
+  // while progress.stage describes only the last step, which can itself be a wait.
+  const noInput = (step, i) => {
+    const motion = steps?.[i]?.motion ?? (requested.length === 1 ? receipt.motion : undefined);
+    return step?.op === "wait" || step?.op === "scroll_find" && motion?.gestures === 0;
+  };
+  if (action_sent !== undefined && action_sent !== true && !(action_sent === false && requested.every(noInput))) return false;
+  return progress?.stage !== "not_sent" || noInput(requested.at(-1), requested.length - 1);
+}
+const polling = call => call.tool === "job" && ["status", "wait"].includes(call.arguments?.action);
+
+// A response belongs to its preceding request, never to a future submission or another tool sharing an ID.
+export function resolveJobs(calls) {
+  const operations = [], submitted = new Map(), failures = new Set();
+  let failedWaits = 0;
+  for (const [index, call] of calls.entries()) {
+    const id = call.result?.job_id, args = call.arguments;
+    const poll = polling(call), initial = poll && submitted.get(args.job_id);
+    if (initial) {
+      // A requested detail read is distinct from waiting again on a completed job.
+      const detail = !pending(initial) && args.action === "status" && args.detail === true;
+      if (id !== args.job_id || initial.result.kind && call.result?.kind && initial.result.kind !== call.result.kind)
+        failures.add("job_mismatch");
+      else if (!pending(initial) && !detail) failures.add("unmatched_wait");
+      else if (!successful(call)) { failures.add("unsuccessful_wait"); failedWaits++; }
+      else if (call.result.status === "succeeded" && !pending(call)) {
+        if (detail) {
+          operations.push({ ...call, startedAt: index, completedAt: index });
+          continue;
+        }
+        // Smart act completed before its separate observation was queued. Only
+        // the first reply can prove the input and carry its checkpoint images.
+        if (initial.tool === "ui" && initial.arguments?.action === "act" && (initial.result.kind ?? call.result.kind) === "ui_frame") {
+          if (!initial.result.session_id || initial.result.session_id !== (call.result.session_id ?? call.result.result?.session_id)) {
+            failures.add("job_mismatch");
+            continue;
+          }
+          initial.inputReceipt = { result: initial.result, image_count: initial.image_count };
+        }
+        initial.succeeded = successful(initial);
+        initial.result = call.result;
+        initial.image_count = call.image_count;
+        initial.pending = false;
+        initial.completedAt = index;
+      } else if (detail || !pending(call)) failures.add("unconfirmed_wait");
+      continue;
+    }
+    const op = { ...call, inputReceipt: undefined, startedAt: index, completedAt: index };
+    operations.push(op);
+    if (poll) {
+      if (id !== args.job_id) failures.add("unmatched_wait");
+    } else if (pending(op) || id && op.result.status === "succeeded") {
+      if (typeof id !== "string" || !id) failures.add("missing_job_id");
+      else if (submitted.has(id)) failures.add("repeated_submission");
+      else submitted.set(id, op);
+    }
+  }
+  const unfinished = operations.filter(pending).map(op => op.result?.job_id);
+  if (unfinished.length) failures.add("unfinished_job");
+  return { operations, unfinished, failedWaits, failures: [...failures] };
+}
+export const unfinishedJobs = calls => resolveJobs(calls).unfinished;
 
 function validateCalls(raw, tools) {
   const calls = [], failures = [];
@@ -68,7 +153,11 @@ function validateCalls(raw, tools) {
         const { action, wait, request_key, ...options } = parsed.data;
         validatePreview(options);
       }
-      if (name === "ui" && args.action === "act" && parsed.data.steps) validateBatchSteps(parsed.data.steps);
+      if (name === "ui" && args.action === "act") {
+        const input = parsed.data;
+        if (!!input.steps === !!input.op) throw new ToolError("INVALID_INPUT", "Pass op or steps");
+        validateBatchSteps(input.steps ?? [{ ...input, ...(input.ref && { x: 0, y: 0 }) }]);
+      }
       // Match only supplied keys, so a default cannot satisfy a required explicit field.
       calls.push({ ...call, tool: name, arguments: args });
     } catch (error) {
@@ -102,20 +191,52 @@ export function grade(plans, tools, cases = scenarios) {
   });
 }
 
+// Codex may wrap the complete MCP reply in a text item. Count an image once even
+// when a host also exposes the unwrapped blocks. Never salvage truncated JSON.
+export function decodeReply(reply, depth = 0) {
+  if (!isRecord(reply) || depth > 3) return { succeeded: false };
+  const content = reply.content ?? [];
+  if (!Array.isArray(content)) return { succeeded: false };
+  let result = reply.structuredContent ?? reply.structured_content;
+  let image_count = content.filter(c => c?.type === "image").length;
+  let protocolError = !!(reply.isError || reply.is_error || reply.error), succeeded = !protocolError;
+  const text = content.find(c => c?.type === "text")?.text;
+  if (typeof text === "string") {
+    let value;
+    try { value = JSON.parse(text); }
+    catch {
+      if (!result || /^\s*[\[{]/.test(text) || /(?:chars|tokens) truncated/.test(text)) return { succeeded: false };
+    }
+    if (Array.isArray(value?.content) && value.content.some(c => ["text", "image"].includes(c?.type))) {
+      const nested = decodeReply(value, depth + 1);
+      if (nested.protocol_error || image_count && nested.image_count && nested.image_count !== image_count) protocolError = true;
+      if (!nested.succeeded || protocolError) succeeded = false;
+      image_count ||= nested.image_count ?? 0;
+      result ??= nested.result;
+    } else result ??= value;
+  }
+  const call = { result, image_count, succeeded, ...(protocolError && { protocol_error: true }) };
+  return { ...call, succeeded: successful(call), pending: pending(call) };
+}
+
 /** Transport evidence is separate from both model prose and host UI events. */
 export function actualCalls(trace) {
-  const requests = trace.filter((e) => e.direction === "request" && e.message.method === "tools/call");
-  const responses = new Map(trace.filter((e) => e.direction === "response").map((e) => [e.message.id, e.message]));
-  return requests.map(({ message: { id, params } }) => {
-    const response = responses.get(id);
-    const text = response?.result?.content?.find((c) => c.type === "text")?.text;
-    const result = text === undefined ? undefined : JSON.parse(text);
-    return { tool: params.name, arguments: params.arguments ?? {}, result,
-      image_count: response?.result?.content?.filter(c => c.type === "image").length,
-      received: !!response, succeeded: !!response?.result && !response.result.isError && !result?.error && (result?.passed === undefined || result.passed === true) && result?.checked !== false && result?.supported !== false
-        && !["failed", "cancelled", "interrupted", "needs_input", "inconclusive", "blocked", "unsupported", "unverified", "not_run"].includes(result?.status),
-      pending: ["running", "queued"].includes(result?.status) };
-  });
+  const calls = [], waiting = new Map();
+  for (const { direction, message } of trace) {
+    const { id, params } = message;
+    if (direction === "request" && message.method === "tools/call") {
+      const call = { tool: params.name, arguments: params.arguments ?? {}, received: false, succeeded: false };
+      calls.push(call);
+      if (waiting.has(id)) waiting.delete(id); // Ambiguous concurrent IDs cannot prove either result.
+      else waiting.set(id, call);
+    } else if (direction === "response" && waiting.has(id)) {
+      const call = waiting.get(id);
+      waiting.delete(id);
+      Object.assign(call, decodeReply(message.result), { received: true });
+      if (message.error || call.result == null && !call.image_count || !successful(call)) call.succeeded = false;
+    }
+  }
+  return calls;
 }
 
 /** Bound the owned host lifetime even when it ignores graceful termination. */
@@ -148,13 +269,28 @@ export function waitHostExit(child, timeoutMs = 600000, graceMs = 1000) {
 export function gradeLive(calls, tools, cases) {
   const checked = validateCalls(calls, tools);
   const input = ({ result, ...call }) => call;
-  const succeeded = (expected) => checked.calls.some((c) => c.succeeded && matches(c, input(expected))
-    && (expected.result === undefined || matches(c.result, expected.result)));
+  const jobs = resolveJobs(checked.calls);
+  // A requested wait must succeed itself. When the job ID is only learned
+  // at runtime, bind the poll to the preceding expected submission.
+  const succeeded = (expected, submission) => {
+    const poll = polling(expected);
+    const bind = poll && expected.arguments.job_id === undefined && submission;
+    return (poll ? checked.calls : jobs.operations).find((c, i) =>
+      (!bind || i > submission.startedAt && c.arguments.job_id === submission.result?.job_id) &&
+      successful(c) && !pending(c) && matches(c, input(expected)) && (expected.result === undefined ||
+        matches(c.inputReceipt ? { ...c.inputReceipt.result, ...c.result } : c.result, expected.result)));
+  };
   const results = cases.map(s => compare({ ...s, expect: s.expect.map(input), one_of: s.one_of?.map(input) }, checked, ""));
   for (const result of results) {
     const s = cases.find((s) => s.id === result.id);
-    for (const expected of s.expect) if (!succeeded(expected)) result.failures.push({ missing_successful_call: expected });
-    if (s.one_of && !s.one_of.some(succeeded)) result.failures.push({ missing_successful_alternative: s.one_of });
+    for (const reason of jobs.failures) result.failures.push({ job: reason });
+    let submission;
+    for (const expected of s.expect) {
+      const matched = succeeded(expected, submission);
+      if (!matched) result.failures.push({ missing_successful_call: expected });
+      if (!polling(expected)) submission = matched;
+    }
+    if (s.one_of && !s.one_of.some(e => succeeded(e, submission))) result.failures.push({ missing_successful_alternative: s.one_of });
     result.passed = result.failures.length === 0;
   }
   return results;

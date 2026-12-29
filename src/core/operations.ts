@@ -58,7 +58,7 @@ export async function operationResources(name: string, input: Record<string, any
   if (name === "device" && action === "profile" && input.local !== undefined) return { keys: [] };
   if (!name.startsWith("job:") && (asynchronous.has(`${name}.${action}`) || (name === "ui" && action === "layout" && input.forms) || (name === "code" && action === "lsp_restart" && input.resync))) return { keys: [] };
   if (name === "ui" && action === "act" && (input.duration_ms !== undefined || input.timeout_ms !== undefined || input.wait !== undefined || input.request_key !== undefined)
-    && (await import("../domains/uibatch.js")).uiActionJob(input)) return { keys: [] };
+    && (await import("../domains/ui-input.js")).uiActionJob(input)) return { keys: [] };
   if (name === "ui" && action === "visual" && input.candidate_image !== undefined) return { keys: [] };
   const hot = name === "run" && (action === "patch" || action === "reset_patch")
     ? await (await import("../domains/hotreload.js")).hotReloadSelection((await import("../domains/project.js")).inspectProject(input.project, input.product), input.module, input.target, signal)
@@ -99,7 +99,7 @@ export async function operationResources(name: string, input: Record<string, any
     const { resolveTarget } = await import("../domains/device.js");
     const sessionTarget = name === "ui" && input.test_id ? await (await import("../domains/uitest.js")).testTarget(input.test_id) : undefined;
     // Verification already pinned the serial at submission. Never reinterpret it as a name.
-    const controlled = input.session_id && (name === "browser" || job === "ui_frame" ||
+    const controlled = input.session_id && (name === "browser" || job === "ui_frame" || name === "ui" && ["tree", "find", "assert"].includes(action) ||
       input.smart && (name === "ui" || job === "flow_replay"));
     target = controlled ? (await import("../domains/ui-control.js")).controlTarget(input.session_id, input.target)
       : job === "verify" ? input.target : await resolveTarget(input.target ?? sessionTarget, signal);
@@ -135,9 +135,13 @@ export async function withOperation<T>(name: string, input: Record<string, any>,
     try { signal.throwIfAborted(); const result = await fn(); await record("returned"); return result; }
     catch (error) { await record("error", (error as { code?: string }).code ?? "INTERNAL"); throw error; }
   };
-  const metadata = name === "ui" && (input.action === "windows" || input.action === "displays") ||
-    name === "ui_flow" && flowQueries.has(input.action) && !target;
-  return withResources(keys, name, () => target ? deviceSelection.run(target, invoke) : invoke(), signal, metadata ? 3000 : 0);
+  // A bound read must not queue across a handoff. Only independent reads may wait.
+  const read = name === "ui" && !input.session_id && (["windows", "displays", "tree", "find", "assert", "screenshot"].includes(input.action) ||
+      input.action === "observe" && !input.smart) ||
+    name === "device" && input.action === "app" && ["foreground", "list", "info"].includes(input.operation) ||
+    name === "ui_flow" && flowQueries.has(input.action);
+  return withResources(keys, name, () => target ? deviceSelection.run(target, invoke) : invoke(), signal, read ? 3000 : 0,
+    name.startsWith("job:") ? input._job_id : undefined);
 }
 
 /** Current composite operation only; unrelated caller/device audit history is never exported. */

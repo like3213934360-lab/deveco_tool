@@ -213,11 +213,40 @@ test("live alternatives require their asserted output and an actual successful r
 
 test("a pending operation needs a successful terminal result for the same job", () => {
   const pending = { pending: true, succeeded: true, result: { job_id: "j_real", status: "running" } };
-  const done = { pending: false, succeeded: true, result: { job_id: "j_real", status: "succeeded" } };
+  const done = { tool: "job", arguments: { action: "wait", job_id: "j_real" }, pending: false,
+    succeeded: true, result: { job_id: "j_real", status: "succeeded" } };
   assert.deepEqual(unfinishedJobs([pending]), ["j_real"]);
   assert.deepEqual(unfinishedJobs([pending, { ...done, result: { job_id: "j_other", status: "succeeded" } }]), ["j_real"]);
   assert.deepEqual(unfinishedJobs([pending, { ...done, succeeded: false }]), ["j_real"]);
   assert.deepEqual(unfinishedJobs([pending, done]), []);
+});
+
+test("a required job.wait and subsequent detailed status remain independently verifiable", () => {
+  const job_id = "j_build", job = { job_id, kind: "build" };
+  const build = { tool: "project", arguments: { action: "build", project: "/example", wait: 0 },
+    succeeded: true, result: { ...job, status: "queued" } };
+  const wait = { tool: "job", arguments: { action: "wait", job_id }, succeeded: true,
+    result: { ...job, status: "succeeded", result: { built: true } } };
+  const status = { ...wait, arguments: { action: "status", job_id, detail: true } };
+  const cases = [{ id: "build", expect: [
+    { tool: "project", arguments: build.arguments, result: { status: "succeeded", result: { built: true } } },
+    { tool: "job", arguments: { action: "wait" }, result: { status: "succeeded" } },
+    { tool: "job", arguments: { action: "status", detail: true }, result: { status: "succeeded" } },
+  ] }];
+  const passed = (...calls) => gradeLive([build, ...calls], tools, cases)[0].passed;
+  const running = { ...wait, result: { ...job, status: "running" } };
+  assert.ok(passed(running, wait, status));
+  assert.ok(!passed(wait));
+  assert.ok(!passed(running, status));
+  assert.ok(!passed(status, wait));
+  assert.ok(!passed(wait, wait, status));
+  const unrelated = c => ({ ...c, arguments: { ...c.arguments, job_id: "other" }, result: { ...c.result, job_id: "other" } });
+  assert.ok(!passed(unrelated(wait), status));
+  assert.ok(!passed(wait, unrelated(status)));
+  assert.ok(!gradeLive([status, build, wait], tools, cases)[0].passed);
+  for (const change of [{ succeeded: false }, { result: { ...wait.result, kind: "verify" } },
+    { result: { ...wait.result, job_id: "other" } }, { result: { ...job, status: "failed" } }])
+    assert.ok(!passed(wait, { ...status, ...change }));
 });
 
 test("model grader rejects forbidden operations even alongside the correct plan", () => {

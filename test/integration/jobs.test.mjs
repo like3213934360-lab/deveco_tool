@@ -33,6 +33,7 @@ export { ToolError } from ${JSON.stringify(path.resolve("src/core/errors.ts"))};
 export { formatCheck } from ${JSON.stringify(path.resolve("src/domains/code.ts"))};
 export { testLog } from ${JSON.stringify(path.resolve("src/domains/uitest.ts"))};
 export { settlePreflight } from ${JSON.stringify(path.resolve("src/jobs.ts"))};
+export { prepareReplay, writeFlow } from ${JSON.stringify(path.resolve("src/domains/flows.ts"))};
 export { writeState } from ${JSON.stringify(path.resolve("src/domains/hotpath.ts"))};
 `);
 // The owned workspace resolves packages from the checkout without leaving shared harness files.
@@ -152,14 +153,20 @@ test("cancel stops a running job", async () => {
 
 test("running elapsed time advances and interrupted detail remains inspectable", async () => {
   const { job_id } = await m.startJob("t_slow", { reason: "inspect" });
+  const signal = new AbortController().signal;
+  const wait = ms => m.jobTool.handler({ action: "wait", job_id, wait: ms }, { signal });
   try {
-    await m.waitJob(job_id, 10);
+    const short = await wait(10);
+    assert.match(short.hint, /wait=10 is 10 ms.*same job_id.*wait=45000/);
+    assert.deepEqual(short.next, { tool: "job", action: "wait", job_id, wait: 45000 });
+    assert.equal((await wait(0)).hint, undefined, "explicit nonblocking read");
     const first = await m.jobStatus(job_id, true);
     await new Promise((r) => setTimeout(r, 60));
     const next = await m.jobStatus(job_id, true);
     assert.ok(next.elapsed_ms >= first.elapsed_ms + 40);
     assert.equal(next.input.reason, "inspect");
   } finally { await m.cancelJob(job_id); }
+  assert.equal((await wait(10)).hint, undefined, "terminal job");
   const db = await m.database();
   db.prepare("INSERT INTO jobs(id,kind,status,input,outputs,created,updated) VALUES('j_inspect','t_slow','needs_input','{\"reason\":\"inspect\"}','{\"prior\":1}',0,0)").run();
   const detail = await m.jobStatus("j_inspect", true);
@@ -203,7 +210,7 @@ test("job detail protects secret inputs and nested receipts without changing fai
   const resumed = await m.resumeJob(job_id);
   assert.equal(resumed.error, undefined);
   assert.equal(resumed.status, "running");
-  assert.deepEqual(resumed.next, { tool: "job", action: "wait", job_id });
+  assert.deepEqual(resumed.next, { tool: "job", action: "wait", job_id, wait: 45000 });
   assert.ok(resumed.recent_events.some(e => e.startsWith("needs_input: EFFECT_UNCERTAIN")));
   const complete = await m.waitJob(job_id, 5000);
   assert.equal(complete.status, "succeeded");
@@ -1055,6 +1062,17 @@ test("actual auto-deploy binds its baseline to every selected module target", as
     ctx.input.ability = "EntryAbility";
     fs.writeFileSync(path.join(projectRoot, "entry/src/main/ets/Index.ets"), "export const value = 222;");
     assert.equal(step("hot").replay, false);
+    const flow = { version: 2, id: "open", name: "Open", start: { mode: "restart" },
+      app: { bundleName: "com.devecomcp.selection", module: "entry", ability: "EntryAbility" },
+      steps: [{ id: "ready", action: "waitVisible", selector: { key: "Ready" } }] };
+    await m.writeFlow(projectRoot, flow);
+    const smart = { ...ctx, input: { ...ctx.input, smart: "auto", then_flow: flow.id,
+      _flow_hash: m.prepareReplay(projectRoot, flow.id) }, outputs: { target: ctx.outputs.target } };
+    smart.outputs.select = await step("select").run(smart);
+    const beforePatch = fs.readFileSync(file);
+    await m.writeFlow(projectRoot, { ...flow, name: "Updated during build" });
+    await assert.rejects(step("hot").run(smart), { code: "CONFLICT", message: /Flow changed/ });
+    assert.deepEqual(fs.readFileSync(file), beforePatch, "a changed flow must stop before a pending patch is recorded");
     await assert.rejects(step("hot").run(ctx), /unexpected hot compile/);
     assert.equal(hp.readState(file).pending, true);
     await assert.rejects(step("hot").run(ctx), { code: "EFFECT_UNCERTAIN" });
@@ -1206,16 +1224,30 @@ test("job.read returns ordered, deduplicated image blocks and lossless crops ove
   const images = await read({ artifact_ids: ids, images: "originals" });
   assert.equal(images.isError, false, JSON.stringify(images.data));
   assert.deepEqual(images.data.gallery.map(x => x.image), [1,2,1]);
+  assert.match(images.data.gallery_note, /gallery\.image.*1.*identical bytes/i);
   assert.deepEqual(images.content.filter(x => x.type === "image").map(x => Buffer.from(x.data,"base64")), [a,b]);
   assert.ok(!JSON.stringify(images.data).includes(a.toString("base64")));
   const sheet = await read({ artifact_ids: ids });
   assert.deepEqual(sheet.data.gallery.map(x => x.tile), [1,2,1]);
+  assert.match(sheet.data.gallery_note, /gallery\.tile.*1.*identical bytes/i);
   assert.equal(sheet.content.length, 2);
+  const artifact_id = ids[0];
+  const original = await read({ artifact_id, images: "originals" });
+  assert.equal(original.isError, false, JSON.stringify(original.data));
+  assert.deepEqual(original.data.gallery, [{ artifact_id, image: 1 }]);
+  assert.equal(original.data.gallery_note, undefined);
+  assert.deepEqual(original.content[1], images.content[1]);
+  const overview = await read({ artifact_id, images: "overview" });
+  assert.deepEqual(overview.data.gallery, [{ artifact_id, image: 1, tile: 1, width: 2, height: 2 }]);
+  assert.notEqual(overview.content[1].data, original.content[1].data);
+  const plain = await read({ artifact_id });
+  assert.equal(plain.data.artifact_id, artifact_id);
+  assert.deepEqual(plain.content[1], original.content[1]);
   const crop = { x: 1, y: 0, width: 1, height: 2 };
   const part = await read({ artifact_id: ids[0], crop });
   assert.deepEqual([...m.pngGray(Buffer.from(part.content[1].data, "base64")).gray], [50,100]);
   const stats = (await client.call("job", { action: "metrics" })).data;
-  assert.equal(stats.images_returned, 4);
+  assert.equal(stats.images_returned, 7);
   assert.equal(stats.hdc_calls, 0);
   assert.equal(stats.screenshot_captures, 0);
   const thirteen = [ids[1], ...Array(12).fill(ids[0])];
@@ -1223,17 +1255,82 @@ test("job.read returns ordered, deduplicated image blocks and lossless crops ove
   assert.equal(summary.omitted_images, 1);
   assert.deepEqual(summary.omitted_artifact_ids, [ids[1]]);
   assert.deepEqual(summary.gallery.map(g => g.artifact_id), thirteen.slice(1));
+  assert.ok(summary.gallery.every(g => g.tile === 1));
+  assert.match(summary.gallery_note, /gallery\.tile/);
   const earlier = await read({ artifact_ids: summary.omitted_artifact_ids, images: "originals" });
   assert.deepEqual(Buffer.from(earlier.content[1].data, "base64"), b);
   const broken = await m.saveArtifact(Buffer.from("invalid"), "image/jpeg");
   const log = await m.saveArtifact("not an image");
-  for (const args of [{artifact_ids: ids, artifact_id: ids[0]}, { artifact_ids: ids, crop }, {artifact_ids: ids, grep:"x"},
-    {artifact_ids: [ids[0], "unknown"]}, {artifact_ids:[broken.artifact_id]}, {artifact_ids:[log.artifact_id]},
-    {artifact_id: ids[0], crop: {...crop,x:2}}, {artifact_ids:Array(13).fill(ids[0])}]) {
+  const reject = async (args, code = "INVALID_INPUT") => {
     const result = await read(args);
     assert.equal(result.isError, true, JSON.stringify(args));
+    assert.equal(result.data.error.code, code, JSON.stringify(args));
     assert.equal(result.content.length, 1);
+  };
+  for (const args of [{ artifact_ids: ids, artifact_id }, { artifact_ids: ids, crop }, { artifact_ids: ids, grep: "x" },
+    { artifact_ids: [log.artifact_id] }, { artifact_id, crop: { ...crop, x: 2 } }, { artifact_ids: Array(13).fill(artifact_id) },
+    { images: "originals" }, { artifact_id, images: "changes" }, { artifact_id, crop, images: "originals" },
+    { artifact_id, crop, images: "overview" }, { artifact_id: log.artifact_id, images: "originals" }]) await reject(args);
+  for (const filter of [{ line: 0 }, { offset: 0 }, { limit: 1 }, { grep: "" }]) {
+    await reject({ artifact_id, ...filter });
+    await reject({ artifact_id, images: "originals", ...filter });
   }
+  assert.equal((await read({ artifact_id: log.artifact_id, line: 0, limit: 1 })).data.content, "not an image");
+  await reject({ artifact_ids: [artifact_id, "unknown"] }, "NOT_FOUND");
+  await reject({ artifact_ids: [broken.artifact_id] }, "EVIDENCE_MISSING");
+  await reject({ artifact_id: broken.artifact_id, images: "overview" }, "EVIDENCE_MISSING");
+  const oversized = m.artifactPath("image/png");
+  fs.closeSync(fs.openSync(oversized.file, "wx"));
+  fs.truncateSync(oversized.file, 12 * 1024 ** 2 + 1);
+  await m.commitArtifact(oversized.id, oversized.file, "image/png");
+  await reject({ artifact_id: oversized.id, images: "originals" });
+  fs.truncateSync((await m.lookupArtifact(artifact_id)).file, a.length - 1);
+  await reject({ artifact_id, images: "originals" }, "EVIDENCE_MISSING");
+});
+
+test("job.read optionally checks every artifact against job_id, including identical images", async (t) => {
+  const client = connect({ DEVECO_STATE_DIR: out, DEVECO_COORDINATION_DIR: path.join(out, "coordination") });
+  t.after(() => client.close());
+  await client.initialize();
+  const read = args => client.call("job", { action: "read", ...args });
+  const signal = new AbortController().signal;
+  const [{ job_id }, other] = await Promise.all([1, 2].map(n => m.startAndWait("t_ok", { n }, undefined, 5000, signal)));
+  const png = m.encodePng(1, 1, Uint8Array.of(42));
+  const save = async owner => (await m.saveArtifact(png, "image/png", owner)).artifact_id;
+  const ids = await Promise.all(Array.from({ length: 12 }, () => save(job_id)));
+  const artifact_id = ids[0], foreign = await save(other.job_id), unowned = await save();
+  const crop = { x: 0, y: 0, width: 1, height: 1 };
+  const overview = await read({ job_id, artifact_ids: ids, images: "overview" });
+  assert.equal(overview.isError, false, JSON.stringify(overview.data));
+  assert.deepEqual(overview.data.gallery.map(frame => frame.artifact_id), ids);
+  const log = await m.saveArtifact("skip\nhit one\nhit two\nhit three", "text/plain", job_id);
+  const binary = await m.saveArtifact(Buffer.from([42]), "application/octet-stream", job_id);
+  const page = await read({ job_id, artifact_id: log.artifact_id, grep: "hit", line: 1, offset: 3, limit: 1 });
+  assert.equal(page.data.content, "hit two");
+  assert.equal(page.data.next_line, 2);
+  const file = await read({ job_id, artifact_id: binary.artifact_id });
+  assert.equal(fs.readFileSync(file.data.file)[0], 42);
+  const mismatch = async (args, id = args.artifact_id) => {
+    const rejected = await read(args);
+    assert.equal(rejected.data.error.code, "INVALID_INPUT");
+    assert.deepEqual(rejected.data.error.details, { artifact_id: id, job_id: args.job_id });
+    assert.equal(rejected.content.length, 1);
+  };
+  for (const args of [{ artifact_id }, { artifact_id, crop }, { artifact_id: log.artifact_id }, { artifact_id: binary.artifact_id }])
+    await mismatch({ job_id: other.job_id, ...args });
+  await mismatch({ job_id, artifact_id: unowned });
+  const artifact_ids = [artifact_id, foreign];
+  for (const images of ["overview", "originals", "changes"]) {
+    assert.equal((await read({ job_id, artifact_ids: ids.slice(0, 2), images })).isError, false);
+    await mismatch({ job_id, artifact_ids, images }, foreign);
+    await mismatch({ job_id: other.job_id, artifact_ids, images }, artifact_id);
+  }
+  assert.equal((await read({ artifact_ids, images: "changes" })).data.comparison.region_count, 0);
+  for (const args of [{}, { artifact_id, job_id: "" }, { artifact_id, grep: "" }, { artifact_ids: [...ids, artifact_id] },
+    { artifact_id, crop: { ...crop, width: 2 } }])
+    assert.equal((await read({ job_id, ...args })).data.error.code, "INVALID_INPUT");
+  (await m.database()).prepare("UPDATE artifacts SET created=0 WHERE id=?").run(artifact_id);
+  assert.equal((await read({ job_id, artifact_id })).data.error.code, "NOT_FOUND");
 });
 
 test("job.read compares full-frame color, returns crop-ready regions and never recaptures", async (t) => {
@@ -1329,14 +1426,14 @@ test("lost smart sessions reject replay, bind idempotence to private inputs and 
 
 test("a persisted video receipt cannot return a picture or replay the action after process exit", async () => {
   const db = await m.database(), signal = new AbortController().signal;
-  for (const kind of ["ui_frame", "flow_replay"]) {
-    const job_id = "j_lost_" + kind;
+  for (const [kind, sent] of [["ui_frame"], ["flow_replay", true], ["flow_replay", false], ["flow_replay", null]]) {
+    const job_id = "j_lost_" + kind + "_" + sent;
     const receipt = { session_id: "c5d0fcef-6553-4728-92ed-96f306de2911", frame: { frame_id: "missing" },
-      ...(kind === "flow_replay" && { progress: { completed: 2 }, effect_verified: true }) };
+      ...(kind === "flow_replay" && { action_sent: sent, progress: { completed: 2 }, effect_verified: true }) };
     db.prepare("INSERT INTO jobs(id,kind,status,input,result,created,updated) VALUES(?,?,'succeeded','{}',?,?,?)")
       .run(job_id, kind, JSON.stringify(receipt), Date.now(), Date.now());
     await assert.rejects(m.jobTool.handler({ action: "wait", job_id, wait: 1000 }, { signal }), e =>
       e.code === "UI_FRAME_STALE" && e.details?.session_id === receipt.session_id && !e.details._image &&
-        (kind !== "flow_replay" || e.details?.progress.completed === 2 && e.details.effect_verified));
+        (kind !== "flow_replay" || e.details?.progress.completed === 2 && e.details.effect_verified && e.details.action_sent === sent));
   }
 });

@@ -3,7 +3,7 @@ import { config } from "../core/config.js";
 import { invariant, ToolError } from "../core/errors.js";
 import { permissionDecision, type TaskGrant } from "./agreements.js";
 import type { Action, UiNode } from "./ui.js";
-import { foregroundLayers } from "./ui-visibility.js";
+import { focusedWindow, foregroundLayers } from "./ui-visibility.js";
 
 export type InputStage = "not_sent" | "sent_unconfirmed" | "acknowledged" | "verified";
 export interface TaskInput {
@@ -37,6 +37,7 @@ export interface UiTask {
   commandStartedAt?: number;
   flowHash?: string;
   recordedBundle?: string;
+  flowBundle?: string;
   resumeHash?: string;
   progress: number;
 }
@@ -101,13 +102,16 @@ export async function sending(target: string, inline = false, permission?: () =>
   t.commandStartedAt = Date.now();
 }
 
-export function preflightPoints(nodes: UiNode[], action: Action) {
+export function preflightPoints(nodes: UiNode[], action: Action,
+  gesture?: { anchor?: UiNode; points: { x: number; y: number }[] }) {
   const t = task();
   if (!t) return;
   t.check();
   const prompt = permissionDecision(nodes);
   invariant(!prompt, "UI_PERMISSION_BLOCKED", "Never issue raw input through a consent prompt", { action_sent: false });
-  const focused = nodes.find(n => n.focused && n.visible !== false && n.window && !n.covered_by);
+  const focused = focusedWindow(nodes);
+  if (t.flowBundle) invariant(focused?.bundle === t.flowBundle, "UI_OCCLUDED",
+    "Flow input requires the expected foreground app", { action_sent: false });
   if (t.recordedBundle) {
     invariant(focused?.bundle === t.recordedBundle && !nodes.some(n => n.visible !== false && !n.covered_by &&
       /^(?:Dialog|AlertDialog|Popup|Menu|SheetPage|CustomDialog)$/.test(n.type)), "UI_OCCLUDED",
@@ -117,16 +121,20 @@ export function preflightPoints(nodes: UiNode[], action: Action) {
     invariant(nodes.filter(n => n.focused && !n.covered_by && n.visible !== false && /^(TextInput|TextArea|Search)$/.test(n.type)).length === 1,
       "UI_NOT_ACTIONABLE", "Smart text input needs one focused editor", { action_sent: false });
   }
-  if (!("x" in action) || action.x === undefined || action.y === undefined) return;
+  if (gesture) invariant(focused?.bundle && gesture.anchor?.window === focused.window && gesture.anchor.bundle === focused.bundle,
+    "UI_OCCLUDED", "Multi-touch requires the original foreground window", { action_sent: false });
+  const points = gesture?.points ?? ("x" in action && action.x !== undefined && action.y !== undefined
+    ? [{ x: action.x, y: action.y }, ...("x2" in action ? [{ x: action.x2, y: action.y2 }] : [])] : []);
+  if (!points.length) return;
+  if ((t.input.frame_id || gesture) && nodes.some(n => n.window === focused?.window && n.visible !== false &&
+    /^(?:Dialog|AlertDialog|Popup|Menu|SheetPage|CustomDialog)$/.test(n.type))) {
+    throw new ToolError("UI_OCCLUDED", gesture ? "Inspect the modal before using multi-touch" :
+      "Choose a control inside the modal instead of an image coordinate", { action_sent: false });
+  }
   const layers = foregroundLayers(nodes);
-  const points = [[action.x, action.y], ...("x2" in action ? [[action.x2, action.y2]] : [])];
-  for (const [x, y] of points) {
-    const contains = (n: UiNode) => n.rect && n.rect.x1 <= x! && x! < n.rect.x2 && n.rect.y1 <= y! && y! < n.rect.y2;
+  for (const { x, y } of points) {
+    const contains = (n: UiNode) => n.rect && n.rect.x1 <= x && x < n.rect.x2 && n.rect.y1 <= y && y < n.rect.y2;
     const cover = layers.find(n => n.window !== focused?.window && contains(n));
-    if (t.input.frame_id && nodes.some(n => n.window === focused?.window && n.visible !== false &&
-      /^(?:Dialog|AlertDialog|Popup|Menu|SheetPage|CustomDialog)$/.test(n.type))) {
-      throw new ToolError("UI_OCCLUDED", "Choose a control inside the modal instead of an image coordinate", { action_sent: false });
-    }
     invariant(!cover && focused && nodes.some(n => n.window === focused.window && n.visible !== false && !n.covered_by && contains(n)),
       "UI_OCCLUDED", "Target outside the exposed foreground window", { action_sent: false, window: cover?.window });
   }

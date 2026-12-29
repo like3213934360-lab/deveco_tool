@@ -97,6 +97,7 @@ export async function appControl(target: string, input: AppInput, signal: AbortS
     if (input.module) invariant(/^[\w.-]+$/.test(input.module), "INVALID_INPUT", "Invalid module");
     invariant((input.bundle && input.ability) || input.want?.uri || input.want?.action, "INVALID_INPUT", "start needs bundle+ability or want.uri/action");
     const args = ["aa", "start", ...(input.bundle ? ["-b", input.bundle] : []), ...(input.ability ? ["-a", shellValue(input.ability)] : []), ...(input.module ? ["-m", shellValue(input.module)] : []), ...wantArgs(input.want)];
+    (await import("./repeat.js")).breakPath(target);
     const output = await checkedCommand(target, args, signal);
     invariant(/start ability successfully/i.test(output), "LAUNCH_FAILED", "Ability manager did not confirm launch", { output });
     invalidate(target);

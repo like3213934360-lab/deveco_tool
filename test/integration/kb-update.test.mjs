@@ -187,3 +187,27 @@ it("rollback refuses a table-shaped full-text index and preserves working search
   const search = await call({ action: "search", query: "searchable" });
   assert.equal(search.isError, false, JSON.stringify(search)); assert.equal(search.data.results[0].title, "Searchable");
 });
+
+it("a complete API title outranks a path with repeated partial matches in either query order", async () => {
+  makePack("12.0.0", "Link", (dir) => {
+    const db = new DatabaseSync(path.join(dir, "index.db"));
+    try {
+      db.exec(`INSERT INTO documents VALUES(2,'doc/two',0,'guides/quick-link');
+        INSERT INTO segments VALUES(2,2,'','Link','link link 跳转',0);
+        INSERT INTO segments_fts(rowid,search_text) VALUES(2,'link link 跳转');`);
+    } finally { db.close(); }
+    fs.writeFileSync(path.join(dir, "docs.zip"), zipFixture({
+      "doc/one.md": "# Link\n路由 跳转", "doc/two.md": "# guides/quick-link\nLink 跳转",
+    }));
+    const file = path.join(dir, "manifest.json"), manifest = JSON.parse(fs.readFileSync(file, "utf8"));
+    manifest.counts["harmonyos-guides"] = 2;
+    fs.writeFileSync(file, JSON.stringify(manifest));
+  });
+  const installed = await call({ action: "update", file: path.join(work, "kb-12.0.0.tgz") });
+  assert.equal(installed.isError, false, JSON.stringify(installed));
+  for (const query of ["Link 跳转", "跳转 Link"]) {
+    const search = await call({ action: "search", query });
+    assert.equal(search.isError, false, JSON.stringify(search));
+    assert.deepEqual(search.data.results.map(r => r.id), ["doc/one", "doc/two"]);
+  }
+});

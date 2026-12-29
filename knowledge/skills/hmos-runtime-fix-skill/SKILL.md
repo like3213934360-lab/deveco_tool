@@ -1,6 +1,6 @@
 ---
 name: hmos-runtime-fix-skill
-description: 排查鸿蒙应用启动或交互后的闪退、白屏、卡死、jscrash、cppcrash，分析 HiLog、faultlog、异常栈及 ELF 符号。编译报错用 hmos-arkui-develop-skill。
+description: 排查鸿蒙启动或连续操作后的闪退、白屏、卡死、jscrash、cppcrash，分析 HiLog、faultlog、异常栈及 ELF 符号，按原路径复测。编译错误用 hmos-arkui-develop-skill。
 ---
 
 # 鸿蒙运行时故障定位
@@ -46,6 +46,6 @@ description: 排查鸿蒙应用启动或交互后的闪退、白屏、卡死、j
 
 ## 验证修复
 
-1. 在允许部署的原设备和版本条件下用 `run action=build_run`。已有匹配路径先核对 `ui_flow show`，可在部署后接 `then_flow`，避免重复执行。任务仍运行用 `job wait`。
-2. 按原触发步骤复现。已知交互用 `ui act smart=auto steps=[...]` 加最终 `assert`，需审查画面加 `checkpoints`。遇到断线或取图失败，先看 `progress` 和设备当前状态。已发送的动作只补核验，勿重发。核对用户要求的结果，并按复测时段排查新增故障，区分历史记录。
+1. 在允许部署的原设备和版本条件下用 `run action=build_run`。重复路径先用 `ui_flow list/show` 核对起点、变量、授权和断言。已核对的流程在部署时加 `smart=auto` 和 `then_flow`，必需变量传 `flow_variables`。任务仍运行用原 `job_id` 调 `job wait wait=45000`。回放失败先查安装、启动与步骤结果，勿整批重提。
+2. 只复现尚未执行的触发步骤。已知路径用一次 `ui act smart=auto steps=[...]` 加目标页独有控件的 `assert`。额外等待用 `op=wait` 和 `selector`，沿途审查加 `checkpoints`。白屏先用 `ui observe` 保留画面与控件，核对前台应用。断线或取图失败先看 `progress`、`failed_step` 和设备状态，已发动作只补核验。核对用户要求的结果，并按复测时段排查新增故障，区分历史记录。
 3. 报告已确认的触发条件、修复与复测范围。只编译、预览、没有新故障记录或未复现原步骤时，不能确认问题已修复。

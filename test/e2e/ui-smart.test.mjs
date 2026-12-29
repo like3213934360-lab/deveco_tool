@@ -45,6 +45,7 @@ test("smart batch verifies the form, reports state changes and sends no implicit
   ], assert: { visible: text("submitted:1:Test42") } });
   assert.equal(result.isError, false);
   assert.equal(result.data.effect_verified, true, JSON.stringify(result.data));
+  assert.equal(result.data.session_closed, true);
   assert.equal(result.data.progress.stage, "verified");
   assert.ok(result.data.after.states.some(n => n.key === "Submit" && n.attribute === "enabled" && n.from === false && n.to === true));
   assert.equal(result.data.session_id, undefined);
@@ -81,7 +82,7 @@ async function viewerFactory(t, client, session_id, session, defer) {
   const browser = await chromium.launch({ executablePath, channel: executablePath ? undefined : "chrome", chromiumSandbox: true });
   defer(() => browser.close());
   // Do not send display tickets to the test evidence logger.
-  return async interactive => {
+  return async (interactive, timeout = 15000) => {
     const reply = await client.call("ui", { action: "session", session_op: "show", session_id, interactive });
     assert.equal(reply.isError, false);
     const page = await browser.newPage({ viewport: { width: 720, height: 940 } });
@@ -92,14 +93,56 @@ async function viewerFactory(t, client, session_id, session, defer) {
       throw e;
     }
     assert.equal(new URL(page.url()).hash, "");
-    return { page, url: reply.data.url };
+    // The caret can redraw every 500 ms. A locator's steady 500 ms polling
+    // interval can miss every ready window, even after the editor has focus.
+    const ready = () => page.waitForFunction(() => {
+      const canvas = document.querySelector("canvas.control");
+      if (!canvas || !canvas.checkVisibility({ visibilityProperty: true })) return false;
+      const rect = canvas.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    }, undefined, { timeout, polling: "raf" });
+    const command = async (send, keyboard = false) => {
+      if (!keyboard) await ready();
+      await send();
+      try {
+        await page.locator("#back:disabled").waitFor({ timeout: 2000 });
+        await Promise.all([page.locator("#back:enabled").waitFor({ timeout }), !keyboard && ready()]);
+        assert.doesNotMatch(await page.locator("#note").textContent(), /未确认|未发送/);
+      } catch (e) {
+        const status = await session("status");
+        t.diagnostic(JSON.stringify({ note: await page.locator("#note").textContent(), owner: status.owner, phase: status.phase,
+          waiting: status.busy, stage: status.executing?.stage, frames: status.video.frames, drawn: status.video.drawn }));
+        throw e;
+      }
+    };
+    return { page, url: reply.data.url, ready, command };
   };
 }
 
-test("HOScrcpy shares a real decoder and viewer, excludes other controllers and invalidates consumed frames", async t => {
-  const { client, target, call, raw, ui, visible, defer, directory } = await start(t);
+test("alias of the same device cannot bypass a live controller", async t => {
   const alternate = required("E2E_ALIAS");
+  const { target, call, raw, ui, visible, defer } = await start(t);
   assert.notEqual(alternate, target);
+  const ready = await waitJob(call, await ui({ action: "observe", smart: "frame", wait: 0 }));
+  assert.equal(ready.status, "succeeded", JSON.stringify(ready.error));
+  const { session_id } = ready;
+  defer(() => ui({ action: "session", session_id, session_op: "stop" }));
+  // Never probe the other connection with input without a matching live ownership marker.
+  const marker = connection => hdc("-t", connection, "shell", "readlink /data/local/tmp/deveco-mcp-control");
+  const proof = marker(target);
+  assert.ok(/^[0-9a-f]{32}$/.test(proof) && proof === marker(alternate), "E2E_ALIAS must be the same phone");
+  const second = connect({});
+  defer(() => second.close());
+  await second.initialize();
+  const conflict = await second.call("ui", { action: "act", target: alternate, manual_setup: true, ...tap("TapBox") });
+  assert.equal(conflict.data.error?.code, "RESOURCE_BUSY", "A second transport must not inject input");
+  const other = await raw("ui", { action: "act", smart: "auto", target: alternate, session_id, ...tap("TapBox") });
+  assert.equal(other.data.error?.code, "CONFLICT");
+  await visible("taps:0");
+});
+
+test("HOScrcpy shares a real decoder and viewer, excludes other controllers and invalidates consumed frames", async t => {
+  const { client, target, bundle, call, raw, ui, visible, defer, directory } = await start(t);
   const first = await ui({ action: "observe", smart: "frame", wait: 0, request_key: crypto.randomUUID() });
   const ready = await waitJob(call, first);
   assert.equal(ready.status, "succeeded", JSON.stringify(ready.error));
@@ -113,23 +156,37 @@ test("HOScrcpy shares a real decoder and viewer, excludes other controllers and 
   const bytes = fs.readFileSync(path.join(directory, repeated.images[0].file));
   const picture = jpeg.decode(bytes);
   assert.equal(picture.width, frame.width); assert.equal(picture.height, frame.height);
+  assert.match(frame.gesture, /act smart=frame.*session_id.*frame_id/);
   assert.equal(bytes.length, frame.image_bytes);
   await visible("taps:0");
   const pictureNow = () => raw("ui", { action: "observe", smart: "frame", session_id, target });
-  // Never probe a second controller with input until both transports have
-  // independently shown the same, fresh ownership marker.
-  const marker = connection => hdc("-t", connection, "shell", "readlink /data/local/tmp/deveco-mcp-control");
-  const proof = marker(target);
-  assert.ok(/^[0-9a-f]{32}$/.test(proof) && proof === marker(alternate), "E2E_ALIAS must be the same phone");
   const second = connect({});
   defer(() => second.close());
   await second.initialize();
-  for (const connection of [target, alternate]) {
-    const conflict = await second.call("ui", { action: "act", target: connection, manual_setup: true, ...tap("TapBox") });
-    assert.equal(conflict.data.error?.code, "RESOURCE_BUSY", "A second transport or client must not inject input");
-  }
-  const other = await raw("ui", { action: "act", smart: "auto", target: alternate, session_id, ...tap("TapBox") });
-  assert.equal(other.data.error?.code, "CONFLICT");
+  const conflict = await second.call("ui", { action: "act", target, manual_setup: true, ...tap("TapBox") });
+  assert.equal(conflict.data.error?.code, "RESOURCE_BUSY", "A second client must not inject input");
+  const proof = { action: "assert", session_id, target, visible: { bundle, key: "TapBox", ...text("taps:1") } };
+  assert.equal((await second.call("ui", proof)).data.error?.code, "NOT_FOUND");
+  const tree = await call("ui", { action: "tree", session_id, target, bundle });
+  assert.equal(tree.action_sent, false);
+  assert.match(tree.tree, /key=TapBox/);
+  const firstPage = await call("ui", { action: "tree", session_id, target, bundle, limit: 2 });
+  assert.equal(firstPage.next_offset, 2);
+  const secondPage = await call("ui", { action: "tree", session_id, target, bundle, limit: 2, offset: firstPage.next_offset });
+  assert.equal(secondPage.action_sent, false);
+  assert.equal(secondPage.epoch, tree.epoch);
+  assert.deepEqual(secondPage.tree.split("\n").slice(0, 2), tree.tree.split("\n").slice(2, 4));
+  const found = await call("ui", { action: "find", session_id, target, selector: { bundle, key: "TapBox" } });
+  assert.equal(found.epoch, tree.epoch);
+  assert.equal(found.matches[0].text, "taps:0");
+  assert.equal(found.action_sent, false);
+  const latest = await raw("ui", { action: "observe", smart: "frame", target, session_id, frame_mode: "latest" });
+  assert.equal(latest.data.frame?.read_only, true, JSON.stringify(latest.data));
+  assert.equal(latest.images.length, 1);
+  assert.equal(latest.data.frame.frame_id, undefined);
+  assert.equal(latest.data.frame.gesture, undefined);
+  const expired = await raw("ui", { action: "act", smart: "auto", session_id, target, op: "click", frame_id: frame.frame_id, x: 0, y: 0 });
+  assert.equal(expired.data.error?.code, "UI_FRAME_STALE");
   await visible("taps:0");
   const open = await viewerFactory(t, client, session_id, session, defer);
   const viewer = await open(false);
@@ -147,9 +204,23 @@ test("HOScrcpy shares a real decoder and viewer, excludes other controllers and 
   assert.ok(next.data.effect_verified && next.data.frame?.after_dispatch, JSON.stringify(next.data));
   assert.equal(next.images.length, 1);
   assert.ok(next.data.frame.seq > closed.data.frame.seq);
+  const bound = await call("ui", proof);
+  assert.ok(bound.passed && bound.session_id === session_id && bound.epoch === next.data.epoch);
+  assert.equal(bound.action_sent, false);
   const rejected = await act({ op: "click", frame_id: closed.data.frame.frame_id, x: 0, y: 0 });
   assert.equal(rejected.data.error?.code, "UI_FRAME_STALE");
-  const { page } = await open(true);
+  const mixed = await act({ smart: "frame", steps: [tap("Icons"), tap("Return")], checkpoints: [0, 1],
+    screenshots: "all", assert: { visible: text("taps:1") } });
+  assert.ok(mixed.data.effect_verified && mixed.data.frame?.after_dispatch, JSON.stringify(mixed.data));
+  assert.deepEqual(mixed.data.gallery.map(g => g.image), [1, 1]);
+  assert.deepEqual(mixed.data.gallery.map(g => g.tile), [1, 2]);
+  assert.equal(mixed.data.frame.image, 2);
+  const pictures = mixed.content.filter(p => p.type === "image");
+  assert.deepEqual(pictures.map(p => p.mimeType), ["image/png", "image/jpeg"]);
+  const live = jpeg.decode(Buffer.from(pictures[1].data, "base64"));
+  assert.equal(live.width, mixed.data.frame.width);
+  assert.equal(live.height, mixed.data.frame.height);
+  const { page, command } = await open(true, 10000);
   const waiting = act({ steps: [{ op: "wait", ms: 7000 }, tap("TapBox")] });
   const until = Date.now() + 5000;
   while (!(await session("status")).executing) { assert.ok(Date.now() < until); await delay(100); }
@@ -158,17 +229,19 @@ test("HOScrcpy shares a real decoder and viewer, excludes other controllers and 
   assert.equal((await waiting).data.passed, false);
   assert.equal((await session("status")).owner, "browser");
   assert.equal((await act(tap("TapBox"))).data.error?.code, "RESOURCE_BUSY");
+  assert.equal((await raw("ui", proof)).data.error?.code, "RESOURCE_BUSY");
   await visible("taps:1");
   const icons = await ui({ action: "find", selector: { key: "Icons" } });
   assert.equal(icons.count, 1);
   const [x1, y1, x2, y2] = icons.matches[0].bounds;
   const canvas = page.locator("canvas");
-  const rect = await canvas.boundingBox();
-  await page.mouse.click(rect.x + rect.width * (x1 + x2) / (2 * frame.display.width),
-    rect.y + rect.height * (y1 + y2) / (2 * frame.display.height));
-  await page.locator("#back:disabled").waitFor({ timeout: 2000 });
-  await page.locator("canvas.control").waitFor({ timeout: 10000 });
-  await visible("icons");
+  await command(async () => {
+    const rect = await canvas.boundingBox();
+    await page.mouse.click(rect.x + rect.width * (x1 + x2) / (2 * frame.display.width),
+      rect.y + rect.height * (y1 + y2) / (2 * frame.display.height));
+  });
+  const destination = await ui({ action: "assert", visible: { bundle, key: "Page", ...text("icons") }, timeout_ms: 5000 });
+  assert.ok(destination.passed && destination.matches[0].text === "icons");
   const shown = await canvas.screenshot({ type: "jpeg", quality: 95 });
   assert.ok(orangeCircle(shown), "The visible page must actually render the randomized target");
   await page.close();
@@ -183,9 +256,12 @@ test("HOScrcpy shares a real decoder and viewer, excludes other controllers and 
   await visible("selected:orange circle");
   const stats = await session("status");
   assert.ok(stats.video.visible_draws > 0 && stats.video.drawn > 0);
+  assert.ok(stats.video.first_packet_ms <= stats.video.first_key_ms && stats.video.first_key_ms <= stats.video.first_draw_ms);
+  assert.ok(stats.video.key_replies >= 0 && stats.video.key_replies <= stats.video.key_requests);
   t.diagnostic(JSON.stringify(stats.video));
   assert.equal((await session("stop")).stopped, true);
   stopped = true;
+  assert.equal((await raw("ui", proof)).data.error?.code, "NOT_FOUND");
   assert.equal((await raw("job", { action: "wait", job_id: first.job_id })).data.error.code, "UI_FRAME_STALE");
 });
 
@@ -262,6 +338,71 @@ test("cancelling a cold observation leaves the phone untouched and cannot yield 
   await visible("taps:1");
 });
 
+test("smart deployment checks the signed package, continues a saved path and never repeats a submission", async t => {
+  const { target, call, job, ui, project, bundle, run: id, defer, visible } = await start(t);
+  const saved = await ui({ action: "act", smart: "auto", steps: [
+    { op: "input", selector: { key: "Field" }, text: "first" },
+    { op: "key", key: "back" }, { op: "wait", selector: { key: "Submit", enabled: true } }, tap("Submit"),
+  ], assert: { visible: { key: "Echo", regex: { text: "^submitted:1:" } } }, save_flow: { project, id } });
+  assert.equal(saved.saved_flow?.saved, id);
+  defer(() => call("ui_flow", { action: "delete", project, id }));
+  assert.equal(saved.effect_verified, true);
+  await visible("submitted:1:first");
+  const flow = await call("ui_flow", { action: "show", project, id });
+  assert.equal(flow.app.bundleName, bundle);
+  assert.equal(flow.start.mode, "restart");
+  assert.equal(flow.variables.input1.secret, true);
+  assert.deepEqual(flow.steps.map(s => s.action), ["input", "key", "waitVisible", "tap"]);
+  const built = await job("project", { action: "build", project, mode: "debug", wait: 45000 });
+  const signed = built.result.artifacts.filter(a => a.path.endsWith("-signed.hap"));
+  assert.equal(signed.length, 1);
+  const verified = await call("sign", { action: "verify", file: signed[0].path, target, bundle });
+  assert.ok(verified.verified && verified.checks.expected_bundle === "match" && verified.checks.profile_bundle === "match");
+  assert.equal(verified.checks.profile_validity, "valid");
+  assert.equal(verified.checks.debug_device, "listed");
+  assert.equal(verified.checks.device_trust, "not_verified");
+  const input1 = "counter" + crypto.randomBytes(4).toString("hex");
+  const request = { action: "deploy", project, target, smart: "auto", then_flow: id, uninstall_first: false,
+    flow_variables: { input1 }, assert: { visible: { key: "Echo", bundle, regex: { text: "^submitted:1:" } } },
+    request_key: crypto.randomUUID(), wait: 45000 };
+  const first = await job("run", request);
+  const { result } = first;
+  assert.ok(result.installed && result.launch && result.flow?.action_sent && result.flow.effect_verified && result.assert?.passed);
+  assert.equal(result.flow.session_closed, true);
+  assert.equal(result.assert.session_closed, true);
+  assert.equal(result.flow.progress.completed, 4);
+  assert.equal(result.flow.flow, id);
+  await visible("submitted:1:" + input1);
+  const duplicate = await call("run", request);
+  assert.equal(duplicate.job_id, first.job_id);
+  assert.equal(duplicate.deduplicated, true);
+  assert.ok(!JSON.stringify(await call("job", { action: "status", job_id: first.job_id, detail: true })).includes(input1));
+  await visible("submitted:1:" + input1);
+
+  // A matching control behind a simulated consent prompt cannot authorize the next step.
+  const blocked = crypto.randomUUID();
+  const file = path.join(project, ".arkpilot", "flows", blocked + ".json");
+  fs.writeFileSync(file, JSON.stringify({ version: 2, id: blocked, name: "Consent boundary",
+    app: flow.app, start: { mode: "restart" }, variables: {},
+    steps: [{ id: "prompt", action: "tap", selector: { key: "Prompt" }, expect: { visible: { key: "Return" } } },
+      { id: "leave", action: "tap", selector: { key: "Return" } }],
+    assert: { visible: { key: "TapBox" } } }), { flag: "wx" });
+  defer(() => fs.unlinkSync(file));
+  const denied = await waitJob(call, await call("run", { action: "deploy", project, target, smart: "auto",
+    then_flow: blocked, uninstall_first: false, wait: 45000 }));
+  const details = denied.error?.details;
+  if (details?.session_id) defer(() => ui({ action: "session", session_id: details.session_id, session_op: "stop" }));
+  assert.equal(denied.status, "failed", JSON.stringify(denied));
+  assert.equal(details?.reason, "UI_PERMISSION_BLOCKED", JSON.stringify(denied.error));
+  assert.ok(details.action_sent && details.action_completed && details.installed && details.launched);
+  assert.equal(details.failed_step, "prompt");
+  assert.equal(details.stopped_at, 1);
+  assert.ok(details.session_id && denied.resume_blocked);
+  const prompt = await ui({ action: "observe", smart: "auto", session_id: details.session_id });
+  assert.equal(prompt.consent_required, true);
+  await visible("Allow camera access?");
+});
+
 test("smart replay preserves the verified receipt across waits and revokes live evidence on EOF", async t => {
   const { target, call, ui, project, run: id, directory, defer, visible } = await start(t);
   const saved = await ui({ action: "act", smart: "auto", steps: [
@@ -315,6 +456,7 @@ test("smart replay preserves the verified receipt across waits and revokes live 
   await next.initialize();
   const expired = await next.call("job", wait);
   assert.equal(expired.data.error?.code, "UI_FRAME_STALE");
+  assert.equal(expired.data.error.details.action_sent, true);
   assert.equal(expired.data.error.details.progress.completed, 3);
   assert.ok(!expired.content.some(item => item.type === "image"));
   assert.equal((await next.call("ui", { action: "session", session_id, session_op: "status" })).data.error?.code, "NOT_FOUND");
@@ -427,9 +569,8 @@ test("browser gestures use the resized canvas and a focused editor, and ignore c
   const session = session_op => ui({ action: "session", session_id, session_op });
   defer(() => session("stop"));
   const open = await viewerFactory(t, client, session_id, session, defer);
-  const { page } = await open(true);
+  const { page, ready, command } = await open(true);
   const canvas = page.locator("canvas");
-  const ready = () => page.locator("canvas.control").waitFor({ timeout: 15000 });
   await page.locator("#own").click();
   await ready();
   const at = async key => {
@@ -450,21 +591,6 @@ test("browser gestures use the resized canvas and a focused editor, and ignore c
   await page.waitForFunction(height => document.querySelector("canvas").getBoundingClientRect().height < height, first.height);
   await page.mouse.up();
   await visible("taps:1");
-  const command = async (send, keyboard = false) => {
-    if (!keyboard) await ready();
-    await send();
-    try {
-      await page.locator("#back:disabled").waitFor({ timeout: 2000 });
-      await page.locator("#back:enabled").waitFor({ timeout: 15000 });
-      assert.doesNotMatch(await page.locator("#note").textContent(), /未确认|未发送/);
-      if (!keyboard) await ready();
-    } catch (e) {
-      const status = await session("status");
-      t.diagnostic(JSON.stringify({ note: await page.locator("#note").textContent(), owner: status.owner, phase: status.phase,
-        waiting: status.busy, stage: status.executing?.stage, frames: status.video.frames }));
-      throw e;
-    }
-  };
   const click = async key => {
     const point = await at(key);
     await command(() => page.mouse.click(...point));

@@ -1,10 +1,10 @@
 import { prepareDriver, shouldWarmDriver, waitForIdle, withAgentSession, type BatchStatus } from "./ui-agent.js";
 import { setTimeout as delay } from "node:timers/promises";
-import type { BatchStep } from "./ui-input.js";
+import { scrollBudget, SYNC_HOLD_MS, SYNC_SCROLL_MS, type BatchStep } from "./ui-input.js";
 import { completedStep, nextStep, task } from "./ui-task.js";
-import { foregroundLayers, usable } from "./ui-visibility.js";
+import { focusedWindow, foregroundLayers, usable } from "./ui-visibility.js";
 import { errorResult, ToolError } from "../core/errors.js";
-import { chordCodes, singleKey, automaticActions, automaticResult, acceptAgreements, act, center, describe, dumpTree, findOnNodes, invalidate, scrollBudget, validateScrollTarget, requireMatch, resolveActionTargets, select, stateful, treeSignature, waitFor, type Action, type ActionObservation, type AutomaticResult, type Selector, type UiNode } from "./ui.js";
+import { chordCodes, singleKey, automaticActions, automaticResult, acceptAgreements, act, center, describe, dumpTree, findOnNodes, invalidate, validateScrollTarget, requireMatch, resolveActionTargets, select, stateful, treeSignature, waitFor, type Action, type ActionObservation, type AutomaticResult, type Selector, type UiNode } from "./ui.js";
 
 /* ------------------------------ screen diff ------------------------------ */
 
@@ -15,6 +15,12 @@ function appBundle(nodes: UiNode[]) {
   const counts = new Map<string, number>();
   for (const n of nodes) if (n.bundle && (n.text || n.key) && !SYSTEM_BUNDLE.test(n.bundle)) counts.set(n.bundle, (counts.get(n.bundle) ?? 0) + 1);
   return [...counts].sort((x, y) => y[1] - x[1])[0]?.[0];
+}
+
+/** Only attribute an opening path to an app confirmed before and after the action. */
+export function sameApp(before?: UiNode[], after?: UiNode[]) {
+  const bundle = focusedWindow(before)?.bundle;
+  return bundle && bundle === focusedWindow(after)?.bundle ? bundle : undefined;
 }
 
 /** Screen bounds: the largest root rectangle in the dump. */
@@ -179,15 +185,6 @@ export function screenDiff(before: UiNode[], after: UiNode[], limit = 10, bundle
 /* ------------------------------ batch steps ------------------------------ */
 
 const needsPoint = new Set(["click", "double_click", "long_click", "input", "clear_text", "swipe", "drag", "mouse_click", "mouse_double_click", "mouse_long_click", "mouse_move", "mouse_scroll"]);
-export const SYNC_HOLD_MS = 30000;
-
-export function uiActionJob(input: { action?: string; op?: string; duration_ms?: number; timeout_ms?: number; wait?: number; request_key?: string }) {
-  if (input.action !== "act") return undefined;
-  const requested = input.wait !== undefined || input.request_key !== undefined;
-  if (input.op === "long_click" && input.duration_ms !== undefined && (input.duration_ms > SYNC_HOLD_MS || requested)) return "ui_long_press";
-  if (scrollBudget(input.op) !== undefined && ((input.timeout_ms ?? 0) > 38000 || requested)) return "ui_scroll";
-  return undefined;
-}
 
 /** Concrete Action for a step once its selector (if any) resolved to a point. Pure. */
 export function stepAction(s: BatchStep, point?: { x: number; y: number }, end?: { x: number; y: number }): Action {
@@ -197,7 +194,10 @@ export function stepAction(s: BatchStep, point?: { x: number; y: number }, end?:
   const need = (ok: unknown, what: string) => { if (!ok) throw new ToolError("INVALID_INPUT", `${s.op} needs ${what}`); };
   if (s.to && s.op !== "swipe" && s.op !== "drag" && s.op !== "scroll_find") throw new ToolError("INVALID_INPUT", "to selects a swipe/drag endpoint or scroll_find target");
   if (s.touch && s.op !== "pinch" && s.op !== "rotate") throw new ToolError("INVALID_INPUT", "touch options require pinch or rotate");
-  if (s.scroll_offset !== undefined) need(s.op === "scroll_find" && Number.isSafeInteger(s.scroll_offset) && s.scroll_offset >= 0, "a nonnegative pixel scroll_offset for scroll_find");
+  if (s.scroll_offset !== undefined) {
+    if (s.op !== "scroll_find") throw new ToolError("INVALID_INPUT", "Only scroll_find uses scroll_offset. For scroll omit it and specify direction.");
+    need(Number.isSafeInteger(s.scroll_offset) && s.scroll_offset >= 0, "a nonnegative pixel scroll_offset");
+  }
   if (s.duration_ms !== undefined) need(s.op === "long_click" && Number.isInteger(s.duration_ms) && s.duration_ms >= 500 && s.duration_ms <= 60000, "long_click with duration_ms in 500–60000");
   switch (s.op) {
     case "click": case "double_click": need(x !== undefined && y !== undefined, "selector or x,y"); return { action: s.op, x: x!, y: y! };
@@ -318,14 +318,30 @@ async function inspectFrame(target: string, step: number, nodes: UiNode[], captu
 }
 
 interface BatchResult extends AutomaticResult, BatchStatus {
+  action_sent: boolean | null;
+  foreground_bundle?: string;
   frames?: Awaited<ReturnType<typeof inspectFrame>>[];
   effect_verified?: boolean;
+  hint?: string;
   steps: { i: number; op: string; ok: boolean; motion?: unknown; target?: string; ms: number; error?: string }[];
   visible?: string[];
   after?: ReturnType<typeof screenDiff>;
   assert?: unknown;
   results?: Awaited<ReturnType<typeof findOnNodes>>;
   executed: ExecutedStep[];
+}
+
+/** A container search may succeed on the initial viewport without sending a gesture. */
+export function dispatched(result: Awaited<ReturnType<typeof act>>) {
+  return !result.motion || !("gestures" in result.motion) || result.motion.gestures > 0;
+}
+
+/** A failed command without a receipt must never be described as safe to resend. */
+export function failedDispatch(details?: Record<string, unknown>) {
+  if (details?.outcome === "unknown") return null;
+  if (details?.action_completed || details?.focus_clicked || typeof details?.gestures === "number" && details.gestures > 0) return true;
+  if (details?.gesture_attempted === false || details?.outcome === "not_sent") return false;
+  return typeof details?.action_sent === "boolean" ? details.action_sent : null;
 }
 
 /**
@@ -337,14 +353,16 @@ export async function runBatch(target: string, steps: BatchStep[], options: { ma
   validateBatchSteps(steps);
   if (steps.some((step) => (step.duration_ms ?? 0) > SYNC_HOLD_MS))
     throw new ToolError("INVALID_INPUT", "Use a single ui act for a long press exceeding 30000 ms");
-  if (steps.some((step) => scrollBudget(step.op) !== undefined && (step.timeout_ms ?? 0) > 38000))
+  if (steps.some((step) => scrollBudget(step.op) !== undefined && (step.timeout_ms ?? 0) > SYNC_SCROLL_MS))
     throw new ToolError("INVALID_INPUT", "Use a single ui act for scroll deadlines exceeding 38000 ms");
   return withAgentSession<BatchResult>(target, async session => {
     const results: BatchResult["steps"] = [];
     const executed: BatchResult["executed"] = [];
     const accepted: { text: string; kind: string }[] = [];
     const frames: NonNullable<BatchResult["frames"]> = [];
-    const agreements = () => ({ ...automaticResult(accepted), ...(frames.length ? { frames } : {}) });
+    let sent: boolean | null = false;
+    const agreements = () => ({ action_sent: sent === null ? null : sent || accepted.length > 0,
+      ...automaticResult(accepted), ...(frames.length ? { frames } : {}) });
     // One call must answer before the host's request timeout: every wait is bounded by what is left.
     const callDeadline = Date.now() + (options.budgetMs ?? 52000);
     const left = () => callDeadline - Date.now();
@@ -357,9 +375,11 @@ export async function runBatch(target: string, steps: BatchStep[], options: { ma
     const consent = options.manualSetup && !current ? { nodes, accepted: [] } : await acceptAgreements(target, signal, nodes);
     accepted.push(...consent.accepted);
     const first = consent.nodes ?? nodes;
-    const frame: ActionObservation = { nodes: first, manualSetup: options.manualSetup };
+    const frame: ActionObservation = { nodes: first, manualSetup: options.manualSetup, onSetupClick: receipt => { sent = receipt; } };
     const wait = async (selector: Selector, state: "visible" | "hidden", timeout: number) => {
-      const verdict = await waitFor(target, selector, state, timeout, signal, { autoAccept: true, observation: frame });
+      const verdict = await waitFor(target, selector, state, timeout, signal, {
+        autoAccept: true, observation: frame, foregroundBundle: current ? selector.bundle : undefined,
+      });
       accepted.push(...automaticActions(verdict));
       return verdict;
     };
@@ -428,6 +448,7 @@ export async function runBatch(target: string, steps: BatchStep[], options: { ma
         const untilVisible = !next ? options.assert?.visible : next.op === "wait" ? next.selector : undefined;
         frame.captureAfter = !!current || !next || !!next.selector || !!next.to || !!options.checkpoints?.includes(i);
         const performed = await act(target, action, signal, false, frame, untilVisible);
+        sent ||= dispatched(performed);
         completedStep(frame.nodes);
         accepted.push(...automaticActions(performed));
         executed.push({ action, selector: s.selector, timeoutMs: s.timeout_ms });
@@ -442,9 +463,13 @@ export async function runBatch(target: string, steps: BatchStep[], options: { ma
             error: { code: "UI_OBSERVATION_FAILED", message: "Checkpoint failed after a completed step. Do not repeat it." } };
         }
         const completed = action !== undefined && e.details?.action_completed === true;
+        if (action || e.details?.outcome === "unknown") {
+          const receipt = failedDispatch(e.details);
+          if (receipt !== false) sent = receipt;
+        }
+        accepted.push(...automaticActions(e.details));
         if (completed) {
           executed.push({ action: action!, selector: s.selector, timeoutMs: s.timeout_ms });
-          accepted.push(...automaticActions(e.details));
           results.push({ i, op: s.op, ok: true, ms: Date.now() - started });
         }
         if (!completed) results.push({ i, op: s.op, ok: false, ms: Date.now() - started, error: e.message });
@@ -486,14 +511,18 @@ export async function runBatch(target: string, steps: BatchStep[], options: { ma
         if (assertion?.passed) current.stage = "verified";
       }
       if (options.checkpoints) await checkpoint(steps.length - 1, assertion?.passed === false);
+      const goal = options.assert?.visible ?? options.assert?.hidden;
+      const already = assertion?.passed && goal && (select(first, goal).length > 0) === !!options.assert?.visible;
       return {
-        passed: !assertion || assertion.passed, effect_verified: assertion?.passed === true, steps: results, executed, ...agreements(), after: screenDiff(first, last, 10, options.bundle),
-        ...(assertion ? { assert: assertion } : {}),
+        passed: !assertion || assertion.passed, effect_verified: assertion?.passed === true, steps: results, executed,
+        foreground_bundle: sameApp(first, last), ...agreements(), after: screenDiff(first, last, 10, options.bundle),
+        ...(assertion && { assert: already ? { ...assertion, already_satisfied: true } : assertion }),
+        ...(already && { hint: "The final condition also held before these steps. It does not prove a transition. Check a distinct destination control without repeating input." }),
         ...(options.selectors ? { results: await findOnNodes(last, options.selectors, signal) } : {}),
       };
     } catch (error) {
       return { passed: false, steps: results, executed, ...agreements(), ...(assertion && { assert: assertion }), observation_error: errorResult(error),
-        error: { code: "UI_OBSERVATION_FAILED", message: "Actions completed but the final observation failed; inspect the UI before deciding whether further actions are needed" } };
+        error: { code: "UI_OBSERVATION_FAILED", message: "Final observation failed. Inspect the UI and action receipt before continuing." } };
     }
   });
 }

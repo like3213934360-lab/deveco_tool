@@ -8,6 +8,60 @@ import { violations, legal, runtime, routeMap } from "../fixtures/checker.mjs";
 import { session, required, hashes, isAppInstalled } from "../support/acceptance.mjs";
 import { waitJob } from "../support/mcp.mjs";
 
+test("checker preflight covers edits, importers, bulk changes and deletions", async t => {
+  const { call, job, directory } = await session(t);
+  const project = path.join(directory, "BuildScope");
+  await call("project", { action: "create", project, app_name: "BuildScope", bundle_name: "com.devecomcp.buildscope" });
+  // The first hvigor invocation can create oh-package-lock.json5 while compiling.
+  // Require a real cold check here and compare identities after dependencies settle.
+  const initial = await job("project", { action: "build", project, wait: 45000 });
+  assert.equal(initial.result.preflight.checker.state, "cold");
+  assert.equal(initial.result.preflight.errors, 0);
+  const root = path.join(project, "entry/src/main/ets");
+  const source = path.join(root, "Value.ets");
+  const change = n => fs.writeFileSync(source, `export const value: number = ${n};\n`);
+  const check = async (scope, count) => {
+    const { result } = await job("project", { action: "build", project, wait: 45000 });
+    const p = result.preflight;
+    assert.equal(p.scope, scope);
+    assert.equal(p.errors, 0);
+    if (count !== undefined) assert.equal(p.files, count);
+    if (scope === "unchanged") return assert.equal(p.checker, undefined);
+    assert.match(p.checker.state, /^(cold|warm)$/);
+    assert.ok(p.checker.worker_peak_rss_kib > 0 && p.checker.heap_used_bytes > 0 && p.checker.old_space_limit_mib > 0);
+    assert.equal(p.source_identity, result.source_identity);
+    return p;
+  };
+  change(0);
+  for (let i = 0; i < 51; i++) fs.writeFileSync(path.join(root, `User${i}.ets`),
+    "import { value } from './Value';\nexport const numberValue: number = value;\n");
+  // Include an unrelated deletion to require a full check on all SDK versions.
+  const unused = path.join(root, "Unused.ets");
+  fs.writeFileSync(unused, "export const unused: number = 0;\n");
+  const added = await job("project", { action: "build", project, wait: 45000 });
+  assert.match(added.result.preflight.checker.state, /^(cold|warm)$/);
+  assert.equal(added.result.preflight.errors, 0);
+  fs.unlinkSync(unused);
+  await check("project");
+  change(1);
+  await check("changed", 52);
+  await check("unchanged", 0);
+  for (let i = 0; i < 201; i++) fs.writeFileSync(path.join(root, `Extra${i}.ets`), `export const extra: number = ${i};\n`);
+  await check("project");
+  fs.unlinkSync(path.join(root, "Extra200.ets"));
+  await check("project");
+  fs.writeFileSync(path.join(root, "Extra0.ets"), "export const extra: number = 501;\n");
+  await check("changed", 1);
+  const other = "entry/src/ohosTest/ets/Other.ets";
+  fs.mkdirSync(path.dirname(path.join(project, other)), { recursive: true });
+  fs.writeFileSync(path.join(project, other), "export const bad: string = 123;\n");
+  const production = await check("project");
+  assert.equal(production.source_scope.changed_outside_roots, 1);
+  assert.ok(production.source_scope.examples.includes(other));
+  const explicit = await call("code", { action: "check", project, files: [other] });
+  assert.ok(explicit.issues.some(i => i.file === path.normalize(other) && i.severity === "error"));
+});
+
 test("checker file scope and complete report", async (t) => {
   const { call, raw, directory } = await session(t);
   const project = path.join(directory, "scope");

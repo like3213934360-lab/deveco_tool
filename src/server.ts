@@ -1,6 +1,6 @@
 import { isArtifactReference } from "./core/artifact-refs.js";
 import { errorResult, ToolError } from "./core/errors.js";
-import { MAX_WAIT_MS, SYNC_WAIT_MS, toolProfile, version } from "./core/limits.js";
+import { FRAME_WAIT_MS, MAX_WAIT_MS, SYNC_WAIT_MS, toolProfile, version } from "./core/limits.js";
 import { isRecord, McpServer } from "./mcp.js";
 import type { ToolDef } from "./registry.js";
 
@@ -15,8 +15,9 @@ function loadTools() { return loadedTools ??= readTools(); }
 
 // Some hosts repeat this text once per tool. Keep task-specific advice on its own tool.
 const instructions = [
-  "HarmonyOS/ArkTS. discover query=<goal or tool.action>. doctor for unknown/failing setups. project run code knowledge device ui ui_flow diagnose emulator auth sign skills.",
-  "Use absolute project paths. job action=wait, never repeat. Inspect needs_input before resume. DEVICE_AMBIGUOUS/TEAM_AMBIGUOUS: ask the user. Invalid parameters execute nothing. job action=read artifact_id=<id>.",
+  "HarmonyOS/ArkTS. Phone path: ui act smart=auto steps+assert. Unknown icons: ui observe smart=frame. Reuse: ui_flow list/show first.",
+  "discover query=<goal or tool.action>. doctor for unknown/failing setups. project run code knowledge device diagnose emulator auth sign skills.",
+  "Use absolute project paths. job action=wait, never repeat. Long jobs wait=45000 ms. Inspect needs_input before resume. DEVICE_AMBIGUOUS/TEAM_AMBIGUOUS: ask the user. Invalid parameters execute nothing. job action=read artifact_id=<id>.",
 ].join(" ");
 
 /** Every artifact id in a response, wherever it is nested (result, error.details, reports[]...). Pure. */
@@ -49,8 +50,23 @@ export function artifactHint(tool: string, value: unknown, action?: unknown) {
       const images = artifactIds(frames);
       if (isRecord(result.comparison)) artifactIds(result.comparison, images);
       for (const id of images.keys()) refs.delete(id);
-      if (images.size > 1 || (images.size === 1 && !value._image))
-        hints.push("Saved frames: job action=read artifact_ids=[...] for one overview or images=originals. Use artifact_id + crop for detail.");
+      const pictures = value._checkpointImages ?? value._image;
+      let tiled = false;
+      if (Array.isArray(pictures) && Array.isArray(value.gallery)) {
+        for (const frame of value.gallery) {
+          if (isRecord(frame) && typeof frame.artifact_id === "string" && typeof frame.image === "number" &&
+            Number.isInteger(frame.image) && frame.image > 0 && frame.image <= pictures.length) {
+            if (images.delete(frame.artifact_id) && typeof frame.tile === "number" && frame.tile > 0) tiled = true;
+          }
+        }
+      } else if (value._image && images.size === 1) images.clear();
+      if (images.size) {
+        const source = Array.isArray(value.omitted_artifact_ids) ? "Unshown frames in omitted_artifact_ids" : "Other saved frames";
+        hints.push(`${source}: if needed, job action=read artifact_ids=[...] (up to 12) for one overview or images=originals. No job_id needed. Use artifact_id + crop for detail.`);
+      } else if (tiled && tool === "ui" && action === "act") {
+        // A checkpoint mosaic is a preview. Offer the original pixels without requesting a second mosaic.
+        hints.push("Only for finer detail: job action=read artifact_ids=[...] images=originals or artifact_id + crop. The overview is already attached.");
+      }
     }
     if (tool === "ui" && action === "test_step" && typeof value.after_screenshot === "string") {
       refs.delete(value.after_screenshot);
@@ -66,6 +82,28 @@ export function artifactHint(tool: string, value: unknown, action?: unknown) {
 }
 
 type Content = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
+
+/** Keep effects and continuation handles ahead of variable-size controls, steps and images.
+ * Both the text and structured MCP responses retain the complete payload. */
+export function actionReceipt(value: unknown) {
+  if (!isRecord(value)) return value;
+  const details = isRecord(value.error) && isRecord(value.error.details) ? value.error.details : {};
+  const out: Record<string, unknown> = {};
+  for (const key of ["passed", "action_sent", "effect_verified", "progress", "session_id", "session_closed", "job_id", "status", "next",
+    "failed_step", "stopped_at", "hint", "observation_error", "suggest", "saved_flow"]) {
+    if (key in value) out[key] = value[key];
+    else if (["action_sent", "effect_verified", "progress", "session_id"].includes(key) && key in details) out[key] = details[key];
+    else if (key === "next" && isRecord(value.error) && value.error.code === "RESOURCE_BUSY" && isRecord(details.next) &&
+        details.next.tool === "job" && details.next.action === "wait" && typeof details.next.job_id === "string" &&
+        details.next.job_id !== value.job_id) out.next = details.next;
+  }
+  const { _checkpointImages: images, ...receipt } = value;
+  if (Array.isArray(images)) {
+    if (receipt._image && isRecord(receipt.frame)) receipt.frame = { ...receipt.frame, image: images.length + 1 };
+    receipt._image = receipt._image ? [...images, ...[receipt._image].flat()] : images;
+  }
+  return { ...out, ...receipt };
+}
 
 /** Structured, bounded response. Errors carry code/category/hint so hosts can self-correct. */
 function respond(value: unknown, isError = false) {
@@ -125,10 +163,16 @@ export function checkArguments(tool: ToolDef, raw: unknown) {
   const allowed = action && tool.params && Object.hasOwn(tool.params, action) && tool.params[action];
   if (allowed) {
     const misplaced = Object.keys(args).filter((k) => k !== "action" && args[k] !== undefined && !allowed.includes(k));
-    if (misplaced.length)
+    if (misplaced.length) {
+      let hint = "Remove these parameters (they belong to other actions) and call again";
+      if (tool.name === "ui" && action === "act" && misplaced.includes("bundle"))
+        hint = "Put bundle inside selector, steps[].selector, to and the assertion selector. For coordinates or ref, verify the foreground app and current observation first. Smart act omits wait, request_key, diff and verify_change. Choose one assert.visible or assert.hidden.";
+      if (tool.name === "ui" && action === "tree" && misplaced.some(k => k === "grep" || k === "max_chars"))
+        hint = "Omit grep and max_chars. Page the tree with limit and offset. To match text use ui find with selector.regex.text.";
       throw new ToolError("INVALID_INPUT", `${tool.name} action=${action} does not use: ${misplaced.join(", ")}`,
         { not_used: misplaced, accepted_for_action: allowed },
-        "Nothing was executed. Remove these parameters (they belong to other actions) and call again");
+        "Nothing was executed. " + hint);
+    }
   }
   for (const key of ["wait"]) {
     if (typeof args[key] === "number" && (args[key] as number) > MAX_WAIT_MS) {
@@ -237,7 +281,7 @@ export async function serve(generation?: URL) {
     const raw = params.arguments ?? {};
     const activity = metrics.counters();
     const finish = (value: unknown, code?: string) => {
-      const response = respond(value, !!code);
+      const response = respond(name === "ui" && raw.action === "act" ? actionReceipt(value) : value, !!code);
       const bytes = response.content.reduce((n,c) => n + Buffer.byteLength(c.type === "text" ? c.text : c.data), 0);
       activity.images_returned = response.content.filter(c => c.type === "image").length;
       metrics.record(tool, raw, started, bytes, code, activity);
@@ -266,12 +310,12 @@ export async function serve(generation?: URL) {
         try {
           const { startAndWait } = await import("./tools/jobs.js");
           const read = input.action === "observe";
-          const wait = read && typeof input.wait === "number" ? input.wait : 6000;
+          const wait = read && typeof input.wait === "number" ? input.wait : FRAME_WAIT_MS;
           const observation = await startAndWait("ui_frame", {
             target: input.target, session_id: receipt.session_id, epoch: receipt.epoch,
-            ...(read && { bundle: input.bundle, depth: input.depth, limit: input.limit, interactive: input.interactive, refs: input.refs }),
+            ...(read && { bundle: input.bundle, depth: input.depth, limit: input.limit, interactive: input.interactive, refs: input.refs, frame_mode: input.frame_mode }),
           }, read && typeof input.request_key === "string" ? input.request_key : undefined,
-          Math.max(0, Math.min(wait, Math.floor(52000 - (performance.now() - started)))), signal);
+          Math.max(0, Math.min(wait, Math.floor(SYNC_WAIT_MS - (performance.now() - started)))), signal);
           return { ...receipt, ...observation, ...("error" in observation && observation.error && {
             observation_error: observation.error, hint: "Keep the action receipt. Repeat only observation."
           }) };

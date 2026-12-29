@@ -77,8 +77,8 @@ export class DeviceClaim {
     return this.reservation!.run(() => claimedDevice.run({ target: this.target, check }, work));
   }
 
-  async verify(signal?: AbortSignal) {
-    const r = await shell(this.target, [`${owns(this.marker)} && date +%s%3N`], signal, 4000);
+  async verify(signal?: AbortSignal, timeoutMs = 4000) {
+    const r = await shell(this.target, [`${owns(this.marker)} && date +%s%3N`], signal, Math.min(4000, timeoutMs));
     invariant(r.code === 0 && !r.truncated && !r.stderr.trim() && /^\d{13}$/.test(r.stdout.trim()),
       "UI_DEVICE_CHANGED", "Cannot confirm the original device and its clock", { action_sent: false });
     return Number(r.stdout.trim());

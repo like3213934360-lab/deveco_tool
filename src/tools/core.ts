@@ -26,7 +26,7 @@ export const doctorTool = tool({
 
 export const projectTool = tool({
   name: "project",
-  focused: "preview: SDK pages, variants, preview_steps. verify files or changed_only+base: check verdict and coverage. build checks edits. test instrument erases data, instrument_check is offline. export_page inspects. import_page needs review_sha256.",
+  focused: "preview: SDK variants/preview_steps. verify files|changed_only+base: verdict/coverage. build: keep preflight on. instrument erases data, instrument_check offline. import_page needs review_sha256.",
   title: "Local preview, verification and builds",
   description: [
     "Layout → preview: local SDK ArkUI page/@Preview. Batch variants (id,page,theme,device), images=overview. preview_steps tap/resize. After edits session=refresh + session_id replays steps.",
@@ -52,7 +52,7 @@ export const projectTool = tool({
     coverage: z.boolean().optional(),
     sync: z.boolean().optional().describe("test: explicitly sync dependencies before compiling"),
     target: fields.target,
-    timeout_ms: z.number().int().min(1000).max(1800000).optional().describe("Default 600000"),
+    timeout_ms: z.number().int().min(1000).max(1800000).optional().describe("test only. Default 600000"),
     allow_data_reset: z.boolean().optional().describe("instrument: required; SDK uninstalls app and erases its data"),
     expected_tests: z.number().int().min(1).optional(),
     plan: z.string().optional().describe("Plan path"),
@@ -68,7 +68,7 @@ export const projectTool = tool({
     signing_config: z.string().min(1).max(128).optional().describe("build: temporary signingConfig selection"),
     debug_line: z.boolean().optional().describe("Hvigor debugLine"),
     clean: z.boolean().optional(),
-    preflight: z.boolean().optional().describe("Advisory ArkTS check, default true"),
+    preflight: z.boolean().optional().describe("Keep on for builds. Only disable when explicitly requested. Check result.preflight.scope."),
     app_name: z.string().optional(),
     template: z.enum(["empty-ability", "native-cpp"]).optional().describe("Default: empty-ability"),
     bundle_name: z.string().optional(),
@@ -170,12 +170,12 @@ const wantSchema = z.object({
 
 export const runTool = tool({
   name: "run",
-  focused: "build_run checks/builds/installs/launches. deploy built packages. then_flow after launch, assert final screen. hot_reload records baseline. patch restart=auto. reset_patch restores. uninstall erases data.",
+  focused: "build_run checks/builds/installs/launches. deploy built packages. Use smart=auto with reviewed then_flow or final assert. hot_reload saves baseline. uninstall erases data.",
   title: "Deploy and launch",
   description: [
     "build_run: check edited files, build/install/launch/crash; no code check first. Restores signing_config.",
     "run_mode=auto: first build_run on the same device deploys, then quick-fix. full deploys.",
-    "then_flow=<id>: replay after launch; assert then verifies the final screen. deploy uses latest packages.",
+    "then_flow=<id>: replay after launch; assert then verifies the final screen. Check ui_flow show before reuse. Use smart=auto only with then_flow and/or assert. deploy uses latest packages.",
     "launch: project/product/target/module/ability/want only; stop/uninstall: project/product/target. wait/request_key: build_run/deploy only. hot_reload=true saves baseline after successful launch. patch HQF: restart=auto keeps PID only for verified inline onClick literals. reset_patch restores baseline, keeps data, checks patch=0.",
   ].join(" "),
   schema: z.object({
@@ -199,13 +199,14 @@ export const runTool = tool({
     uninstall_first: z.boolean().optional().describe("build_run/deploy: uninstall first (erases app data)"),
     run_mode: z.enum(["auto", "full"]).optional().describe("build_run only"),
     then_flow: z.string().optional().describe("build_run/deploy: flow failure fails the job after launch"),
+    smart: z.literal("auto").optional().describe("Guard then_flow and assert. Never accept prompts automatically."),
     flow_variables: z.record(z.string(), z.string()).optional().describe("then_flow: fill required variables from ui_flow show"),
     request_key: fields.requestKey,
     wait: fields.wait,
   }),
   params: {
-    build_run: ["project", "product", "modules", "target", "mode", "signing_config", "debug_line", "run_mode", "module", "ability", "assert", "hot_reload", "hot_reload_module", "skip_build", "uninstall_first", "then_flow", "flow_variables", "request_key", "wait"],
-    deploy: ["project", "product", "modules", "target", "module", "ability", "assert", "hot_reload", "hot_reload_module", "uninstall_first", "then_flow", "flow_variables", "request_key", "wait"],
+    build_run: ["project", "product", "modules", "target", "mode", "signing_config", "debug_line", "run_mode", "module", "ability", "assert", "hot_reload", "hot_reload_module", "skip_build", "uninstall_first", "then_flow", "flow_variables", "smart", "request_key", "wait"],
+    deploy: ["project", "product", "modules", "target", "module", "ability", "assert", "hot_reload", "hot_reload_module", "uninstall_first", "then_flow", "flow_variables", "smart", "request_key", "wait"],
     patch: ["project", "product", "target", "module", "files", "restart"],
     reset_patch: ["project", "product", "target", "module"],
     launch: ["project", "product", "target", "module", "ability", "want"],
@@ -220,11 +221,11 @@ export const runTool = tool({
       invariant(!input.signing_config || !input.skip_build, "INVALID_INPUT", "signing_config cannot be used with skip_build");
       invariant(!input.debug_line || !input.skip_build, "INVALID_INPUT", "debug_line requires a build and cannot be used with skip_build");
       invariant(input.then_flow || !input.flow_variables, "INVALID_INPUT", "flow_variables requires then_flow");
-      if (input.then_flow) {
-        const { readFlow, requireFlowVariables } = await import("../domains/flows.js");
-        requireFlowVariables(readFlow(input.project, input.then_flow), input.flow_variables);
-      }
-      return startAndWait(input.action === "build_run" && input.skip_build ? "deploy" : input.action, input, input.request_key, input.wait ?? 3000, ctx.signal);
+      invariant(!input.smart || input.then_flow || input.assert, "INVALID_INPUT", "smart requires then_flow or assert");
+      if (input.assert) (await import("../domains/ui-query.js")).validateSelector((input.assert.visible ?? input.assert.hidden)!);
+      const revision = input.then_flow && (await import("../domains/flows.js")).prepareReplay(input.project, input.then_flow, input.flow_variables);
+      return startAndWait(input.action === "build_run" && input.skip_build ? "deploy" : input.action,
+        input.smart && revision ? { ...input, _flow_hash: revision } : input, input.request_key, input.wait ?? 3000, ctx.signal);
     }
     const { inspectProject, deviceAbility, runnableDeviceTypes } = await import("../domains/project.js");
     const device = await import("../domains/device.js");
@@ -248,7 +249,7 @@ export const runTool = tool({
 
 export const codeTool = tool({
   name: "code",
-  focused: "map/query/impact, check, lint/api_scan/api_versions. Compiler is final judge. lsp needs op. debug start/attach, cpu_profile.",
+  focused: "Compiler is final judge. lsp/debug need op. cpu_profile samples.",
   title: "Code checks & LSP",
   readOnly: false,
   openWorld: false,
@@ -401,7 +402,7 @@ export const codeTool = tool({
 
 export const deviceTool = tool({
   name: "device",
-  focused: "list/info/capabilities. HiLog log. shell read-only. sqlite mutations need write. databases, app/system operation. profile cold start or live snapshot/allocation. compare_perf artifact IDs. memory offline.",
+  focused: "app foreground: no bundle. log=HiLog. shell read-only. sqlite: write for edits. profile start/heap. compare_perf IDs. memory offline.",
   title: "Devices/logs/files",
   description: "list/info: devices. capabilities: live probes. action=log: HiLog; shell: one read-only command, no pipes/redirects. file: exists/delete only. action=sqlite: write=true to mutate; databases: RDBs; fixture: owned table. scenario: testing; trace: hitrace; profile: cold-start or capture=snapshot|allocation on a running bundle; compare_perf: profile/ui perf artifact IDs; profiler: info/status/clear_cache; memory: offline CLT (trace=htrace, tshandle=ZIP, jsleak=heap snapshot). app/font/clipboard/screen/system: operation. send/recv: files. location: coordinates/GPX. network_sim: start/stop, presets briefly enables and restores. playback: session_id/bundle; seek s.",
   schema: z.object({
@@ -609,6 +610,7 @@ export const diagnoseTool = tool({
   title: "Crash & failure diagnosis",
   readOnly: true,
   openWorld: false,
+  focused: "crash: fault logs. stack: samples. symbolize: ELF/build_id/pc. build: diagnostics only.",
   description: "crash: fault logs; report=true for HTML. stack: sampled text or ArkTS CPU profile JSON. symbolize: ELF, build_id, hex pc. build: fix hints, diagnostics only (no project).",
   schema: z.object({
     action: z.enum(["crash", "stack", "symbolize", "build"]),
@@ -656,7 +658,7 @@ export const diagnoseTool = tool({
 
 export const knowledgeTool = tool({
   name: "knowledge",
-  focused: "ArkTS/ArkUI/@kit: search then read by id. Confirm exact signatures via code lsp against the project SDK. SDK + successful build win over excerpts. source=cloud sends only query and requires CodeGenie auth. catalog takes no arguments.",
+  focused: "ArkTS/ArkUI/@kit: search/read. Confirm via SDK code lsp and build. source=cloud sends query only, needs CodeGenie auth.",
   title: "Knowledge",
   readOnly: false,
   description: [
@@ -724,6 +726,7 @@ export const skillsTool = tool({
   name: "skills",
   title: "Skills",
   readOnly: false,
+  focused: "Read discover's skill by name. compare is read-only. Placement/updates are user-managed.",
   description: "Skill placement and updates are user-managed. list/read on demand (discover suggests a skill). compare: read-only diff. export: SKILL.md. install_mcp: host registration. init: export+install_mcp. search/install/uninstall: market.",
   schema: z.object({
     action: z.enum(["list", "read", "compare", "export", "install_mcp", "init", "search", "install", "uninstall"]),
@@ -770,6 +773,7 @@ export const skillsTool = tool({
 export const authTool = tool({
   name: "auth",
   title: "Huawei login",
+  focused: "codegenie: cloud docs. developer: signing. Login needs login_pending=false, logged_in=true, no error. logout cancels login and deletes credentials.",
   description: "codegenie: cloud knowledge; developer: signing certs/profiles/devices. login: Huawei URL, finish in browser. Poll status: login_pending=false, logged_in=true, no error. logged_in alone may be an old session. logout cancels login and deletes credentials. teams: developer.",
   schema: z.object({
     action: z.enum(["login", "status", "logout", "teams"]),

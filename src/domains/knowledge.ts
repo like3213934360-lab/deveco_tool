@@ -302,7 +302,9 @@ export async function search(query: string, options: { catalog?: Catalog | "all"
     const best = new Map<string, (typeof rows)[number] & { rank: number }>();
     for (const row of rows) {
       const title = row.title.toLowerCase();
-      const boost = title.includes(q) ? 4 : tokens.every((t) => title.includes(t)) ? 1.8 : tokens.some((t) => t.length > 2 && title.includes(t)) ? 1.25 : 1;
+      // A complete API name in a multi-term query is stronger than a substring of a path.
+      const titleMatch = (title.length > 2 && tokens.includes(title)) || tokens.every((t) => title.includes(t));
+      const boost = title.includes(q) ? 4 : titleMatch ? 1.8 : tokens.some((t) => t.length > 2 && title.includes(t)) ? 1.25 : 1;
       const rank = row.score * boost; // bm25 is negative: larger magnitude is better
       const prev = best.get(row.id);
       if (!prev || rank < prev.rank) best.set(row.id, { ...row, rank });

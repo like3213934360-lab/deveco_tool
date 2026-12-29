@@ -42,7 +42,7 @@ function schemaOf(tool: ToolDef): Schema {
 // Both profiles expose the same keys, nested shapes and enums. Full constraints are always
 // available through discover and enforced by the action's validator, independent of the profile.
 const bounds = new Set(["minimum", "maximum", "minLength", "maxLength", "minItems", "maxItems"]);
-const explain = new Set(["manual_setup", "cpu_session", "allow_data_reset", "allow_commands", "review_sha256", "uninstall_first", "fix", "write",
+const explain = new Set(["frame_mode", "session_op", "checkpoints", "save_flow", "grant", "manual_setup", "cpu_session", "allow_data_reset", "allow_commands", "review_sha256", "uninstall_first", "fix", "write",
   "clear", "update", "auto_accept_license", "force", "from", "to", "scope", "timeout_ms"]);
 function concise(value: unknown, field: string): unknown {
   if (Array.isArray(value)) return value.map(v => concise(v, field));
@@ -93,8 +93,38 @@ export function actionSchema(tool: ToolDef, action: string, required: string[], 
     }[action];
     if (choices) properties.operation = { type: "string", enum: choices };
   }
+  const conditions: Schema = {};
+  if (tool.name === "job" && action === "read") {
+    conditions.oneOf = [{ required: ["artifact_id"] }, { required: ["artifact_ids"] }];
+    conditions.if = { required: ["images"], properties: { images: { const: "changes" } } };
+    conditions.then = { required: ["artifact_ids"], properties: { artifact_ids: { minItems: 2, maxItems: 2 } } };
+  }
+  if (isRecord(properties.assert)) {
+    properties.assert = { ...properties.assert, oneOf: [{ required: ["visible"] }, { required: ["hidden"] }] };
+  }
+  if (tool.name === "ui") {
+    // Match the action validator without making session_id mandatory for a status lookup.
+    if (action === "session") conditions.anyOf = [
+      { required: ["session_id"] },
+      { required: ["session_op", "target"], properties: { session_op: { const: "status" } } },
+    ];
+    const alternatives = { act: ["op", "steps"], assert: ["visible", "hidden"], find: ["selector", "selectors"] }[action];
+    if (alternatives) conditions.oneOf = alternatives.map(field => ({ required: [field] }));
+    if (action === "act") {
+      conditions.if = { required: ["smart"] };
+      conditions.then = { not: { anyOf: ["wait", "request_key", "diff", "verify_change"].map(field => ({ required: [field] })) } };
+    }
+    if (["assert", "tree", "find"].includes(action)) {
+      conditions.if = { required: ["session_id"] };
+      conditions.then = {
+        not: { anyOf: [{ required: ["window"] }, { required: ["display"] }] },
+        ...(action === "tree" && { properties: { refs: { const: false }, all_windows: { const: false } } }),
+      };
+    }
+    if (action === "find") conditions.not = { required: ["selectors", "timeout_ms"] };
+  }
   const shared: Schema = {};
   const fields = normalize(properties, schema.$defs as Schema ?? {}, detail ? undefined : shared);
   return { type: "object", properties: fields, required: mandatory.filter(k => Object.hasOwn(properties, k)),
-    additionalProperties: false, ...(Object.keys(shared).length ? { $defs: shared } : {}) };
+    additionalProperties: false, ...conditions, ...(Object.keys(shared).length ? { $defs: shared } : {}) };
 }

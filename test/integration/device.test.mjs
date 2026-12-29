@@ -11,14 +11,14 @@ const work = temporaryDirectory("device"), bundle = path.join(work, "device.mjs"
 const fixture = globalThis.__devecoDevice = { calls: [], result: { code: 0, signal: null, stdout: '[{"ok":1}]', stderr: "" } };
 const m = await importFixture(bundle, { stdin: { contents: `export { recvFile, sendFile, clearLog, sqlite, appDatabasePath, pidOf, launchAndCheck, selectLogLines, hilog } from './src/domains/device.ts';
   export { databases } from './src/domains/scenario.ts';
+  export { noteLaunch, repeatHint } from './src/domains/repeat.ts';
   export { grepMatcher } from './src/core/grep.ts';`, resolveDir: root }, plugins: [{ name: "device-process", setup(b) {
-    b.onResolve({ filter: /(?:proc|toolchain|ui|ui-media|repeat)\.js$/ }, (a) => a.importer.replaceAll("\\", "/").endsWith("/domains/device.ts") ? { path: path.basename(a.path, ".js").replace("ui-media", "ui"), namespace: "fixture" } : undefined);
+    b.onResolve({ filter: /(?:proc|toolchain|ui|ui-media)\.js$/ }, (a) => a.importer.replaceAll("\\", "/").endsWith("/domains/device.ts") ? { path: path.basename(a.path, ".js").replace("ui-media", "ui"), namespace: "fixture" } : undefined);
     b.onLoad({ filter: /.*/, namespace: "fixture" }, (a) => ({ contents: {
       toolchain: `export function toolCommand(name,args){if(name!=='hdc')throw new Error('unexpected tool '+name);return {file:name,args}}`,
       proc: `export async function run(command,options){options.signal?.throwIfAborted();const f=globalThis.__devecoDevice;f.calls.push({command,options});return f.respond ? f.respond(command) : f.result}`,
       ui: `export async function blankScreen(){const f=globalThis.__devecoDevice;f.screenChecks++;return {blank:f.blank,uniform:f.blank?1:0.2}}
            export async function launchOverlap(){return {status:globalThis.__devecoDevice.overlap}}`,
-      repeat: `export function noteLaunch(){}`,
     }[a.path] }));
   } }] });
 
@@ -270,11 +270,15 @@ test("launch smoke distinguishes missing processes, fresh crashes, old logs and 
       return { code: 0, signal: null, stdout, stderr: "" };
     };
     try {
+      const route = [c.name, "finish"].map(key => ({ action: { action: "click" }, selector: { key } }));
+      m.noteLaunch("fixture-device", app);
+      assert.equal(m.repeatHint("fixture-device", app, route), undefined);
       const result = await m.launchAndCheck("fixture-device", app, "MatrixAbility", "phone", new AbortController().signal, 0);
       assert.equal(phase, 4);
       assert.equal(result.smoke, c.smoke); assert.equal(result.started, c.started); assert.equal(result.crashed, c.crashed);
       assert.deepEqual(result.new_crash_logs, c.crashed ? [fresh] : []);
       assert.equal(fixture.screenChecks, c.started ? 1 : 0);
+      assert.equal(!!m.repeatHint("fixture-device", app, route), ["PASS", "INCONCLUSIVE"].includes(c.smoke));
       if (c.smoke === "FAIL_NO_PROCESS") {
         assert.deepEqual(result.next, { tool: "device", action: "log", target: "fixture-device", grep: "com\\.example\\.app", from: "1m" });
         assert.match(result.hint, /without bundle/);

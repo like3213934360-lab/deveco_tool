@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { EventEmitter, once, on } from "node:events";
+import { createServer } from "node:http2";
 import { WebSocket } from "ws";
 import path from "node:path";
 import { after, test } from "node:test";
@@ -8,11 +9,144 @@ import { importFixture } from "../support/bundle.mjs";
 import { temporaryDirectory } from "../support/workspace.mjs";
 
 const work = temporaryDirectory("deveco-sessions-"), bundle = path.join(work, "sessions.mjs");
-const { MirrorView, SessionPool, PreviewSessions, closeAllSessions, operationResources, projectResource } = await importFixture(bundle, { stdin: {
-  contents: 'export { MirrorView } from "./src/domains/mirror-view.ts"; export * from "./src/core/sessions.ts"; export * from "./src/domains/preview-session.ts"; export { operationResources, projectResource } from "./src/core/operations.ts";',
+const { MirrorView, VideoStream, SessionPool, PreviewSessions, closeAllSessions, operationResources, projectResource } = await importFixture(bundle, { stdin: {
+  contents: 'export { MirrorView } from "./src/domains/mirror-view.ts"; export { VideoStream } from "./src/domains/mirror-stream.ts"; export * from "./src/core/sessions.ts"; export * from "./src/domains/preview-session.ts"; export { operationResources, projectResource } from "./src/core/operations.ts";',
   resolveDir: process.cwd(),
 } });
+const { LiveVideo } = await importFixture(path.join(work, "video.mjs"), {
+  stdin: { contents: 'export { LiveVideo } from "./src/domains/ui-video.ts";', resolveDir: process.cwd() },
+  plugins: [{ name: "display", setup(build) {
+    build.onResolve({ filter: /\/device\.js$/ }, ({ importer }) =>
+      path.basename(importer) === "ui-video.ts" ? { path: "geometry", namespace: "display" } : undefined);
+    build.onLoad({ filter: /.*/, namespace: "display" }, () => ({
+      contents: "export const readDisplays = async () => [{id:0,width:360,height:720,rotation:0,screen_id:1}]",
+    }));
+    build.onResolve({ filter: /\/ui\.js$/ }, ({ importer }) =>
+      path.basename(importer) === "ui-video.ts" ? { path: "controls", namespace: "viewer" } : undefined);
+    build.onLoad({ filter: /.*/, namespace: "viewer" }, () => ({
+      contents: 'export * from "./src/domains/ui.ts"; export const dumpTree = (target, signal) => target.read(signal);',
+      resolveDir: process.cwd(),
+    }));
+  } }],
+});
+
 after(() => fs.rmSync(work, { recursive: true, force: true }));
+
+test("overlapping keyframe requests retain their own replies when HTTP/2 trailers arrive out of order", async t => {
+  const server = createServer(), reply = value => Buffer.of(0, 0, 0, 0, 2, 8, value);
+  let first;
+  server.on("stream", (stream, headers) => {
+    stream.resume();
+    stream.once("wantTrailers", () => stream.sendTrailers({ "grpc-status": "0" }));
+    stream.respond({ ":status": 200, "content-type": "application/grpc" }, { waitForTrailers: true });
+    if (headers[":path"].endsWith("/onEnd")) return stream.end(Buffer.alloc(5));
+    if (!first) first = stream;
+    else first.write(reply(17), () => stream.end(reply(23)));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const video = new VideoStream(server.address().port, assert.fail);
+  t.after(async () => { try { await video.close(); } finally { server.close(); } });
+  // Hold the first stream open until the second reply has been consumed.
+  const a = video.requestKey(), b = video.requestKey().finally(() => first?.end());
+  assert.deepEqual(await Promise.all([a, b]), [17, 23]);
+});
+
+test("a moving video frame is read-only, invalidates earlier input and still requires device geometry and fresh pixels", async () => {
+  const signal = AbortSignal.timeout(5000), claim = { target: "phone", run: fn => fn(), verify: async () => 2000 };
+  const picture = { seq: 4, width: 180, height: 360, image: "AAAA" };
+  const view = { drawn: 4, latest: 4, metadata: seq => ({ pts: seq * 400, at: Date.now() - 200 }), capture: async () => picture };
+  const video = Object.assign(Object.create(LiveVideo.prototype), { claim, view });
+  const observe = options => video.observe(options, 3, signal, { nodes: [], timeout: 600, minSeq: 2, after: 1000, actionSent: true });
+  const first = await observe({});
+  assert.ok(video.requireFrame(first.frame.frame_id, 3));
+  assert.match(first.frame.gesture, /act smart=frame.*session_id.*frame_id/);
+  let exports = 0;
+  view.capture = async () => {
+    const candidate = { ...picture };
+    if (++exports === 1) view.drawn = view.latest = ++picture.seq;
+    return candidate;
+  };
+  const stable = await observe({});
+  assert.equal(exports, 2);
+  assert.equal(stable.frame.seq, 5);
+  assert.throws(() => video.requireFrame(first.frame.frame_id, 3), { code: "UI_FRAME_STALE" });
+  assert.ok(video.requireFrame(stable.frame.frame_id, 3));
+  picture.seq = 4;
+  await assert.rejects(observe({}), { code: "UI_FRAME_STALE" });
+  assert.equal(exports, 3, "an unrelated export mismatch must fail directly");
+  picture.seq = 5;
+  view.latest++;
+  assert.throws(() => video.requireFrame(stable.frame.frame_id, 3),
+    e => e.code === "UI_FRAME_STALE" && e.details.reason === "picture_changed" && e.details.action_sent === false && /ui find.*session_id/.test(e.hint));
+  await assert.rejects(observe({}), e => e.code === "UI_FRAME_UNAVAILABLE" && e.details.phase === "settle" && e.details.action_sent);
+  const moving = await observe({ frame_mode: "latest" });
+  assert.ok(moving.frame.read_only && moving.frame.after_dispatch);
+  assert.equal(moving.frame.frame_id, undefined);
+  assert.equal(moving.frame.gesture, undefined);
+  assert.equal(video.binding, undefined);
+  assert.throws(() => video.requireFrame(first.frame.frame_id, 3), { code: "UI_FRAME_STALE" });
+  await assert.rejects(observe({ frame_mode: "latest", refs: true }), { code: "INVALID_INPUT" });
+  picture.seq = 2;
+  await assert.rejects(observe({ frame_mode: "latest" }), { code: "UI_FRAME_STALE" });
+  Object.assign(picture, { seq: 4, width: 360, height: 180 });
+  await assert.rejects(observe({ frame_mode: "latest" }), { code: "UI_FRAME_STALE" });
+  video.failure = Object.assign(new Error("decoder stopped"), { code: "UI_VIDEO_LOST" });
+  await assert.rejects(observe({ frame_mode: "latest" }), { code: "UI_VIDEO_LOST" });
+});
+
+test("a first viewer tap survives a redraw only for a stable, verified button on the sampled frame", async () => {
+  const signal = AbortSignal.timeout(5000), meta = { pts: 1600, at: Date.now() };
+  const root = { i: 0, bundle: "demo", window: "primary", type: "root", focused: true, visible: true };
+  const button = { ...root, i: 1, focused: false, clickable: true, type: "Button", key: "go", text: "Go",
+    rect: { x1: 12, y1: 8, x2: 100, y2: 36 } };
+  const view = { drawn: 4, latest: 4, dimensions: { width: 180, height: 360 }, metadata: () => meta };
+  const target = { read: async () => [root, button] };
+  const claim = { target, run: fn => fn(), verify: async () => 2000 };
+  const video = Object.assign(Object.create(LiveVideo.prototype), { claim, view });
+  const baseline = await video.viewerBaseline(signal);
+  assert.equal(baseline.seq, 4);
+  video.binding = { ...baseline, id: "discard-on-transfer", epoch: 3 };
+  assert.equal(video.viewerEvidence(2), undefined);
+  const evidence = video.viewerEvidence(3);
+  assert.deepEqual(evidence, baseline);
+  video.binding = undefined;
+  target.read = assert.fail;
+  assert.equal(await video.viewerBaseline(signal, evidence), evidence, "no redundant dump for the same image");
+  assert.throws(() => video.requireFrame("discard-on-transfer", 4), { code: "UI_FRAME_STALE" });
+  view.latest = view.drawn = 5;
+  target.read = async () => [root, { ...button, text: "Different" }];
+  const changed = await video.viewerBaseline(signal, evidence);
+  assert.equal(changed.seq, 5);
+  assert.notEqual(changed.signature, evidence.signature);
+  const bind = (page, step = { op: "click", x: 12, y: 10 }) => {
+    view.latest = view.drawn = 4;
+    return video.bindViewer(4, 1, signal, 2, 0, step, page);
+  };
+  const redraw = nodes => async () => { view.latest = view.drawn = 5; return nodes; };
+  target.read = redraw([root, button]);
+  const named = await bind(baseline);
+  assert.equal(named.id, undefined);
+  assert.deepEqual(named.step, { op: "click", selector: { key: "go", bundle: "demo", type: "Button", state: "actionable" } });
+  const stale = e => e.code === "UI_FRAME_STALE" && e.details.action_sent === false;
+  assert.equal(await video.verifyInput(signal, 1, undefined, 4), 2000);
+  await assert.rejects(bind(undefined), stale);
+  await assert.rejects(bind({ ...baseline, seq: 3 }), stale);
+  await assert.rejects(bind(baseline, { op: "long_click", x: 12, y: 10 }), stale);
+  for (const change of [{ text: "Other" }, { window: "popup" }, { rect: { ...button.rect, x1: 16 } },
+    { type: "Image", key: "" }, { covered_by: { extent: "center" } }]) {
+    target.read = redraw([root, { ...button, ...change }]);
+    await assert.rejects(bind(baseline), stale);
+  }
+  view.latest = view.drawn = 4;
+  assert.equal(await video.viewerBaseline(signal), undefined, "redraw during takeover cannot seed a signature");
+  target.read = async () => { view.metadata = () => undefined; return [root, button]; };
+  await assert.rejects(bind(baseline), stale, "decoder lost its reference during the tree read");
+  view.metadata = () => meta;
+  claim.verify = async () => { view.metadata = () => undefined; return 2100; };
+  await assert.rejects(video.verifyInput(signal, 1, undefined, 4), stale,
+    "a named button cannot authorize input across decoder loss during the final device check");
+});
 
 test("concurrent callers share creation and a busy pool has a hard resource bound", async () => {
   const pool = new SessionPool(1), resources = [];
@@ -262,10 +396,14 @@ test("a delayed video packet invalidates old bindings and a slow decoder needs a
   assert.equal(view.metadata(1).pts, 50);
   send(1, 25);
   assert.equal(view.stats.stale_packets, 1);
+  assert.equal(view.stats.key_requests, 1);
+  assert.equal(view.stats.key_replies, 0);
   assert.equal(view.metadata(1), undefined);
   send(1, 60);
   send(5, 80);
   assert.equal((await messages.next()).value[0].readUInt32BE(), 3);
+  assert.equal(view.stats.key_replies, 1);
+  assert.equal(view.stats.last_key_reply, 0);
   for (let i = 1; i <= 150; i++) send(1, 80 + i);
   assert.ok(view.stats.dropped > 0);
   assert.ok(view.stats.max_queue_bytes <= 2 * 1024 * 1024);

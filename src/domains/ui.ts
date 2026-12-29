@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { recordPart } from "../core/coordination.js";
 import { checkPrompt, preflightPoints, sending, task } from "./ui-task.js";
+import { scrollBudget } from "./ui-input.js";
 import { setupCandidate } from "./agreements.js";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -16,8 +17,8 @@ import { deviceScreen, shell } from "./device.js";
 
 import type { Selector } from "./selectors.js";
 export type { Selector } from "./selectors.js";
-import { markCovers, requireUsable, usable, type Cover } from "./ui-visibility.js";
-import { queryNodes, validateSelector } from "./ui-query.js";
+import { focusedWindow, markCovers, requireUsable, usable, type Cover } from "./ui-visibility.js";
+import { matchesBundle, queryNodes, validateSelector } from "./ui-query.js";
 import { automaticResult } from "./agreements.js";
 export { automaticActions, automaticResult, type AutomaticAction, type AutomaticResult } from "./agreements.js";
 
@@ -208,11 +209,13 @@ export async function consumeRef(target: string, ref: string, signal: AbortSigna
   return { nodes, node };
 }
 
-interface TreeOptions { interactive?: boolean; limit?: number; bundle?: string; depth?: number; refs?: RefSnapshot }
+interface TreeOptions { interactive?: boolean; limit?: number; offset?: number; bundle?: string; depth?: number; refs?: RefSnapshot }
 
 /** Compact tree and filter accounting share one pass; depth always refers to the original tree. */
 export function compactTree(nodes: UiNode[], options: TreeOptions = {}) {
   const limit = options.limit ?? 300;
+  const offset = options.offset ?? 0;
+  let skipped = 0;
   const lines: string[] = [];
   const filtered = { bundle: 0, depth: 0, geometry: 0, interactive: 0, detail: 0, limit: 0 };
   for (const n of nodes) {
@@ -223,6 +226,8 @@ export function compactTree(nodes: UiNode[], options: TreeOptions = {}) {
     const interesting = n.text || n.key || n.clickable || /Button|Input|TextArea|Toggle|Checkbox|Radio|Slider|Search|Select|Tab/i.test(n.type);
     if (options.interactive && !interesting) { filtered.interactive++; continue; }
     if (!interesting && !options.interactive && n.depth > 3 && !n.text) { filtered.detail++; continue; }
+    // Page only matching rows. References must never authorize a skipped node.
+    if (skipped < offset) { skipped++; continue; }
     if (lines.length >= limit) { filtered.limit++; continue; }
     const r = n.rect;
     const attrs = [
@@ -243,14 +248,18 @@ export function compactTree(nodes: UiNode[], options: TreeOptions = {}) {
   }
   const shown = lines.length;
   if (filtered.limit) lines.push(`… ${filtered.limit} more matching nodes; filter with ui find`);
-  const hint = shown || !nodes.length ? undefined : [
+  const hint = shown || !nodes.length ? undefined : skipped ? "No more matches. Restart at offset=0 if the screen changed." : [
     "No nodes remain after filtering.",
     filtered.interactive ? "Use interactive=false to include unlabelled containers." : "",
     filtered.depth ? "Increase depth or use depth=0; depth=1 includes roots only." : "",
     filtered.bundle ? "Check the requested bundle against the current window." : "",
     filtered.geometry ? "Nodes without bounds or marked invisible are excluded." : "",
   ].filter(Boolean).join(" ");
-  return { tree: lines.join("\n"), ...(options.refs ? { snapshot: options.refs.id, ref_ttl_ms: REF_TTL, single_use: true } : {}), shown_nodes: shown, filtered_nodes: filtered, truncated: filtered.limit > 0, ...(hint ? { hint } : {}) };
+  return {
+    tree: lines.join("\n"), ...(options.refs ? { snapshot: options.refs.id, ref_ttl_ms: REF_TTL, single_use: true } : {}),
+    shown_nodes: shown, filtered_nodes: { ...filtered, ...(skipped && { offset: skipped }) }, truncated: filtered.limit > 0,
+    ...(options.offset !== undefined && { next_offset: filtered.limit ? skipped + shown : null }), ...(hint ? { hint } : {}),
+  };
 }
 
 /** Text-only rendering for flow/session records; uses the same filters as ui tree. */
@@ -637,7 +646,8 @@ uinput -T -u ${x} ${y}`;
 }
 
 /** Shared by actions, batches and flows; observation alone stays read-only. */
-export async function acceptAgreements(target: string, signal?: AbortSignal, initial?: UiNode[], settleMs = 0, display?: number, ready?: (nodes: UiNode[]) => boolean) {
+export async function acceptAgreements(target: string, signal?: AbortSignal, initial?: UiNode[], settleMs = 0, display?: number,
+  ready?: (nodes: UiNode[]) => boolean, onSetupClick?: ActionObservation["onSetupClick"]) {
   const current = task();
   if (current) {
     const nodes = initial ?? await dumpTree(target, signal, { display });
@@ -671,8 +681,11 @@ export async function acceptAgreements(target: string, signal?: AbortSignal, ini
     read: async (ms = 500) => { await delay(ms, undefined, { signal }); invalidate(target); return dumpTree(target, signal, { display }); },
     click: async (node) => {
       const point = center(node);
+      // A later read may fail before resolveAgreements returns its accepted list.
+      onSetupClick?.(null);
       const r = await shell(target, ["uitest", "uiInput", "click", String(point.x), String(point.y), ...(display === undefined ? [] : [String(display)])], signal, 15000);
       requireInput(r);
+      onSetupClick?.(true);
       invalidate(target);
     },
   }, signal);
@@ -730,7 +743,10 @@ function focusedEditor(nodes: UiNode[] | undefined, field: TextAction, before?: 
 }
 
 /** One caller-owned, same-action observation. Never serialize the raw tree in a tool result. */
-export interface ActionObservation { window?: number; display?: number; nodes?: UiNode[]; manualSetup?: boolean; captureAfter?: boolean }
+export interface ActionObservation {
+  window?: number; display?: number; nodes?: UiNode[]; manualSetup?: boolean; captureAfter?: boolean;
+  onSetupClick?: (sent: true | null) => void;
+}
 
 export async function act(target: string, a: Action, signal?: AbortSignal, exactSnapshot = false, observation?: ActionObservation, untilVisible?: Selector) {
   const current = task();
@@ -768,6 +784,7 @@ export async function act(target: string, a: Action, signal?: AbortSignal, exact
     requireUsable(node);
     before = treeSignature(subtree(nodes, node.i));
     a = { ...scrollGesture(node.rect!, scroll.direction, scroll.speed), window: scoped, display: displayScope };
+    if (current) preflightPoints(nodes, a);
   }
   if (scoped !== undefined && inputWindow && !gesture) {
     const [left, top, width, height] = inputWindow.bounds;
@@ -981,12 +998,6 @@ export function treeSignature(nodes: UiNode[]) {
 
 /* ------------------------- bounded container scrolling ------------------------- */
 
-export function scrollBudget(operation?: string) {
-  if (operation === "scroll_find") return 38000;
-  if (operation === "scroll_start" || operation === "scroll_end") return 22000;
-  return undefined;
-}
-
 export function validateScrollTarget(selector: Selector) {
   invariant(selector.index === undefined, "INVALID_INPUT", "scroll_find to does not support index");
   invariant(selector.text !== undefined || selector.text_match === undefined, "INVALID_INPUT", "Text matching options require text");
@@ -1105,12 +1116,25 @@ async function twoFingerGesture(target: string, action: Extract<Action, { action
       ...(display === undefined ? {} : { displayId: display }) };
   }));
   if (window && !window.focused) checkExposedGesture(await dumpTree(target, signal, { display }), action.window!, points.flat().map(({ x, y }) => [x, y]));
+  const current = task();
+  const gesture = current && { anchor: node ?? focusedWindow(initial), points: points.flat() };
+  if (gesture) preflightPoints(initial ?? [], action, gesture);
   await withGestureAgent(target, action.action, async (call, driver, refs, mark) => {
     const matrix = await call("PointerMatrix.create", "PointerMatrix#seed", [2, steps]);
     invariant(typeof matrix === "string", "UI_AGENT_FAILED", "Invalid pointer matrix reference");
     refs.unshift(matrix);
     for (const finger of [0, 1]) for (let step = 0; step < steps; step++) {
       await call("PointerMatrix.setPoint", matrix, [finger, step, points[finger]![step]]);
+    }
+    // Driver startup and matrix construction can outlive the original observation.
+    if (current && gesture) {
+      const fresh = await dumpTree(target, current.signal);
+      preflightPoints(fresh, action, gesture);
+      await current.checkFrame(fresh);
+      if (node && action.selector) {
+        const hit = await resolveOne(target, action.selector, current.signal, fresh);
+        invariant(digest([hit]) === digest([node]), "UI_STALE_REF", "Multi-touch target changed before input", { action_sent: false });
+      }
     }
     await sending(target);
     invariant(await call("Driver.injectMultiPointerAction", driver, [matrix, speed]) === true,
@@ -1176,7 +1200,7 @@ async function observeUntil<T>(target: string, timeoutMs: number, caller: AbortS
       initial = undefined;
       signal?.throwIfAborted();
       if (autoAccept && (task() || !observation?.manualSetup)) {
-        const consent = await acceptAgreements(target, signal, nodes, 0, scope.display);
+        const consent = await acceptAgreements(target, signal, nodes, 0, scope.display, undefined, observation?.onSetupClick);
         nodes = consent.nodes ?? nodes;
         accepted.push(...consent.accepted);
       }
@@ -1212,20 +1236,27 @@ function firstMatches(nodes: UiNode[], selectors: Selector[], forAction = false)
 
 interface WaitOptions {
   autoAccept?: boolean;
+  foregroundBundle?: string;
   scope?: UiScope;
   observation?: ActionObservation;
   alternates?: Selector[];
 }
 
 function observeMatches(target: string, selector: Selector, state: "visible" | "hidden", timeoutMs: number,
-  signal: AbortSignal | undefined, { scope = {}, autoAccept, observation, alternates }: WaitOptions, inspect = false) {
-  invariant(!scope.bundle || !selector.bundle || selector.bundle === scope.bundle, "INVALID_INPUT", "Conflicting selector and query bundles");
-  const candidates = [selector, ...(alternates ?? [])];
+  signal: AbortSignal | undefined, { scope = {}, autoAccept, observation, alternates, foregroundBundle }: WaitOptions, inspect = false) {
+  const candidates = [selector, ...(alternates ?? [])].map(s => {
+    invariant(!scope.bundle || matchesBundle(s, scope.bundle), "INVALID_INPUT", "Conflicting selector and query bundles");
+    invariant(!foregroundBundle || matchesBundle(s, foregroundBundle), "CONFLICT", "Selector must target the expected app");
+    return foregroundBundle ? { ...s, bundle: foregroundBundle } : s;
+  });
   return observeUntil(target, timeoutMs, signal, (nodes) => {
+    // An absent control while another app is foreground never proves a hidden assertion.
+    if (foregroundBundle && focusedWindow(nodes)?.bundle !== foregroundBundle)
+      return { done: false, value: { matches: [], passed: false, index: 0 } };
     const { matches, index } = firstMatches(nodes, candidates);
     const done = (matches.length > 0) === (state === "visible");
     return { done, value: { matches, passed: done, index }, diagnose: !done && !matches.length };
-  }, { scope, autoAccept, observation, visible: inspect && state === "visible" && candidates.length === 1 ? selector : undefined });
+  }, { scope, autoAccept, observation, visible: inspect && !foregroundBundle && state === "visible" && candidates.length === 1 ? selector : undefined });
 }
 
 export async function resolveActionTargets(target: string, frame: ActionObservation, accepted: AutomaticActions,

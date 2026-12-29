@@ -1,6 +1,6 @@
 ---
 name: hmos-arkui-develop-skill
-description: 编写或修改鸿蒙 ArkTS 与 ArkUI 页面、组件、布局和状态，核对 SDK 签名、修复编译错误、迁移 TypeScript 或在本地检查多页面适配。运行时闪退用 hmos-runtime-fix-skill。
+description: 编写或修改鸿蒙 ArkTS 与 ArkUI 页面、组件、布局和状态，查 SDK 签名、修复编译错误、迁移 TypeScript，预览多页面多主题或改码后重放。运行时闪退用 hmos-runtime-fix-skill。
 ---
 
 # ArkTS 与 ArkUI 开发
@@ -16,9 +16,11 @@ description: 编写或修改鸿蒙 ArkTS 与 ArkUI 页面、组件、布局和�
 
 - 独立 `@Preview` 组件改传 `component={source:"components/Card",name:"CardPreview"}`，同文件不能有 `@Entry`。优先用工程样例。仅在容器声明 `previewData: string` 并校验 JSON 时传临时 `data`，不放敏感数据。
 - 单页连续调整用 `session=open`，同一实例、工程和产品下用 `session_id` 继续。未改码用 `session=continue` 和 `preview_steps`。改码后直接 `session=refresh images=overview`，对照前后画面并换用返回的新 ID。刷新重编并重放累计成功的点击、尺寸调整，最多 10 步，不恢复内存。结束用 `session=close` 和最新 ID。
-- 点击唯一可见、启用且默认命中区的 Button 优先用 `{op:"tap",id:"save"}` 对应 `.id("save")`，重放时重新定位。坐标点击只用于明确的固定点。核对 `frames[].layout` 的 `geometry_count`、`review`、`unverified` 并看图。预览默认保存末帧和异常帧。用 `job read` 加 `artifact_id` 和 `crop` 放大细节，无需重编。
-- 改公共组件后要检查受影响的注册页面，用 `project action=verify files=[...]`，看 `result.verdict` 和 `result.coverage`。只检查源码用 `code action=check files=[...]`。仅构建用 `project action=build`。需验证设备交互或系统能力用 `run action=build_run` 复现。构建和部署已含改动文件预检，无需重复。按需选用，预览不能证明业务结果。
-- 真机交互用 `ui act smart=auto`，把 `.id("save")` 写成 `selector:{key:"save"}`，等待 `state=actionable` 后点击。核对 `after.states` 里的焦点、启用或选中变化，再用 `assert` 验证目标。无标签入口按 `hmos-ui-verification` 取图。
+- 点击唯一可见、启用且默认命中区的 Button 优先用 `{op:"tap",id:"save"}` 对应 `.id("save")`，重放时重新定位。坐标点击只用于明确的固定点。核对 `frames[].layout` 的 `geometry_count`、`review`、`unverified` 并看图。预览默认保存末帧和异常帧。先看随回执返回的图片，相同 `gallery.image` 和 `tile` 代表同一份图像数据。只在需要时用 `job read artifact_ids=[...]` 每批读取最多 12 张未展示的帧，通常无需 `job_id`，指定后会核对所有制品归属。用 `job read` 加 `artifact_id` 和 `crop` 放大细节，无需重编。
+- 改公共组件后要检查受影响的注册页面，用 `project action=verify files=[...]`，看 `result.verdict` 和 `result.coverage`。只检查源码用 `code action=check files=[...]`。仅构建用 `project action=build`。确认需装新版本才用 `run action=build_run`。构建和部署已含改动文件预检，无需重复。按需选用，预览不能证明业务结果。
+- 真机连续交互用一次 `ui act smart=auto`，传 `steps` 和最终 `assert`。预览的 `tap` 和 `id` 在真机换成 `op=click` 和 `selector:{key:"save",state:"actionable"}`。每步等目标，不加固定延时。断言选结果页独有控件，核对 `after.states` 和 `effect_verified`。逐页布局加 `checkpoints`，看图操作按 `hmos-ui-verification`。
+
+- 构建、预览或验收仍在运行，用原 `job_id` 调 `job wait wait=45000`。核对预览的 `complete`、`failures` 和实得帧，部分场景失败时只处理缺口。
 
 ## 查 API 和编译约束
 

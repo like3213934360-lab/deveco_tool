@@ -2,8 +2,9 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { crc32 } from "node:zlib";
 import { invariant, ToolError } from "../core/errors.js";
-import { atomicWrite, clip, isFile, JsonObjectBoundary, readJson5 } from "../core/files.js";
+import { atomicWrite, clip, fileSha256, isFile, JsonObjectBoundary, readJson5 } from "../core/files.js";
 import { run } from "../core/proc.js";
 import { toolchain, toolCommand } from "../core/toolchain.js";
 import { credentials, serviceBase, teams } from "./auth.js";
@@ -415,19 +416,85 @@ export function signedProfile(p7b: Buffer) {
   return { payload, summary };
 }
 
-export async function verifyPackage(file: string, signal?: AbortSignal) {
+/** Read the actual Stage manifest. A filename or signing profile alone cannot identify the payload. */
+async function packageBundle(file: string, signal?: AbortSignal) {
+  const { openPromise } = await import("yauzl");
+  const zip = await openPromise(file, { lazyEntries: true, autoClose: false });
+  let bundle: string | undefined;
+  try {
+    for await (const entry of zip.eachEntry()) {
+      signal?.throwIfAborted();
+      if (entry.fileName !== "module.json") continue;
+      invariant(!bundle && entry.uncompressedSize > 0 && entry.uncompressedSize <= 8 * 1024 * 1024,
+        "SIGN_MATERIAL_INVALID", "Duplicate or invalid package manifest");
+      const parts: Buffer[] = [];
+      for await (const part of await zip.openReadStreamPromise(entry)) parts.push(part);
+      const bytes = Buffer.concat(parts);
+      invariant(bytes.length === entry.uncompressedSize && crc32(bytes) === entry.crc32,
+        "SIGN_MATERIAL_INVALID", "Corrupt package manifest");
+      try { bundle = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes))?.app?.bundleName; }
+      catch { throw new ToolError("SIGN_MATERIAL_INVALID", "Invalid package manifest JSON"); }
+      invariant(typeof bundle === "string" && bundle, "SIGN_MATERIAL_INVALID", "Package manifest has no app.bundleName");
+    }
+    return bundle;
+  } finally { zip.close(); }
+}
+
+type VerifyOptions = { target?: string; bundle?: string };
+async function profileChecks(profile: ReturnType<typeof signedProfile>, bundle: string | undefined, expected: VerifyOptions, signal?: AbortSignal) {
+  const summary = profile?.summary;
+  const match = (value: unknown) => !bundle || typeof value !== "string" || !value || value.includes("*")
+    ? "unknown" : value === bundle ? "match" : "mismatch";
+  const validity = summary?.expired ? "expired" : summary?.valid_from && Date.parse(summary.valid_from) > Date.now()
+    ? "not_yet_valid" : summary?.valid_from && summary.expires ? "valid" : "unknown";
+  const membership = async () => {
+    if (summary?.type === "release") return "not_applicable";
+    const debug = profile?.payload["debug-info"], ids = debug?.["device-ids"];
+    if (summary?.type !== "debug" || !Array.isArray(ids) || !ids.length ||
+        !ids.every(id => typeof id === "string" && /^[0-9a-f]{64}$/i.test(id)) ||
+        debug["device-id-type"] !== undefined && !/^udid$/i.test(debug["device-id-type"])) return "unknown";
+    const { resolveTarget } = await import("./device.js");
+    const { udid } = await signingDevice(await resolveTarget(expected.target, signal), signal);
+    return ids.some(id => id.toUpperCase() === udid) ? "listed" : "not_listed";
+  };
+  return { package_bundle: bundle, profile_bundle: match(summary?.bundle), profile_validity: validity,
+    ...(expected.bundle && { expected_bundle: match(expected.bundle) }),
+    ...(expected.target && { debug_device: await membership() }),
+    device_trust: "not_verified" };
+}
+
+export async function verifyPackage(file: string, signal?: AbortSignal, expected: VerifyOptions = {}) {
   const input = path.resolve(file);
   invariant(fs.existsSync(input), "NOT_FOUND", `${input} does not exist`);
+  const digest = expected.target || expected.bundle ? await fileSha256(input) : undefined;
+  const assertUnchanged = async () => {
+    signal?.throwIfAborted();
+    const current = await fileSha256(input);
+    signal?.throwIfAborted();
+    invariant(current === digest, "CONFLICT", "Package changed during signature verification");
+  };
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "deveco-verify-"));
   try {
     const result = await run(toolCommand("signer", ["verify-app", "-inFile", input, "-outCertChain", path.join(dir, "chain.cer"), "-outProfile", path.join(dir, "profile.p7b")]), { signal, timeoutMs: 120000, allowFailure: true });
-    const text = result.stdout + result.stderr;
-    const verified = result.code === 0 && /verify-app success/i.test(text) && !/\bERROR\b/.test(text);
+    const text = result.stdout + "\n" + result.stderr;
+    invariant(!result.truncated, "EVIDENCE_MISSING", "Incomplete SDK signature verification output");
+    const unsigned = /\b(?:not signed|unsigned package|no signature|signature not found)\b/i.test(text);
+    const verified = !unsigned && result.code === 0 && /verify-app success/i.test(text) && !/\b(?:ERROR|FAILED)\b/i.test(text);
     // Not signed / tampered is an answer, not a tool failure.
-    if (!verified) return { verified: false, reason: text.split("\n").filter((l) => /ERROR/.test(l)).map((l) => l.replace(/^.*ERROR\s*-\s*/, "").trim()).filter(Boolean).slice(0, 3).join("; ") || clip(text, 300) };
+    if (!verified) {
+      if (digest) await assertUnchanged();
+      return { verified: false, reason: unsigned ? "SDK verify-app reported a missing signature"
+        : "SDK verify-app did not confirm the signature", exit_code: result.code };
+    }
     const profileFile = path.join(dir, "profile.p7b");
     const certs = fs.existsSync(path.join(dir, "chain.cer")) ? fs.readFileSync(path.join(dir, "chain.cer"), "utf8").match(/-----BEGIN CERTIFICATE-----/g)?.length : undefined;
-    return { verified: true, certificate_chain: certs, profile: fs.existsSync(profileFile) ? signedProfile(fs.readFileSync(profileFile))?.summary : undefined };
+    const profile = fs.existsSync(profileFile) ? signedProfile(fs.readFileSync(profileFile)) : undefined;
+    let checks;
+    if (digest) {
+      try { checks = await profileChecks(profile, await packageBundle(input, signal), expected, signal); }
+      finally { await assertUnchanged(); }
+    }
+    return { verified: true, certificate_chain: certs, profile: profile?.summary, ...(checks && { checks, sha256: digest }) };
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

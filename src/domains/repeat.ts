@@ -1,68 +1,73 @@
-import type { Selector } from "./ui.js";
 import type { ExecutedStep } from "./uibatch.js";
+import type { BatchStep } from "./ui-input.js";
 
-/*
- * Repeated-path detection. The opencode session walked "工具 -> 动态锁屏 -> 雨雾悬停" by hand after each
- * of five deploys (3-6 model round trips each). Per device we remember the selector taps made since
- * the app was last launched; when a run starts with the same 2+ taps as an earlier run, the act
- * result suggests saving the path once (save_flow) and passing run then_flow next time.
- * In memory only: it is a hint, never state anything depends on.
- */
-
-interface History { runs: string[][]; current: string[]; suggested: Set<string> }
+/** Small, in-memory suggestions only. A reusable prefix must start at a known launch.
+ * Never learn input values, skip intervening actions or join taps across apps. */
+interface History { bundle: string; runs: string[][]; current?: string[]; suggestions: Set<string>; singles: number; suggestedFrame?: boolean }
 const histories = new Map<string, History>();
-const MAX_RUNS = 5, MAX_TAPS = 30;
+const MAX_RUNS = 5, MAX_STEPS = 30;
 
-/** Every selector field, so the suggested steps select exactly what was tapped. */
-const tapKey = (s: Selector) => JSON.stringify(Object.fromEntries(Object.entries(s).filter(([, v]) => v !== undefined).sort(([a], [b]) => a.localeCompare(b))));
-const fromKey = (k: string) => JSON.parse(k) as Selector;
-function get(target: string) {
+function history(target: string, bundle: string) {
   let h = histories.get(target);
-  if (!h) histories.set(target, (h = { runs: [], current: [], suggested: new Set() }));
+  if (!h || h.bundle !== bundle) {
+    if (!h && histories.size >= 32) histories.delete(histories.keys().next().value!);
+    h = { bundle, runs: [], suggestions: new Set(), singles: 0 };
+    histories.set(target, h);
+  }
   return h;
 }
 
-/** The app was (re)launched on this device: the taps so far become a finished run. */
-export function noteLaunch(target: string) {
-  const h = get(target);
-  if (h.current.length) h.runs = [...h.runs, h.current].slice(-MAX_RUNS);
+/** Coach legacy callers once, even on a warm screen where a replay path is unknown.
+ * Count successful calls only. Never store their parameters or suggest replaying them. */
+export function batchAdvice(target: string, bundle: string | undefined, steps: Pick<BatchStep, "op" | "selector" | "idle_ms" | "x">[]) {
+  if (!bundle) return;
+  const timed = steps.some(s => s.op === "wait" && !s.selector && s.idle_ms === undefined);
+  if (timed && steps.some(s => (s.op === "click" || s.op === "swipe") && !s.selector && s.x !== undefined)) {
+    const h = history(target, bundle);
+    if (h.suggestedFrame) return;
+    h.suggestedFrame = true;
+    return "If the next target needs an image, use ui observe smart=frame, then ui act smart=frame with its session_id and frame_id for ONE gesture in image pixels. Keep manual_setup on act only if set. Never reuse old coordinates. Stop the session when done.";
+  }
+  if (!steps.some(s => s.op === "click" && s.selector)) return;
+  if (!timed && steps.length !== 1) return;
+  const h = history(target, bundle);
+  if (h.singles >= 2) return;
+  h.singles = timed ? 2 : h.singles + 1;
+  if (h.singles === 2) return "For the next known steps use one ui act smart=auto steps + assert on a distinct destination. Use selector waits instead of sleeps. For intermediate pictures add checkpoints (0-based) and screenshots=all. Keep manual_setup if set. Do not repeat completed steps.";
+}
+
+export function noteLaunch(target: string, bundle: string) {
+  const h = history(target, bundle);
+  if (h.current?.length) h.runs = [...h.runs, h.current].slice(-MAX_RUNS);
   h.current = [];
 }
 
-/**
- * Record selector taps (coordinate taps are not reusable and break the sequence). Returns the
- * repeated opening path when the current run so far equals the start of an earlier run, 2+ taps
- * long, and it was not suggested before.
- */
-export function noteTaps(target: string, taps: (Selector | undefined)[]): Selector[] | undefined {
-  const h = get(target);
-  for (const s of taps) {
-    if (!s) { h.current = []; continue; } // a coordinate tap: what follows is not a reusable path from launch
-    if (h.current.length < MAX_TAPS) h.current.push(tapKey(s));
+export function breakPath(target: string) {
+  const h = histories.get(target);
+  if (h) h.current = undefined;
+}
+
+export function repeatHint(target: string, bundle: string | undefined, executed: ExecutedStep[]) {
+  const h = histories.get(target);
+  if (!h?.current) return;
+  if (bundle !== h.bundle || !executed.length || h.current.length + executed.length > MAX_STEPS) return breakPath(target);
+  for (const { action, selector, timeoutMs } of executed) {
+    if (!selector || selector.bundle && selector.bundle !== bundle || !["click", "wait"].includes(action.action)) return breakPath(target);
+    const ordered = Object.fromEntries(Object.entries(selector).sort(([a], [b]) => a.localeCompare(b)));
+    const key = JSON.stringify({ op: action.action, selector: ordered, timeout_ms: timeoutMs });
+    if (key.length > 1500) return breakPath(target);
+    h.current.push(key);
   }
-  if (h.current.length < 2) return undefined;
   const now = h.current;
-  const repeated = h.runs.some((run) => run.length >= now.length && now.every((k, i) => run[i] === k));
+  if (now.length < 2 || !h.runs.some(run => now.every((k, i) => run[i] === k))) return;
+  const steps = now.map(k => JSON.parse(k) as BatchStep);
+  if (steps.filter(s => s.op === "click").length < 2) return;
   const id = now.join("\u0000");
-  if (!repeated || h.suggested.has(id)) return undefined;
-  h.suggested.add(id);
-  return now.map(fromKey);
-}
-
-export function repeatSuggestion(path: Selector[]) {
+  if (h.suggestions.has(id)) return;
+  if (h.suggestions.size >= MAX_STEPS) h.suggestions.delete(h.suggestions.values().next().value!);
+  h.suggestions.add(id);
   return {
-    note: `You walked this ${path.length}-tap path after an earlier launch too. Save it once (from the launch screen) and let every deploy land here: ui act steps=[...] assert=... save_flow={project,id}, then run build_run then_flow=<id>.`,
-    steps: path.map((selector) => ({ op: "click", selector })),
+    note: "Repeated path. Do not repeat it now. From the next matching launch, use ui act smart=auto with these steps, a destination-specific assert and save_flow={project,id}. Review before reusing with then_flow.",
+    steps,
   };
-}
-
-/**
- * Repeated-path hint: selector clicks extend the current path; any other action that moves through
- * the UI (coordinate taps, gestures, keys) breaks it. Text input and waits do not.
- */
-export function repeatHint(target: string, executed: ExecutedStep[]) {
-  const taps = executed.flatMap(({ action, selector }) =>
-    action.action === "click" ? [selector] : ["input", "clear_text", "type", "wait"].includes(action.action) ? [] : [undefined]);
-  const path = noteTaps(target, taps);
-  return path ? repeatSuggestion(path) : undefined;
 }

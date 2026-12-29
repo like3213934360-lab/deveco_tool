@@ -34,6 +34,8 @@ for (const profile of ["focused", "full"]) test(profile + " discovery exposes ev
   assert.equal(ui.properties.selector.properties.exact, undefined);
   assert.ok(ui.properties.selector.properties.text_match.enum.includes("exact"));
   assert.deepEqual(ui.properties.smart.enum, ["auto", "frame"]);
+  assert.equal(ui.properties.duration_ms.maximum, 60000);
+  assert.equal(ui.properties.steps.items.properties.duration_ms.maximum, 30000);
   assert.ok(ui.properties.session_op.enum.includes("stop"));
   assert.equal(ui.properties.grant.additionalProperties, false);
   assert.deepEqual(ui.properties.grant.properties.scope.enum, ["once", "while_using", "always"]);
@@ -71,6 +73,67 @@ for (const profile of ["focused", "full"]) test(profile + " discovery exposes ev
         assert.equal(fields.selector.$ref, "#/$defs/Selector");
         assert.equal(fields.steps.items.properties.selector.$ref, fields.selector.$ref);
         assert.equal(detailed.properties.selector.properties.text.type, "string");
+        assert.deepEqual(schema.oneOf, [{ required:["op"] }, { required:["steps"] }]);
+        assert.deepEqual(fields.assert.oneOf, [{ required:["visible"] }, { required:["hidden"] }]);
+        assert.deepEqual(schema.if, { required: ["smart"] });
+        assert.deepEqual(schema.then.not.anyOf.map(rule => rule.required[0]), ["wait", "request_key", "diff", "verify_change"]);
+        assert.match(fields.wait.description, /Omit on smart act and steps/);
+        assert.match(fields.verify_change.description, /Legacy single act/);
+        assert.match(fields.steps.items.properties.direction.description, /up reveals later rows.*down searches later rows/);
+        assert.match(fields.scroll_offset.description, /scroll_find only/);
+        for (const props of [fields, fields.steps.items.properties]) {
+          assert.match(props.duration_ms.description, /long_click only.*swipe use speed/);
+          assert.equal(props.speed.minimum, 200);
+          assert.equal(props.speed.maximum, 40000);
+        }
+        const { smart, steps, checkpoints, screenshots, assert: goal } = hit.example;
+        assert.equal(smart, "auto");
+        assert.ok(!fields.bundle && goal.visible.bundle && steps.every(s => s.selector.bundle === goal.visible.bundle));
+        assert.ok(steps.filter(s => s.op === "click").length >= 2);
+        assert.ok(steps.some(s => s.op === "wait" && s.selector && !s.ms));
+        assert.ok(steps.every(s => s.selector.key !== goal.visible.key), "check a destination, not the entry");
+        assert.ok(checkpoints.length >= 2 && checkpoints.every(i => i >= 0 && i < steps.length));
+        assert.equal(screenshots, "all");
+        for (const key of ["wait", "request_key", "grant", "save_flow"]) assert.ok(!(key in hit.example), key);
+      }
+      if (id === "job.read") {
+        assert.ok(fields.job_id && !schema.required.includes("job_id"));
+        assert.deepEqual(schema.oneOf, [{ required: ["artifact_id"] }, { required: ["artifact_ids"] }]);
+        assert.equal(schema.if.properties.images.const, "changes");
+        assert.deepEqual(schema.then.properties.artifact_ids, { minItems: 2, maxItems: 2 });
+        assert.match(hit.note, /job_id.*same job/);
+      }
+      if (["ui.assert", "ui.tree", "ui.find"].includes(id)) {
+        assert.ok(fields.session_id && !fields.smart);
+        assert.deepEqual(schema.if, { required: ["session_id"] });
+        assert.deepEqual(schema.then.not.anyOf, [{ required: ["window"] }, { required: ["display"] }]);
+        if (id === "ui.tree") {
+          assert.deepEqual(schema.then.properties, { refs: { const: false }, all_windows: { const: false } });
+          assert.equal(schema.properties.offset.minimum, 0);
+        }
+        if (id === "ui.find") assert.deepEqual(schema.not, { required: ["selectors", "timeout_ms"] });
+      }
+      if (id === "ui.session") {
+        assert.ok(!schema.required.includes("session_id"));
+        assert.deepEqual(schema.anyOf, [{ required:["session_id"] },
+          { required:["session_op","target"], properties:{ session_op:{ const:"status" } } }]);
+        assert.equal(hit.example.session_op, "status");
+        assert.ok(hit.example.target && !hit.example.session_id);
+      }
+      if (id === "ui.observe") {
+        assert.equal(hit.example.smart, "frame");
+        assert.ok(!fields.manual_setup && !fields.grant);
+        assert.match(hit.note, /frame_mode=latest.*read_only/);
+      }
+      if (id === "job.wait") {
+        assert.ok(hit.example.wait >= 30000 && hit.example.wait <= detailed.properties.wait.maximum);
+        assert.match(hit.note, /same job_id.*status and result/);
+      }
+      if (id === "sign.verify") {
+        assert.equal(fields.target.type, "string");
+        assert.equal(fields.bundle.type, "string");
+        assert.ok(!hit.example.target, "offline verification stays offline");
+        assert.match(hit.note, /9568322.*target.*bundle.*cannot prove device trust/);
       }
       const keys = Object.keys(fields).filter(k => !["view","action"].includes(k));
       if (action) {
@@ -93,6 +156,39 @@ test("intent search distinguishes tasks and narrows nested operation enums", asy
     "流程体检":"ui_flow.check", "快速滑动掉帧":"ui.perf", "工程结构":"code.map", "谁调用这个函数":"code.query", "代码影响范围":"code.impact",
     "应用一次手动补丁":"run.patch", "移除手动热修复补丁":"run.reset_patch", "停止 hvigor 守护进程":"project.stop_daemon",
     "批量查找多个控件":"ui.find", "点击后检查两个控件":"ui.act",
+    "操作手机":"ui.act", "连续操作手机":"ui.act", "多步操作后检查是否可见":"ui.act",
+    "点设置，再点主题，确认深色选项出现":"ui.act", "依次打开三个页面，各留一张图":"ui.act",
+    "点搜索框填个北京再选第一个":"ui.act", "从首页到详情，每页截张图看看":"ui.act",
+    "几个按钮都没字，先看画面":"ui.observe", "等保存按钮出来就行":"ui.assert",
+    "列出这页的控件层级，别截图":"ui.tree", "给我截图和界面树":"ui.observe",
+    "点开设置后闪退":"diagnose.crash", "等页面加载好再点击按钮并检查结果":"ui.act",
+    "等待控件出现":"ui.assert", "查看截图和控件树":"ui.observe", "看图操作手机":"ui.observe",
+    "点开没有文字的图标":"ui.observe", "点击后出现权限弹窗":"ui.observe", "查看某个按钮能不能点":"ui.find",
+    "登录华为开发者账号":"auth.login", "查看已安装应用":"device.app", "只查看当前页面布局":"ui.layout",
+    "根据画面判断下一步":"ui.observe", "看图点击没文字的图标":"ui.observe", "查看手机动态画面":"ui.observe",
+    "只看权限弹窗，不要授权也不要点击":"ui.observe", "点击之后截图失败":"ui.observe",
+    "不要操作手机只看当前页面":"ui.observe", "查看会话状态":"ui.session", "结束投屏":"ui.session",
+    "退出这次投屏":"ui.session", "退出开发者账号":"auth.logout", "只查当前已安装应用，不要启动":"device.app",
+    "长按某个控件":"ui.act", "从工具栏滑到顶部":"ui.act", "双击按钮":"ui.act",
+    "在手机上输入内容并点登录":"ui.act", "滑动列表查找无文字图标":"ui.observe", "打开个人中心后返回首页":"ui.act",
+    "退出华为开发者登录":"auth.logout", "查一下设备上安装了哪些应用":"device.app",
+    "反复进入同一个页面":"ui_flow.list", "查找已经保存的导航路径":"ui_flow.list",
+    "查看已保存流程的步骤和断言":"ui_flow.show", "检查已有流程是否可以迁移":"ui_flow.check",
+    "工程里存了哪些路线":"ui_flow.list", "查看已保存流程中的登录步骤":"ui_flow.show",
+    "只查保存的路线是否可以重走":"ui_flow.check", "流程回放失败":"ui_flow.check",
+    "把存好的登录流程再跑一遍":"ui_flow.replay", "执行已存路线":"ui_flow.replay",
+    "再跑一次上次保存的构建":"project.build", "再跑一遍单元测试":"project.test",
+    "只编译不安装":"project.build", "打包后安装到真机":"run.build_run",
+    "编译出安装包就行":"project.build", "只打一个调试版的应用包":"project.build",
+    "走一遍注册流程，每走一步都截张图":"ui.act", "看当前界面结构就行":"ui.tree",
+    "把之前存的那套操作再跑一遍":"ui_flow.replay", "预览小屏和大屏效果":"project.preview",
+    "对比一下本地的 before.png 和 after.png":"ui.visual",
+    "项目编译失败，帮我看下错误":"diagnose.build", "等待编译任务完成后显示结果":"job.wait",
+    "登录开发者账号并配置工程路径":"auth.login",
+    "旧版流程不兼容":"ui_flow.check", "回放已保存操作":"ui_flow.replay", "结束路径录制":"ui_flow.stop",
+    "保存操作路径":"ui.act", "删除操作路径":"ui_flow.delete", "录制操作路径":"ui_flow.record",
+    "等待编译完成":"job.wait", "继续等原来的任务":"job.wait", "调试签名安装失败 9568322":"sign.verify",
+    "do not click, inspect the screen":"ui.observe", "multi-step phone interaction":"ui.act", "wait for a control":"ui.assert",
     "真机部署":"run.build_run", "堆快照":"device.profile", "内存泄漏":"device.memory", "compare scroll performance":"device.compare_perf",
     "查看 a_894de12580c0aa11":"job.read", "分析采样制品 a_894de12580c0aa11 的热点":"diagnose.stack",
     "调试会话采集3秒CPU样本":"code.debug", "cpu_profile":"code.debug", "cpu_session":"ui.act", "批量点击同时采样CPU":"ui.act",
@@ -131,6 +227,11 @@ test("intent search distinguishes tasks and narrows nested operation enums", asy
     else assert.deepEqual(matches[0].required, exact.inputSchema.required, query);
     assert.ok(matches.slice(1).every(m => !m.inputSchema && !m.example));
   }
+  for (const query of ["只编译不安装", "编译出安装包就行", "只生成安装包", "帮我打个包，别装到手机"]) {
+    const { matches } = await call("discover", { query, limit: 8 });
+    assert.equal(matches[0].id, "project.build", query);
+    assert.ok(!matches.some(m => m.id.startsWith("run.")), query);
+  }
   const brief = await call("discover", { query: "点击登录按钮" });
   assert.ok(brief.matches.every(hit => !hit.inputSchema));
   const full = await call("discover", { query: "点击登录按钮", detail: true });
@@ -140,6 +241,23 @@ test("intent search distinguishes tasks and narrows nested operation enums", asy
   for (const query of ["不要点击登录按钮", "不运行应用", "do not click"]) {
     assert.deepEqual((await call("discover", { query })).matches, [], query);
   }
+  for (const query of ["能不能回放旧流程", "流程回放失败", "重跑单元测试", "再跑一次上次保存的构建"]) {
+    const { matches } = await call("discover", { query, limit:8 });
+    assert.ok(matches.every(m => m.id !== "ui_flow.replay"), query);
+  }
+  for (const query of ["只看权限弹窗，不要授权", "只读检查旧版流程，不要回放或删除", "只看登录按钮是否可见，不要点击"]) {
+    const { matches } = await call("discover", { query, limit:8 });
+    assert.ok(matches.length, query);
+    assert.ok(!matches.some(m => /^(ui\.act|ui_flow\.(record|stop|delete|replay)|device\.scenario|auth\.login|run\..+)$/.test(m.id)), query);
+  }
+  for (const [query, skill] of Object.entries({
+    "连续操作手机":"hmos-ui-verification", "批量看图":"hmos-ui-verification",
+    "批量点击同时采样CPU":"hmos-performance", "调试会话采集3秒CPU样本":"hmos-performance",
+    "验证新项目的页面":"hmos-test-design", "调试签名安装失败 9568322":"deveco-mcp-workflow",
+    "点开设置后闪退":"hmos-runtime-fix-skill", "预览页面":"hmos-arkui-develop-skill", "页面还原":"hmos-design-to-arkui",
+  })) assert.equal((await call("discover", { query })).matches[0].skill, skill, query);
+  const phone = await call("discover", { query:"操作手机", limit:8 });
+  assert.ok(!phone.matches.some(m => ["ui_flow.record","ui_flow.stop","ui_flow.delete"].includes(m.id)));
   const design = await call("discover", { query:"我有一份本地 HTML 设计稿，要转换成鸿蒙 ArkUI，想知道该准备什么、如何保证视觉检查有效。" });
   assert.equal(design.matches[0].id, "project.export_page");
   assert.ok(design.matches.some(m => m.id === "ui.visual"));
@@ -148,12 +266,70 @@ test("intent search distinguishes tasks and narrows nested operation enums", asy
   assert.equal(displays.matches[0].example.all, true);
   const symbolize = await call("discover", { query:"diagnose.symbolize" });
   assert.match(symbolize.matches[0].inputSchema.properties.file.description, /ELF/);
+  const [app] = (await call("discover", { query:"device.app" })).matches;
+  assert.match(app.note, /foreground with target only.*applications\[\]\.bundle.*info with bundle/);
   const { matches } = await call("discover", { query:"device.profiler" });
   assert.deepEqual(matches[0].inputSchema.properties.operation.enum, ["info","status","clear_cache"]);
   const details = (await call("discover", { query:"code", detail:true, limit:2 })).matches;
   assert.equal(details.length, 2);
   assert.ok(details.every(hit => hit.inputSchema));
   assert.deepEqual((await call("discover", { query:"nothingmatchesthis" })).matches, []);
+});
+
+test("built-in navigation and deployment examples use the live argument contracts without dispatch", async t => {
+  const { tools, call } = await session(t);
+  const cases = [
+    ["hmos-ui-verification", "ui", ["act","observe"]],
+    ["deveco-mcp-workflow", "run", ["build_run"]],
+    ["hmos-arkui-develop-skill", "project", ["preview"]],
+  ];
+  for (const [name, tool, actions] of cases) {
+    const { content } = await call("skills", { action:"read", name });
+    const inputs = Array.from(content.matchAll(/```json\n([\s\S]*?)\n\s*```/g), m => JSON.parse(m[1]));
+    for (const action of actions) assert.ok(inputs.some(input => input.action === action), name + " " + action);
+    const { failures } = validateCalls(inputs.map(input => ({ tool, arguments:input })), tools);
+    assert.deepEqual(failures, [], name);
+    if (tool === "ui") {
+      const batch = inputs.find(i => i.action === "act");
+      assert.ok(batch.smart === "auto" && batch.assert.visible && batch.steps.length > 1 && batch.checkpoints.length > 1);
+      const observe = inputs.find(i => i.action === "observe");
+      assert.equal(observe.smart, "frame");
+      assert.match(content, /frame_mode=latest.*frame.read_only=true/);
+      assert.match(content, /session_op=stop/);
+    }
+    if (tool === "run") {
+      const run = inputs.find(i => i.action === "build_run");
+      assert.ok(run.smart === "auto" && run.then_flow && run.assert.visible);
+      assert.match(content, /9568322.*sign verify/);
+    }
+  }
+});
+
+test("UI rejects unsafe frame combinations and misplaced job fields before resolving a target", async t => {
+  const { client } = await session(t);
+  const tap = { action: "act", op: "click", selector: { key: "Open" } };
+  const misplaced = await client.call("ui", { ...tap, bundle: "com.example", smart: "auto", wait: 100, verify_change: true });
+  assert.deepEqual(misplaced.data.error.details.not_used, ["bundle"]);
+  assert.match(misplaced.data.error.hint, /Nothing was executed.*steps\[\].selector.*foreground app.*wait.*verify_change/);
+  for (const extra of [{ verify_change: true }, { diff: false }]) {
+    const result = await client.call("ui", { ...tap, smart: "auto", ...extra, target: "unused-target" });
+    assert.equal(result.data.error?.code, "INVALID_INPUT");
+    assert.match(result.data.error.message, /Omit verify_change and diff.*steps \+ assert.visible/);
+  }
+  for (const args of [
+    { ...tap, wait: 0 }, { ...tap, request_key: "single-tap" }, { ...tap, smart: "auto", wait: 2000 },
+    { action: "act", smart: "frame", op: "long_click", x: 5, y: 10, duration_ms: 1000, wait: 0 },
+    { action: "act", smart: "auto", op: "long_click", selector: tap.selector, duration_ms: 30001 },
+    { action: "act", steps: [{ op: "long_click", selector: tap.selector, duration_ms: 30001 }] },
+    { action: "act", steps: [{ op: "scroll_start", selector: tap.selector, timeout_ms: 38001 }] },
+    { action: "act", smart: "auto", op: "scroll", selector: tap.selector, direction: "up", scroll_offset: 50 },
+    { action: "act", smart: "auto", steps: [{ op: "scroll", selector: tap.selector, direction: "up", scroll_offset: 50 }] },
+    { action: "observe", frame_mode: "latest" }, { action: "observe", smart: "frame", frame_mode: "latest", refs: true },
+  ]) {
+    const result = await client.call("ui", { ...args, target: "unused-target" });
+    assert.equal(result.data.error?.code, "INVALID_INPUT", JSON.stringify(result.data));
+    assert.equal(result.data.discover.query, "ui." + args.action);
+  }
 });
 
 test("retired options, reserved and misplaced keys are rejected before dispatch. Metrics omit caller data", async t => {
@@ -249,6 +425,9 @@ test("smart control rejects unbound arguments before device access and fails clo
   for (const args of [
     { action: "session", session_op: "stop" }, { action: "session", session_id, session_op: "status", interactive: true },
     { action: "session", session_id, session_op: "release", assert: { visible: { key: "ignored" } } },
+    ...[{ smart: "auto" }, { manual_setup: true }, { grant }, { wait: 0 }, { window: 1 }, { display: 0 }].map(extra =>
+      ({ action: "assert", session_id, visible: { key: "ignored" }, ...extra })),
+    { action: "observe", smart: "auto", manual_setup: true },
     { action: "observe", grant }, { action: "tree", smart: "frame" }, { action: "observe", smart: "auto", display: 1 },
     { action: "act", op: "click", x: 1, y: 1, smart: "frame", frame_id: session_id },
     { action: "act", smart: "auto", op: "key", key: "back", manual_setup: true, grant },
@@ -259,4 +438,42 @@ test("smart control rejects unbound arguments before device access and fails clo
   }
   const expired = await client.call("ui", { action: "session", session_id, session_op: "status" });
   assert.equal(expired.data.error.code, "NOT_FOUND");
+  const expiredRead = await client.call("ui", { action: "assert", session_id, visible: { key: "ignored" } });
+  assert.equal(expiredRead.data.error?.code, "NOT_FOUND");
+});
+
+test("explicit operations keep their own contract when queried with misplaced fields", async t => {
+  const { call } = await session(t);
+  for (const [id, queries] of Object.entries({
+    "ui.act": ["ui.act bundle", "ui.act wait", "ui.act verify_change", "ui act smart=auto", "ui action=act bundle=com.example.app wait=0",
+      "ui.act bundle, wait, verify_change", "ui.act smart=auto, verify_change=true"],
+    "ui.observe": ["ui.observe manual_setup", "ui observe manual_setup=false", "ui.observe manual_setup 不要点击", "ui observe manual_setup, do not click"],
+    "ui.assert": ["ui.assert visible hidden"],
+    "project.build": ["project.build request_key wait=45000"],
+  })) {
+    const exact = await call("discover", { query: id });
+    for (const query of queries) assert.deepEqual(await call("discover", { query }), exact, query);
+  }
+  for (const query of ["ui.activity wait", "ui.act waiting", "ui.act ui.observe", "ui.act wait, ui.observe smart=frame"]) {
+    const { matches } = await call("discover", { query });
+    assert.ok(matches.length > 1 && !matches[0].inputSchema, query);
+  }
+  for (const query of ["不要 ui.act wait", "别用 ui.act", "do not ui.act"]) {
+    assert.deepEqual((await call("discover", { query })).matches, [], query);
+  }
+});
+
+test("UI waits distinguish an input sequence from a read-only condition or a job", async t => {
+  const { call } = await session(t);
+  for (const [query, expected] of Object.entries({
+    "点击后等待控件出现":"ui.act", "点击登录后等待控件出现":"ui.act", "点击按钮后等弹窗消失":"ui.act", "等待控件出现再点击按钮":"ui.act",
+    "等待弹窗消失":"ui.assert", "不要点击，等待弹窗消失":"ui.assert", "只读检查，等待控件出现":"ui.assert", "不要点击只等弹窗消失":"ui.assert",
+    "ui.act 不要点击，只看当前页面":"ui.observe", "点击后等待权限弹窗消失":"ui.observe",
+    "点开后等授权弹框出现":"ui.observe", "只看之前保存的权限弹窗截图":"job.read",
+    "等待弹窗消失后闪退":"diagnose.crash", "等待原任务完成":"job.wait",
+  })) {
+    const { matches } = await call("discover", { query });
+    assert.equal(matches[0].id, expected, query);
+    assert.ok(!matches[0].inputSchema, query);
+  }
 });

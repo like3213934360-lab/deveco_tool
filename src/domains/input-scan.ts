@@ -4,7 +4,7 @@ import { buildInfo, packageRoot } from "../core/config.js";
 import { ToolError } from "../core/errors.js";
 import { pool } from "../core/sessions.js";
 import type { Toolchain } from "../core/toolchain.js";
-import type { AnalysisSelection, SourceSnapshot } from "./preflight.js";
+import type { AnalysisSelection, comparePreflight, SourceSnapshot } from "./preflight.js";
 
 type ProjectScan = { project: string; selection?: AnalysisSelection; sdk?: Toolchain };
 export type InputScan =
@@ -16,7 +16,7 @@ export type InputScan =
 type Result = {
   key: string | undefined;
   identity: string;
-  changed: { files: string[] | undefined; snapshot: SourceSnapshot; importers?: number };
+  changed: ReturnType<typeof comparePreflight>;
   hot: { sources: SourceSnapshot; inputs: SourceSnapshot };
   handlers: SourceSnapshot;
 };

@@ -1,7 +1,8 @@
 import path from "node:path";
 import { defineJob, type Step, type StepContext } from "./core/jobs.js";
 import { invariant, ToolError, errorResult } from "./core/errors.js";
-import type { BuildTask } from "./domains/project.js";
+import type { BuildTask, Project } from "./domains/project.js";
+import type { Selector } from "./domains/selectors.js";
 
 /** Project model honouring `modules: ["name@target"]`, and the plain module names. */
 async function projectOf(input: { project: string; product?: string; modules?: string[] }) {
@@ -155,19 +156,20 @@ const preflightStep = {
     // Advisory only: the static checker is a fast approximation and can be wrong on real projects
     // (unknown HDS containers, unusual formatting). hvigor is the compiler of record, so findings are
     // reported alongside the build instead of blocking it.
-    // Only the .ets/.ts files edited since the last preflight (LingDong: 0.4 s vs 4-22 s for all 1,659).
+    // Keep dependency identity separate from the roots selected for the SDK check.
     const scope = await changedSources(ctx.input.project, 200, selection, toolchain(), ctx.signal);
     const source_identity = sourceIdentity(scope.snapshot);
-    if (scope.files && !scope.files.length) return { errors: 0, warnings: 0, scope: "unchanged", files: 0, source_identity };
+    if (scope.files && !scope.files.length)
+      return { errors: 0, warnings: 0, scope: "unchanged", files: 0, source_identity, source_scope: scope.source_scope };
     const result = await arktsCheck(ctx.input.project, scope.files, ctx.signal, false,
-      { product: selection.product, targets: selection.targets }, false);
+      { product: selection.product, targets: selection.targets, expectedProjectFiles: scope.expectedProjectFiles }, false);
     // Issues are capped at 50: when errors were cut off, some failing files are unknown, so keep the old baseline.
     const failing = result.issues.filter((i) => i.severity === "error").map((i) => i.file);
     if (failing.length >= result.errors) await rememberSources(ctx.input.project, scope.snapshot, failing);
     if (result.errors) ctx.log(`preflight: ${result.errors} possible error(s); building anyway (hvigor decides)`);
     return {
-      errors: result.errors, warnings: result.warnings, scope: scope.files ? "changed" : "project", files: scope.files?.length ?? result.files,
-      diagnostic_scope: result.scope, report_artifact: result.report_artifact, source_identity,
+      errors: result.errors, warnings: result.warnings, scope: scope.files ? "changed" : "project", files: result.files, source_scope: scope.source_scope,
+      diagnostic_scope: result.scope, checker: result.checker, report_artifact: result.report_artifact, source_identity,
       ...(result.errors ? { issues: result.issues.slice(0, 10) } : {}),
     };
   },
@@ -231,11 +233,41 @@ defineJob<BuildInput>({
 
 interface RunInput extends BuildInput {
   target?: string; module?: string; ability?: string; hot_reload?: boolean; hot_reload_module?: string | string[]; skip_build?: boolean; uninstall_first?: boolean;
-  assert?: { visible?: Record<string, unknown>; hidden?: Record<string, unknown>; timeout_ms?: number };
+  assert?: { visible?: Selector; hidden?: Selector; timeout_ms?: number };
   /** ui_flow id replayed right after launch (lands on the page being worked on) */
-  then_flow?: string; flow_variables?: Record<string, string>;
+  then_flow?: string; flow_variables?: Record<string, string>; smart?: "auto"; _flow_hash?: string;
   /** auto (default): quick-fix the running app when provably equivalent; full: always build + install */
   run_mode?: "auto" | "full";
+}
+
+async function checkDeploymentGoal(input: RunInput, bundleName: string, launch: { module: string; ability: string }) {
+  const selector = input.assert?.visible ?? input.assert?.hidden;
+  if (selector) {
+    const { matchesBundle } = await import("./domains/ui-query.js");
+    invariant(matchesBundle(selector, bundleName), "CONFLICT", "Assertion must target the deployed app");
+  }
+  if (!input.then_flow) return;
+  invariant(input._flow_hash, "CONFLICT", "Missing submitted flow revision");
+  (await import("./domains/flows.js")).prepareReplay(input.project, input.then_flow,
+    input.flow_variables, { bundleName, ...launch }, input._flow_hash);
+}
+
+// A build or a suspended job can outlive the checkout it selected. Recheck immediately
+// before changing the device, including after package discovery and hashing.
+async function deploymentProject({ input, outputs }: Pick<StepContext<RunInput>, "input" | "outputs">, prepared?: Project) {
+  const { project } = await projectOf(input);
+  if (input.smart) {
+    const selected = outputs.select;
+    invariant(project.bundleName && project.bundleName === selected?.bundleName && (!prepared || prepared.bundleName === project.bundleName),
+      "CONFLICT", "Deployment bundle changed since selection");
+    const { mainAbility } = await import("./domains/project.js");
+    const modules = project.modules.filter(m => selected.modules.includes(m.name));
+    const launch = mainAbility({ ...project, modules }, input.module, input.ability);
+    invariant(launch.module === selected.launch?.module && launch.ability === selected.launch?.ability,
+      "CONFLICT", "Deployment entry changed since selection");
+    await checkDeploymentGoal(input, project.bundleName, launch);
+  }
+  return project;
 }
 
 /* ---------------------------- auto hot reload ---------------------------- */
@@ -293,6 +325,7 @@ const hotStep = {
     const started = Date.now();
     const { applyHotReload } = await import("./domains/hotreload.js");
     const { ability } = ctx.outputs.select.launch;
+    if (ctx.input.smart) await deploymentProject(ctx, project);
     // Invalidate first. A failed or interrupted patch may already have reached the device.
     await hp.writeState(file, { ...state, pending: true });
     const applied = await applyHotReload(project, module.name, ctx.signal, ctx.log, {
@@ -331,6 +364,13 @@ const baselineStep = {
   },
 };
 
+// A deployment may run two independent smart sessions. Preserve each receipt
+// without copying matched controls or assuming that cleanup succeeded.
+const sessionReceipt = (result: { session_id?: string; session_closed?: boolean }) => ({
+  ...(result.session_id && { session_id: result.session_id }),
+  ...(result.session_closed && { session_closed: true }),
+});
+
 /** After launch: walk a saved flow to the target page (attach: the app was just started). */
 const flowStep = {
   id: "flow", ...once,
@@ -339,14 +379,26 @@ const flowStep = {
     const { replayFlow } = await import("./domains/flows.js");
     const { target, screen } = ctx.outputs.target;
     try {
-      return await replayFlow(ctx.input.project, ctx.input.then_flow!, target, ctx.input.flow_variables ?? {},
-        { attach: true, screen: { w: screen.width, h: screen.height } }, ctx.signal, ctx.log);
+      const { project, then_flow: id, flow_variables: variables = {}, smart } = ctx.input;
+      const replay = () => replayFlow(project, id!, target, variables,
+        { attach: true, screen: { w: screen.width, h: screen.height }, expectedHash: ctx.input._flow_hash }, ctx.signal, ctx.log);
+      if (!smart) return await replay();
+      invariant(ctx.input._flow_hash && ctx.outputs.select?.bundleName, "CONFLICT", "Missing selected deployment or flow revision");
+      const { smartRun } = await import("./domains/ui-session.js");
+      const result = await smartRun(target, { project, id, variables, smart, controlsOnly: true }, [], ctx.signal, replay);
+      return { flow: result.flow, passed: result.passed, action_sent: result.action_sent, steps: result.steps, effect_verified: result.effect_verified,
+        progress: result.progress, assertion: result.assertion ? { passed: result.effect_verified } : null, ...sessionReceipt(result) };
     } catch (error) {
-      ctx.signal.throwIfAborted();
-      const failure = errorResult(error);
+      // Cancellation may arrive after dispatch. Keep the session's receipt alongside the cancellation code.
+      const observed = errorResult(error);
+      const failure = ctx.signal.aborted ? errorResult(ctx.signal.reason) : observed;
+      const { session_id, progress, action_sent, failed_step, stopped_at, completed_steps, action_completed, effect_verified, cause } = observed.details ?? {};
+      const details = ctx.input.smart ? { session_id, progress, action_sent, failed_step, stopped_at, completed_steps, action_completed,
+        ...(typeof effect_verified === "boolean" && { effect_verified }),
+        reason: (cause as { code?: string } | undefined)?.code } : failure.details;
       throw new ToolError(failure.code, failure.message, {
-        ...failure.details, flow: ctx.input.then_flow, launched: true, installed: !!ctx.outputs.install, path: ctx.outputs.hot?.path,
-      }, failure.hint ?? "The app launched. Inspect the UI before retrying this flow.");
+        ...details, flow: ctx.input.then_flow, launched: true, installed: !!ctx.outputs.install, path: ctx.outputs.hot?.path,
+      }, "The app launched. Do not redeploy or replay completed steps. " + (failure.hint ?? "Inspect the current UI and progress."));
     }
   },
 };
@@ -415,6 +467,10 @@ const baseRunSteps = (build: boolean): Step<RunInput>[] => [
       const explicit = names?.length ? names : ctx.input.module ? [ctx.input.module] : undefined;
       const { modules, reason } = selectRunModules(project, { modules: explicit, deviceType: ctx.outputs.target.device_type });
       const launch = mainAbility({ ...project, modules }, ctx.input.module, ctx.input.ability);
+      if (ctx.input.smart) {
+        invariant(project.bundleName, "PROJECT_INVALID", "bundleName missing");
+        await checkDeploymentGoal(ctx.input, project.bundleName, launch);
+      }
       const roots = new Set(modules);
       if (ctx.input.hot_reload_module) {
         const { patchableModule } = await import("./domains/hotreload.js");
@@ -427,7 +483,8 @@ const baseRunSteps = (build: boolean): Step<RunInput>[] => [
       }
       const shared = build && project.modules.some((m) => m.type === "shared")
         ? [...roots, ...localModuleDependencies(project, [...roots], ["har", "shared"])].filter((m) => m.type === "shared").map((m) => m.name) : [];
-      return { modules: modules.map((m) => m.name), reason, device_type: ctx.outputs.target.device_type ?? null, shared, launch };
+      return { modules: modules.map((m) => m.name), reason, device_type: ctx.outputs.target.device_type ?? null, shared, launch,
+        ...(ctx.input.smart && { bundleName: project.bundleName }) };
     },
   },
   ...(build ? [hotStep as Step<RunInput>, unlessHot(preflightStep), unlessHot(buildStep("build_run")), unlessHot({
@@ -446,11 +503,10 @@ const baseRunSteps = (build: boolean): Step<RunInput>[] => [
     ...once,
     when: (ctx: { input: RunInput }) => !!ctx.input.uninstall_first,
     async run(ctx: { input: RunInput; outputs: Record<string, any>; signal: AbortSignal }) {
-      const { inspectProject } = await import("./domains/project.js");
       const { uninstall } = await import("./domains/device.js");
-      const project = inspectProject(ctx.input.project, ctx.input.product);
-      invariant(project.bundleName, "PROJECT_INVALID", "bundleName missing");
       if (ctx.input.hot_reload) await deploymentInputs(ctx);
+      const project = await deploymentProject(ctx);
+      invariant(project.bundleName, "PROJECT_INVALID", "bundleName missing");
       return uninstall(ctx.outputs.target.target, project.bundleName, ctx.signal);
     },
   },
@@ -460,7 +516,8 @@ const baseRunSteps = (build: boolean): Step<RunInput>[] => [
     async run(ctx: { input: RunInput; outputs: Record<string, any>; signal: AbortSignal }) {
       const { install, installStamp } = await import("./domains/device.js");
       const { project, paths, package_files, unsigned } = await deploymentInputs(ctx);
-      const installed = await install(ctx.outputs.target.target, paths, ctx.signal);
+      if (ctx.input.smart) await deploymentProject(ctx, project);
+      const installed = await install(ctx.outputs.target.target, paths, ctx.signal, true, { bundle: project.bundleName });
       if (!autoMode(ctx.input)) (await import("./domains/hotpath.js")).clearState(project.root, ctx.outputs.target.target);
       const stamp = project.bundleName ? await installStamp(ctx.outputs.target.target, project.bundleName, ctx.signal) : undefined;
       return { ...installed, packages: paths.map((p) => p.split(/[\\/]/).pop()), package_files, stamp, ...(unsigned.length ? { unsigned: unsigned.length } : {}) };
@@ -471,7 +528,7 @@ const baseRunSteps = (build: boolean): Step<RunInput>[] => [
     id: "launch", ...once,
     async run(ctx: { input: RunInput; outputs: Record<string, any>; signal: AbortSignal }) {
       const { launchAndCheck, requireLaunch } = await import("./domains/device.js");
-      const { project } = await projectOf(ctx.input);
+      const project = await deploymentProject(ctx);
       invariant(project.bundleName, "PROJECT_INVALID", "bundleName missing");
       const main = ctx.outputs.select.launch;
       invariant(main?.module && main.ability, "BASELINE_INCOMPATIBLE", "Deployment is missing its selected launch entry");
@@ -499,10 +556,34 @@ const baseRunSteps = (build: boolean): Step<RunInput>[] => [
     async run(ctx: { input: RunInput; outputs: Record<string, any>; signal: AbortSignal }) {
       const { waitFor } = await import("./domains/ui.js");
       const a = ctx.input.assert!;
-      const selector = (a.visible ?? a.hidden) as import("./domains/ui.js").Selector;
-      const verdict = await waitFor(ctx.outputs.target.target, selector, a.visible ? "visible" : "hidden", a.timeout_ms ?? 8000, ctx.signal, { autoAccept: true });
-      invariant(verdict.passed, "ASSERTION_FAILED", "UI assertion failed after launch", verdict, "Inspect with ui observe");
-      return verdict;
+      const selector = (a.visible ?? a.hidden)!;
+      const { target } = ctx.outputs.target;
+      const check = async () => {
+        const verdict = await waitFor(target, selector, a.visible ? "visible" : "hidden", a.timeout_ms ?? 8000, ctx.signal, { autoAccept: true });
+        invariant(verdict.passed, "ASSERTION_FAILED", "UI assertion failed after launch", verdict, "Inspect with ui observe");
+        return verdict;
+      };
+      if (!ctx.input.smart) return check();
+      try {
+        const { smartRun } = await import("./domains/ui-session.js");
+        const bundle = ctx.outputs.select?.bundleName;
+        invariant(bundle, "CONFLICT", "Missing selected deployment bundle");
+        const result = await smartRun(target, { smart: "auto", controlsOnly: true }, [], ctx.signal, async () => {
+          const verdict = await waitFor(target, selector, a.visible ? "visible" : "hidden", a.timeout_ms ?? 8000,
+            ctx.signal, { autoAccept: true, foregroundBundle: bundle });
+          invariant(verdict.passed, "ASSERTION_FAILED", "Expected UI was not confirmed in the deployed foreground app");
+          return { passed: true, effect_verified: true };
+        });
+        return { passed: result.passed, effect_verified: result.effect_verified, ...sessionReceipt(result) };
+      } catch (error) {
+        const observed = errorResult(error);
+        const failure = ctx.signal.aborted ? errorResult(ctx.signal.reason) : observed;
+        const flow = ctx.outputs.flow;
+        throw new ToolError(failure.code, failure.message, { session_id: observed.details?.session_id,
+          launched: true, installed: !!ctx.outputs.install,
+          ...(flow && { flow_completed: true, action_sent: flow.action_sent, progress: flow.progress }) },
+        "Inspect the current UI. Do not redeploy or replay completed steps.");
+      }
     },
   },
 ];
@@ -526,21 +607,21 @@ defineJob<RunInput>({ kind: "deploy", steps: runSteps(false), summarize: runSumm
 singleStepJob<Parameters<typeof import("./domains/ark-debug.js").startArkDebug>[0]>("ark_debug_start", "start", async (ctx) =>
   (await import("./domains/ark-debug.js")).startArkDebug(ctx.input, ctx.signal, ctx.job_id), once);
 
-singleStepJob<import("./domains/ui-task.js").TaskInput & { project: string; target?: string; id: string; variables: Record<string, string>; manual_setup?: boolean; repair: boolean; snapshot?: boolean }>("flow_replay", "replay", async (ctx) => {
+singleStepJob<import("./domains/ui-task.js").TaskInput & { project: string; target?: string; id: string; variables: Record<string, string>; manual_setup?: boolean; repair: boolean; snapshot?: boolean; _flow_hash?: string }>("flow_replay", "replay", async (ctx) => {
   const { resolveTarget, deviceInfo } = await import("./domains/device.js");
   const { replayFlow } = await import("./domains/flows.js");
   const target = await resolveTarget(ctx.input.target, ctx.signal);
   const info = ctx.input.snapshot ? await deviceInfo(target, ctx.signal) : undefined;
   const screen = info && { w: info.screen.width, h: info.screen.height };
   const replay = () => replayFlow(ctx.input.project, ctx.input.id, target, ctx.input.variables,
-    { manualSetup: ctx.input.manual_setup, repair: ctx.input.repair, snapshot: ctx.input.snapshot, screen }, ctx.signal, ctx.log);
+    { manualSetup: ctx.input.manual_setup, repair: ctx.input.repair, snapshot: ctx.input.snapshot, screen, expectedHash: ctx.input._flow_hash }, ctx.signal, ctx.log);
   const smart = async () => {
     const { smartRun, observeLive } = await import("./domains/ui-session.js");
     const result = await smartRun(target, ctx.input, [], ctx.signal, replay);
     // Only the caller's checks and progress belong in the journal. Never persist matched UI content.
-    const receipt = { flow: result.flow, passed: result.passed, effect_verified: result.effect_verified, steps: result.steps,
+    const receipt = { flow: result.flow, passed: result.passed, action_sent: result.action_sent, effect_verified: result.effect_verified, steps: result.steps,
       repaired: result.repaired, progress: result.progress, assertion: result.assertion ? { passed: result.effect_verified } : null,
-      ...("session_id" in result && { session_id: result.session_id }) };
+      ...sessionReceipt(result) };
     if (!("prepare_frame" in result && result.prepare_frame)) return receipt;
     try {
       const { frame, phase, epoch, video, reconnects } = await observeLive({ target, session_id: result.session_id, epoch: result.epoch }, ctx.signal, ctx.job_id);
@@ -554,9 +635,14 @@ singleStepJob<import("./domains/ui-task.js").TaskInput & { project: string; targ
     const visual = await visualCheck(target, { project: ctx.input.project, name: `flow-${ctx.input.id}`, settle: true }, { model: info.model, size: screen }, ctx.signal);
     return { ...result, visual };
   } catch (error) {
-    ctx.signal.throwIfAborted();
-    throw new ToolError("UI_OBSERVATION_FAILED", "Flow completed but its requested snapshot failed",
-      { action_completed: true, flow: result, observation_error: errorResult(error) });
+    if (!ctx.input.smart) ctx.signal.throwIfAborted();
+    const cancelled = ctx.signal.aborted ? errorResult(ctx.signal.reason) : undefined;
+    const observation = errorResult(error);
+    const details = "progress" in result ? { session_id: result.session_id, session_closed: result.session_closed, progress: result.progress,
+      action_sent: result.action_sent, effect_verified: result.effect_verified, cause: { code: observation.code } }
+      : { flow: result, observation_error: observation };
+    throw new ToolError(cancelled?.code ?? "UI_OBSERVATION_FAILED", cancelled?.message ?? "Flow completed but its requested snapshot failed",
+      { action_completed: true, ...details }, "Inspect the completed flow. Do not repeat its actions to recover a snapshot.");
   }
 }, once);
 

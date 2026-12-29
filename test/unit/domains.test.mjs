@@ -14,7 +14,7 @@ after(() => fs.rmSync(out, { recursive: true, force: true }));
 const entry = path.join(out, "entry.ts");
 fs.writeFileSync(entry, [
   `export { LspMessages } from ${JSON.stringify(path.join(root, "src/core/lsp-client.ts"))};`,
-  `export { previewFrame } from ${JSON.stringify(path.join(root, "src/domains/previewer.ts"))};`,
+  `export { previewFrame, previewFrameWait, previewSyncWait, previewWait } from ${JSON.stringify(path.join(root, "src/domains/previewer.ts"))};`,
   `export { validatePreview, scenarios } from ${JSON.stringify(path.join(root, "src/domains/preview-input.ts"))};`,
   `export { pngGray, blankScore } from ${JSON.stringify(path.join(root, "src/domains/ui-media.ts"))};`,
   `export { parseWindows, select, flatten, compactTree, center } from ${JSON.stringify(path.join(root, "src/domains/ui.ts"))};`,
@@ -50,6 +50,53 @@ test("preview rejects malformed streams and mismatched JPEG dimensions", () => {
   const wrongWidth = "ffd8ffc0000b080258019101011100ffda0008010100003f0000ffd9";
   for (const bad of [Buffer.alloc(0), packet("ffd8ffffd9"), packet("ffd8ffe0ffff0000ffd9"), packet(wrongWidth)])
     assert.throws(() => m.previewFrame(bad), { code: "PREVIEW_FRAME_INVALID" });
+});
+
+test("preview reports which frame or inspector condition is still unmet without accepting an unsettled sample", () => {
+  const viewport = { width: 400, height: 600 };
+  assert.equal(m.previewFrameWait(viewport, undefined, 200), "no_frame");
+  assert.equal(m.previewFrameWait(viewport, { width: 600, height: 400 }, 220), "viewport_mismatch");
+  assert.equal(m.previewFrameWait(viewport, viewport, 149), "frame_not_quiet");
+  assert.equal(m.previewFrameWait(viewport, viewport, 150), undefined);
+  assert.equal(m.previewSyncWait(false, true, []), "frame_changed");
+  assert.equal(m.previewSyncWait(true, false, []), "tree_changed");
+  assert.equal(m.previewSyncWait(true, true, ["pending_render"]), "pending_render");
+  assert.equal(m.previewSyncWait(true, true, []), undefined);
+});
+
+test("preview keeps both inspector receipts and the final read within one observation deadline", async t => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const waits = m.previewWait(() => t.signal, phase => new Error("Timeout in " + phase));
+  const receipt = ms => waits.until(() => { now += ms; return true; }, "inspector receipt");
+  const observe = (second, layout = 0) => waits.until(async () => {
+    await receipt(3000);
+    await receipt(second);
+    now += layout;
+    return "frame";
+  }, "settled initial frame");
+  assert.equal(await observe(2999), "frame");
+  await assert.rejects(observe(3000), /Timeout in inspector receipt/);
+  await assert.rejects(observe(2999, 1), /Timeout in settled initial frame/);
+  assert.equal(waits.phase, "start");
+  assert.equal(await observe(2000), "frame", "a new observation has a new deadline");
+});
+
+test("preview preserves the original failure or cancellation through nested waits", async () => {
+  const controller = new AbortController(), reason = new Error("Previewer command stream closed");
+  const waits = m.previewWait(() => controller.signal, () => new Error("Unexpected timeout"));
+  const inspect = read => waits.until(() => waits.until(read, "inspector receipt"), "settled initial frame");
+  const malformed = new Error("Malformed Previewer reply");
+  await assert.rejects(inspect(async () => { throw malformed; }), error => error === malformed);
+  let reads = 0;
+  const pending = inspect(() => { reads++; return false; });
+  await Promise.resolve(); // Let the first unsuccessful read enter its abortable delay.
+  assert.equal(waits.phase, "inspector receipt");
+  controller.abort(reason);
+  await assert.rejects(pending, error => error === reason);
+  await assert.rejects(inspect(() => ++reads), error => error === reason);
+  assert.equal(reads, 1);
+  assert.equal(waits.phase, "start");
 });
 
 test("preview validates all tap coordinates against the viewport at that step", () => {
@@ -165,6 +212,17 @@ test("tree depth and interactivity retain their semantics and explain every omit
   const limited=m.compactTree(nodes,{depth:0,interactive:false,limit:1});
   assert.equal(limited.shown_nodes,1); assert.equal(limited.filtered_nodes.limit,2); assert.equal(limited.truncated,true);
   assert.match(limited.tree,/2 more matching nodes/);
+  const page=m.compactTree(nodes,{interactive:true,offset:1,limit:1});
+  assert.equal(page.shown_nodes,1); assert.match(page.tree,/#2 Button.*Ready/);
+  assert.equal(page.filtered_nodes.interactive,1); assert.equal(page.filtered_nodes.offset,1);
+  assert.equal(page.truncated,false); assert.equal(page.next_offset,null);
+  const end=m.compactTree(nodes,{interactive:true,offset:3});
+  assert.equal(end.shown_nodes,0); assert.match(end.hint,/offset/);
+  assert.equal(end.filtered_nodes.offset,2); assert.equal(end.next_offset,null);
+  const refs={id:"page",shown:new Set()};
+  const middle=m.compactTree(nodes,{interactive:false,offset:1,limit:1,refs});
+  assert.equal(middle.next_offset,2);
+  assert.deepEqual([...refs.shown],[1],"skipped and truncated nodes must not receive a reference");
   assert.equal(m.compactTree(nodes,{bundle:'other'}).filtered_nodes.bundle,3);
   assert.equal(m.compactTree([]).shown_nodes,0);
 });

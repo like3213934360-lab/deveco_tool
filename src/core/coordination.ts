@@ -7,10 +7,14 @@ import type { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { processIsGone } from "./pid.js";
 import { invariant, ToolError } from "./errors.js";
+import { jobWaitHint } from "./limits.js";
 import { waitForSqlite, writeTransaction } from "./sqlite.js";
 
 interface Owner { token: string; keys: Set<string> }
 const context = new AsyncLocalStorage<Owner>();
+// Link only our own active reservation to a waitable job. A PID or the
+// operation name alone cannot distinguish concurrent jobs or state directories.
+const ownerJobs = new Map<string, string>();
 let coordinator: Promise<DatabaseSync> | undefined;
 
 export function currentOwner(): { readonly token: string; readonly keys: ReadonlySet<string> } | undefined {
@@ -71,7 +75,7 @@ export function withResourceSnapshot<T>(fn: (owners: Set<string>) => T): Promise
 }
 
 /** Acquire all resources atomically; nested operations inherit ownership, other requests do not. */
-export async function withResources<T>(keys: string[], operation: string, fn: () => Promise<T>, signal?: AbortSignal, waitMs = 0): Promise<T> {
+export async function withResources<T>(keys: string[], operation: string, fn: () => Promise<T>, signal?: AbortSignal, waitMs = 0, jobId?: string): Promise<T> {
   if (!keys.length) return fn();
   const inherited = context.getStore();
   const owner = inherited ?? { token: crypto.randomUUID(), keys: new Set<string>() };
@@ -82,13 +86,18 @@ export async function withResources<T>(keys: string[], operation: string, fn: ()
     try {
       await coordinatorWrite((db) => {
         for (const key of acquired) {
-          const previous = db.prepare("SELECT pid,operation,acquired FROM locks WHERE resource=?").get(key);
+          const previous = db.prepare("SELECT pid,operation,acquired,token FROM locks WHERE resource=?").get(key);
           if (previous) {
+            const { token, ...info } = previous;
+            const blocking = ownerJobs.get(String(token));
             const ownerAlive = !processIsGone(Number(previous.pid));
-            const hint = ownerAlive
-              ? `Wait for ${previous.operation} to finish. Check job resources for the current owner.`
+            const hint = blocking
+              ? "Wait on the blocking job. Recheck the foreground and intent before any input."
+              : ownerAlive
+              ? `Wait for ${previous.operation} to finish. No operation started. Recheck the foreground before input.`
               : "The owner exited. Inspect effects first, then use job release_resource with the exact resource and owner_pid.";
-            throw new ToolError("RESOURCE_BUSY", `Resource is reserved: ${key}`, { resource: key, ...previous, owner_alive: ownerAlive },
+            throw new ToolError("RESOURCE_BUSY", `Resource is reserved: ${key}`, { resource: key, ...info, owner_alive: ownerAlive,
+              ...(blocking && { next: jobWaitHint(blocking) }) },
               hint, waitMs > 0 && ownerAlive);
           }
           db.prepare("INSERT INTO locks VALUES(?,?,?,?,?)").run(key, owner.token, process.pid, operation, Date.now());
@@ -102,8 +111,10 @@ export async function withResources<T>(keys: string[], operation: string, fn: ()
     }
   }
   acquired.forEach((k) => owner.keys.add(k));
+  if (!inherited && jobId) ownerJobs.set(owner.token, jobId);
   try { return await context.run(owner, fn); }
   finally {
+    if (!inherited) ownerJobs.delete(owner.token);
     await coordinatorWrite((db) => {
       const release = db.prepare("DELETE FROM locks WHERE resource=? AND token=?");
       for (const key of acquired) release.run(key, owner.token);

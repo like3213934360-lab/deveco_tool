@@ -4,7 +4,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { scheduleCleanup, saveArtifact } from "./artifacts.js";
 import { database, writeState } from "./db.js";
 import { errorResult, invariant, ToolError } from "./errors.js";
-import { MAX_WAIT_MS } from "../registry.js";
+import { jobWaitHint, MAX_WAIT_MS } from "./limits.js";
+import { isRecord } from "../mcp.js";
 
 /**
  * Minimal durable task runner (replaces LangGraph):
@@ -76,6 +77,12 @@ async function event(id: string, message: string) {
   await writeState((db) => db.prepare("INSERT INTO events(job_id,at,message) VALUES(?,?,?)").run(id, Date.now(), message.slice(0, 2000)));
 }
 
+function smartFlowStep(kind: string, input: unknown) {
+  if (!isRecord(input) || !input.smart) return;
+  if (kind === "flow_replay") return "replay";
+  if ((kind === "build_run" || kind === "deploy") && input.then_flow) return "flow";
+}
+
 /** Start a job. The same `key` with the same input returns the existing job (idempotent). */
 export async function startJob<I>(kind: string, input: I, key?: string, signal?: AbortSignal) {
   signal?.throwIfAborted();
@@ -83,9 +90,8 @@ export async function startJob<I>(kind: string, input: I, key?: string, signal?:
   // Snapshot before awaiting the database. Preview samples are execution-only, including
   // per-variant samples. Their canonical digest still binds a request_key to one intent.
   const snapshot = JSON.stringify(input);
-  const smartFlow = kind === "flow_replay" && (input as { smart?: string }).smart;
-  const payload = smartFlow ? JSON.stringify(input, (name, value) =>
-    (name === "variables" || name === "grant") && value !== undefined
+  const payload = smartFlowStep(kind, input) ? JSON.stringify(input, (name, value) =>
+    (name === "variables" || name === "flow_variables" || name === "grant") && value !== undefined
       ? { sha256: crypto.createHash("sha256").update(canonicalJson(value)).digest("hex") } : value)
     : kind === "preview" ? JSON.stringify(input, (name, value) =>
     name === "data" && value !== undefined
@@ -136,13 +142,13 @@ function execute(id: string, temporaryInput?: string) {
   running.set(id, handle);
   const done = (async () => {
     let outputs: Record<string, any> = {};
-    let privateFlow = false;
+    let smartStep: ReturnType<typeof smartFlowStep>;
     try {
       const current = await row(id);
       const definition = definitions.get(current.kind);
       invariant(definition, "INTERNAL", `Job kind ${current.kind} is not registered`);
       const input = JSON.parse(temporaryInput ?? current.input);
-      privateFlow = current.kind === "flow_replay" && !!input.smart;
+      smartStep = smartFlowStep(current.kind, input);
       outputs = JSON.parse(current.outputs);
       // A resume claims the job and clears the previous attempt's visible state atomically.
       if (current.status === "queued") await update(id, { status: "running" });
@@ -196,9 +202,19 @@ function execute(id: string, temporaryInput?: string) {
       });
     } catch (error) {
       const failure = errorResult(error);
-      if (privateFlow && failure.details) {
-        const { session_id, progress, failed_step, stopped_at, completed_steps, action_completed, cause } = failure.details;
-        failure.details = { session_id, progress, failed_step, stopped_at, completed_steps, action_completed,
+      // Cancellation can arrive during final cleanup or journal writes, after the action returned.
+      if (controller.signal.aborted && smartStep && outputs[smartStep]) {
+        const { session_id, progress, action_sent, effect_verified } = outputs[smartStep];
+        failure.details = { progress, action_sent, ...(smartStep === "replay" ? { session_id, action_completed: true, effect_verified }
+          : { launched: true, installed: !!outputs.install, flow_completed: true }), ...failure.details };
+      }
+      if (smartStep === "replay" && failure.details) {
+        const { session_id, progress, failed_step, stopped_at, completed_steps, action_completed, action_sent, effect_verified, cause, next } = failure.details;
+        const blocking = failure.code === "RESOURCE_BUSY" && isRecord(next) && next.tool === "job" && next.action === "wait"
+          && typeof next.job_id === "string" && /^j_[a-z0-9]+$/.test(next.job_id) && next.job_id !== id ? next.job_id : undefined;
+        failure.details = { session_id, progress, failed_step, stopped_at, completed_steps, action_completed, action_sent,
+          ...(typeof effect_verified === "boolean" && { effect_verified }),
+          ...(blocking && { next: jobWaitHint(blocking) }),
           ...(!!cause && { reason: (cause as { code?: string }).code }) };
       }
       const shutdown = (controller.signal.reason as ToolError | undefined)?.code === "SHUTDOWN";
@@ -371,6 +387,7 @@ export async function jobStatus(id: string, detail = false) {
     job_id: current.id,
     kind: current.kind,
     status: current.status,
+    ...(live && { next: jobWaitHint(id) }),
     ...(current.step ? { step: current.step } : {}),
     elapsed_ms: Math.max(0, (live ? now : current.updated) - current.created),
     timing: { attempt: current.attempt, attempt_ms: attemptMs,
@@ -385,8 +402,6 @@ export async function jobStatus(id: string, detail = false) {
     if (await transientPreview(current)) return { ...base, resume_blocked: transientReason };
     return { ...base, next: { tool: "job", action: "resume", job_id: id } };
   }
-  if (current.status === "queued" || current.status === "running")
-    return { ...base, next: { tool: "job", action: "wait", job_id: id } };
   return base;
 }
 
@@ -427,9 +442,12 @@ export async function cancelJob(id: string) {
 const liveReason = "Observation and smart flow jobs cannot replay inputs. Inspect the original session and resume only verified progress.";
 async function liveInput(current: JobState) {
   if (current.kind === "ui_frame") return true;
-  if (current.kind !== "flow_replay") return false;
+  if (!["flow_replay", "deploy", "build_run"].includes(current.kind)) return false;
   const row = (await database()).prepare("SELECT input FROM jobs WHERE id=?").get(current.id) as { input: string };
-  return !!JSON.parse(row.input).smart;
+  const input = JSON.parse(row.input);
+  const step = smartFlowStep(current.kind, input);
+  return step === "replay" || step === "flow" &&
+    (input.flow_variables !== undefined || current.step === "flow" || current.step === "assert");
 }
 
 const transientReason = "Preview samples and live sessions cannot be resumed. Submit a new preview with its original inputs.";

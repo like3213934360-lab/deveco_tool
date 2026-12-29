@@ -45,9 +45,9 @@ function number(out: Buffer, stride: number, x: number, y: number, value: number
 type Pixels = Awaited<ReturnType<typeof decode>>;
 const maxImageBytes = 12 * 1024 ** 2;
 
-async function readImage(artifact_id: string, signal: AbortSignal, budget = maxImageBytes) {
+async function readImage(artifact_id: string, signal: AbortSignal, jobId?: string, budget = maxImageBytes) {
   signal.throwIfAborted();
-  const row = await lookupArtifact(artifact_id);
+  const row = await lookupArtifact(artifact_id, jobId);
   invariant(["image/png", "image/jpeg"].includes(row.mime), "INVALID_INPUT", "An image artifact is required", { artifact_id });
   invariant(row.bytes <= Math.min(maxImageBytes, budget), "INVALID_INPUT", "Image budget exceeded. Request a smaller batch.");
   const bytes = await fs.promises.readFile(row.file, { signal });
@@ -78,14 +78,14 @@ function draw(out: Buffer, stride: number, source: Pixels, area: Crop, tile?: nu
   }
 }
 
-export async function compareImages(ids: string[], signal: AbortSignal) {
-  invariant(ids.length === 2, "INVALID_INPUT", "images=changes needs two saved images [before, after]");
-  const first = await readImage(ids[0]!, signal);
+export async function compareImages(ids: string[], signal: AbortSignal, jobId?: string) {
+  invariant(ids.length === 2, "INVALID_INPUT", "images=changes requires artifact_ids=[before, after] of equal dimensions");
+  const first = await readImage(ids[0]!, signal, jobId);
   const a = await decode(first.bytes, first.mime);
   signal.throwIfAborted();
   const { width, height } = a, block = 12, threshold = 8;
   const parameters = { artifact_ids: ids, width, height, method: "rgb_max_mean", block, threshold };
-  const second = ids[0] === ids[1] ? first : await readImage(ids[1]!, signal);
+  const second = ids[0] === ids[1] ? first : await readImage(ids[1]!, signal, jobId);
   if (first.mime === second.mime && first.bytes.equals(second.bytes)) return { comparison: { ...parameters, region_count: 0, regions: [] } };
   const b = await decode(second.bytes, second.mime);
   signal.throwIfAborted();
@@ -131,7 +131,7 @@ export async function presentImages(ids: string[], mode: "overview" | "originals
   return ids.length > 12 ? { ...result, omitted_images: ids.length - 12, omitted_artifact_ids: ids.slice(0, -12) } : result;
 }
 
-export async function gallery(ids: string[], mode: "overview" | "originals", signal: AbortSignal, crop?: Crop) {
+export async function gallery(ids: string[], mode: "overview" | "originals", signal: AbortSignal, crop?: Crop, jobId?: string) {
   invariant(ids.length && ids.length <= 12 && (!crop || ids.length === 1), "INVALID_INPUT", "Use 1–12 images or crop one image");
   const frames: Frame[] = [], images: Picture[] = [], seen = new Map<string, Frame>();
   const cols = Math.ceil(Math.sqrt(ids.length));
@@ -141,7 +141,7 @@ export async function gallery(ids: string[], mode: "overview" | "originals", sig
   const out = overview || crop ? Buffer.alloc(width * height * 3, 32) : undefined;
   let budget = out ? 32 * 1024 ** 2 : maxImageBytes;
   for (const artifact_id of ids) {
-    const { bytes, mime } = await readImage(artifact_id, signal, budget);
+    const { bytes, mime } = await readImage(artifact_id, signal, jobId, budget);
     budget -= bytes.length;
     const digest = sha256(bytes), duplicate = seen.get(digest);
     if (duplicate) { frames.push({ ...duplicate, artifact_id }); continue; }
@@ -163,5 +163,7 @@ export async function gallery(ids: string[], mode: "overview" | "originals", sig
     images.push({ mime: "image/png", data: encodePng(width, crop ? height : rows * tileHeight, out, 3).toString("base64") });
   }
   signal.throwIfAborted();
-  return { gallery: frames, _image: images };
+  return { gallery: frames, _image: images, ...(seen.size < frames.length && {
+    gallery_note: `gallery.${overview ? "tile" : "image"} starts at 1. Repeated numbers mean identical bytes shown once. No need to reread duplicates.`,
+  }) };
 }

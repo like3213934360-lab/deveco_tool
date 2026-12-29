@@ -196,6 +196,8 @@ test("documented action boundaries reject cross-action fields before execution",
     ["run", { action: "launch", project: state, wait: 1000 }, "wait", "ability"],
     ["run", { action: "stop", project: state, assert: {} }, "assert", "target"],
     ["code", { action: "check", project: state, file: "Index.ets" }, "file", "files"],
+    ["ui", { action: "tree", grep: "Title|Back" }, "grep", "limit"],
+    ["ui", { action: "tree", max_chars: 1200 }, "max_chars", "offset"],
     ["ui", { action: "test_step", test_id: "none", assert: { visible: { text: "Hi" } } }, "assert", "visible"],
     ["ui", { action: "review", test_id: "none", visible: { text: "Hi" } }, "visible", "requirement"],
     ["ui", { action: "test_start", plan: "Hello", wait: 1000 }, "wait", "plan"],
@@ -207,6 +209,9 @@ test("documented action boundaries reject cross-action fields before execution",
     assert.equal(result.isError, true, `${name}.${args.action}`);
     assert.equal(result.data.error.code, "INVALID_INPUT");
     assert.deepEqual(result.data.error.details.not_used, [rejected]);
+    if (name === "ui" && args.action === "tree") {
+      assert.match(result.data.error.hint, /limit and offset.*ui find with selector\.regex\.text/);
+    }
     const allowed = result.data.error.details.accepted_for_action;
     if (accepted) assert.ok(allowed.includes(accepted), `${name}.${args.action}: ${accepted}`);
     else assert.deepEqual(allowed, []);

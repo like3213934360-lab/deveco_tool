@@ -160,6 +160,15 @@ struct Index {
   captures.push(updated.content.find(item => item.type === "image").data);
   const decoded = await decodePreviewFrames(t, captures);
   assert.deepEqual(decoded, [[540, 1080, 0], [540, 1080, 1], [854, 480, 1], [540, 1080, 2]]);
+  // A page exception must not become a successful render or leak the app's message.
+  const sample = "privatePreviewException";
+  fs.writeFileSync(source, code.replace("  build()", `  aboutToAppear(): void { throw new Error('${sample}') }\n  build()`));
+  const renderError = await raw("project", input);
+  assert.equal(renderError.data.status, "failed");
+  assert.ok(["PREVIEW_FAILED", "PREVIEW_TIMEOUT"].includes(renderError.data.error?.code));
+  assert.ok(renderError.data.error.details?.phase);
+  assert.equal(renderError.images.length, 0);
+  assert.ok(!JSON.stringify(renderError.data).includes(sample));
   // List can still be creating rows when JPEG updates stop. The first inspection must see the settled list.
   fs.writeFileSync(source, `@Entry
 @Component
@@ -684,6 +693,17 @@ test("a declared external HAR builds into the project's HAP", async (t) => {
   const hap = result.artifacts.find(({ path: file }) => file.endsWith(".hap"));
   assert.ok(hap && hap.path.startsWith(path.join(project, "entry", "build") + path.sep));
   assert.ok(fs.statSync(hap.path).size > 0);
+  const build = () => job("project", { action: "build", project, wait: 45000 });
+  const baseline = (await build()).result.preflight;
+  assert.equal(baseline.scope, "project");
+  assert.ok(baseline.files >= 2, "include both the consuming entry and external HAR");
+  try {
+    fs.writeFileSync(path.join(project, externalFile), original.toString().replace("External HAR", "Revised HAR"));
+    const changed = (await build()).result.preflight;
+    assert.equal(changed.scope, "project");
+    assert.equal(changed.files, baseline.files);
+    assert.notEqual(changed.source_identity, baseline.source_identity);
+  } finally { fs.writeFileSync(path.join(project, externalFile), original); }
   // The HAR changes for the thirteenth render, then returns to its original bytes.
   // A before/after source check alone would incorrectly accept the mixed evidence.
   const plan = path.join(directory, "external.json"), output = path.join(directory, "evidence");

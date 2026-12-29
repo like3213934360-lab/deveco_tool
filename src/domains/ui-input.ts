@@ -1,6 +1,23 @@
 import { z } from "zod";
 import { selectorSchema } from "./selectors.js";
 
+export const SYNC_HOLD_MS = 30000;
+export const SYNC_SCROLL_MS = 38000;
+
+export function scrollBudget(operation?: string) {
+  if (operation === "scroll_find") return SYNC_SCROLL_MS;
+  if (operation === "scroll_start" || operation === "scroll_end") return 22000;
+  return undefined;
+}
+
+export function uiActionJob(input: { action?: string; op?: string; duration_ms?: number; timeout_ms?: number; wait?: number; request_key?: string }) {
+  if (input.action !== "act") return undefined;
+  const requested = input.wait !== undefined || input.request_key !== undefined;
+  if (input.op === "long_click" && input.duration_ms !== undefined && (input.duration_ms > SYNC_HOLD_MS || requested)) return "ui_long_press";
+  if (scrollBudget(input.op) !== undefined && ((input.timeout_ms ?? 0) > SYNC_SCROLL_MS || requested)) return "ui_scroll";
+  return undefined;
+}
+
 export const assertSchema = z.object({
   visible: selectorSchema.optional(),
   hidden: selectorSchema.optional(),
@@ -15,11 +32,12 @@ export const batchStepSchema = z.object({
   selector: selectorSchema.optional(),
   to: selectorSchema.optional(),
   touch: touchSchema.optional(),
-  scroll_offset: z.number().int().min(0).optional(),
-  duration_ms: z.number().int().min(500).max(60000).optional(),
+  scroll_offset: z.number().int().min(0).optional().describe("scroll_find only. Edge offset in pixels."),
+  duration_ms: z.number().int().min(500).max(SYNC_HOLD_MS).optional().describe("long_click only. For swipe use speed."),
   x: z.number().int().optional(), y: z.number().int().optional(), x2: z.number().int().optional(), y2: z.number().int().optional(),
   text: z.string().optional(), append: z.boolean().optional(), key: z.string().optional(), keys: z.array(z.string()).min(1).max(3).optional(),
-  direction: z.enum(["up", "down", "left", "right"]).optional(), speed: z.number().int().min(200).max(40000).optional(),
+  direction: z.enum(["up", "down", "left", "right"]).optional().describe("Container scroll: finger direction, up reveals later rows. scroll_find: search direction, down searches later rows."),
+  speed: z.number().int().min(200).max(40000).optional(),
   button: z.enum(["left", "right", "middle"]).optional(), ticks: z.number().int().min(1).max(50).optional(),
   ms: z.number().int().min(0).max(10000).optional().describe("wait: fixed pause"),
   idle_ms: z.number().int().min(1).max(10000).optional().describe("wait: UITest idle threshold, excludes selector/ms. Deadline defaults to 5000"),

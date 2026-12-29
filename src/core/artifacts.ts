@@ -67,11 +67,14 @@ export async function saveArtifact(data: string | Buffer, mime = "text/plain", j
   return commitArtifact(id, file, mime, jobId);
 }
 
-export async function lookupArtifact(id: string) {
-  const row = (await database()).prepare("SELECT file,mime,bytes FROM artifacts WHERE id=? AND created>?").get(id, Date.now() - DAY) as
-    | { file: string; mime: string; bytes: number }
+export async function lookupArtifact(id: string, jobId?: string) {
+  const row = (await database()).prepare("SELECT file,mime,bytes,job_id FROM artifacts WHERE id=? AND created>?").get(id, Date.now() - DAY) as
+    | { file: string; mime: string; bytes: number; job_id: string | null }
     | undefined;
-  invariant(row && fs.existsSync(row.file), "NOT_FOUND", `Artifact ${id} does not exist or was cleaned up`);
+  invariant(row && fs.existsSync(row.file), "NOT_FOUND", `Artifact ${id} is missing or expired`);
+  if (jobId !== undefined) invariant(row.job_id === jobId, "INVALID_INPUT",
+    row.job_id ? "Artifact does not belong to the requested job_id" : "Artifact has no associated job_id",
+    { artifact_id: id, job_id: jobId });
   return row;
 }
 
@@ -80,8 +83,8 @@ export async function lookupArtifact(id: string) {
  * response always says whether more remains (`next_line` null at the end).
  * `grep` filters lines first, which is usually what the model actually wants.
  */
-export async function readArtifact(id: string, options: { line?: number; offset?: number; limit?: number; grep?: string } = {}, signal?: AbortSignal) {
-  const row = await lookupArtifact(id);
+export async function readArtifact(id: string, options: { job_id?: string; line?: number; offset?: number; limit?: number; grep?: string } = {}, signal?: AbortSignal) {
+  const row = await lookupArtifact(id, options.job_id);
   if (row.mime.startsWith("image/"))
     return { artifact_id: id, mime: row.mime, bytes: row.bytes, image: fs.readFileSync(row.file).toString("base64") };
   if (!row.mime.startsWith("text/") && row.mime !== "application/json")
