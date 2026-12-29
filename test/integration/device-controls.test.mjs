@@ -664,11 +664,18 @@ test("strict crash comparison scopes the inventory, normalizes device time and c
   };
   const scan = args => m.diagnoseTool.handler({ action: "crash", target, bundle, strict: true, ...args }, { signal });
   try {
-    const first = await scan({ since_minutes: 1 });
+    const single = await scan({ strict: false, name: recent, report: true });
+    assert.equal(single.scan, undefined);
+    assert.ok(single.dfx_artifact);
+    assert.deepEqual(single.before_retest, { tool: "diagnose", action: "crash", target, bundle, strict: true });
+    assert.match(single.hint, /scan.recheck/);
+    const first = await scan({ ...single.before_retest, since_minutes: 1 });
+    assert.equal(first.before_retest, undefined);
     assert.equal(first.scan.matched, 2);
     assert.equal(first.scan.reported, 1);
     assert.equal(first.scan.inventory_complete, true);
     assert.equal(first.scan.reports_complete, false);
+    assert.match(first.scan.report_limit, /latest=1\.\.5/);
     assert.equal(first.reports[0].faultlog, recent);
     assert.equal(first.reports[0].frames.length, 1);
     assert.equal(first.scan.from_ms, base - 60_000);
@@ -683,7 +690,7 @@ test("strict crash comparison scopes the inventory, normalizes device time and c
     assert.equal(empty.scan.to_ms, now);
     assert.equal(empty.scan.matched, 0);
     assert.deepEqual(empty.reports, []);
-    assert.equal(history.length, 1);
+    assert.equal(history.length, 2);
     const fresh = `jscrash-${bundle}-200-${base + 2500}.log`;
     names.push(fresh);
     const observed = await scan({ artifact_id });

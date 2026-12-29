@@ -649,7 +649,7 @@ class Debugger {
         return { ...result, binding, next: !result.enabled ? this.command("break_enable", { query: result.breakpointId })
           : this.pause ? this.command(before === this.pause && before.reason === "Break on start" ? "resume" : "stack")
           : binding === "pending" ? this.command("break_list") : watch,
-          hint: binding === "bound" ? "Binding does not prove a hit. When running, trigger the intended path once and read events. Check the current pause before inspecting values."
+          hint: binding === "bound" ? "Binding does not prove a hit. When running, trigger once (for a button use ui act op=click selector, diff=false, no idle_ms or wait). Read events and check the current pause before inspecting values."
             : "No active location confirmed. Verify binding before triggering." };
       }
       case "pause": case "resume": case "step_into": case "step_over": case "step_out": {

@@ -249,12 +249,12 @@ export const runTool = tool({
 
 export const codeTool = tool({
   name: "code",
-  focused: "query: query=symbol OR text=nonblank literal. include_code for excerpts. lsp/debug need op. debug: attach(project,target) no wait/skip_build. start may deploy. status alone lists sessions. session_id: break_add, stack, vars, break_remove(query=breakpointId), resume, stop.",
+  focused: "query: query=symbol OR text=nonblank literal. Expressions: text. include_code for excerpts. lsp/debug need op. debug: attach(project,target) no wait/skip_build. start may deploy. status alone lists sessions. session_id: break_add, stack, vars, break_remove(query=breakpointId), resume, stop.",
   title: "Code checks & LSP",
   readOnly: false,
   openWorld: false,
   description: [
-    "map: modules/paths/outline. query: symbol/resource/text. impact lists importers/tests/flows. check: static files. For affected pages use project verify.",
+    "map: modules/paths/outline. query: query for one symbol/resource. Use text for a source expression or literal. impact lists importers/tests/flows. check: static files. For affected pages use project verify.",
     "origin: source candidates/Git blame. lint, api_scan, api_versions: compiler is the final judge. action=lsp requires op: status for indexing. lsp_restart resync=true.",
     "debug: start(project, module/ability); attach(project or bundle, target, optional pid), no wait/skip_build. Use session_id for break_add, stack, vars, resume, stop. cpu_profile: running main thread. output_path: NDJSON. break_add: file/line.",
   ].join(" "),
@@ -612,7 +612,7 @@ export const diagnoseTool = tool({
   title: "Crash & failure diagnosis",
   readOnly: true,
   openWorld: false,
-  focused: "crash retest: strict=true + bundle before. After, add artifact_id=scan.artifact_id on same target, omit name/since_minutes. stack: samples. symbolize: ELF/build_id/pc. build: diagnostics only.",
+  focused: "crash: latest=1..5. Retest: strict=true+bundle before. Add artifact_id=scan.artifact_id on same target, omit name/since_minutes. stack: limit. symbolize: ELF/build_id/pc. build: diagnostics only.",
   description: "crash: fault logs; report=true for HTML. For regression, strict=true + bundle before the path, then pass scan.artifact_id on the same target and bundle with strict=true. stack: sampled text or ArkTS CPU profile JSON. symbolize: ELF, build_id, hex pc. build: fix hints, diagnostics only (no project).",
   schema: z.object({
     action: z.enum(["crash", "stack", "symbolize", "build"]),

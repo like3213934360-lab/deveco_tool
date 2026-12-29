@@ -362,6 +362,7 @@ async function deviceReports(input: CrashInput, target: string, signal: AbortSig
     artifact_id: saved.artifact_id, scan_artifact: saved.artifact_id, baseline_id: artifact_id,
     inventory_count: rows.length, inventory_complete: true, matched: matches.length, reported: names.length,
     reports_complete: matches.length === names.length,
+    ...(matches.length > names.length && { report_limit: "latest=1..5 selects recent reports. Omit limit. Only returned reports were analyzed." }),
     scope: "Readable crash/freeze filenames on this connection. Delayed reports may appear later. Reproduce the same path and assert its expected result separately.",
     ...(bundle && { recheck: { tool: "diagnose", action: "crash", target, bundle, strict: true,
       artifact_id: saved.artifact_id, ...(input.project && { project: input.project }), ...(input.latest && { latest: input.latest }) } }) } };
@@ -371,6 +372,11 @@ export async function diagnoseCrash(input: CrashInput, target: string | undefine
   const project = input.project ? await projectModel(input.project) : undefined;
   const reports: { source?: string; text: string }[] = [];
   let scan: Awaited<ReturnType<typeof deviceReports>>["scan"];
+  const retest = target && input.bundle && !input.strict ? {
+    before_retest: { tool: "diagnose", action: "crash", target, bundle: input.bundle, strict: true,
+      ...(input.project && { project: input.project }) },
+    hint: "For regression, run before_retest now. Keep scan.artifact_id for scan.recheck after the same path. report_artifact identifies a single log.",
+  } : undefined;
   if (input.directory !== undefined) reports.push(...await localFaultlogs(input.directory, input, signal));
   else if (input.file !== undefined) reports.push(await readLocalFaultlog(input.file, signal));
   else if (input.log) reports.push({ text: input.log });
@@ -381,7 +387,7 @@ export async function diagnoseCrash(input: CrashInput, target: string | undefine
     scan = listing.scan;
     if (!names.length && scan) return { reports: [], scan };
     invariant(names.length, "NOT_FOUND", input.since_minutes ? `No crash/freeze reports in the last ${input.since_minutes} minutes` : "No crash/freeze reports found on the device",
-      { bundle: input.bundle }, "Reproduce the crash, then call again; or pass log text from hilog");
+      { bundle: input.bundle, ...retest }, retest?.hint ?? "Reproduce the crash, then call again or pass log text from hilog");
     for (const name of names) reports.push({ source: name, text: await readFaultlog(target, name, signal) });
   }
   const results = [];
@@ -413,7 +419,8 @@ export async function diagnoseCrash(input: CrashInput, target: string | undefine
       guidance: guidance(signature, location?.status),
     });
   }
-  if (!input.report) return { reports: results, scan };
+  const result = { ...retest, reports: results, scan };
+  if (!input.report) return result;
   const asText = (value: unknown) => JSON.stringify(value, null, 2).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
   const sections = results.map(({ candidates, guidance, ...facts }, i) => `<section><h2>Fault log ${i + 1}</h2>
 <h3>Observed and extracted evidence</h3><pre>${asText(facts)}</pre>
@@ -421,7 +428,7 @@ export async function diagnoseCrash(input: CrashInput, target: string | undefine
 <h3>Suggested checks</h3><pre>${asText(guidance)}</pre></section>`);
   const html = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>HarmonyOS fault analysis</title><h1>HarmonyOS fault analysis</h1>" + sections.join("\n") + "</html>";
   const artifact = await saveArtifact(html, "text/html");
-  return { reports: results, scan, dfx_artifact: artifact.artifact_id };
+  return { ...result, dfx_artifact: artifact.artifact_id };
 }
 
 /** An explicit project is part of the requested diagnosis. */

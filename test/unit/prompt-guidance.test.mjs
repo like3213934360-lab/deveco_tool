@@ -149,6 +149,7 @@ test("focused tools expose navigation and safety decisions without loading full 
   assert.match(byName.run.description, /launch\(project,target\).*no wait\/restart/);
   assert.match(byName.code.description, /query=symbol OR text=nonblank literal.*include_code/);
   assert.match(byName.diagnose.description, /strict=true.*bundle.*artifact_id=scan.artifact_id.*same target/);
+  assert.match(byName.diagnose.description, /crash: latest=1\.\.5.*stack: limit/);
   assert.match(byName.code.description, /attach.*break_add.*stack.*vars.*resume.*stop/);
   const ui = byName.ui, fields = ui.inputSchema.properties;
   assert.match(ui.description, /steps.*assert.*unique to destination/i);

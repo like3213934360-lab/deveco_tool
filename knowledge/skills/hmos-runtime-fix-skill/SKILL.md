@@ -12,7 +12,7 @@ description: 排查鸿蒙启动或操作后闪退、白屏、卡死、jscrash、
 - 以 `diagnose action=crash` 关联故障与源码。先记下设备、应用版本、触发步骤和时间窗口，保留首次报告。按进程、时间、栈和构建身份排除历史或其他版本的故障，匹配不到时如实说明。
 - 启动检查已返回 `crash.source` 时先查对应文件。`code action=query` 的 `query` 用于单个符号，`text` 用于非空单行文字。先核实 `discover` 是否支持用 `include_code=true` 返回匹配文字的源码片段。需要完整上下文时直接读对应的本地源码。白屏不一定有崩溃报告，按发生时段查页面状态、截图与应用日志。
 - 已有崩溃文本或文件，用 `diagnose action=crash` 只传一种本地输入。`log` 是原文，`file` 是 UTF-8 日志绝对路径（上限 4 MB），`directory` 可按 `name` 或 `latest` 选取。可加匹配工程的绝对路径 `project` 查 ArkTS 源码，不传设备筛选字段。
-- 只有真机症状时，先读取指定目标的近期记录，保留复现现场。包名取 `AppScope/app.json5` 的 `app.bundleName`。设备未知才用 `device list`，多个候选未明确时询问。示例为查询最近十分钟故障。
+- 只有真机症状时，先读取指定目标的近期记录，保留复现现场。包名取 `AppScope/app.json5` 的 `app.bundleName`。设备未知才用 `device list`，多个候选未明确时询问。示例查询最近十分钟故障，默认分析最新一条。`scan.matched` 是清单匹配数，`reported` 是实际分析数。只查最新一条无需再次扫描，多条分析用 `latest=1..5`，省略 `limit`。普通查询返回 `before_retest` 时，复测前按它取得严格基线。
 
   ```text
   diagnose action=crash target=<设备> bundle=<包名> project=<工程绝对路径> since_minutes=10 strict=true

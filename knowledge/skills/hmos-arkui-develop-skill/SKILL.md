@@ -7,6 +7,7 @@ description: 编写或修改鸿蒙 ArkTS 与 ArkUI 页面、组件和状态，�
 
 ## 选取与改动相符的验证
 
+- 搜索源码用 `code action=query`。单个符号或资源名传 `query`，源代码表达式或页面文字传非空单行 `text`，二选一。需要命中行片段加 `include_code=true`。
 - 同时检查改动源码与页面时，先用 `project action=verify` 传工程相对 `files` 或 `changed_only=true` 与实际 `base`，两种范围只选一种。核对 `result.verdict` 和 `result.coverage`，看实测页面与截图。按 `previews[].read` 取图，省略 `job_id` 或用预览子任务编号。只看影响用 `code impact`。
 - 样式、主题、响应式布局优先在电脑上用 SDK Previewer。`project action=preview` 传可信工程的绝对路径 `project` 和已注册的 `page="pages/Index"`。路径相对模块的 `src/main/ets`，省略 `.ets`。
 - 一起看多个页面、设备或尺寸时，用一次请求传 `variants` 和 `images=overview`。每个场景用唯一 `id`，每批至多 12 个。同产品、模块和构建目标共用编译。例中替换成实际页面，`device` 必须已在工程声明，`viewport={width,height,dpi}` 只改变视口。
@@ -26,7 +27,7 @@ description: 编写或修改鸿蒙 ArkTS 与 ArkUI 页面、组件和状态，�
 ## 真机断点取值
 
 - 需要运行时局部变量时，确认设备、实际调试包、对应源码和可执行行。用 `code action=debug`。列出现有会话只加 `op=status`，不用工程、设备或包名过滤。已运行用 `op=attach` 带 `project,target`，多进程先核对 `pid`。附加调试不要传 `wait` 或 `skip_build`。不确定时查 `discover query="code.debug op=attach"`。确需重启调试才用 `op=start stop_at_entry=true`，等原任务完成。不要把源码推算当成运行时读数。
-- 后续沿用实际 `session_id`。用 `op=break_add` 传 `file` 和从 1 起的 `line`。从 `binding` 核实断点是否已绑定，已暂停才 `op=resume`，触发目标操作一次。用 `op=events` 或 `op=status` 核实暂停原因、断点和位置，再用 `op=stack`、`op=vars frame=0` 读命中的帧和所需变量。没有命中就报告缺口，不重复输入。
+- 后续沿用实际 `session_id`。用 `op=break_add` 传 `file` 和从 1 起的 `line`。从 `binding` 核实断点是否已绑定，已暂停才 `op=resume`，触发目标操作一次。点按钮触发断点用单步 `ui act op=click selector=… diff=false`，省略 `wait`、`idle_ms` 和断言，暂停时先读取调试状态。用 `op=events` 或 `op=status` 核实暂停原因、断点和位置，再用 `op=stack`、`op=vars frame=0` 读命中的帧和所需变量。没有命中就报告缺口，不重复输入。
 - 只清理自己的断点和会话。优先使用回执中的 `remove_breakpoint`。自行调用 `op=break_remove` 时传 `session_id`，把返回的 `breakpointId` 原值放进 `query`。结束前恢复暂停的应用，`op=stop` 退出调试，再核对前台与运行状态。仅调用栈采样见 `hmos-performance`。
 
 
