@@ -7,7 +7,7 @@
     "  '<tool> [param] [param=value] ...'  checked against the live tools/list schema. Dotted paths name nested fields. A nested field=value must advertise that enum value or constant.",
     "  'cli:<text>'  src/cli.ts must contain the text;  'prompt:<name>' / 'skill:<name>'  must be served by the MCP server"
   ],
-  "upstream_rev": {"deveco-code":"9f581c5beaeb3510a0c6c5a6961e0e061725e6e9","deveco-cli":"0159ea5b26fa5416ff0b618122919b1cf20a1410"},
+  "upstream_rev": {"deveco-code":"290a1b5e260e65ec5493671cec180e14d2429597","deveco-cli":"0159ea5b26fa5416ff0b618122919b1cf20a1410"},
   "items": {
     "cli:cmd:check scan": {"status":"skip","reason":"The standalone Code Scanner static leak analysis engine and its configuration are not exposed by the project linter or runtime heap profiler."},
     "cli:cmd:check scan:arg:path": {"status":"skip","reason":"The standalone Code Scanner static leak analysis engine and its configuration are not exposed by the project linter or runtime heap profiler."},
