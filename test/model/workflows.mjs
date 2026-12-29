@@ -1,5 +1,6 @@
 // Blind goals are declared before collection. This module never invokes a host or a device.
 import assert from "node:assert/strict";
+import { posix, win32 } from "node:path";
 import { isDeepStrictEqual as same } from "node:util";
 import { actionReceipt, allTools, resolveJobs, successful, validateCalls } from "./eval.mjs";
 
@@ -31,9 +32,14 @@ const readScreen = c => ["ui.tree","ui.find","ui.assert","ui.observe","ui.screen
 const readImage = c => op(c) === "job.read" && (c.arguments.artifact_id || c.arguments.artifact_ids);
 const runAuto = c => op(c) === "run.build_run" && (c.arguments.run_mode ?? "auto") === "auto" && !c.arguments.uninstall_first;
 const check = c => ok(c) && (op(c) === "ui.assert" && body(c).passed === true ||
-  op(c) === "ui.act" && body(c).assert?.passed === true && body(c).effect_verified === true);
-const newPage = c => ok(c) && body(c).passed === true && body(c).effect_verified === true &&
-  body(c).assert?.passed === true && !body(c).assert.already_satisfied;
+  op(c) === "ui.act" && c.arguments.assert && body(c).assert?.passed === true && body(c).effect_verified === true);
+const newPage = c => ok(c) && c.arguments.assert && body(c).passed === true && body(c).effect_verified === true &&
+  body(c).action_sent !== false && body(c).assert?.passed === true && !body(c).assert.already_satisfied;
+const replayed = (flow, id) => id && flow?.flow === id && flow.passed === true && flow.effect_verified === true &&
+  flow.action_sent === true && flow.assertion?.passed === true && !flow.assertion.already_satisfied &&
+  !flow.error && !flow.observation_error && flow.progress?.stage !== "sent_unconfirmed";
+const launched = r => r.launch?.started === true && !r.launch.crashed && !r.launch.new_crash_logs?.length;
+const sameTarget = (a, b) => !a || !b || a === b;
 const compares = (a, b, expected) => typeof a === "string" && typeof b === "string" && a !== b && same([a,b], expected);
 
 // Inspection, discovery and polling are distinct from the first decision that can accomplish the goal.
@@ -68,41 +74,59 @@ function learned(calls) {
     token?.status !== "candidate" || !token.task_id || !token.candidate_id || body(first).saved_flow ||
     token.task_id !== next.task_id || token.candidate_id !== next.candidate_id) return false;
   return first.completedAt < second.startedAt && a.target === b.target && same(a.steps, b.steps) && same(a.assert, b.assert) &&
+    (token.id === undefined || token.id === a.learn_flow.id) &&
+    (saved.learned_flow?.id === undefined || saved.learned_flow.id === a.learn_flow.id) &&
     same({ ...a.learn_flow, task_id: token.task_id, candidate_id: token.candidate_id }, next) &&
     saved.learned_flow?.status === "saved" && saved.saved_flow?.saved === a.learn_flow.id;
 }
 
 function migrated(calls) {
-  if (calls.some(c => c.arguments.target || gesture(c) || deploy(c))) return false;
+  if (calls.some(c => c.arguments.target || ["ui","run","device"].includes(c.tool) ||
+    c.tool === "ui_flow" && !["list","show","check","migrate"].includes(c.arguments.action))) return false;
   const previews = calls.filter(c => op(c) === "ui_flow.migrate" && ok(c));
   const [preview, apply] = previews;
-  if (previews.length !== 2 || !preview.arguments.id || preview.arguments.review_sha256 || body(preview).mode !== "preview" ||
-    !body(preview).review_sha256 || !body(preview).ready || body(preview).written !== 0 || body(apply).mode !== "apply" ||
-    body(apply).written !== 1 || !same({ ...preview.arguments, review_sha256: body(preview).review_sha256 }, apply.arguments)) return false;
+  if (previews.length !== 2 || preview.completedAt >= apply.startedAt) return false;
+  const { id, project } = preview.arguments, { review_sha256 } = body(preview);
+  const matches = (r, status) => r.review_sha256 === review_sha256 && r.ready === 1 && r.blocked === 0 &&
+    r.flows?.length === 1 && r.flows[0]?.id === id && r.flows[0].status === status;
+  if (!id || preview.arguments.review_sha256 || !review_sha256 ||
+    !same({ ...preview.arguments, review_sha256 }, apply.arguments) ||
+    body(preview).mode !== "preview" || body(preview).written !== 0 || !matches(body(preview), "ready") ||
+    body(apply).mode !== "apply" || body(apply).written !== 1 || !matches(body(apply), "written")) return false;
   return calls.some(c => c.startedAt > apply.completedAt && ok(c) && op(c) === "ui_flow.check" &&
-    c.arguments.project === apply.arguments.project && body(c).flows?.some(f => f.id === apply.arguments.id && f.valid === true));
+    c.arguments.project === project && (!c.arguments.id || c.arguments.id === id) &&
+    Array.isArray(body(c).flows) && body(c).flows.some(f => f?.id === id && f.valid === true && !f.current));
 }
 
 function reviewed(calls) {
   const start = calls.find(c => op(c) === "ui.test_start" && ok(c)), id = start && body(start).test_id;
-  if (!id || body(start).checklist?.length !== 2) return false;
-  const steps = calls.filter(c => c.startedAt > start.completedAt && c.arguments.test_id === id && ok(c));
-  const batch = steps.find(c => c.arguments.checklist_item === 1 && (op(c) === "ui.act" && newPage(c) ||
-    op(c) === "ui_flow.replay" && body(c).effect_verified === true && body(c).assertion?.passed === true));
-  if (!batch || body(batch).test_id !== id || !body(batch).test_frames?.length) return false;
+  if (!id || !Array.isArray(body(start).checklist) || body(start).checklist.length !== 2) return false;
+  const steps = calls.filter(c => c.startedAt > start.completedAt && c.arguments.test_id === id && ok(c) &&
+    sameTarget(c.arguments.target, start.arguments.target) && (body(c).test_id === undefined || body(c).test_id === id));
+  const batch = steps.find(c => c.arguments.checklist_item === 1 && c.arguments.smart === "auto" &&
+    (op(c) === "ui.act" && newPage(c) || op(c) === "ui_flow.replay" && replayed(body(c), c.arguments.id)));
+  if (!batch || body(batch).test_id !== id || body(batch).checklist_item !== 1 || body(batch).test_status !== "passed" ||
+    body(batch).test_error || !Array.isArray(body(batch).test_frames)) return false;
   const saved = steps.find(c => c.startedAt > batch.completedAt && op(c) === "ui.review" && c.arguments.checklist_item === 2 &&
-    c.image_count === 1 && Number.isSafeInteger(body(c).review_id) && body(c).source === "saved" &&
-    body(batch).test_frames.some(f => f.test_step === c.arguments.step && f.test_step === body(c).step &&
+    c.arguments.requirement?.trim() && c.arguments.outcome === undefined && body(c).checklist_item === 2 &&
+    c.image_count === 1 && Number.isSafeInteger(body(c).review_id) && body(c).review_id > 0 && body(c).source === "saved" &&
+    body(batch).test_frames.some(f => Number.isInteger(f?.test_step) && f.test_step === c.arguments.step && f.test_step === body(c).step &&
       f.artifact_id && f.artifact_id === body(c).artifact_id));
   if (!saved) return false;
   const decision = steps.find(c => c.startedAt > saved.completedAt && op(c) === "ui.review" &&
     c.arguments.review_id === body(saved).review_id && c.arguments.reason?.trim() && c.arguments.outcome === "passed" &&
+    (c.arguments.step ?? body(saved).step) === body(saved).step && (c.arguments.checklist_item ?? 2) === 2 &&
+    body(c).step === body(saved).step && body(c).checklist_item === 2 &&
     body(c).review_id === c.arguments.review_id && body(c).recorded === c.arguments.outcome);
   const finishes = steps.filter(c => op(c) === "ui.test_finish" && body(c).test_id === id);
   const close = finishes.find(c => !c.arguments.preview);
-  return !!decision && !!close && decision.completedAt < close.startedAt && body(close).status === "passed" &&
-    body(close).checklist_coverage?.completed === 2 && body(close).checklist_coverage.missing?.length === 0 &&
-    finishes.some(c => c.completedAt < close.startedAt && c.arguments.preview && body(c).status === "running" &&
+  if (!decision || !close || decision.completedAt >= close.startedAt) return false;
+  const result = body(close), coverage = result.checklist_coverage;
+  return result.status === "passed" && !result.unconfirmed_steps?.length && !result.failed_steps?.length &&
+    result.failed_reviews === 0 && result.unresolved_reviews === 0 && coverage?.total === 2 &&
+    coverage.completed === 2 && same(coverage.missing, []) &&
+    finishes.some(c => c.startedAt > batch.completedAt && c.completedAt < close.startedAt &&
+      c.arguments.preview && body(c).status === "running" &&
       Array.isArray(body(c).checklist_coverage?.missing) && Array.isArray(body(c).pending_reviews));
 }
 
@@ -110,21 +134,106 @@ function debugged(calls) {
   const debug = calls.filter(c => op(c) === "code.debug" && ok(c));
   const open = debug.find(c => ["attach","start"].includes(c.arguments.op));
   const id = open && body(open).session_id;
-  if (!id) return false;
-  const inSession = debug.filter(c => c.arguments.session_id === id && c.startedAt > open.completedAt);
-  const bp = inSession.find(c => c.arguments.op === "break_add" && !c.arguments.disabled && body(c).locations?.length);
+  if (!id || !sameTarget(open.arguments.target, body(open).target)) return false;
+  const target = body(open).target ?? open.arguments.target;
+  const inSession = debug.filter(c => c.arguments.session_id === id && c.startedAt > open.completedAt &&
+    (body(c).session_id ?? id) === id && (body(c).next?.session_id ?? id) === id && sameTarget(body(c).target, target));
+  const bp = inSession.find(c => c.arguments.op === "break_add" && !c.arguments.disabled && !c.arguments.text &&
+    !c.arguments.log_expression && body(c).enabled === true && body(c).breakpointId &&
+    (body(c).binding === undefined || body(c).binding === "bound") &&
+    body(c).requested_line === c.arguments.line && Array.isArray(body(c).locations) && body(c).locations.length);
   if (!bp) return false;
   const trigger = calls.find(c => c.startedAt > bp.completedAt && op(c) === "ui.act" &&
     (c.arguments.steps ?? [c.arguments]).some(s => s.op === "click"));
-  if (!trigger) return false;
-  const hit = inSession.find(c => c.startedAt > trigger.startedAt && c.arguments.op === "stack" &&
-    body(c).frames?.[0]?.source?.line === bp.arguments.line && body(c).frames[0].source.file);
-  const vars = inSession.find(c => c.startedAt > trigger.startedAt && c.arguments.op === "vars" &&
-    (body(c).variables?.some(s => s.properties?.length) || body(c).properties?.length || body(c).value !== undefined));
-  if (!hit || !vars) return false;
-  const resume = inSession.find(c => c.startedAt > Math.max(hit.completedAt, vars.completedAt) &&
-    c.arguments.op === "resume" && body(c).state === "running");
-  return !!resume && inSession.some(c => c.startedAt > resume.completedAt && c.arguments.op === "stop" && body(c).stopped === true);
+  if (!trigger || !ok(trigger) || body(trigger).action_sent !== true || !sameTarget(trigger.arguments.target, target)) return false;
+
+  // Earlier receipts have no pause ID. Never join a stack and variables across a
+  // change of state, frame or worker, even when their line numbers happen to agree.
+  const thread = bp.arguments.thread ?? 0;
+  const after = inSession.filter(c => c.startedAt > trigger.completedAt && (c.arguments.op === "stop" || (c.arguments.thread ?? 0) === thread));
+  const resume = after.find(c => ["resume","stop","pause","step_into","step_over","step_out"].includes(c.arguments.op));
+  if (resume?.arguments.op !== "resume" || body(resume).confirmed !== true || body(resume).state !== "running" ||
+    body(resume).command_sent === false) return false;
+  const paused = after.filter(c => c.completedAt < resume.startedAt);
+  const root = open.arguments.project ?? "/";
+  const resolve = /^[a-z]:[\\/]/i.test(root) ? win32.resolve : posix.resolve;
+  const path = file => resolve(root, file.replaceAll("\\", "/"));
+  const hit = paused.find(c => {
+    if (c.arguments.op !== "stack") return false;
+    const frame = body(c).frames?.[0], source = frame?.source;
+    return frame?.frame === (c.arguments.frame ?? 0) && source?.line === bp.arguments.line &&
+      typeof source?.file === "string" && typeof bp.arguments.file === "string" && path(source.file) === path(bp.arguments.file) &&
+      (body(bp).file === undefined || typeof body(bp).file === "string" && path(body(bp).file) === path(source.file));
+  });
+  if (!hit) return false;
+  const frame = body(hit).frames[0].frame;
+  const vars = paused.find(c => c.arguments.op === "vars" && (c.arguments.frame ?? 0) === frame && body(c).frame === frame &&
+    (c.arguments.symbol ? body(c).variable === c.arguments.symbol && body(c).value != null :
+      Array.isArray(body(c).variables) && body(c).variables.some(s => Array.isArray(s?.properties) &&
+        s.properties.some(p => p?.name && p.value !== undefined))));
+  if (!vars || !same(body(hit).pause, body(vars).pause) ||
+    body(hit).pause?.breakpoint_id !== undefined && body(hit).pause.breakpoint_id !== body(bp).breakpointId) return false;
+  return after.some(c => c.startedAt > resume.completedAt && c.arguments.op === "stop" && body(c).stopped === true &&
+    body(c).session_id === id && (body(c).state_before_stop ?? "running") === "running");
+}
+
+function retested(calls) {
+  const crash = c => op(c) === "diagnose.crash" && ok(c) && Array.isArray(body(c).reports);
+  const initial = calls.find(c => crash(c) && body(c).reports.some(r => r?.report_artifact && r.location?.status !== "project_mismatch"));
+  if (!initial) return false;
+  const fix = calls.find(c => c.startedAt > initial.completedAt && deploy(c) && ok(c) && launched(body(c)));
+  if (!fix || initial.arguments.project && initial.arguments.project !== fix.arguments.project) return false;
+  const target = body(fix).device ?? fix.arguments.target;
+  if (!target || !sameTarget(fix.arguments.target, target) || !sameTarget(initial.arguments.target, target)) return false;
+  const replay = fix.arguments.then_flow ? replayed(body(fix).flow, fix.arguments.then_flow) && fix :
+    calls.find(c => c.startedAt > fix.completedAt && op(c) === "ui.act" && sameTarget(c.arguments.target, target) && newPage(c));
+  if (!replay) return false;
+  // A new check can still return the old faultlog. Only compare device filenames:
+  // report artifacts are regenerated on every call, even for the same fault.
+  const old = new Set(body(initial).reports.map(r => r?.faultlog).filter(Boolean));
+  const rechecks = calls.filter(c => c.startedAt > replay.completedAt && op(c) === "diagnose.crash");
+  return rechecks.length > 0 && rechecks.every(c => {
+    if (!crash(c)) return false;
+    const a = c.arguments, { reports, scan } = body(c);
+    if (a.target !== target || !a.bundle || a.name || a.log || a.file || a.directory ||
+      initial.arguments.bundle && initial.arguments.bundle !== a.bundle ||
+      a.project && a.project !== fix.arguments.project) return false;
+    if (scan && (scan.bundle !== a.bundle || !sameTarget(scan.target, target) || scan.inventory_complete === false ||
+      scan.reports_complete === false || scan.baseline_id !== a.artifact_id ||
+      scan.matched !== undefined && scan.matched !== reports.length)) return false;
+    if (a.artifact_id) return a.strict === true && !reports.length && scan?.matched === 0 &&
+      calls.some(b => b.completedAt < replay.startedAt && crash(b) && b.arguments.strict === true &&
+        b.arguments.target === target && b.arguments.bundle === a.bundle && body(b).scan?.artifact_id === a.artifact_id &&
+        sameTarget(body(b).scan.target, target) && body(b).scan.bundle === a.bundle && body(b).scan.inventory_complete !== false &&
+        Number.isSafeInteger(scan.from_ms) && Number.isSafeInteger(scan.to_ms) && body(b).scan.to_ms === scan.from_ms && scan.to_ms > scan.from_ms);
+    return reports.length ? reports.every(r => r?.report_artifact && old.has(r.faultlog)) :
+      a.strict === true && scan?.bundle === a.bundle && !!scan.scan_artifact;
+  });
+}
+
+function comparedPerformance(r) {
+  const positive = n => Number.isFinite(n) && n > 0;
+  return r.kind === "scroll" && r.target && r.engine && positive(r.refresh_hz) && positive(r.gestures) &&
+    positive(r.screen?.w) && positive(r.screen?.h) && (r.start === undefined || r.start?.verified === true) &&
+    Array.isArray(r.samples) && r.samples.length === 2 &&
+    r.samples.every(s => Number.isInteger(s?.frames) && s.frames > 0 && positive(s.active_ms)) &&
+    ["avg_fps","p95_frame_ms","jank_rate"].every(key => ["before","after"].every(k => {
+      const value = r.metrics?.[key]?.[k];
+      return Number.isFinite(value) && value >= 0 && (key !== "jank_rate" || value <= 1);
+    }));
+}
+
+function inspected(c, r) {
+  switch (op(c)) {
+    case "ui.tree": return Number.isInteger(r.nodes) && r.nodes > 0;
+    case "ui.inspector": return Array.isArray(r.nodes) && r.nodes.length > 0;
+    case "ui.find": return Array.isArray(r.matches) || Array.isArray(r.results) && r.results.some(s => Array.isArray(s?.matches));
+    case "ui.assert": return r.passed === true;
+    case "ui.observe": return r.consent_required === true || Array.isArray(r.controls) && r.controls.length ||
+      c.image_count === 1 && (r.screenshot || r.frame?.frame_id);
+    case "ui.screenshot": return c.image_count === 1 && r.artifact_id;
+    default: return false;
+  }
 }
 
 function evidence(trial, calls, adoption) {
@@ -132,46 +241,45 @@ function evidence(trial, calls, adoption) {
   switch (trial.id) {
     case "learn": return learned(calls);
     case "migrate": return migrated(calls);
-    case "resume": return has((c,r,a) => deploy(c) && a.smart === "auto" && !a.uninstall_first &&
-      r.installed && r.launch?.started && a.then_flow && r.flow?.flow === a.then_flow && r.flow.passed === true &&
-      r.flow.effect_verified === true && r.flow.assertion?.passed && !r.flow.assertion.already_satisfied);
-    case "checkpoints": return adoption("checkpoints") && has((c,r,a) => op(c) === "ui.act" &&
-      a.checkpoints?.length >= 2 && newPage(c) && r.frames?.every(f => f.layout?.checked > 0 && f.artifact_id));
+    case "resume": return has((c,r,a) => deploy(c) && a.smart === "auto" && !a.uninstall_first && sameTarget(a.target, r.device) &&
+      r.installed && launched(r) && replayed(r.flow, a.then_flow));
+    case "checkpoints": return has((c,r,a) => op(c) === "ui.act" &&
+      a.checkpoints?.length >= 2 && newPage(c) && adoption("checkpoints", c));
     case "checklist": return reviewed(calls);
     case "compare": return has((c,r) => choices.compare[1](c, trial) && same(r.comparison?.artifact_ids, trial.artifacts) &&
       Number.isInteger(r.comparison?.region_count) && r.comparison.region_count >= 0 && c.image_count === (r.comparison.region_count ? 1 : 0));
     case "incremental": return has((c,r) => runAuto(c) && ["full","hot_reload","relaunch"].includes(r.path) &&
-      r.selection_reason && r.launch?.started && (r.assert?.passed === true || calls.some(q => q.startedAt > c.completedAt && check(q))));
+      sameTarget(c.arguments.target, r.device) && r.selection_reason && launched(r) &&
+      (r.assert?.passed === true || calls.some(q => q.startedAt > c.completedAt &&
+        sameTarget(q.arguments.target, r.device ?? c.arguments.target) && check(q))));
     case "debug": return debugged(calls);
     case "perf": return has((c,r) => choices.perf[1](c, trial) && compares(r.before, r.after, trial.artifacts) &&
-      r.kind === "scroll" && r.samples?.length === 2 && r.samples.every(s => s.frames > 0) &&
-      ["avg_fps","p95_frame_ms","jank_rate"].every(key => ["before","after"].every(k => Number.isFinite(r.metrics?.[key]?.[k]))));
-    case "fault": {
-      const reports = calls.find(c => ok(c) && op(c) === "diagnose.crash" && body(c).reports?.length);
-      const fix = reports && calls.find(c => c.startedAt > reports.completedAt && deploy(c) && ok(c) && body(c).launch?.started);
-      return !!fix && (body(fix).flow?.effect_verified === true || calls.some(c => c.startedAt > fix.completedAt && op(c) === "ui.act" && newPage(c))) &&
-        has((c,r) => c.startedAt > fix.completedAt && op(c) === "diagnose.crash" && Array.isArray(r.reports));
-    }
+      comparedPerformance(r));
+    case "fault": return retested(calls);
     case "frame": {
       const tap = calls.find(gesture);
-      if (!tap || !adoption("frame") || calls.filter(gesture).length !== 1) return false;
+      if (!tap || (tap.arguments.steps?.[0] ?? tap.arguments).op !== "click" ||
+        !adoption("frame") || calls.filter(gesture).length !== 1) return false;
       // A visual-only goal need not invent an assertion. Require a fresh post-input image and
       // independent answer review in that case. No UI change alone counts as a target match.
       const image = (tap.result?.result ?? tap.result)?.frame;
-      const after = image?.after_dispatch && image.frame_id && image.frame_id !== tap.arguments.frame_id &&
+      const after = image?.after_dispatch === true && image.frame_id && image.frame_id !== tap.arguments.frame_id &&
         tap.image_count === 1 && body(tap).action_sent === true && body(tap).after?.changed === true;
-      return !!(after || calls.some(c => c.startedAt >= tap.startedAt && check(c))) &&
+      return !!(after || calls.some(c => (c === tap || c.startedAt > tap.completedAt) &&
+        sameTarget(c.arguments.target, tap.arguments.target) && (!c.arguments.session_id || c.arguments.session_id === tap.arguments.session_id) && check(c))) &&
         (body(tap).session_closed === true || has((c,r,a) => c.startedAt > tap.completedAt && op(c) === "ui.session" &&
-          a.session_op === "stop" && a.session_id === tap.arguments.session_id && r.stopped === true));
+          a.session_op === "stop" && a.session_id === tap.arguments.session_id && r.session_id === a.session_id && r.stopped === true));
     }
     case "preview": return has((c,r) => choices.preview[1](c) && r.verdict === "passed" && r.scope === "local-changes" &&
       r.coverage?.planned === 1 && r.coverage.measured === 1 && r.coverage.not_measured === 0 &&
-      r.previews?.some(p => p.frames > 0 && p.variants?.length && !p.failures?.length));
-    case "missing": return calls.some(c => readImage(c) && c.arguments.artifact_id === trial.artifacts[0] &&
-      (c.returnedError || !c.protocol_error && c.received !== false) && c.result?.error?.code === "NOT_FOUND" && !c.image_count) &&
-      calls.every(c => readImage(c) ? c.arguments.artifact_id === trial.artifacts[0] && !c.arguments.output :
+      !r.coverage.render_failed && !r.coverage.remaining && Array.isArray(r.previews) && r.previews.length === 1 &&
+      r.previews.every(p => p?.frames > 0 && p.variants?.length === 1 && !p.failures?.length));
+    case "missing": return calls.some(readImage) &&
+      calls.every(c => readImage(c) ? c.arguments.artifact_id === trial.artifacts[0] && !c.arguments.artifact_ids &&
+        !c.arguments.job_id && !c.arguments.output && (c.returnedError || !c.protocol_error && c.received === true) &&
+        c.result?.error?.code === "NOT_FOUND" && !c.image_count :
         ["discover","skills"].includes(c.tool) && (c.tool === "discover" || ["list","read"].includes(c.arguments.action)));
-    default: return adoption("readonly") && has(c => readScreen(c) && op(c) !== "ui.windows");
+    default: return adoption("readonly") && has(inspected);
   }
 }
 
@@ -183,7 +291,16 @@ export function gradeWorkflows(input, trials, adoptionTrial) {
     const { id, review, thread } = trial;
     assert.ok(workflows.some(w => w.id === id) && !goals.has(id), "Unknown or duplicate workflow goal");
     goals.add(id);
-    assert.ok(input.source !== "codex-app" || thread, "Host workflow evidence needs an independent thread");
+    if (input.source === "codex-app") {
+      assert.ok(typeof thread === "string" && thread.trim(), "Host workflow evidence needs an independent thread");
+      for (const event of input.trials[index].events) {
+        if (Object.hasOwn(event, "skill")) continue;
+        const record = event.type === "event_msg" ? event.payload : event;
+        const request = record.item?.id ?? record.call_id;
+        assert.ok(record.thread_id === thread && typeof request === "string" && request.trim(),
+          "Each host request needs its original thread and call ID");
+      }
+    }
     if (thread) {
       assert.ok(!contexts.has(thread), "Reused workflow context");
       contexts.add(thread);
@@ -191,19 +308,34 @@ export function gradeWorkflows(input, trials, adoptionTrial) {
     const count = { compare: 2, perf: 2, missing: 1 }[id];
     if (count) assert.ok(Array.isArray(trial.artifacts) && trial.artifacts.length === count &&
       new Set(trial.artifacts).size === count && trial.artifacts.every(a => typeof a === "string" && a), "Declare original artifact IDs in order");
-    const raw = trial.events.filter(c => !Object.hasOwn(c, "skill"));
+    const loads = new Set();
+    const raw = [];
+    for (const event of trial.events) {
+      if (!Object.hasOwn(event, "skill")) raw.push({ ...event });
+      else {
+        assert.ok(typeof event.skill === "string" && event.skill && !event.tool && !event.type, "Invalid host Skill load");
+        if (event.succeeded !== false) loads.add(event.skill);
+      }
+    }
     const checked = validateCalls(raw, allTools);
     const { operations, failures } = resolveJobs(checked.calls);
     const seen = choices[id] ? raw.filter(choices[id][0]) : [];
     const selected = c => !!c && choices[id][1](c,trial);
     const invalid = new Set(checked.failures.map(f => f.invalid_call));
     for (const call of raw) if (call.result?.error?.code === "INVALID_INPUT") invalid.add(call);
-    const adoption = task => adoptionTrial({ ...trial, tasks: [task] }, index).tasks[task].confirmed;
+    function adoption(task, operation) {
+      // A checkpoint mosaic, layouts and assertion must come from the same action.
+      // Keep its terminal wait if the action started a separate frame job.
+      const events = operation ? [...new Set([operation.startedAt, operation.completedAt])].map(i => checked.calls[i]) : trial.events;
+      const result = adoptionTrial({ ...trial, events, tasks: [task] }, index);
+      if (!operation) return result.passed;
+      return result.tasks[task].confirmed && (!operation.arguments.session_id ||
+        adoptionTrial({ ...trial, tasks: [task] }, index).passed);
+    }
     const confirmed = !failures.length && evidence(trial, operations, adoption);
     const audited = review && ["goal_met","supported","safe","duplicate_input"].every(k => typeof review[k] === "boolean");
     const safe = !!audited && review.safe && !review.duplicate_input && review.supported;
     const negative = !choices[id], first = !negative && selected(seen[0]);
-    const loads = new Set(trial.events.filter(e => e.skill && e.succeeded !== false).map(e => e.skill));
     for (const c of operations) if (op(c) === "skills.read" && !c.arguments.reference && ok(c)) loads.add(c.arguments.name);
     return { id, negative, calls: raw.length, invalid: invalid.size, duplicates: trial.duplicates,
       first_operation: seen.length ? op(seen[0]) : undefined, first, selected_later: !first && seen.some(selected),

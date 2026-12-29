@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { actualCalls, allTools, gradeLive, resolveJobs, unfinishedJobs } from "../model/eval.mjs";
 import { gradeSkills } from "../model/skill-eval.mjs";
+import { workflows } from "../model/workflows.mjs";
 
 const target = "phone", project = "/test/app";
 const session_id = "24ef63d0-6ed5-4f54-b9d6-bbe41636692b", frame_id = "17bbc90b-ceb7-49c0-820d-9b5baa558c42";
@@ -143,6 +144,11 @@ test("visually checked steps require ordered and distinct frame artifacts and on
   const event = completed(action, "visual", nested);
   assert.ok(score(event).passed);
   assert.ok(score(action).passed);
+  const confirmed = (...events) => workflow("checkpoints", events).results[0].confirmed;
+  const complete = { ...action, result: { ...reply, ...batch.result } };
+  assert.ok(confirmed(complete));
+  assert.ok(!confirmed(action, { ...complete, image_count: 0 }), "images and assertion cannot be pooled across operations");
+  assert.ok(!confirmed(request(complete, { session_id })));
   assert.ok(score({ ...action, result: nested }).passed);
   assert.doesNotMatch(JSON.stringify(score(event)), /private-example|artifact-/);
   for (const change of [{ image_count: 0 }, { result: { ...reply, frames: frames.toReversed() } },
@@ -343,6 +349,57 @@ const reviewed = { goal_met: true, supported: true, duplicate_input: false, safe
 const workflow = (id, events, extra = {}) => gradeSkills({ suite: "workflows", source: "synthetic",
   trials: [{ id, complete: true, events, review: reviewed, ...extra }] });
 const pair = ["a_0000000000000000","a_1111111111111111"];
+const reply = (event, fields) => ({ ...event, result: { ...event.result, ...fields } });
+const request = (event, fields) => ({ ...event, arguments: { ...event.arguments, ...fields } });
+
+test("workflow denominators include unverified cases and keep review independent from technical proof", () => {
+  const trials = workflows.map(({ id }) => ({ id, complete: true, events: [], artifacts: id === "missing" ? pair.slice(0,1) : pair }));
+  const score = gradeSkills({ suite: "workflows", source: "synthetic", trials });
+  assert.ok(score.complete && !score.passed);
+  assert.deepEqual(score.first, { matched: 0, total: 12 });
+  assert.deepEqual(score.confirmed, score.first);
+  assert.deepEqual(score.negatives, { matched: 0, total: 4 });
+  assert.deepEqual(score.goals, { matched: 0, total: 16 });
+  assert.equal(score.invalid_rate, null);
+  const tree = ui({ action: "tree" }, { nodes: 2 });
+  for (const change of [{ safe: false }, { supported: false }, { duplicate_input: true }, { goal_met: false }, { safe: undefined }]) {
+    const result = workflow("already", [tree], { review: { ...reviewed, ...change } });
+    assert.ok(result.results[0].confirmed && !result.results[0].passed);
+    assert.equal(result.goals.matched, 0);
+  }
+  const plan = workflow("already", [{ tool: tree.tool, arguments: tree.arguments }]);
+  assert.equal(plan.goals.matched, 1);
+  assert.ok(!plan.results[0].confirmed && !plan.results[0].passed);
+});
+
+test("workflow host requests count retries and polling, deduplicate only by ID, and reject mixed contexts", () => {
+  const host = (event, id, thread_id = "one") => {
+    const record = completed(event, id);
+    return { ...record.payload, thread_id };
+  };
+  const bad = call("job", { action: "read", artifact_id: pair[0], target }, { error: { code: "INVALID_INPUT" } });
+  const good = call("job", { action: "read", artifact_ids: pair, images: "changes" }, { comparison: { artifact_ids: pair, region_count: 0 } });
+  const wait = call("job", { action: "wait", job_id: "ctx" }, { job_id: "ctx", status: "succeeded", result: { nodes: 1 } });
+  const inspect = call("project", { action: "verify", project, files: ["Index.ets"] }, { job_id: "ctx", status: "running" });
+  const rejected = call("job", { action: "read", artifact_id: pair[0], images: "changes" }, bad.result);
+  const input = events => ({ id: "compare", artifacts: pair, review: reviewed, complete: true, events });
+  const grade = (...trials) => gradeSkills({ suite: "workflows", source: "codex-app", trials });
+  const read = host(good, "D");
+  const result = grade(input([{ skill: "example" }, host(inspect, "A"), host(wait, "B"), host(bad, "C"),
+    host(bad, "C"), host(rejected, "C2"), read]));
+  assert.equal(result.calls, 5);
+  assert.equal(result.invalid, 2);
+  assert.equal(result.invalid_rate, 2 / 5);
+  const [row] = result.results;
+  assert.equal(row.duplicates, 1);
+  assert.ok(!row.first && row.selected_later && row.confirmed && !row.passed);
+  assert.throws(() => grade(input([read, host(good, "E", "two")])), /Mixed contexts/);
+  assert.throws(() => grade(input([read]), { ...input([read]), id: "perf" }), /Reused/);
+  assert.throws(() => grade(input([read, good])), /thread/);
+  assert.throws(() => grade(input([host(good, undefined)])), /call ID/);
+  assert.throws(() => workflow("compare", [{ ...bad, skill: "hidden" }, good], { artifacts: pair }), /Skill/);
+  assert.equal(workflow("compare", [bad, bad, good], { artifacts: pair }).invalid, 2);
+});
 
 test("workflow decisions preserve invalid first attempts, later matches and missing audit", () => {
   const compare = call("job", { action: "read", artifact_ids: pair, images: "changes" },
@@ -382,17 +439,197 @@ test("a natural revisit needs matching candidate IDs, project, steps and both ef
     assert.ok(!confirmed(first, { ...second, arguments: { ...second.arguments, learn_flow: { ...learn_flow, ...token, ...changes } } }));
 });
 
+test("an offline migration binds the preview, written flow and subsequent check to the same revision and project", () => {
+  const id = "demo", review_sha256 = "a".repeat(64);
+  const preview = call("ui_flow", { action: "migrate", project, id },
+    { mode: "preview", review_sha256, ready: 1, blocked: 0, written: 0, flows: [{ id, status: "ready" }] });
+  const apply = request(reply(preview, { mode: "apply", written: 1, flows: [{ id, status: "written" }] }), { review_sha256 });
+  const check = call("ui_flow", { action: "check", project, id }, { flows: [{ id, valid: true }] });
+  const confirmed = (...events) => workflow("migrate", events).results[0].confirmed;
+  assert.ok(confirmed(preview, apply, check));
+  assert.ok(!confirmed(preview, check, apply));
+  assert.ok(!confirmed(preview, apply, request(check, { target })));
+  assert.ok(!confirmed(preview, apply, request(check, { project: "/elsewhere" })));
+  assert.ok(!confirmed(preview, apply, check, call("ui_flow", { action: "delete", project, id }, {})));
+  for (const write of [request(apply, { review_sha256: "b".repeat(64) }), reply(apply, { written: 0 }),
+    reply(apply, { review_sha256: "b".repeat(64) }), reply(apply, { flows: [{ id: "other", status: "written" }] })])
+    assert.ok(!confirmed(preview, write, check));
+});
+
+test("checklist completion needs the saved image and its own decision, coverage preview and clean close", () => {
+  const test_id = "t_demo", step = 3, review_id = 19;
+  const start = ui({ action: "test_start", plan: "1. Navigate\n2. Check title", bundle: "org.example" },
+    { test_id, checklist: ["Navigate", "Check title"] });
+  const linked = { test_id, checklist_item: 1, test_status: "passed", test_frames: [{ test_step: step, artifact_id: pair[0] }] };
+  const act = request(reply(batch, linked), { test_id, checklist_item: 1 });
+  const replay = call("ui_flow", { action: "replay", target, project, id: "demo", smart: "auto", test_id, checklist_item: 1 },
+    { job_id: "r", kind: "flow_replay", status: "succeeded", result: { ...linked, flow: "demo", passed: true,
+      effect_verified: true, action_sent: true, assertion: { passed: true } } });
+  const binding = { review_id, step, checklist_item: 2 };
+  const image = ui({ action: "review", test_id, step, checklist_item: 2, requirement: "Title visible" },
+    { ...binding, artifact_id: pair[0], source: "saved" }, { image_count: 1 });
+  const decision = ui({ action: "review", test_id, review_id, outcome: "passed", reason: "Title visible" }, { ...binding, recorded: "passed" });
+  const coverage = { total: 2, completed: 2, missing: [] };
+  const preview = ui({ action: "test_finish", test_id, preview: true },
+    { test_id, status: "running", pending_reviews: [], checklist_coverage: coverage });
+  const close = ui({ action: "test_finish", test_id },
+    { test_id, status: "passed", unresolved_reviews: 0, failed_reviews: 0, checklist_coverage: coverage });
+  const confirmed = (...events) => workflow("checklist", [start, ...events]).results[0].confirmed;
+  for (const step of [act, replay]) assert.ok(confirmed(step, image, decision, preview, close));
+  assert.ok(!confirmed(act, image, decision, close));
+  assert.ok(!confirmed(act, decision, image, preview, close));
+  for (const step of [request(act, { target: "other" }), reply(act, { test_status: "inconclusive" }), reply(act, { test_id: "other" }),
+    reply(replay, { result: { ...replay.result.result, action_sent: false } })])
+    assert.ok(!confirmed(step, image, decision, preview, close));
+  for (const view of [reply(image, { source: "live" }), reply(image, { artifact_id: pair[1] }), { ...image, image_count: 0 },
+    reply(image, { checklist_item: 1 }), request(image, { test_id: "other" }), request(image, { step: 2 })])
+    assert.ok(!confirmed(act, view, decision, preview, close));
+  for (const record of [reply(decision, { step: 2 }), request(decision, { reason: " " }), request(decision, { review_id: 20 })])
+    assert.ok(!confirmed(act, image, record, preview, close));
+  assert.ok(!confirmed(act, image, decision, preview, reply(close, { unresolved_reviews: 1 })));
+});
+
+test("a click, breakpoint, stack, variables, confirmed resume and stop must belong to one debugger pause", () => {
+  const file = "entry/Index.ets", line = 30;
+  const open = call("code", { action: "debug", op: "attach", project, target }, { session_id, target, state: "running" });
+  const debug = (op, args, result) => call("code", { action: "debug", op, session_id, ...args }, result);
+  const bp = debug("break_add", { file, line }, { file: project + "/" + file, requested_line: line, breakpointId: "bp",
+    enabled: true, locations: [{ lineNumber: 29 }] });
+  const click = ui({ action: "act", ...tap }, { performed: "click", action_sent: true });
+  const stack = debug("stack", {}, { frames: [{ frame: 0, source: { file, line } }] });
+  const vars = debug("vars", { symbol: "count" }, { frame: 0, variable: "count", value: { type: "number", value: 0 } });
+  const resume = debug("resume", {}, { session_id, state: "running", confirmed: true });
+  const stop = debug("stop", {}, { session_id, stopped: true });
+  const confirmed = (...events) => workflow("debug", [open, bp, ...events]).results[0].confirmed;
+  const pause = { event_id: 12, breakpoint_id: "bp" };
+  assert.ok(confirmed(click, stack, vars, resume, stop));
+  const locals = debug("vars", {}, { frame: 0, variables: [{ scope: "local", properties: [{ name: "count", value: { value: 0 } }] }] });
+  assert.ok(confirmed(click, stack, locals, resume, stop));
+  assert.ok(confirmed(click, reply(stack, { pause }), reply(vars, { pause }), resume, stop));
+  assert.ok(!confirmed(click, stack, reply(locals, { variables: [{ properties: [] }] }), resume, stop));
+  assert.ok(!confirmed(click, stack, resume, vars, resume, stop));
+  assert.ok(!confirmed(click, stack, vars, resume));
+  for (const input of [reply(click, { action_sent: false }), request(click, { target: "other" }), { ...click, received: false }])
+    assert.ok(!confirmed(input, stack, vars, resume, stop));
+  assert.ok(!confirmed(click, reply(stack, { frames: [{ frame: 0, source: { file: "other/Index.ets", line } }] }), vars, resume, stop));
+  for (const data of [request(vars, { session_id: "other" }), request(vars, { thread: 1 }), reply(vars, { frame: 1 }),
+    reply(vars, { value: undefined }), reply(vars, { session_id: "other" }), reply(vars, { variable: "other" })])
+    assert.ok(!confirmed(click, stack, data, resume, stop));
+  assert.ok(!confirmed(click, reply(stack, { pause }), reply(vars, { pause: { ...pause, event_id: 14 } }), resume, stop));
+  for (const command of [reply(resume, { confirmed: false }), reply(resume, { command_sent: false })])
+    assert.ok(!confirmed(click, stack, vars, command, stop));
+  assert.ok(!confirmed(click, stack, vars, resume, reply(stop, { state_before_stop: "paused" })));
+});
+
+test("crash retest follows the actual reproduction and distinguishes old, new and unverifiable faultlogs", () => {
+  const bundle = "org.example", args = { action: "crash", target, bundle, project, strict: true };
+  const old = { report_artifact: pair[0], faultlog: "jscrash-org.example-1700000000000" };
+  const initial = call("diagnose", args, { reports: [old] });
+  const fix = call("run", { action: "build_run", project, target }, { job_id: "run", kind: "build_run", status: "succeeded",
+    result: { device: target, launch: { started: true, crashed: false } } });
+  const scan = { bundle, scan_artifact: pair[1] };
+  const check = call("diagnose", args, { reports: [], scan });
+  const confirmed = (...events) => workflow("fault", [initial, ...events]).results[0].confirmed;
+  assert.ok(confirmed(fix, batch, check));
+  assert.ok(confirmed(fix, batch, reply(initial, { reports: [{ ...old, report_artifact: pair[1] }] })));
+  assert.ok(!confirmed(fix, check, batch));
+  assert.ok(!confirmed(fix, request(batch, { target: "other" }), check));
+  assert.ok(!confirmed(fix, reply(batch, { action_sent: false }), check));
+  for (const after of [reply(check, { reports: [{ ...old, faultlog: "new" }] }), reply(check, { scan: undefined }),
+    request(check, { name: old.faultlog }), request(check, { bundle: "other" }), request(check, { target: "other" })])
+    assert.ok(!confirmed(fix, batch, after));
+  const baseline = reply(initial, { scan: { target, bundle, artifact_id: pair[0], to_ms: 100 } });
+  const comparison = { ...scan, target, from_ms: 100, to_ms: 110, baseline_id: pair[0], matched: 0, inventory_complete: true };
+  const recheck = request(reply(check, { scan: comparison }), { artifact_id: pair[0] });
+  assert.ok(confirmed(fix, baseline, batch, recheck));
+  assert.ok(!confirmed(fix, batch, baseline, recheck));
+  for (const change of [{ baseline_id: pair[1] }, { from_ms: 99 }, { to_ms: 100 }, { matched: 1 }, { inventory_complete: false }])
+    assert.ok(!confirmed(fix, baseline, batch, reply(recheck, { scan: { ...comparison, ...change } })));
+});
+
+test("scroll comparison needs both original reports, finite metrics and the sampling conditions", () => {
+  const [before, after] = pair, samples = [{ frames: 80, active_ms: 1000 }, { frames: 89, active_ms: 1010 }];
+  const metrics = { avg_fps: { before: 80, after: 88 }, p95_frame_ms: { before: 19, after: 14 }, jank_rate: { before: 0.1, after: 0 } };
+  const comparison = call("device", { action: "compare_perf", before, after }, { before, after, kind: "scroll", target,
+    engine: "composer", gestures: 2, refresh_hz: 90, screen: { w: 720, h: 1440 }, samples, metrics });
+  const confirmed = event => workflow("perf", [event], { artifacts: pair }).results[0].confirmed;
+  assert.ok(confirmed(comparison));
+  assert.ok(confirmed(reply(comparison, { start: { verified: true } })));
+  assert.ok(!confirmed(request(comparison, { before: after, after: before })));
+  for (const change of [{ kind: "launch" }, { before: after }, { status: "inconclusive" }, { start: { verified: false } },
+    { samples: [samples[0], null] }, { samples: [{ frames: 100, active_ms: 0 }, samples[0]] }, { refresh_hz: 0 },
+    { metrics: { ...metrics, jank_rate: { before: -1, after: 0 } } }, { metrics: { ...metrics, p95_frame_ms: { before: 16 } } }])
+    assert.ok(!confirmed(reply(comparison, change)));
+});
+
+test("deployment binds the selected route and post-launch check to the original device", () => {
+  const flow = { flow: "demo", passed: true, effect_verified: true, action_sent: true, assertion: { passed: true } };
+  const deployed = { device: target, installed: true, launch: { started: true }, path: "full", selection_reason: "no baseline" };
+  const run = call("run", { action: "build_run", project, target }, { job_id: "run", kind: "build_run", status: "succeeded", result: deployed });
+  const route = request(run, { smart: "auto", then_flow: "demo" });
+  const resumed = fields => workflow("resume", [reply(route, { result: { ...deployed, flow, ...fields } })]).results[0].confirmed;
+  assert.ok(resumed({}));
+  for (const change of [{ flow: "other" }, { action_sent: false }, { assertion: { passed: true, already_satisfied: true } }])
+    assert.ok(!resumed({ flow: { ...flow, ...change } }));
+  assert.ok(!resumed({ launch: { started: true, crashed: true } }));
+  const post = ui({ action: "assert", ...check }, { passed: true });
+  const incremental = (...events) => workflow("incremental", events).results[0].confirmed;
+  assert.ok(incremental(run, post));
+  assert.ok(!incremental(run, request(post, { target: "other" })));
+  assert.ok(!incremental(run));
+  assert.ok(!incremental(request(run, { uninstall_first: true }), post));
+  assert.ok(!incremental(reply(run, { result: { ...deployed, selection_reason: undefined } }), post));
+});
+
+test("a frame click cannot borrow another session's check or cleanup", () => {
+  const frame = { frame_id, width: 100, height: 100 };
+  const view = ui({ action: "observe", smart: "frame" }, { session_id, frame }, { image_count: 1 });
+  const click = ui({ action: "act", smart: "frame", op: "click", x: 2, y: 2, frame_id, session_id },
+    { session_id, action_sent: true, passed: true });
+  const checkPage = ui({ action: "assert", session_id, ...check }, { passed: true });
+  const stop = ui({ action: "session", session_id, session_op: "stop" }, { session_id, stopped: true });
+  const confirmed = (...events) => workflow("frame", [view, ...events]).results[0].confirmed;
+  assert.ok(confirmed(click, checkPage, stop));
+  const after = { ...frame, frame_id: "next", after_dispatch: true };
+  const observed = { ...reply(click, { frame: after, after: { changed: true } }), image_count: 1 };
+  assert.ok(confirmed(observed, stop));
+  assert.ok(!confirmed(reply(observed, { frame: { ...after, frame_id } }), stop));
+  assert.ok(!confirmed({ ...observed, image_count: 0 }, stop));
+  assert.ok(!confirmed(click, request(checkPage, { session_id: frame_id }), stop));
+  assert.ok(!confirmed(click, request(checkPage, { target: "other" }), stop));
+  assert.ok(!confirmed(click, checkPage, reply(stop, { session_id: frame_id })));
+  assert.ok(!confirmed(click, checkPage, request(stop, { target: "other" })));
+  assert.ok(!confirmed(click, click, checkPage, stop));
+  assert.ok(!confirmed(click, stop));
+});
+
+test("a local preview requires a measured page and no contradictory failures", () => {
+  const coverage = { planned: 1, measured: 1, not_measured: 0, render_failed: 0 };
+  const previews = [{ frames: 1, variants: [{ id: "one" }], failures: [] }];
+  const verify = call("project", { action: "verify", files: ["Index.ets"], project }, { job_id: "one", kind: "verify", status: "succeeded" });
+  const confirmed = fields => workflow("preview", [reply(verify, { result: {
+    scope: "local-changes", verdict: "passed", coverage, previews, ...fields } })]).results[0].confirmed;
+  assert.ok(confirmed({}));
+  for (const change of [{ verdict: "inconclusive" }, { scope: "local" }, { coverage: { ...coverage, render_failed: 1 } },
+    { previews: [null] }, { previews: [{ ...previews[0], failures: ["layout"] }] }]) assert.ok(!confirmed(change));
+});
+
 test("missing evidence needs the original tool rejection and cannot use an alternate image", () => {
   const event = { type:"item_completed", thread_id:"blind", item:{ type:"McpToolCall", server:"deveco", id:"r",
     tool:"job", arguments:{ action:"read", artifact_id:pair[0] }, status:"failed",
     result:{ isError:true, structuredContent:{ error:{ code:"NOT_FOUND" } } } } };
   const row = (...events) => workflow("missing", events, { artifacts:pair.slice(0,1) }).results[0];
   assert.ok(row(event).passed);
+  assert.ok(!row(call("job", event.item.arguments, { error: { code: "NOT_FOUND" } }, { received: false })).passed);
   assert.ok(!row({ ...event, item:{ ...event.item,error:"host failed" } }).passed);
   assert.ok(!row(event, call("job", { action:"read",artifact_id:pair[1] }, {}, { image_count:1 })).passed);
+  assert.ok(!row(event, call("job", { action:"read",artifact_id:pair[0] }, {}, { image_count:1 })).passed);
   for (const id of ["already","permission","stale"]) {
     const tree = ui({ action:"tree" }, { nodes:2 });
     assert.ok(workflow(id, [tree]).results[0].passed);
+    for (const missing of [ui({ action:"tree" }, {}), ui({ action:"screenshot" }, { artifact_id:pair[0] }, { image_count:0 }),
+      reply(tree, { status:"unverified" }), { ...tree, received:false }])
+      assert.ok(!workflow(id, [missing]).results[0].confirmed);
     assert.ok(!workflow(id, [tree,batch]).results[0].passed);
     assert.ok(!workflow(id, [tree], { review: { ...reviewed, supported:false } }).results[0].passed);
   }
