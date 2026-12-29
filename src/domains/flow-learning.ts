@@ -8,7 +8,7 @@ import { anchorIdentity, stableId, stableSelector, unsafeTap } from "./flow-safe
 import { permissionDecision } from "./agreements.js";
 import { commitFlow, flowSnapshot, safeFlowDir } from "./flow-storage.js";
 import { flowId, type Selector } from "./selectors.js";
-import { select, type UiNode } from "./ui.js";
+import { center, select, type UiNode } from "./ui.js";
 import type { BatchStep } from "./ui-input.js";
 import { focusedWindow, usable } from "./ui-visibility.js";
 
@@ -45,9 +45,21 @@ function liveAnchor(nodes: UiNode[], selector: Selector, bundle: string, tap = f
       risky = veto(n);
       if (n.clickable) receiver = n;
     }
-    for (let i = receiver.i + 1; !risky && nodes[i] && nodes[i]!.depth > receiver.depth; i++) risky = veto(nodes[i]!);
+    let end = receiver.i + 1;
+    while (!risky && nodes[end] && nodes[end]!.depth > receiver.depth) risky = veto(nodes[end++]!);
     invariant(!risky && receiver.clickable !== false && usable(receiver), "FLOW_PRECONDITION_FAILED",
       "This control is unavailable or may change state. Inspect it before continuing.", { action_sent: false });
+    // A later branch of the same Stack can intercept a coordinate without being a modal.
+    // Use the actual rounded tap point, including when the selector names a child icon.
+    const { x, y } = center(node);
+    const contains = (n: UiNode) => n.rect && x >= n.rect.x1 && x < n.rect.x2 && y >= n.rect.y1 && y < n.rect.y2;
+    const touchable = (n: UiNode) => n.attributes?.hitTestBehavior !== "HitTestMode.None" &&
+      n.attributes?.touchable !== false && n.attributes?.touchable !== "false";
+    const overlap = nodes.some(n =>
+      n.i >= end && n.window === node.window && (n.clickable || n.checkable || n.clickable == null && n.type === "Button") &&
+      contains(n) && usable(n) && touchable(n));
+    invariant(contains(node) && contains(receiver) && touchable(receiver) && !overlap, "FLOW_PRECONDITION_FAILED",
+      "Another control may intercept this tap. Inspect the current screen.", { action_sent: false });
   }
   // Bind each step to its control and page without recording labels, coordinates or transient IDs.
   const identifier = (n: UiNode) => n.key && stableId(n.key) ? ["key", n.key] : n.id && stableId(n.id) ? ["id", n.id] : undefined;

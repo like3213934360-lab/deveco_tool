@@ -1141,6 +1141,53 @@ test("learned navigation guards the actual button, page and destination without 
   assert.equal(state.taps, 1);
 });
 
+test("learning and replay refuse a second control at the rounded tap point in the same window", async () => {
+  const { project, state } = await tapFlow("Done"), signal = AbortSignal.timeout(8000);
+  const id = "go-done", file = path.join(project, ".arkpilot/flows", id + ".json");
+  const visit = ids => flows.invokeTool("ui", navigation(project, ids), signal);
+  const screen = { bundleName: state.bundle, windowId: 1, focused: true, bounds: "[0,0][400,800]" };
+  // The selected icon taps (51,51), not the centre of its clickable parent (100,100).
+  const icon = { attributes: { type: "Image", key: "Go", clickable: false, bounds: "[0,0][101,101]" } };
+  const button = { attributes: { type: "Button", clickable: true, bounds: "[0,0][200,200]" }, children: [icon] };
+  const overlap = { type: "Button", id: 5021, text: "删除", clickable: true, bounds: "[51,51][80,80]" };
+  let layer;
+  state.tree = n => n ? { attributes: { ...screen, type: "Text", key: "Done" } } : {
+    attributes: { ...screen, type: "Stack", clickable: true }, children: [
+      { attributes: { type: "Stack", clickable: true, bounds: screen.bounds } }, button,
+      { attributes: { type: "Image", clickable: false, bounds: screen.bounds } },
+      ...(layer ? [{ attributes: { type: "Stack" }, children: [{ attributes: layer }] }] : []),
+    ] };
+  const first = async () => {
+    const { task_id, candidate_id, status } = (await visit()).learned_flow;
+    assert.equal(status, "candidate");
+    state.taps = 0;
+    return { task_id, candidate_id };
+  };
+  const blocked = await first();
+  layer = overlap;
+  const result = await visit(blocked);
+  assert.equal(result.error?.code, "FLOW_PRECONDITION_FAILED");
+  assert.equal(result.action_sent, false);
+  assert.equal(result.learned_flow.status, "skipped");
+  assert.equal(fs.existsSync(file), false);
+  assert.equal(state.taps, 0);
+  layer = { ...overlap, hitTestBehavior: "HitTestMode.None" };
+  const valid = await first();
+  layer = { ...overlap, bounds: "[0,0][51,51]" };
+  assert.equal((await visit(valid)).learned_flow.status, "saved");
+  state.taps = 0;
+  layer = { ...overlap, text: "Other" };
+  const check = async () => (await flows.checkFlows(project, { target: "test", id }, signal)).flows[0].current;
+  assert.equal((await check()).ready, false);
+  const replay = () => flows.replayFlow(project, id, "test", {}, {}, signal, () => {});
+  await assert.rejects(replay(), e => e.details?.cause?.code === "FLOW_PRECONDITION_FAILED");
+  assert.equal(state.taps, 0);
+  layer = { ...overlap, visible: false };
+  assert.equal((await check()).ready, true);
+  assert.equal((await replay()).effect_verified, true);
+  assert.equal(state.taps, 1);
+});
+
 test("every learned tap rechecks live evidence, including later steps of a smart replay", async () => {
   const { project, state } = await tapFlow("Done"), signal = AbortSignal.timeout(5500);
   const target = "fixture:1", id = "go-done";
