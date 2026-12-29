@@ -179,7 +179,7 @@ async function systemResource(key: RegExpMatchArray) {
   return { key: key[1], file, found: typeof value === "number", ...(typeof value === "number" && { id: value }) };
 }
 
-function search(input: Options, add: (hit: Hit) => void) {
+function search(input: Options, add: (hit: Hit, sourceLine?: string) => void) {
   invariant((input.query === undefined) !== (input.text === undefined), "INVALID_INPUT", "Pass query for one symbol or resource, or text for a literal");
   const term = input.text ?? input.query!.trim();
   invariant(term.trim() && term.length <= 256 && !/[\r\n]/.test(term), "INVALID_INPUT", "Use a nonempty single-line search up to 256 characters");
@@ -187,7 +187,6 @@ function search(input: Options, add: (hit: Hit) => void) {
   const name = key?.[3] ?? term;
   invariant(input.text !== undefined || key || /^[\p{L}_$][\p{L}\p{N}_$-]*$/u.test(name), "INVALID_INPUT", "Use a symbol, app.type.name or text for literal searches");
   const literal = input.text !== undefined;
-  invariant(!literal || !input.include_code, "INVALID_INPUT", "include_code applies to symbol and resource queries");
   const identifier = /[\p{L}\p{N}_$]/u;
   return (file: string, source: string) => {
     if (!literal && !key?.[1]?.startsWith("sys.") && (media.test(file) || source.includes(name))) {
@@ -196,6 +195,8 @@ function search(input: Options, add: (hit: Hit) => void) {
     if (!source.includes(name)) return;
     const lines = source.split("\n");
     const masked = !literal && codeFile.test(file) ? maskNonCode(lines) : undefined;
+    // Never include text excerpts from manifests, signing profiles or resource files.
+    const excerpts = literal && input.include_code && codeFile.test(file);
     let depth = 0;
     // A function header may span several lines. Do not assign its body to
     // an enclosing caller, or carry a declaration past a prototype semicolon.
@@ -240,7 +241,7 @@ function search(input: Options, add: (hit: Hit) => void) {
         advance(pos);
         const kind = literal ? "text" : decls.some(d => d.column === pos + 1) ? "definition" : /^\s*\(/.test(line.slice(pos + name.length)) ? "call" : "reference";
         add({ file, kind, line: i + 1, column: pos + 1, ...(kind === "call" && { caller: functions.at(-1)?.name }),
-          ...(kind === "definition" && input.include_code && { code: raw.trim().slice(0, 240) }) });
+          ...(kind === "definition" && input.include_code && { code: raw.trim().slice(0, 240) }) }, excerpts ? raw : undefined);
       }
       advance(line.length);
     }
@@ -463,9 +464,14 @@ export async function inspectCode(action: "map" | "query" | "impact", root: stri
   const hits: Hit[] = [];
   const counts: Partial<Record<Hit["kind"], number>> = {};
   let total = 0, scanned = 0;
-  const collect = action === "query" ? search(input, hit => {
+  const collect = action === "query" ? search(input, (hit, sourceLine) => {
     counts[hit.kind] = (counts[hit.kind] ?? 0) + 1;
-    if (total++ >= offset && hits.length < limit) hits.push(hit);
+    if (total++ < offset || hits.length >= limit) return;
+    if (sourceLine !== undefined && input.text && hit.column) {
+      const start = Math.max(0, hit.column - 1 - Math.floor((256 - input.text.length) / 2));
+      hit.code = sourceLine.slice(start, start + 256).trimEnd();
+    }
+    hits.push(hit);
   }) : undefined;
   const resource = action === "query" && input.query ? resourceKey(input.query) : undefined;
   const sdk_resource = resource?.[1]?.startsWith("sys.") ? await systemResource(resource) : undefined;
@@ -501,6 +507,6 @@ export async function inspectCode(action: "map" | "query" | "impact", root: stri
     collect!(relative(project.root, file), read(file));
   }
   return { ...report(), ...page(total), counts, hits, sdk_resource, candidate_files: files.size,
-    scope: input.text !== undefined ? "Case-sensitive, literal single-line matches including comments. Media contents excluded." :
+    scope: input.text !== undefined ? "Case-sensitive single-line matches including comments. Optional excerpts cover source code only, up to 256 characters per hit. Media contents excluded." :
       "Static names only. Calls, enclosing functions and declarations are lexical candidates. Same names, aliases, templates and overloads require code lsp op=references or call_hierarchy." };
 }

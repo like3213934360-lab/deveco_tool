@@ -274,7 +274,7 @@ export const codeTool = tool({
     text: z.string().optional(),
     query: z.string().optional(),
     offset: z.number().int().nonnegative().optional(),
-    include_code: z.boolean().optional().describe("query: include declaration lines and resource values"),
+    include_code: z.boolean().optional().describe("query: declarations, resource values or literal source excerpts"),
     language: z.enum(["arkts", "cpp", "all"]).optional().describe("lsp: default by extension; lsp_restart: default all servers"),
     resync: z.boolean().optional(),
     wait: z.number().int().min(0).max(MAX_WAIT_MS).optional(),

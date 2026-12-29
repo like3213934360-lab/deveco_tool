@@ -77,6 +77,27 @@ test("symbol, caller and resource matches exclude generated files and distinguis
   assert.equal((await run("query", { query: "sum", offset: 1, limit: 1 })).hits[0].file, r.hits[1].file);
 });
 
+test("literal code excerpts are opt-in, paged and limited to source lines", async t => {
+  const file = "lib/src/Example.ets";
+  const needle = "search here";
+  const prefix = "// " + "a".repeat(520);
+  write(file, "// " + needle + "\n" + prefix + needle + "b".repeat(520) + "\n// hidden");
+  t.after(() => fs.unlinkSync(path.join(project, file)));
+  const locations = await run("query", { file, text: needle, limit: 1 });
+  assert.equal(locations.total, 2);
+  assert.equal(locations.hits[0].code, undefined);
+  const page = await run("query", { file, text: needle, include_code: true, offset: locations.next_offset, limit: 1 });
+  assert.equal(page.hits.length, 1);
+  const [hit] = page.hits;
+  assert.equal(hit.line, 2);
+  assert.equal(hit.column, prefix.length + 1);
+  assert.ok(hit.code.includes(needle) && hit.code.length <= 256);
+  assert.doesNotMatch(hit.code, /hidden/);
+  const manifest = await run("query", { file: "build-profile.json5", text: "products", include_code: true });
+  assert.ok(manifest.total && manifest.hits.every(h => !("code" in h)));
+  await assert.rejects(run("query", { file, text: "  ", include_code: true }), { code: "INVALID_INPUT" });
+});
+
 test("impact follows re-exports, local packages, tests and resource users, without running flows", async () => {
   const r = await run("impact", { files: ["lib/src/Total.ets"] });
   assert.deepEqual(r.importers.map(i => i.distance), [1, 2, 3]);
