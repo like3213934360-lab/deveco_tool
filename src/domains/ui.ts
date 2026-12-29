@@ -1039,7 +1039,12 @@ async function layoutScroll(target: string, action: ContainerScroll, signal?: Ab
     for (;;) {
       budget.throwIfAborted();
       guard?.(tree);
-      const container = requireMatch(select(tree, action.selector), action.selector);
+      const matches = select(tree, action.selector);
+      if (sent && matches.length !== 1)
+        throw new ToolError(matches.length ? "UI_AMBIGUOUS" : "UI_NOT_FOUND", "Scroll container no longer uniquely identified after input",
+          { selector: action.selector, matches: matches.length, action_sent: true },
+          "Do not repeat the gesture. Inspect the current viewport and goal. Identify the container by a stable key, not a row that can scroll away.");
+      const container = requireMatch(matches, action.selector);
       requireUsable(container);
       invariant(container.scrollable && container.rect, "INVALID_INPUT", "The selected container must be visible and scrollable");
       const identity = JSON.stringify([container.bundle, container.window, container.page, container.key, container.type]);

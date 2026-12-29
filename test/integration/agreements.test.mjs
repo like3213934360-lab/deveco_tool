@@ -1286,6 +1286,18 @@ test("legacy scroll receipts distinguish a visible target, a confirmed swipe and
   const find = { op: "scroll_find", selector: { key: "list" }, to: { text: "goal" } };
   const run = args => m.uiTool.handler({ action: "act", target: "test", manual_setup: true, ...args }, ctx);
   t.after(() => { delete f.swipes; delete f.inputReply; });
+  for (const [next, code] of [[frame("last"), "UI_NOT_FOUND"], [{ ...app(), children: [frame("first"), frame("first")] }, "UI_AMBIGUOUS"]]) {
+    reset([frame("first"), next]);
+    f.swipes = [];
+    await assert.rejects(run({ op: "scroll_start", selector: { xpath: '//Scroll[.//Text[@text="first"]]' }, diff: false }), e => {
+      assert.equal(e.code, code);
+      assert.equal(e.details.action_sent, true);
+      assert.equal(e.details.gestures, 1);
+      assert.match(e.hint, /Do not repeat.*stable key/);
+      return true;
+    });
+    assert.equal(f.swipes.length, 1);
+  }
   for (const batch of [false, true]) {
     const call = () => run(batch ? { steps: [find] } : { ...find, diff: false });
     for (const swipe of [false, true]) {
