@@ -187,6 +187,7 @@ export async function visualFiles(reference: string, candidate: string, options:
     "e77c9b9ba5dbedfaf0b721dc093a9efd619e90e0fe12c8c810419581a449eddd", // DevEco Code HTML full
     "70862380c9b6e94404144046d78064cb98d12d86f51c9bb7978102c66f6143d4", // DevEco CLI offline scorer
     "218b77d96f07bfa951f7c98e8a96ebe5cce914b9fd06fb44b8cffb6bef0d0c1c", // DevEco CLI 80f77313 page scorer
+    "1c11f16b31f46c3cb86fd90e25807270d7b10cfceec8ea66c724b52e809b0965", // DevEco CLI 0159ea5b page scorer
   ];
   const digest = script && sha256(script.bytes);
   invariant(script && digest && trusted.includes(digest), "CAPABILITY_UNAVAILABLE", "Supply a pinned DevEco UI scorer", { accepted_sha256: trusted });
