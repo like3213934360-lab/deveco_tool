@@ -55,10 +55,15 @@ function listReferences(dir: string) {
     .map((f) => f.split(path.sep).join("/")).sort();
 }
 
-export function listSkills() {
+export function bundledSkillNames() {
   const root = skillsRoot();
   if (!fs.existsSync(root)) return [];
-  return fs.readdirSync(root).filter((name) => fs.existsSync(path.join(root, name, "SKILL.md"))).map((name) => {
+  return fs.readdirSync(root).filter(name => fs.existsSync(path.join(root, name, "SKILL.md")));
+}
+
+export function listSkills() {
+  const root = skillsRoot();
+  return bundledSkillNames().map((name) => {
     const meta = frontMatter(fs.readFileSync(path.join(root, name, "SKILL.md"), "utf8"));
     return { name, version, description: meta.description ?? "", references: listReferences(path.join(root, name)) };
   });

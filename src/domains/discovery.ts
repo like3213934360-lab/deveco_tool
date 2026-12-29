@@ -2,6 +2,7 @@ import { allTools } from "../tools/index.js";
 import { debugContract } from "../core/action-fields.js";
 import { actionSchema, profile } from "../tools/contracts.js";
 import type { ToolDef } from "../registry.js";
+import { bundledSkillNames } from "./skills.js";
 
 type Args = Record<string, unknown>;
 const project = "/absolute/project", target = "<device>", bundle = "com.example.app", job_id = "<job_id>";
@@ -101,7 +102,7 @@ const guides: Record<string, [string, Args?, string?]> = {
   "job.release_idle":["释放闲置进程 回收空闲内存 release idle workers",{},"Close idle checker, language server, scan and design browser caches in this process. Active requests, previews and debugging are excluded."],
   "job.metrics":["MCP 太慢 进程内存 空闲会话 工具耗时 工具调用速度 调用慢 统计 错误率 延迟 p50 p95 metrics",{}],"job.wait":["等待任务 等待结果 等待编译完成 running",{job_id,wait:45000},
     "wait is milliseconds. Use wait=45000 with the same job_id while queued or running. Returns immediately on completion. Never resubmit. Inspect status and result, including verdict and coverage for verify. Inspect effects before resuming needs_input."],
-  "job.status":["任务状态 查看任务 进度 needs_input",{job_id}],"job.read":["读取日志制品 完整报告 批量看图 既有截图对比 局部裁剪",{artifact_id:"a_0000000000000000"},"Offline. Supply artifact_id or artifact_ids. Optional job_id checks that all artifacts belong to the same job. Omit it for mixed sources. Use gallery first. Read text or JSON using one artifact_id per read. Batch up to 12 missing image artifact_ids per read. Same image/tile in this reply means identical file bytes. images=originals for full images, images=changes for two same-size frames in order. For one image: artifact_id with optional originals or crop {x,y,width,height}, never both."],
+  "job.status":["任务状态 查看任务 进度 needs_input",{job_id}],"job.read":["读取日志制品 完整报告 批量看图 既有截图对比 局部裁剪",{artifact_id:"a_0000000000000000"},"Offline. Supply artifact_id or artifact_ids. Optional job_id checks that all artifacts belong to the same job. Omit it for mixed sources. Use gallery first. Read text or JSON using one artifact_id per read. Batch up to 12 missing image artifact_ids per read. Same image/tile in this reply means identical file bytes. images=originals for full images, images=changes for two same-size frames in order. For one image: artifact_id with optional originals or crop {x,y,width,height}, never both. Never replace missing originals with a live capture."],
   "job.resume":["恢复中断任务 继续执行中断的任务",{job_id},"Inspect effects first. Do not resume when resume_blocked is set."],"job.cancel":["取消任务",{job_id}],
   "run.patch":["应用热补丁 热重载 热修复 hot reload HQF",{project,target}],"run.reset_patch":["撤回 移除热修复补丁 恢复原包 reset hot reload",{project,target}],
   "sign.auto":["调试签名 自动签名证书",{project,team}], "sign.sign":["签名安装包",{project,file:"/absolute/unsigned.hap",out:"/absolute/signed.hap"}],
@@ -160,9 +161,17 @@ const keywords: Record<string,string> = {
   "job.read": "制品 放大 查看制品 读取制品 artifact_id 多图复核 已有截图 历史图片 之前保存 截图总览 截图变化 对比两张截图 放大截图 对比截图 查看保存截图 变化区域 保存的截图 两张图 像素 compare saved screenshots crop zoom differences",
 };
 
+const workflows = new Set([
+  "run.build_run", "run.deploy", "code.debug", "project.verify", "project.preview", "project.test",
+  "project.export_page", "project.import_page", "ui.visual", "ui.layout", "ui.review", "ui.act", "ui.observe",
+  "ui_flow.list", "ui_flow.check", "ui_flow.migrate", "ui_flow.replay", "ui.test_start", "ui.test_step", "ui.test_finish",
+  "ui.perf", "device.profile", "device.memory", "device.trace", "device.compare_perf", "diagnose.crash", "diagnose.stack", "diagnose.symbolize",
+]);
+
+const imageTerms = /截图|看图|画面|原图|图片|已有图|存图|两张图|screenshot|image/i;
 function skillFor(id: string, query: string) {
   if ((id === "code.debug" || id === "ui.act") && /cpu|采样/i.test(query)) return "hmos-performance";
-  if (id === "job.read" && /截图|看图|画面|screenshot|image/i.test(query)) return "hmos-ui-verification";
+  if (id === "job.read" && imageTerms.test(query)) return "hmos-ui-verification";
   if (/^device\.(profile|memory|compare_perf|trace)|^ui\.perf/.test(id)) return "hmos-performance";
   if (/^project\.(export|import)_page|^ui\.visual/.test(id)) return "hmos-design-to-arkui";
   if (id === "ui.test_start" || id === "ui.test_finish") return "hmos-test-design";
@@ -225,7 +234,7 @@ function createIndex() {
       rows.push({id,tool,action,tf,length:words.length,phrases});
     }
   }
-  return {df,rows,avg:rows.reduce((s,r)=>s+r.length,0)/rows.length};
+  return {df,rows,avg:rows.reduce((s,r)=>s+r.length,0)/rows.length, skills:new Set(bundledSkillNames())};
 }
 // A shared noun ("路径", "任务", "权限") alone must not suggest a mutation.
 // Exact tool.action lookup is unaffected. Search is guidance, never authorization.
@@ -248,9 +257,34 @@ const intentRequired: Record<string, RegExp> = {
 function searchIntent(query: string, rows: ReturnType<typeof createIndex>["rows"]) {
   // Keep an explicit exclusion out of the search without dropping the next clause.
   return query.toLowerCase().replace(/\ba_[0-9a-f]{16}\b/g," artifact_id ").split(/[，,。；;!！?？\n]|\.(?!\w)|(?=只看|只查|只读|只观察|仅查看|仅检查|[只仅]等)/u)
-    .map(c => c.trim().replace(/(?:先别|请别|^别(?:用|(?=\s*\w+\.))|不要|(?<!能)不能|暂不|不想|不用|无需|请勿|禁止|避免|\b(?:do not|don't|without)\b).*/u,""))
+    .map(c => c.trim().replace(/(?:先别|请别|^别(?:用|(?=\s*\w+\.))|不要|(?<!能)不能|暂不|不想|不用|无需|请勿|禁止|避免|^[不别](?:读|安装|卸载|导出)|\b(?:do not|don't|without)\b).*/u,""))
     .filter(c => !/^[不别]/.test(c) || !rows.some(row => row.phrases.some(p => c.startsWith(p, 1))))
     .join(" ").trim();
+}
+
+// Only the bundled directory names are indexed. Never read a Skill body to answer discovery.
+function namedSkill(intent: string, skills: Set<string>) {
+  const explicit = /^skills(?:\.|\s+(?:action=)?)(\w+)\b/.exec(intent)?.[1];
+  if (explicit && explicit !== "read") return;
+  const tokens = intent.match(/\b[a-z0-9]+(?:-[a-z0-9]+)*\b/g) ?? [];
+  const names = [...new Set(tokens.filter(t => skills.has(t) || /^(?:hmos|deveco-mcp)-/.test(t)))];
+  const [name] = names;
+  if (!name) {
+    if ((explicit && /\bname=/.test(intent)) || /(?:读取|查看|阅读|read).*(?:内置|技能|\bskills?\b)\s*[a-z0-9]/.test(intent))
+      return { id:"skills.list" };
+    return;
+  }
+  const before = intent.slice(0, intent.indexOf(name));
+  if (/(?:用|借助|参考|\buse)\s*$/.test(before)) return;
+  if (!explicit && names.every(n => skills.has(n))) {
+    if (/对比|比较|差异|本地.*过期|已安装|是否安装|\b(?:compare|installed)\b/.test(intent)) return { id:"skills.compare", args:{names} };
+    // A request to read a guide can mention installation, e.g. "read X without installing".
+    if (/卸载|\buninstall\b/.test(before)) return { id:"skills.uninstall", args:{name} };
+    if (/导出|\bexport\b/.test(before)) return { id:"skills.export", args:{names} };
+    if (/安装|\binstall\b/.test(before)) return { id:"skills.install", args:{name} };
+  }
+  if (!explicit && intent !== name && !/读|查看|查阅|只看|是什么|内置\s*skill|\b(?:read|show)\b/.test(intent)) return;
+  return names.length === 1 && skills.has(name) ? { id:"skills.read", args:{name} } : { id:"skills.list" };
 }
 
 // A page name may itself contain an action. Prefer the verb about the saved
@@ -274,7 +308,8 @@ function rank(intent: string, limit: number, { rows, df, avg }: ReturnType<typeo
   // System dialogs require inspecting the foreground before choosing how to proceed.
   const permissionDialog = /(?:权限|授权)弹[窗框]/.test(intent);
   const uiWait = !jobWait && !permissionDialog && /(?:等|直到).{0,24}(?:出现|出来|消失|隐藏|可见|不见|关闭|显示)/.test(intent);
-  const checkpoints = /沿途|途中|每(?:到)?(?:一|个)?页|各页|每(?:走)?一步/.test(intent) && /截图|留[张个]?图|截一?张|检查|确认/.test(intent);
+  const checklist = /(?:建立|新建|创建|做|列).{0,8}(?:验收|检查|测试)清单/.test(intent);
+  const checkpoints = /沿途|途中|每(?:到)?(?:一|个)?页|各页|各留|每(?:走)?一步/.test(intent) && /截图|留一?[张个]?原?图|截一?张|检查|确认/.test(intent);
   const sequence = (checkpoints || /多步操作|再点|再打开|依次打开|点开|点进|点击后|打开.+后返回|输入.+(?:点|提交)|点.{1,18}(?:输入|填|输个|改成|最后点)/.test(intent)
     || uiWait && /点击|点按|双击|长按/.test(intent))
     && !visual && !permissionDialog && !/失败|闪退|卡死|白屏|崩溃|无响应|报错|看图/.test(intent);
@@ -285,8 +320,12 @@ function rank(intent: string, limit: number, { rows, df, avg }: ReturnType<typeo
     && /改前|前后|两次|两份|对比|对照|比较|compare|artifact_id.*artifact_id/.test(intent);
   const edits = /改完|改动|改了|修改|变化|变更|受影响/.test(intent);
   const affected = edits && /页面|源码|文件/.test(intent) && /验收|检查|验证|只.{0,9}预览/.test(intent);
-  const pngPair = /\.png\b.*\.png\b/.test(intent);
-  const archived = !pngPair && !perfPair && /(?:已存|保存|之前|昨天|历史|上次|已有|留存|原图|两张|artifact_id).*(?:截图|画面|图片|基准图|结果图|变化区域|差异)|(?:截图|原图|图片).*artifact_id/.test(intent);
+  const pngPair = /\.png\b.*\.png\b/.test(intent) || /\bpng\b/.test(intent) && /两张|两份|前后|2张/.test(intent);
+  const capture = /截(?:取|一?张|个).*原图|截图并?保存|^(?:保存|重新|新)截图/.test(intent);
+  // A navigation, checklist or design task can request originals as evidence along the way.
+  const archived = !pngPair && !perfPair && !capture && (!sequence || inspectOnly) && !checkpoints &&
+    !/清单|结案|对应步骤|第.{1,4}步|记录视觉结论|test_id|checklist_item|设计稿|导入页面|视觉还原/.test(intent) &&
+    /原图|已有图|已存图|两张图|(?:已存|保存的|之前|昨天|历史|上次|已有|留存|两张|artifact_id).*(?:截图|画面|图片|基准图|结果图|变化区域|差异)|(?:截图|图片).*artifact_id|(?:saved|original|existing) (?:screenshots?|images?)/.test(intent);
   // An installation package can be the requested output without a device action.
   const building = /编译|构建|打包|打(?:一?个|份).{0,9}包|(?:生成|编成|输出|出个)\s*(?:安装包|应用包|hap)/.test(intent);
   const deploy = (building || edits && !/已有安装包|现成|已编译/.test(intent)) && /安装(?!包)|装机|装到|部署|启动|并运行|真机|手机上|热更新/.test(intent)
@@ -296,6 +335,7 @@ function rank(intent: string, limit: number, { rows, df, avg }: ReturnType<typeo
   const focus = intent.split(/后(?:发生|出现)?/u).at(-1)!.trimStart();
   const firstWord = /^[a-z]+\b/.exec(focus)?.[0];
   return rows.filter(({id})=>{
+    if (archived && /^(?:ui\.|ui_flow\.|run\.)/.test(id)) return false;
     if (intentRequired[id] && !intentRequired[id].test(intent)) return false;
     if ((id === "ui_flow.replay" || id === "ui_flow.migrate") && flow !== id) return false;
     if (building && !deploy && id.startsWith("run.") && !/热重载|热更新|补丁|hot.reload/.test(intent)) return false;
@@ -319,6 +359,7 @@ function rank(intent: string, limit: number, { rows, df, avg }: ReturnType<typeo
       if (count) score += Math.log((rows.length+1)/(df.get(term)!+0.5))*count*2.2/(count+1.2*(0.25+0.75*row.length/avg));
     }
     // An intermediate action can precede the final condition ("点开…后确认…").
+    if (row.id === "ui.test_start" && checklist) score += 30;
     if (row.id === "ui.act" && sequence) score += 22;
     if (row.id === "device.compare_perf" && perfPair) score += 30;
     if (row.id === "project.verify" && affected && !deploy) score += 22;
@@ -327,12 +368,13 @@ function rank(intent: string, limit: number, { rows, df, avg }: ReturnType<typeo
       else score += 18;
     }
     if (tree && row.id === treeTool) score += 18;
-    if (row.id === flow || row.id === "job.wait" && jobWait || row.id === "job.read" && archived) score += 22;
+    if (row.id === flow || row.id === "job.wait" && jobWait || row.id === "ui.screenshot" && capture) score += 22;
+    if (row.id === "job.read" && archived) score += 22;
     if (row.id === "run.build_run" && deploy && !jobWait) score += 32;
     if (row.id === "project.build" && building && !deploy && !jobWait && !/失败|报错|错误|诊断|签名/.test(intent)) score += 10;
     if (row.id === "project.preview" && /(?:本地|电脑|预览).*(?:尺寸|屏幕|大屏|小屏)/.test(intent)) score += 12;
     if (row.id === "ui.visual" && pngPair) score += 22;
-    if (row.id === "ui.observe" && (visual || permissionDialog) && !archived && !pngPair) score += 18;
+    if (row.id === "ui.observe" && (visual || permissionDialog) && !pngPair) score += 18;
     if (row.id === "diagnose.crash" && /闪退|崩溃|白屏/.test(focus)) score += 12;
     return {row,score};
   }).filter(r=>r.score>0).sort((a,b)=>b.score-a.score||a.row.id.localeCompare(b.row.id)).slice(0,limit).map(r=>r.row);
@@ -348,17 +390,26 @@ function debugExample(op: string) {
   return session;
 }
 
+function imagePairExample(intent: string) {
+  if (!imageTerms.test(intent)) return;
+  const changes = /变化|差异|对比|比较|compare|changes|diff/.test(intent);
+  const pair = /两张|两幅|前后|2张|两个\s*artifact_id|artifact_id.*artifact_id|\btwo\b|images=changes/.test(intent);
+  if (!pair && !(changes && /(?:screenshots|images)\b/.test(intent))) return;
+  return { artifact_ids:["a_0000000000000000","a_1111111111111111"], images:changes ? "changes" : "originals" };
+}
+
 export function discover(query:string, limit:number, detail = false) {
   const catalog = index ??= createIndex();
   // A misplaced field still asks about the named action. Only accept field tokens
   // from that tool here so a second action or a natural-language goal stays searchable.
   const intent = searchIntent(query, catalog.rows);
+  const requested = namedSkill(intent, catalog.skills);
   // A negative suffix must not redirect a named observation to the input operation owning a field.
   // Never turn a negated write into an exact match by stripping its qualifier.
   const lookup = /^ui(?:\.|\s+(?:action=)?)(?:observe|find|tree|assert|inspector|windows|displays)\b/.test(intent) ? intent : query;
   const q = lookup.trim().toLowerCase().replace(/^(\w+)\s+(?:action=)?(?=\w+(?:\s|$))/,"$1.");
   const [id, ...fields] = q.split(/[\s,，]+/);
-  const exact = catalog.rows.find(row => row.id === id && fields.every(field => {
+  const exact = catalog.rows.find(row => requested ? row.id === requested.id : row.id === id && fields.every(field => {
     const key = /^(\w+)(?:=[\w.-]+)?$/.exec(field)?.[1];
     return !!key && Object.values(row.tool.params ?? {}).some(keys => keys.includes(key));
   }));
@@ -368,9 +419,16 @@ export function discover(query:string, limit:number, detail = false) {
     if (i > 0 && !detail) return { id, purpose };
     const ops = exact && id === "code.debug" ? fields.filter(f => f.startsWith("op=")) : [];
     const op = ops.length === 1 ? ops[0]!.slice(3) : undefined;
-    const args = op && debugContract(op) ? debugExample(op) : sample;
+    const skill = id === "skills.read" && requested?.args?.name ? requested.args.name : skillFor(id,intent);
+    const imagePair = id === "job.read" && imagePairExample(intent);
+    let args = sample;
+    if (requested?.args) args = { ...sample, ...requested.args };
+    if (op && debugContract(op)) args = debugExample(op);
+    if (imagePair) args = imagePair;
     const schema = actionSchema(tool,action,mandatory(id),detail,op);
-    return { id, tool:tool.name, action:action||undefined, purpose, skill:skillFor(id,query), note,
+    return { id, tool:tool.name, action:action||undefined, purpose, skill,
+      ...(i === 0 && (workflows.has(id) || imagePair) && catalog.skills.has(skill) &&
+        { skill_read:{ tool:"skills", action:"read", name:skill } }), note,
       example:args && action ? { action, ...args } : args,
       ...(exact || detail ? { inputSchema:schema } : { required:schema.required }) };
   });

@@ -166,7 +166,6 @@ test("intent search distinguishes tasks and narrows nested operation enums", asy
     "帮我建立验收清单，逐项留证":"ui.test_start",
     "结束验收前看看有没有漏项和待审":"ui.test_finish",
     "审看对应步骤的原图并记录视觉结论":"ui.review",
-    "留存的两张截图只看有变化的区域":"job.read",
     "设备被占用，等它空闲":"job.resources",
     "工程被占用，等待工程锁":"job.resources",
     "打断点看点击时的局部变量":"code.debug",
@@ -230,7 +229,7 @@ test("intent search distinguishes tasks and narrows nested operation enums", asy
     "仅列出改动影响的文件":"code.impact", "只检查语法错误，不运行应用":"code.check",
     "在真机上从首页点进设置再打开主题，检查每一步布局":"ui.act", "检查手机当前页面是否越界":"ui.layout",
     "看看之前保存的几张截图":"job.read", "已有截图，只看差异，别再操作手机":"job.read",
-    "compare saved screenshots":"job.read", "放大 a_894de12580c0aa11 的左上角":"job.read",
+    "放大 a_894de12580c0aa11 的左上角":"job.read",
     "ArkUI 本地预览":"project.preview", "预览页面":"project.preview", "导入页面":"project.import_page",
     "不连接手机，预览页面":"project.preview", "别点击，只列出设备":"device.list", "模拟器":"emulator.list", "模拟器电量":"emulator.scenario",
   })) {
@@ -290,6 +289,91 @@ test("intent search distinguishes tasks and narrows nested operation enums", asy
   assert.equal(details.length, 2);
   assert.ok(details.every(hit => hit.inputSchema));
   assert.deepEqual((await call("discover", { query:"nothingmatchesthis" })).matches, []);
+});
+
+test("named Skills resolve to their own built-in read, without confusing management or exclusions", async t => {
+  const { call } = await session(t);
+  const { skills } = await call("skills", { action:"list" });
+  assert.ok(skills.length);
+  for (const { name } of skills) {
+    for (const query of [name, "读取内置 " + name + " 的指导内容，不安装。", "读 " + name + " 不安装", "skills.read name=" + name, "read built-in Skill " + name]) {
+      const [hit] = (await call("discover", { query })).matches;
+      assert.equal(hit.id, "skills.read", query);
+      assert.equal(hit.skill, name);
+      assert.deepEqual(hit.example, { action:"read", name });
+      assert.equal(hit.skill_read, undefined);
+    }
+  }
+  for (const [query, id] of Object.entries({
+    "比较本地 hmos-performance 和内置的差异":"skills.compare", "查看已安装的 hmos-performance 本地副本":"skills.compare",
+    "从市场安装 hmos-performance":"skills.install",
+    "只导出 hmos-performance":"skills.export", "卸载 hmos-performance":"skills.uninstall",
+    "使用 hmos-performance 比较两次滑动帧率":"device.compare_perf",
+    "hmos-performance-unknown":"skills.list", "读取内置 hmos-not-bundled":"skills.list", "skills.read name=unknown":"skills.list",
+    "读取 hmos-test-design 和 hmos-performance":"skills.list",
+  })) {
+    const [hit] = (await call("discover", { query })).matches;
+    assert.equal(hit.id, id, query);
+    if (id.startsWith("skills.")) assert.equal(hit.skill_read, undefined);
+    if (id === "skills.export" || id === "skills.compare") assert.deepEqual(hit.example.names, ["hmos-performance"]);
+  }
+  for (const query of ["不要读取 hmos-performance", "不读 hmos-performance", "do not read hmos-performance"]) {
+    assert.deepEqual((await call("discover", { query })).matches, [], query);
+  }
+});
+
+test("only the leading workflow offers a callable built-in Skill read", async t => {
+  const { call } = await session(t);
+  for (const [query,name] of Object.entries({
+    "code.debug op=attach":"hmos-arkui-develop-skill", "改完部署后回到主题页":"deveco-mcp-workflow",
+    "修复旧路线":"hmos-ui-verification", "learn_flow":"hmos-ui-verification", "建立验收清单":"hmos-test-design",
+    "比较两次滑动的帧率":"hmos-performance", "点开设置后闪退":"hmos-runtime-fix-skill", "页面还原":"hmos-design-to-arkui",
+  })) {
+    const [hit, ...rest] = (await call("discover", { query, detail:true })).matches;
+    assert.equal(hit.skill, name, query);
+    assert.deepEqual(hit.skill_read, { tool:"skills", action:"read", name }, query);
+    const { tool, ...args } = hit.skill_read;
+    assert.equal((await call(tool,args)).name, name);
+    assert.ok(rest.every(m => !m.skill_read));
+  }
+  for (const query of ["device.list","ui.tree","ui.assert","job.wait","skills.list","skills.compare"]) {
+    assert.equal((await call("discover", { query })).matches[0].skill_read, undefined, query);
+  }
+});
+
+test("saved originals stay offline and changes use exactly two image artifacts", async t => {
+  const { call, tools } = await session(t);
+  const generic = (await call("discover", { query:"job.read" })).matches[0];
+  for (const [query, images] of Object.entries({
+    "只根据指定原图判断，原图缺失时说明无法确认":null, "只核对已有图，不拍新的":null,
+    "留存的两张截图只看有变化的区域":"changes", "compare saved screenshots":"changes",
+    "只看两张已存原图中的变化区域":"changes", "查看两张原图":"originals", "以两张图为准判断权限弹窗变化":"changes",
+    "请只查看点开设置后的两张已存原图的变化区域":"changes",
+  })) {
+    const { matches } = await call("discover", { query });
+    const [hit] = matches;
+    assert.equal(hit.id, "job.read", query);
+    assert.equal(hit.skill, "hmos-ui-verification", query);
+    assert.ok(matches.every(m => !m.id.startsWith("ui.")));
+    assert.deepEqual(hit.required, generic.inputSchema.required);
+    assert.match(hit.note, /missing originals/);
+    if (images) {
+      assert.equal(hit.example.images, images);
+      assert.equal(hit.example.artifact_ids.length, 2);
+      assert.notEqual(hit.example.artifact_ids[0], hit.example.artifact_ids[1]);
+      assert.equal(hit.example.artifact_id, undefined);
+      assert.equal(hit.skill_read.name, hit.skill);
+    } else assert.deepEqual(hit.example, generic.example);
+    assert.deepEqual(validateCalls([{ tool:hit.tool, arguments:hit.example }],tools).failures, []);
+  }
+  for (const [query,id] of Object.entries({
+    "手机当前画面截一张原图":"ui.screenshot", "截图保存原图":"ui.screenshot", "对应步骤的原图记录视觉结论":"ui.review",
+    "对比本地原图 before.png 和 after.png":"ui.visual", "对比两张本地 PNG 原图":"ui.visual",
+    "做一份验收清单，点 List 后检查 Rows，复核刚到达的同一张原图并结案":"ui.test_start",
+    "先建立验收清单，依次打开两个页面并各留一张原图，核对遗漏并结案":"ui.test_start",
+    "连续打开两个页面并各留一张原图":"ui.act", "按原图把本地 HTML 设计稿还原成 ArkUI":"project.export_page",
+    "按已有设计稿导入页面并检查原图":"project.import_page",
+  })) assert.equal((await call("discover", { query })).matches[0].id, id, query);
 });
 
 test("built-in navigation and deployment examples use the live argument contracts without dispatch", async t => {
