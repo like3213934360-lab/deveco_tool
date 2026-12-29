@@ -49,7 +49,7 @@ function layoutSelectorError(input: Record<string, unknown>, selector: Selector)
 
 export const uiTool = tool({
   name: "ui",
-  focused: "One act smart=auto steps+assert (visible|hidden) unique to destination. Entry may remain. Repeated pure navigation: learn_flow. bundle in selectors. Verify source/tree first. ArkUI .id maps to key. Use text for visible labels only. Steps auto-wait. op=wait only: selector or idle_ms. Top-level act wait/request_key: standalone timed long press or extended scroll. >30s hold/>38s scroll: non-smart. direction=up for later rows. scroll_offset only scroll_find. swipe uses speed. duration_ms for long_click only. progress/effect_verified. Consent: smart=auto stops. Legacy may accept. Icons: observe smart=frame (no manual_setup), act smart=frame session_id+frame_id one gesture, image px. tree: limit,offset,bundle. Use find for selectors. grep/max_chars only for test_log. tree/find/assert allow session_id. Stop session. Smart omits width/format/diff/verify_change. windows: target,all only. " + testGuidance,
+  focused: "One act smart=auto steps+assert (visible|hidden) unique to destination. Entry may remain. Repeated pure navigation: learn_flow. bundle in selectors. Verify ALL keys via tree or code query include_code first. ArkUI .id maps to key. Labels are text, never guess keys. Steps auto-wait. op=wait only: selector or idle_ms. Top-level act wait/request_key: standalone timed long press or extended scroll. >30s hold/>38s scroll: non-smart. direction=up for later rows. scroll_offset only scroll_find. swipe uses speed. duration_ms for long_click only. progress/effect_verified. Consent: smart=auto stops. Legacy may accept. Icons: observe smart=frame (no manual_setup), act smart=frame session_id+frame_id one gesture, image px. tree: limit,offset,bundle. Use find for selectors. grep/max_chars only for test_log. tree/find/assert allow session_id. Stop session. Smart omits width/format/diff/verify_change. windows: target,all only. " + testGuidance,
   title: "Device UI",
   description: [
     "Known path: one act smart=auto steps + assert unique to destination, exactly one of visible or hidden. Unknown icon: observe smart=frame (no manual_setup) then act smart=frame with current session_id and frame_id for one gesture in image pixels. session: status/show/pause/takeover/release/resume/stop. grant only explicit user permissions.",
@@ -127,7 +127,7 @@ export const uiTool = tool({
     assert: assertSchema.optional().describe("act steps or smart op: one final visible/hidden check. session resume: reconcile. test_step uses top-level visible/hidden, never assert"),
     learn_flow: z.strictObject({ project: fields.project, module: z.string().min(1).optional(), id: z.string().regex(flowId),
       navigation_only: z.literal(true), task_id: z.uuid().optional(), candidate_id: z.uuid().optional() }).optional()
-      .describe("smart=auto. Stable key clicks/waits + assert.visible. Same task, second natural visit only: add both learned_flow IDs to save. No private values, side effects or retries."),
+      .describe("smart=auto. Verify each page's key in source/tree before clicks/waits + assert.visible. Same task, second natural visit only: add both learned_flow IDs to save. No personal data, side effects or retries."),
     save_flow: z.object({ project: fields.project, module: z.string().min(1).optional(), id: z.string().regex(flowId), name: z.string().optional() }).optional()
       .describe("act steps + assert from launch only. Writes to project."),
     x: batchStepSchema.shape.x, y: batchStepSchema.shape.y, x2: batchStepSchema.shape.x2, y2: batchStepSchema.shape.y2,
@@ -661,7 +661,7 @@ export const uiTool = tool({
             ...(!result.passed ? { hint: "test_error" in result && result.test_error
               ? "Inspect test_error, action_sent and progress. Use test_finish preview=true for saved steps. Do not repeat input to recover evidence."
               : learned && "pending" in result && result.pending
-              ? "Learning interrupted. Inspect the current page with ui tree/find/assert, then stop this session. Do not resume or repeat completed input."
+              ? "Learning interrupted. Inspect the current page with ui tree/find/assert, then stop this session. Verify remaining keys in the source or tree. Do not resume or repeat completed input. A shorter path cannot save the full route."
               : learned && result.action_sent === false && result.failed_step !== undefined
               ? "No input sent. Check the focused UITest tree. ArkUI .id() is key; id is a separate UITest attribute. Use only a unique stable control and inspect any blocker."
               : input.assert?.hidden && result.assert && !result.error && !result.observation_error

@@ -1309,7 +1309,7 @@ test("interrupted learning allows independent reads and stop, never an unguarded
   const session_id = result.session_id;
   try {
     assert.equal(result.pending?.resumable, false);
-    assert.match(result.hint, /Do not resume/);
+    assert.match(result.hint, /Verify remaining keys.*Do not resume or repeat completed input.*shorter path/);
     const call = args => flows.invokeTool("ui", { session_id, ...args }, signal);
     for (const session_op of ["resume", "takeover"]) await assert.rejects(call({ action: "session", session_op }), { code: "CONFLICT" });
     await assert.rejects(call({ action: "session", session_op: "show", interactive: true }), { code: "CONFLICT" });

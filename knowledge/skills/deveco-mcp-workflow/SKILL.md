@@ -21,7 +21,7 @@ description: 在鸿蒙工程中编译签名、安装调试包、热更新后回�
 | 编译、安装或启动 | 编译用 `project build`，保留默认 `preflight=true`。安装启动用 `run build_run`。先看 `preflight.scope` 和 `source_scope`。无改动、命中缓存、热更新未执行检查时如实说明。只在用户要求全量或另有未覆盖文件时补 `code check`。已有安装包用 `run deploy`。崩溃先看 `crash.source`，参见 `hmos-runtime-fix-skill` |
 | 断点、局部变量 | 运行中的调试包用 `code debug op=attach` 传 `project,target`，不传 `wait/skip_build`。后续操作沿用 `session_id`。见 `hmos-arkui-develop-skill` |
 | 真机连续操作 | 已知路径一次 `ui act smart=auto steps=[...]`，用最终 `assert` 验证目标页独有控件。每步自动等目标，沿途验布局才加 `checkpoints`。看图决策用 `ui observe smart=frame`。参见 `hmos-ui-verification` |
-| 只查现状或旧图 | 前台用 `device app operation=foreground`，只传 `target`，核对返回的 `applications[].bundle`。当前控件用 `ui assert` 或 `ui find selectors=[...]`。已有截图用 `job read artifact_ids=[...]`，前后同尺寸图加 `images=changes`，局部用单个 `artifact_id` 和 `crop` |
+| 只查现状或旧图 | 前台用 `device action=app operation=foreground target=<设备>`，不传 `project` 或 `bundle`，核对返回的 `applications[].bundle`。当前控件用 `ui assert` 或 `ui find selectors=[...]`。已有截图用 `job read artifact_ids=[...]`，前后同尺寸图加 `images=changes`，局部用单个 `artifact_id` 和 `crop` |
 | 掉帧、启动、内存、设计还原 | 性能用 `hmos-performance`，HTML 导入与视觉校准用 `hmos-design-to-arkui` |
 
 ## 反复部署与回放
@@ -34,7 +34,7 @@ description: 在鸿蒙工程中编译签名、安装调试包、热更新后回�
 {"action":"build_run","project":"/workspace/Demo","target":"<device>","smart":"auto","then_flow":"open-theme","assert":{"visible":{"key":"theme-picker"}},"wait":45000}
 ```
 
-- 没有合适路线、项目允许复用且能证明全程纯导航时，首次 `ui act smart=auto` 就加 `learn_flow={project,id,navigation_only:true}`。仅在同一任务确需重走时带回两个候选编号，详见 `hmos-ui-verification`。不要把一次性导航改为立即写盘。明确要求从启动页直接保存才用 `save_flow`。旧宿主先查 `discover query=ui.act`，不支持时不用新字段，不为保存补走。
+- 没有合适路线、项目允许复用且能证明全程纯导航时，先从源码或控件树查齐沿途各页的 `.id()`，不把按钮文案猜成 `key`。首次 `ui act smart=auto` 就加 `learn_flow={project,id,navigation_only:true}`。仅在同一任务确需重走时带回两个候选编号，详见 `hmos-ui-verification`。不要把一次性导航改为立即写盘。明确要求从启动页直接保存才用 `save_flow`。旧宿主先查 `discover query=ui.act`，不支持时不用新字段，不为保存补走。
 - 智能操作遇到协议或权限不明时停止。仅用户明确授权应用、权限和范围才在支持的操作传 `grant`。勿切换到可能自动接受协议的普通操作。
 
 ## 看完整回执

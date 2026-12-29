@@ -5,7 +5,7 @@ description: 需要操作鸿蒙真机或模拟器、打开某页、连续导航�
 
 # 鸿蒙界面验收
 
-先确认工程、目标设备、前台应用和允许的操作。已到目标页就地检查，旧画面的坐标作废。**需要逐项留证就先建清单。反复进入页面先查工程路线。允许复用的新纯导航从第一次开始学习。** 示例中的设备、控件和路径换成现场值。
+先确认工程、目标设备、前台应用和允许的操作。查前台用 `device action=app operation=foreground target=<设备>`，不传 `project`、`bundle`，核对结果里的 `applications[].bundle`。已到目标页就地检查，旧画面的坐标作废。**需要逐项留证就先建清单。反复进入页面先查工程路线。允许复用的新纯导航从第一次开始学习。** 示例中的设备、控件和路径换成现场值。
 
 ## 先选入口
 
@@ -56,7 +56,7 @@ description: 需要操作鸿蒙真机或模拟器、打开某页、连续导航�
 
 1. `ui_flow list` 带 `project,query`，无结果就去掉关键词。`show` 只带 `project,id`。核对包名、起点、重启或接续、每步副作用、变量和终点。离线 `check` 不传 `smart/wait/repair`，要核对当前屏幕起点才加 `id,target`。从正确起点执行 `replay smart=auto`，部署后用 `run build_run smart=auto then_flow=<id>`。没有终点断言要另验，不能把回放完成当成到达。
 2. 旧路线有修复授权时先 `ui_flow migrate` 传 `project`，按范围加 `id` 或 `ids`。核对原文件、`fields`、`review` 和 `blocked` 原因。仅提交已核对的范围，重新预览该范围后，原参数加本次 `review_sha256` 写回。复查 `written`、`check`、`show`。遇到未知限制、坐标、输入或业务操作，先确认真实语义和授权，保留原约束，不能删掉字段来通过。离线迁移不证明手机上可用。
-3. 没有等效路径且获准在项目内复用时，查 `discover query=ui.act` 确认支持 `learn_flow`。**首次**按下例执行。只允许单应用内的导航点击或选择器等待。选择器只用唯一稳定的 `key` 或非数字 `id` 加应用 `bundle`，不带 `text`，终点 `assert.visible` 在起点必须不存在。个人文本、坐标、输入、授权、开关、提交、付费和业务写入都不学习。
+3. 没有等效路径且获准在项目内复用时，查 `discover query=ui.act` 确认支持 `learn_flow`。**首次操作前查齐每一页的控件标识**。后续页面还没出现时，在允许读取的工程用 `code query` 传 `text` 和 `include_code=true` 核对 `.id()`。例如 `Button('设置').id('menu')` 应使用 `key=menu`。不能根据文字猜键，也不为找键预走一次。无法核实时分步观察，不学习未走通的路径。只允许单应用内的导航点击或选择器等待。选择器只用唯一稳定的 `key` 或非数字 `id` 加应用 `bundle`，不带 `text`，终点 `assert.visible` 在起点必须不存在。个人文本、坐标、输入、授权、开关、提交、付费和业务写入都不学习。
 
 ```json
 {"action":"act","target":"<device>","smart":"auto","steps":[{"op":"click","selector":{"key":"settings","bundle":"com.example.app"}}],"assert":{"visible":{"key":"settings-page","bundle":"com.example.app"}},"learn_flow":{"project":"/workspace/Demo","id":"open-settings","navigation_only":true}}
