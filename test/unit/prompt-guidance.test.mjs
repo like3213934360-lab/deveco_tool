@@ -157,7 +157,7 @@ test("focused tools expose navigation and safety decisions without loading full 
   const ui = byName.ui, fields = ui.inputSchema.properties;
   assert.match(ui.description, /steps.*assert.*unique to destination/i);
   assert.match(ui.description, /Entry may remain/);
-  assert.match(ui.description, /bundle in selectors.*op=wait.*Top-level act wait/);
+  assert.match(ui.description, /act: bundle in selectors only, never top-level.*op=wait.*Top-level act wait/);
   assert.match(ui.description, /wait.*selector.*standalone timed long press.*extended scroll/);
   assert.match(ui.description, /observe smart=frame.*no manual_setup.*session_id\+frame_id/);
   assert.match(ui.description, /act smart=frame session_id\+frame_id/);
