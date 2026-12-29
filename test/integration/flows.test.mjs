@@ -916,7 +916,8 @@ test("learning refuses private, read-only and state-changing plans before input"
   for (const step of [
     { op: "input", selector: { key: "Go" }, text: "private-input" },
     { op: "click", x: 15, y: 20 }, { op: "key", key: "Back" }, { op: "wait", selector: { key: "Go" } },
-    ...[{ key: "DeleteItem" }, { key: "go", type: "Checkbox" }, { key: "entry_123456" }, { text: "private-label" },
+    ...[{ key: "DeleteItem" }, { key: "signIn" }, { key: "logOut" }, { key: "sign_up" }, { id: "PAYNow" },
+      { key: "add_to_cart" }, { key: "go", type: "Checkbox" }, { key: "entry_123456" }, { text: "private-label" },
       { key: "Go", bundle: "other.app" }, { key: "Go", index: 0 }, { id: "9182" }, { key: "Go", id: "Go" }]
       .map(selector => ({ op: "click", selector })),
   ]) {
@@ -945,6 +946,7 @@ test("live labels, ambiguous keys, original pages and concurrent writers are che
   const tree = (key, extra = {}) => ({ attributes: { key, type: "Button", bundleName: state.bundle, focused: true,
     windowId: "1", bounds: "[0,0][400,800]", ...extra } });
   for (const danger of [{ text: "确认支付" }, { text: "注销账号" }, { text: "加入购物车" }, { text: "Add to cart" },
+    { text: "Sign in" }, { text: "Log out" }, { text: "Sign-up" }, { text: "Apply changes" }, { text: "立即续费" },
     { checkable: true }, { type: "Toggle" }, { clickable: false },
     { text: "Next", description: "Next", accessibilityText: "Delete" }, { text: "Next", content: "提交" }]) {
     state.tree = () => tree("Go", danger);
