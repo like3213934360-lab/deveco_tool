@@ -491,6 +491,15 @@ test("logout wins against an in-flight refresh and credentials cannot be resurre
   } finally { agc.delayRefresh = false; agc.pendingRefresh?.(); agc.pendingRefresh = undefined; await pending; }
 });
 
+// The MCP process can hold a short write transaction during startup maintenance.
+// Only the separate fixture writer waits here. A persistent lock still fails the test.
+async function credentialFixture(state) {
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(path.join(state, "state.db"));
+  db.exec("PRAGMA busy_timeout=5000");
+  return db;
+}
+
 test("credential read errors remain visible in auth and doctor", async () => {
   const state = path.join(work, "unreadable-auth");
   const isolated = connect({ DEVECO_STATE_DIR: state, DEVECO_CONFIG: path.join(work, "config.json") });
@@ -498,8 +507,7 @@ test("credential read errors remain visible in auth and doctor", async () => {
     await isolated.initialize();
     const query = () => isolated.call("auth", { action: "status", provider: "developer" });
     assert.equal((await query()).data.logged_in, false);
-    const { DatabaseSync } = await import("node:sqlite");
-    const db = new DatabaseSync(path.join(state, "state.db"));
+    const db = await credentialFixture(state);
     try { db.prepare("INSERT INTO credentials(provider,data) VALUES(?,?)").run("developer", Buffer.alloc(52)); }
     finally { db.close(); }
     const result = await query();
@@ -521,8 +529,7 @@ test("combined status identifies the incomplete account and preserves its stored
     await isolated.initialize();
     const both = () => isolated.call("auth", { action: "status" });
     assert.equal((await both()).isError, false);
-    const { DatabaseSync } = await import("node:sqlite");
-    const db = new DatabaseSync(path.join(state, "state.db"));
+    const db = await credentialFixture(state);
     try {
       const provider = "codegenie";
       const key = crypto.randomBytes(32);
