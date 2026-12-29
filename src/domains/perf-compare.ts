@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import { database } from "../core/db.js";
-import { invariant } from "../core/errors.js";
+import { invariant, ToolError } from "../core/errors.js";
 
 interface Evidence {
   kind: "scroll" | "launch";
@@ -18,7 +18,7 @@ interface Evidence {
   sampling?: { status: string; gaps: unknown[]; windows: unknown[] };
   screen?: { w: number; h: number };
   reasons?: unknown[];
-  stats?: { frames: number; active_ms: number; refresh_hz: number; avg_fps: number; jank_rate: number; frame_ms: { p95: number }; excluded_intervals: unknown[] };
+  stats?: { frames: number; active_ms: number; refresh_hz: number; avg_fps: number; jank_rate: number; janky_frames?: number; frame_ms: { p95: number }; excluded_intervals: unknown[] };
 }
 
 async function readReport(id: string): Promise<Evidence> {
@@ -59,10 +59,6 @@ export function compareReports(a: Evidence, b: Evidence) {
   }
   invariant(a.stats && b.stats && a.reasons?.length === 0 && b.reasons?.length === 0, "EVIDENCE_MISSING",
     "Both scroll runs need verified gestures and complete composer evidence", { before: a.reasons, after: b.reasons });
-  invariant(a.bundle && a.start?.verified && b.start?.verified && a.start.fingerprint && b.start.fingerprint,
-    "EVIDENCE_MISSING", "Repeat ui perf with bundle and a unique visible start selector on both runs. Unanchored observations cannot be paired.");
-  invariant(a.start.fingerprint === b.start.fingerprint, "INVALID_INPUT",
-    "The starting page, visible anchor or bounds differ. Restore the same visible start before measuring.");
   for (const run of [a, b]) {
     const { stats, gestures, activity, sampling } = run;
     invariant(Array.isArray(gestures) && gestures.length && Array.isArray(activity) && activity.length === gestures.length &&
@@ -76,6 +72,21 @@ export function compareReports(a: Evidence, b: Evidence) {
   invariant(a.gestures?.length && canonical(a.gestures) === canonical(b.gestures) && canonical(a.screen) === canonical(b.screen)
     && a.stats.refresh_hz && a.stats.refresh_hz === b.stats.refresh_hz, "INVALID_INPUT",
     "Scroll gesture sequence (including speed and distance), screen and refresh rate must match");
+  // Historical samples can describe each observation, but cannot establish a common starting page.
+  if (!a.bundle || !a.start?.verified || !b.start?.verified || !a.start.fingerprint || !b.start.fingerprint) {
+    const observed = (s: NonNullable<Evidence["stats"]>) => {
+      const values = [s.avg_fps, s.frame_ms?.p95, s.jank_rate];
+      invariant(values.every(v => Number.isFinite(v) && v >= 0), "EVIDENCE_MISSING", "Missing or invalid performance metric");
+      return { frames: s.frames, active_ms: s.active_ms, avg_fps: s.avg_fps, p95_frame_ms: s.frame_ms.p95,
+        ...(Number.isSafeInteger(s.janky_frames) && { janky_frames: s.janky_frames }), jank_rate: s.jank_rate };
+    };
+    throw new ToolError("EVIDENCE_MISSING", "Unanchored observations cannot be paired. The starting page is unverified.",
+      { comparable: false, scope: "Display composer", engine: a.engine, gestures: a.gestures.length, refresh_hz: a.stats.refresh_hz,
+        before: observed(a.stats), after: observed(b.stats) },
+      "Report each measurement separately. No improvement or regression claim. Only if authorized, collect both with ui perf, bundle and a unique visible start selector.");
+  }
+  invariant(a.start.fingerprint === b.start.fingerprint, "INVALID_INPUT",
+    "The starting page, visible anchor or bounds differ. Restore the same visible start before measuring.");
   return { ...common, gestures: a.gestures.length, refresh_hz: a.stats.refresh_hz,
     samples: [a, b].map(run => ({ frames: run.stats!.frames, active_ms: run.stats!.active_ms })), screen: a.screen,
     start: a.start, scope: "Display composer. Same observed start and gesture sequence. Other rendering, temperature and background load are not isolated.",

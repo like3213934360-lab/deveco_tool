@@ -7,7 +7,7 @@ description: 对比鸿蒙改动前后帧率、P95、卡顿和样本可信度，�
 
 ## 先确认要比较的指标
 
-- 已有前后两份滑动 `diagnostic_artifact` 或两份冷启动 `report_artifact` 时，**先用 `device action=compare_perf`**，按时间顺序传 `before,after`，不传设备或新手势。缺少指标才 `job read` 读原报告。已有启动 trace 用 `device profile local=<绝对路径>` 离线分析。
+- 已有前后两份滑动 `diagnostic_artifact` 或两份冷启动 `report_artifact` 时，**先用 `device action=compare_perf`**，按时间顺序传 `before,after`，不传设备或新手势。旧报告缺起点时看 `EVIDENCE_MISSING` 中的单次观测，无法作同场景结论。缺少指标才 `job read` 读原报告。每份 JSON 单独传 `artifact_id`，`artifact_ids` 只适用于图片。已有启动 trace 用 `device profile local=<绝对路径>` 离线分析。
 - 工具交互慢、重复截图用 `job metrics`。看分操作延迟、HDC 调用、界面树和截图采集、返回图片数。仅统计本进程最近的请求，后台任务另看 `elapsed_ms`。内容字节数不能直接当 Token 或应用性能。
 - 需要看实时动画可用 `ui observe smart=frame frame_mode=latest` 只读取图，勿据此发坐标。投屏会话用 `ui session session_op=status` 携带 `session_id` 查 `video`，分开比较 USB 与 Wi-Fi、首次与复用。首帧、解码、导图和丢弃帧只说明观察链路。测应用自身帧率前用 `session_op=stop` 停掉额外投屏，保持采样条件一致。
 - 需要实测才采集，先确定目标应用、设备、版本和复现动作。SDK 页面预览耗时不代表真机性能。

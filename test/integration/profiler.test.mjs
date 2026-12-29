@@ -275,6 +275,12 @@ test("scroll comparison only accepts matching verified gestures, timing and devi
   assert.equal(result.metrics.avg_fps.change_pct, 10);
   assert.equal(result.metrics.p95_frame_ms.delta, -1);
   assert.equal(result.metrics.jank_rate.change_pct, null);
+  await assert.rejects(m.compareArtifacts(await id({ ...a, start: undefined }), await id({ ...b, start: undefined })),
+    err => err.code === "EVIDENCE_MISSING" && err.details.comparable === false && err.details.before.avg_fps === 100 &&
+      err.details.after.p95_frame_ms === 10 && err.details.after.jank_rate === 0.01 &&
+      !("metrics" in err.details) && !("delta" in err.details.after));
+  assert.throws(() => m.compareReports(a, { ...b, start: undefined, stats: { ...b.stats, frame_ms: null } }),
+    err => err.code === "EVIDENCE_MISSING" && !err.details?.after);
   assert.throws(() => m.compareReports(a, { ...b, gestures: [{ action: "swipe", speed: 1200 }] }), { code: "INVALID_INPUT" });
   assert.throws(() => m.compareReports(a, { ...b, screen: undefined }), { code: "EVIDENCE_MISSING" });
   assert.throws(() => m.compareReports(a, { ...b, target: "other" }), { code: "INVALID_INPUT" });

@@ -728,8 +728,8 @@ export const skillsTool = tool({
   name: "skills",
   title: "Skills",
   readOnly: false,
-  focused: "Read discover's skill by name. compare is read-only. Placement/updates are user-managed.",
-  description: "Skill placement and updates are user-managed. list/read on demand (discover suggests a skill). compare: read-only diff. export: SKILL.md. install_mcp: host registration. init: export+install_mcp. search/install/uninstall: market.",
+  focused: "read: built-in name only, optional reference. project/scope for compare. Updates are user-managed.",
+  description: "Skill placement and updates are user-managed. list/read built-ins by name (optional reference). compare: read-only diff with project/scope. export: SKILL.md. install_mcp: host registration. init: export+install_mcp. search/install/uninstall: market.",
   schema: z.object({
     action: z.enum(["list", "read", "compare", "export", "install_mcp", "init", "search", "install", "uninstall"]),
     name: z.string().optional(),
