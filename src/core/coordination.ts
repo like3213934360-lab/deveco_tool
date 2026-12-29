@@ -15,6 +15,9 @@ const context = new AsyncLocalStorage<Owner>();
 // Link only our own active reservation to a waitable job. A PID or the
 // operation name alone cannot distinguish concurrent jobs or state directories.
 const ownerJobs = new Map<string, string>();
+// Explicit device-lock operations shared across MCP processes. Unmarked
+// operations, including older versions' "ui" and "job:ui_frame", are writers.
+export type DeviceAccess = "device.read" | "ui.smart";
 let coordinator: Promise<DatabaseSync> | undefined;
 
 export function currentOwner(): { readonly token: string; readonly keys: ReadonlySet<string> } | undefined {
@@ -75,7 +78,8 @@ export function withResourceSnapshot<T>(fn: (owners: Set<string>) => T): Promise
 }
 
 /** Acquire all resources atomically; nested operations inherit ownership, other requests do not. */
-export async function withResources<T>(keys: string[], operation: string, fn: () => Promise<T>, signal?: AbortSignal, waitMs = 0, jobId?: string): Promise<T> {
+export async function withResources<T>(keys: string[], operation: string, fn: () => Promise<T>, signal?: AbortSignal,
+  { waitMs = 0, jobId, deviceAccess }: { waitMs?: number; jobId?: string; deviceAccess?: DeviceAccess } = {}): Promise<T> {
   if (!keys.length) return fn();
   const inherited = context.getStore();
   const owner = inherited ?? { token: crypto.randomUUID(), keys: new Set<string>() };
@@ -98,10 +102,12 @@ export async function withResources<T>(keys: string[], operation: string, fn: ()
               : "The owner exited. Inspect effects first, then use job release_resource with the exact resource and owner_pid.";
             const next = blocking ? jobWaitHint(blocking) : ownerAlive && key.startsWith("device:") ? deviceWaitHint(key) : undefined;
             throw new ToolError("RESOURCE_BUSY", `Resource is reserved: ${key}`, { resource: key, ...info, owner_alive: ownerAlive,
+              ...(!inherited && key.startsWith("device:") && { action_sent: false }),
               ...(next && { next }) },
               hint, waitMs > 0 && ownerAlive);
           }
-          db.prepare("INSERT INTO locks VALUES(?,?,?,?,?)").run(key, owner.token, process.pid, operation, Date.now());
+          const label = !inherited && deviceAccess && key.startsWith("device:") ? deviceAccess : operation;
+          db.prepare("INSERT INTO locks VALUES(?,?,?,?,?)").run(key, owner.token, process.pid, label, Date.now());
         }
       }, signal);
       break;
@@ -149,20 +155,59 @@ export async function recordPart(part: ControlPart["part"], name?: string, port?
   });
 }
 
-/** Reserve control past an RPC without keeping its project or device lock. A second
- * transport can be an alias, so do not start ownership during a foreign device operation. */
+function liveOwner(pid: unknown) {
+  // Permission denied proves neither liveness nor death. Never grant
+  // concurrency when the peer cannot be checked.
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0 || pid > 0x7fffffff) return false;
+  try { return process.kill(pid, 0); }
+  catch (e) {
+    if (["ESRCH", "EPERM", "EACCES"].includes((e as NodeJS.ErrnoException).code ?? "")) return false;
+    throw e;
+  }
+}
+
+// Keep ui.claim visible to older hosts. Only the matching live device lock
+// can vouch for its in-flight link creation. A lost receipt is not a session.
+function controls(db: DatabaseSync) {
+  const rows = db.prepare(`SELECT c.resource,c.pid,c.operation,c.token,d.operation AS phase FROM locks c
+    LEFT JOIN locks d ON d.resource='device:' || substr(c.resource,length('ui-control:')+1) AND d.pid=c.pid
+    WHERE c.resource LIKE 'ui-control:%'`).all();
+  return rows.map(({ resource, pid, operation, token, phase }) => ({ resource, pid, operation, token,
+    opening: operation === "ui.claim" && phase === "ui.opening" && liveOwner(pid) }));
+}
+
+export async function activeControls(signal?: AbortSignal) {
+  const db = await coordination();
+  return waitForSqlite(() => controls(db), signal);
+}
+
+/** A plain writer may already have passed its guard on an alias. Only known
+ * readers and smart operations that must win the same atomic link can overlap. */
 export async function reserveControl(target: string) {
-  const key = "ui-control:" + target, token = crypto.randomUUID(), owner = currentOwner();
-  invariant(owner && owner.keys.has("device:" + target), "CONFLICT", "Control requires the device reservation");
-  await coordinatorWrite(db => {
-    const busy = db.prepare("SELECT resource FROM locks WHERE resource=? OR (resource LIKE 'device:%' AND token<>?) LIMIT 1")
-      .get(key, owner.token);
-    invariant(!busy, "RESOURCE_BUSY", "Cannot establish exclusive device control during another operation", { resource: busy?.resource });
+  const key = "ui-control:" + target, device = "device:" + target, token = crypto.randomUUID(), owner = currentOwner();
+  invariant(owner && owner.keys.has(device), "CONFLICT", "Control requires the device reservation");
+  const opening = await coordinatorWrite(db => {
+    const live = controls(db);
+    const busy = live.find(row => row.resource === key || row.operation !== "ui.session" && !row.opening)
+      ?? db.prepare("SELECT resource,operation,pid FROM locks WHERE resource LIKE 'device:%' AND token<>?").all(owner.token).find(row => {
+        if (row.operation === "ui.opening") return !live.some(c => c.opening && c.resource === "ui-control:" + String(row.resource).slice(7));
+        return row.operation !== "device.read" && row.operation !== "ui.smart" || !liveOwner(row.pid);
+      });
+    invariant(!busy, "RESOURCE_BUSY", "Cannot establish exclusive device control during another operation",
+      { resource: busy?.resource, action_sent: false });
     db.prepare("INSERT INTO locks VALUES(?,?,?,?,?)").run(key, token, process.pid, "ui.claim", Date.now());
+    return db.prepare("UPDATE locks SET operation='ui.opening' WHERE resource=? AND token=? AND operation='ui.smart'")
+      .run(device, owner.token).changes === 1;
   });
-  const ready = () => coordinatorWrite(db => {
-    const result = db.prepare("UPDATE locks SET operation='ui.session' WHERE resource=? AND token=?").run(key, token);
-    invariant(result.changes === 1, "CONFLICT", "Device control reservation changed");
+  const settle = (claimed: boolean) => coordinatorWrite(db => {
+    if (opening) {
+      const ended = db.prepare("UPDATE locks SET operation='ui.smart' WHERE resource=? AND token=? AND operation='ui.opening'").run(device, owner.token);
+      invariant(ended.changes === 1, "CONFLICT", "Device reservation changed");
+    }
+    if (claimed) {
+      const result = db.prepare("UPDATE locks SET operation='ui.session' WHERE resource=? AND token=?").run(key, token);
+      invariant(result.changes === 1, "CONFLICT", "Device control reservation changed");
+    }
   });
   const release = () => coordinatorWrite(db => {
     db.prepare("DELETE FROM ui_parts WHERE token=?").run(token);
@@ -173,12 +218,7 @@ export async function reserveControl(target: string) {
     const db = await coordination();
     return waitForSqlite(() => controlParts(db, token));
   };
-  return { ready, release, parts, marker: markerId(token), run: <T>(work: () => Promise<T>) => custody.run(token, work) };
-}
-
-export async function activeControls(signal?: AbortSignal) {
-  const db = await coordination();
-  return waitForSqlite(() => db.prepare("SELECT resource,pid,operation FROM locks WHERE resource LIKE 'ui-control:%'").all(), signal);
+  return { settle, release, parts, marker: markerId(token), run: <T>(work: () => Promise<T>) => custody.run(token, work) };
 }
 
 /** Release only a verified dead owner after explicit reconciliation by the caller. */

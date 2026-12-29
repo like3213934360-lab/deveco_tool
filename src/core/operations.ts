@@ -133,19 +133,27 @@ export async function withOperation<T>(name: string, input: Record<string, any>,
   const invoke = async () => {
     signal.throwIfAborted();
     const device = target ?? keys.find(key => key.startsWith("device:"))?.slice(7);
-    if (device && (await activeControls()).length)
-      await (await import("../domains/ui-control.js")).guardControl(device, name, input, signal);
+    if (device) {
+      const controls = await activeControls(signal);
+      if (controls.length) await (await import("../domains/ui-control.js")).guardControl(device, name, input, signal, controls, deviceAccess);
+    }
     await record("intent");
     try { signal.throwIfAborted(); const result = await fn(); await record("returned"); return result; }
     catch (error) { await record("error", (error as { code?: string }).code ?? "INTERNAL"); throw error; }
   };
   // A bound read must not queue across a handoff. Only independent reads may wait.
-  const read = name === "ui" && !input.session_id && (["windows", "displays", "tree", "find", "assert", "screenshot"].includes(input.action) ||
-      input.action === "observe" && !input.smart) ||
+  const uiRead = name === "ui" && (["windows", "displays", "tree", "find", "assert", "screenshot", "diagnose"].includes(input.action) ||
+    input.action === "observe" && !input.smart);
+  const read = uiRead && !input.session_id && input.action !== "diagnose" ||
     name === "device" && input.action === "app" && ["foreground", "list", "info"].includes(input.operation) ||
     name === "ui_flow" && flowQuery(input.action, input);
-  return withResources(keys, name, () => target ? deviceSelection.run(target, invoke) : invoke(), signal, read ? 3000 : 0,
-    name.startsWith("job:") ? input._job_id : undefined);
+  // Only paths whose device input is entirely inside DeviceClaim. A deploy
+  // with a smart postcondition still installs and launches before its claim.
+  const smart = name === "job:ui_frame" || name === "browser" || (input.smart === "auto" || input.smart === "frame") &&
+    (name === "job:flow_replay" || name === "ui" && ["act", "observe"].includes(input.action) && !input.cpu_session);
+  const deviceAccess = read || uiRead ? "device.read" : smart ? "ui.smart" : undefined;
+  return withResources(keys, name, () => target ? deviceSelection.run(target, invoke) : invoke(), signal,
+    { deviceAccess, waitMs: read ? 3000 : 0, jobId: name.startsWith("job:") ? input._job_id : undefined });
 }
 
 /** Current composite operation only; unrelated caller/device audit history is never exported. */

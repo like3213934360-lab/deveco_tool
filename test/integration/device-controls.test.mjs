@@ -1,16 +1,19 @@
 import { temporaryDirectory } from "../support/workspace.mjs";
 // Platform command contracts with real argument construction and isolated transport replies.
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import { after, test } from "node:test";
+import { pathToFileURL } from "node:url";
 import { importFixture } from "../support/bundle.mjs";
 const root = path.resolve(import.meta.dirname, "../.."), work = temporaryDirectory("deveco-controls-");
 process.env.DEVECO_STATE_DIR = path.join(work, "state");
 process.env.DEVECO_COORDINATION_DIR = path.join(work, "coordination");
 const bundle = path.join(work, "device-controls-test.mjs");
 const f = globalThis.__controls = { calls: [], respond: () => ({ code: 0, stdout: "success", stderr: "" }) };
-const m = await importFixture(bundle, { stdin: { contents: `export * from './src/domains/device-controls.ts'; export { playback, locationMock } from './src/domains/device-media-location.ts'; export { networkSimulation } from './src/domains/network-simulation.ts'; export { requireLaunch, install, uninstall, parseBundleInfo, installStamp, installedProcess, patchBase, installedBundle, validatePackages, listTargets, resolveTarget, shell, deviceInfo, hilog } from './src/domains/device.ts'; export { ToolError } from './src/core/errors.ts'; export { closeDatabase } from './src/core/db.ts'; export { withOperation } from './src/core/operations.ts'; export { diagnoseTool } from './src/tools/core.ts'; export { lookupArtifact } from './src/core/artifacts.ts'; export { jobTool } from './src/tools/jobs.ts'; export { withResources, closeCoordination } from './src/core/coordination.ts';`, resolveDir: root }, plugins: [{ name: "transport", setup(b) {
+const m = await importFixture(bundle, { stdin: { contents: `export * from './src/domains/device-controls.ts'; export { playback, locationMock } from './src/domains/device-media-location.ts'; export { networkSimulation } from './src/domains/network-simulation.ts'; export { requireLaunch, install, uninstall, parseBundleInfo, installStamp, installedProcess, patchBase, installedBundle, validatePackages, listTargets, resolveTarget, shell, deviceInfo, hilog } from './src/domains/device.ts'; export { ToolError } from './src/core/errors.ts'; export { closeDatabase } from './src/core/db.ts'; export { withOperation } from './src/core/operations.ts'; export { DeviceClaim } from './src/domains/ui-control.ts'; export { diagnoseTool } from './src/tools/core.ts'; export { lookupArtifact } from './src/core/artifacts.ts'; export { jobTool } from './src/tools/jobs.ts'; export { withResources, closeCoordination } from './src/core/coordination.ts';`, resolveDir: root }, plugins: [{ name: "transport", setup(b) {
     b.onResolve({ filter: /(?:proc|toolchain|ui)\.js$/ }, (a) => /domains\/(?:device|device-controls)\.ts$/.test(a.importer.replaceAll("\\", "/")) ? { path: path.basename(a.path, ".js"), namespace: "transport" } : undefined);
     b.onLoad({ filter: /.*/, namespace: "transport" }, (a) => ({ contents: {
       proc: `export async function run(command,options){options.signal?.throwIfAborted();const f=globalThis.__controls;f.calls.push(command.args);return f.respond(command.args,options)}`,
@@ -294,6 +297,263 @@ test("job resources waits without replay, honors cancellation and rechecks exact
   assert.equal(blocked.reason, "timeout");
   assert.equal(blocked.available, false);
   assert.deepEqual(await resources(), []);
+});
+
+// Two transports share one link. Keep the real coordinator, DeviceClaim and
+// shell guard, including the interval between probing FREE and creating it.
+function controlTransport() {
+  const markers = new Map(), sent = [];
+  const state = { markers, sent };
+  f.calls = [];
+  f.respond = async ([verb, target, kind, command]) => {
+    if (verb === "list") return reply("phone\nwifi\nemu1\nemu2");
+    assert.equal(verb, "-t");
+    assert.equal(kind, "shell");
+    const device = target === "wifi" ? "phone" : target;
+    const marker = () => markers.get(device);
+    const owns = () => marker() && command.includes('= "' + marker() + '"');
+    if (command.startsWith("ln -sT ")) {
+      await state.beforeLink?.(target);
+      if (marker()) return reply("", 1, "File exists");
+      markers.set(device, command.split(" ")[2]);
+      if (state.lost) throw Error("claim receipt lost");
+      return reply("CLAIMED");
+    }
+    if (command.includes("echo OWNED")) return reply(state.lost ? "" : owns() ? "OWNED" : command.includes("echo FREE") && !marker() ? "FREE" : "OTHER");
+    if (command.endsWith("date +%s%3N")) return reply(owns() ? String(Date.now()) : "");
+    if (command.includes("echo RELEASED")) {
+      assert.ok(owns(), "only the winner may remove its marker");
+      markers.delete(device);
+      return reply("RELEASED");
+    }
+    if (command.endsWith("echo FREE")) return state.probe ?? reply(marker() ? "" : "FREE");
+    if (command === "aa dump -l") {
+      await state.foreground?.();
+      return reply("no ability");
+    }
+    if (command.endsWith("echo INPUT")) {
+      assert.match(command, /readlink .*DEVECO_DEVICE_CHANGED/);
+      if (!owns()) return reply("DEVECO_DEVICE_CHANGED", 1);
+      sent.push(target);
+      return reply("INPUT");
+    }
+    assert.fail(command);
+  };
+  return state;
+}
+
+const resourcesFor = (target, wait = 3000) => m.jobTool.handler({ action: "resources", resource: "device:" + target, wait }, { signal });
+const claimInput = (target, work, name = "ui") => m.withOperation(name, { target, action: "act", smart: "auto" }, signal, async () => {
+  const claim = new m.DeviceClaim(target, "session-" + target);
+  try {
+    await claim.open(signal);
+    await work?.();
+    await claim.run(() => m.shell(target, ["echo INPUT"], signal));
+  } finally { await claim.close(); }
+});
+
+test("independent processes share marker-protected control while a peer is opening and after it is ready", async () => {
+  const state = controlTransport();
+  // Forward only the simulated HDC transport. Both hosts run the real reservation protocol.
+  const script = `
+    import { once } from "node:events";
+    import { withOperation, DeviceClaim, shell, closeCoordination, closeDatabase } from ${JSON.stringify(pathToFileURL(bundle).href)};
+    globalThis.__controls = { calls: [], async respond(args) {
+      const answer = once(process, "message"); process.send(args); return (await answer)[0];
+    }};
+    const signal = AbortSignal.timeout(10000);
+    await withOperation("ui", { action: "act", smart: "auto", target: "phone" }, signal, async () => {
+      const claim = new DeviceClaim("phone", "peer");
+      try { await claim.open(signal); await claim.run(() => shell("phone", ["echo INPUT"], signal)); }
+      finally { await claim.close(); }
+    });
+    await closeCoordination(); closeDatabase();
+  `;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
+    env: { ...process.env, DEVECO_STATE_DIR: path.join(work, "peer") }, stdio: ["ignore", "ignore", "pipe", "ipc"], timeout: 15000,
+  });
+  let stderr = "", failure;
+  child.stderr.on("data", data => { stderr += data; });
+  child.on("message", async args => {
+    try {
+      if (args[3]?.startsWith("ln -sT ")) {
+        const held = await m.jobTool.handler({ action: "resources" }, { signal });
+        assert.ok(held.some(r => r.pid === child.pid && r.resource === "ui-control:phone" && r.operation === "ui.claim"));
+        assert.ok(held.every(r => !("token" in r)));
+        await assert.rejects(claimInput("phone"), e => e.code === "RESOURCE_BUSY" && e.details.action_sent === false);
+        await assert.rejects(m.withOperation("ui", { target: "wifi", action: "act" }, signal, async () => assert.fail("plain write")),
+          e => e.code === "RESOURCE_BUSY" && e.details.action_sent === false);
+        await m.withOperation("device", { target: "emu1", action: "app", operation: "foreground" }, signal,
+          () => m.appControl("emu1", { operation: "foreground" }, signal));
+        assert.equal((await resourcesFor("wifi", 40)).available, false, "a pending marker cannot establish availability");
+        await claimInput("emu1");
+      }
+      if (args[3]?.endsWith("echo INPUT")) {
+        await assert.rejects(claimInput("wifi"), { code: "RESOURCE_BUSY" });
+        await claimInput("emu2", undefined, "job:ui_frame");
+      }
+      child.send(await f.respond(args));
+    } catch (error) { failure = error; child.kill(); }
+  });
+  const [exit] = await once(child, "close");
+  if (failure) throw failure;
+  assert.equal(exit, 0, stderr);
+  assert.deepEqual(state.sent, ["emu1", "emu2", "phone"]);
+  assert.equal(state.markers.size, 0);
+  assert.deepEqual(await m.jobTool.handler({ action: "resources" }, { signal }), []);
+});
+
+test("an ordinary tree read and foreground snapshot cannot block a smart task on a third connection", async () => {
+  const state = controlTransport();
+  const reading = Promise.withResolvers(), finish = Promise.withResolvers();
+  state.foreground = () => { reading.resolve(); return finish.promise; };
+  const snapshot = resourcesFor("emu2");
+  await reading.promise;
+  try {
+    const entered = Promise.withResolvers(), release = Promise.withResolvers();
+    const read = m.withOperation("ui", { target: "emu1", action: "tree" }, signal, () => { entered.resolve(); return release.promise; });
+    await entered.promise;
+    try { await claimInput("phone"); }
+    finally { release.resolve(); await read; }
+  } finally { finish.resolve(); }
+  assert.equal((await snapshot).available, true);
+  assert.deepEqual(state.sent, ["phone"]);
+  assert.equal(state.markers.size, 0);
+});
+
+test("a resource snapshot cannot report free when another transport claimed the phone during its foreground read", async () => {
+  const state = controlTransport();
+  const reading = Promise.withResolvers(), finish = Promise.withResolvers(), acquired = Promise.withResolvers(), release = Promise.withResolvers();
+  state.foreground = () => { reading.resolve(); return finish.promise; };
+  const snapshot = resourcesFor("phone", 350);
+  await reading.promise;
+  const owner = claimInput("wifi", () => { acquired.resolve(); return release.promise; });
+  try {
+    await acquired.promise;
+    finish.resolve();
+    const result = await snapshot;
+    assert.equal(result.available, false);
+    assert.equal(result.reason, "timeout");
+    assert.equal(result.action_sent, false);
+    assert.deepEqual(state.sent, []);
+  } finally { finish.resolve(); release.resolve(); await owner; }
+  assert.deepEqual(state.sent, ["wifi"]);
+});
+
+test("simultaneous aliases have one winner even if both passed the pre-link check", async () => {
+  const state = controlTransport();
+  const entering = Promise.withResolvers(), proceed = Promise.withResolvers(), won = Promise.withResolvers(), done = Promise.withResolvers();
+  state.beforeLink = target => { if (target === "phone") { entering.resolve(); return proceed.promise; } };
+  const loser = assert.rejects(claimInput("phone"), e => e.code === "RESOURCE_BUSY" && e.details.action_sent === false);
+  await entering.promise;
+  const winner = claimInput("wifi", () => { won.resolve(); return done.promise; });
+  try {
+    await won.promise;
+    proceed.resolve();
+    await loser;
+    assert.equal(state.markers.size, 1);
+    await assert.rejects(claimInput("phone"), { code: "RESOURCE_BUSY" });
+    assert.deepEqual(state.sent, []);
+    assert.equal((await resourcesFor("phone", 40)).available, false);
+    for (const probe of [reply("FREE", 1), reply("FREE", 0, "warning"), { ...reply("FREE"), truncated: true }]) {
+      state.probe = probe;
+      await assert.rejects(claimInput("emu2"), { code: "RESOURCE_BUSY" });
+    }
+    assert.equal(f.calls.filter(a => a[1] === "emu2" && a[3]?.startsWith("ln -sT ")).length, 0);
+  } finally { done.resolve(); proceed.resolve(); await winner; }
+  assert.deepEqual(state.sent, ["wifi"]);
+  assert.equal(state.markers.size, 0);
+});
+
+test("a connection replacement between claiming and dispatch fails the clock and inline shell checks", async () => {
+  const state = controlTransport(), claim = new m.DeviceClaim("emu1", "verify");
+  await m.withOperation("ui", { target: "emu1", action: "act", smart: "auto" }, signal, async () => {
+    await claim.open(signal);
+    const proof = state.markers.get("emu1");
+    try {
+      await claim.verify(signal);
+      state.markers.set("emu1", "a".repeat(32));
+      await assert.rejects(claim.verify(signal), { code: "UI_DEVICE_CHANGED" });
+      await assert.rejects(claim.run(() => m.shell("emu1", ["echo INPUT"], signal)),
+        e => e.code === "UI_DEVICE_CHANGED" && e.details.action_sent === false);
+      assert.deepEqual(state.sent, []);
+    } finally { state.markers.set("emu1", proof); await claim.close(); }
+  });
+});
+
+test("a dead peer's opening reservation remains exclusive until explicitly reconciled", async () => {
+  const state = controlTransport();
+  const script = `
+    import { withOperation, DeviceClaim } from ${JSON.stringify(pathToFileURL(bundle).href)};
+    globalThis.__controls = { calls: [], respond(args) {
+      if (args[0] === "list") return { code: 0, stdout: "wifi", stderr: "" };
+      if (args[3]?.startsWith("ln -sT ")) process.exit(73);
+      throw Error("unexpected command");
+    }};
+    const signal = AbortSignal.timeout(10000);
+    await withOperation("job:ui_frame", { target: "wifi" }, signal, () => new DeviceClaim("wifi", "dead").open(signal));
+  `;
+  const peer = spawn(process.execPath, ["--input-type=module", "-e", script], {
+    env: { ...process.env, DEVECO_STATE_DIR: path.join(work, "interrupted") }, timeout: 15000,
+  });
+  let stderr = "";
+  peer.stderr.on("data", data => { stderr += data; });
+  assert.equal((await once(peer, "close"))[0], 73, stderr);
+  const release = resource => m.jobTool.handler({ action: "release_resource", resource, owner_pid: peer.pid }, { signal });
+  await assert.rejects(claimInput("phone"), { code: "RESOURCE_BUSY" });
+  assert.equal((await resourcesFor("wifi")).reason, "owner_exited");
+  assert.equal((await release("device:wifi")).effects_replayed, false);
+  await assert.rejects(claimInput("emu1"), { code: "RESOURCE_BUSY" });
+  assert.equal((await release("ui-control:wifi")).effects_replayed, false);
+  assert.deepEqual(state.sent, []);
+  assert.deepEqual(await m.jobTool.handler({ action: "resources" }, { signal }), []);
+});
+
+test("an unreadable owner PID cannot authorize a parallel operation", async t => {
+  const state = controlTransport(), kill = process.kill.bind(process);
+  t.mock.method(process, "kill", (pid, sig) => {
+    if (pid === process.pid && sig === 0) throw Object.assign(Error("denied"), { code: "EPERM" });
+    return kill(pid, sig);
+  });
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const reader = m.withOperation("ui", { target: "wifi", action: "tree" }, signal, () => { entered.resolve(); return release.promise; });
+  await entered.promise;
+  try { await assert.rejects(claimInput("phone"), { code: "RESOURCE_BUSY" }); }
+  finally { release.resolve(); await reader; }
+  assert.deepEqual(state.sent, []);
+});
+
+test("unverified writers, composite jobs and interrupted claims cannot be mistaken for cooperative holders", async () => {
+  const state = controlTransport();
+  for (const hold of [
+    work => m.withResources(["device:wifi"], "job.resources", work),
+    work => m.withResources(["device:wifi"], "job:ui_frame", work),
+    work => m.withResources(["device:wifi"], "ui", work),
+    work => m.withResources(["device:wifi"], "ui.opening", work),
+    work => m.withResources(["ui-control:wifi"], "ui.claim", work),
+    work => m.withResources(["ui-control:wifi"], "unknown", work),
+    work => m.withOperation("ui", { action: "act", target: "wifi" }, signal, work),
+    work => m.withOperation("job:deploy", { smart: "auto", target: "wifi" }, signal, work),
+    work => m.withOperation("device", { action: "app", operation: "stop", bundle: "com.example.app", target: "wifi" }, signal, work),
+  ]) {
+    const entered = Promise.withResolvers(), release = Promise.withResolvers();
+    const writer = hold(() => { entered.resolve(); return release.promise; });
+    await entered.promise;
+    try { await assert.rejects(claimInput("phone"), e => e.code === "RESOURCE_BUSY" && e.details.action_sent === false); }
+    finally { release.resolve(); await writer; }
+  }
+  assert.ok(!f.calls.some(a => a[0] === "-t"), "no claim or input attempted under a foreign writer");
+  const interrupted = new m.DeviceClaim("phone", "interrupted");
+  state.lost = true;
+  try {
+    await assert.rejects(m.withOperation("ui", { target: "phone", action: "act", smart: "auto" }, signal,
+      () => interrupted.open(signal)), /claim receipt lost/);
+    await assert.rejects(interrupted.close(), { code: "DEVICE_CLEANUP_FAILED" });
+    await assert.rejects(claimInput("emu1"), { code: "RESOURCE_BUSY" });
+    assert.equal((await resourcesFor("wifi", 40)).available, false);
+    assert.deepEqual(state.sent, []);
+  } finally { state.lost = false; await interrupted.close(); }
+  assert.deepEqual(await m.jobTool.handler({ action: "resources" }, { signal }), []);
 });
 
 test("strict crash comparison scopes the inventory, normalizes device time and cannot certify incomplete evidence", async () => {

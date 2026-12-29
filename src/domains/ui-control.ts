@@ -2,7 +2,7 @@ import { hash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { activeControls, coordinationDirectory, reserveControl, withResources, type ControlPart } from "../core/coordination.js";
+import { activeControls, coordinationDirectory, reserveControl, withResources, type ControlPart, type DeviceAccess } from "../core/coordination.js";
 import { deviceWaitHint } from "../core/limits.js";
 import { processIsGone } from "../core/pid.js";
 import { invariant, ToolError } from "../core/errors.js";
@@ -31,24 +31,25 @@ export function controlTarget(id: string, requested?: string) {
 
 /** Called under the ordinary device reservation, including for legacy writers. Only
  * query the requested transport. Two serials can designate the same physical device. */
-export async function guardControl(target: string, name: string, input: Record<string, unknown>, signal: AbortSignal) {
-  if (name === "ui" && ["tree", "find", "windows", "displays", "assert", "screenshot", "diagnose"].includes(String(input.action))) return;
-  if (name === "ui" && input.action === "observe" && !input.smart) return;
+export async function guardControl(target: string, name: string, input: Record<string, unknown>, signal: AbortSignal,
+  live: Awaited<ReturnType<typeof activeControls>>, access?: DeviceAccess) {
+  if (name === "ui" && access === "device.read") return;
   if (bound.has(target) && bound.get(target) === input.session_id &&
       (name === "job:ui_frame" || name === "browser" || input.smart && (name === "ui" || name === "job:flow_replay"))) return;
-  const live = await activeControls(signal);
+  // A resource wait must not report an alias as available before a pending
+  // controller has installed its marker. Inputs never queue behind it.
   if (!live.length) return;
-  const owner = live.find(x => x.resource === "ui-control:" + target) ?? live.find(x => x.operation === "ui.claim");
+  const owner = live.find(x => x.resource === "ui-control:" + target) ?? live.find(x => x.operation !== "ui.session" && !(access && x.opening));
   const resource = "device:" + target;
   const next = deviceWaitHint(resource);
   if (owner) {
     const owner_alive = !processIsGone(Number(owner.pid));
     throw new ToolError("RESOURCE_BUSY", "A smart task controls this device. Use its session or wait for it to finish.",
-      { resource, control: owner.resource, pid: owner.pid, owner_alive, ...(owner_alive && { next }) });
+      { resource, control: owner.resource, pid: owner.pid, owner_alive, action_sent: false, ...(owner_alive && { next }) });
   }
   const r = await shell(target, [`${free} && echo FREE`], signal, 4000);
   invariant(r.code === 0 && !r.truncated && !r.stderr.trim() && r.stdout.trim() === "FREE", "RESOURCE_BUSY",
-    "Cannot prove that this connection is independent of an active control session", { resource, next });
+    "Cannot prove that this connection is independent of an active control session", { resource, next, action_sent: false });
 }
 
 /** Wait for both ordinary writers and smart control. Never queue or replay an input. */
@@ -65,13 +66,18 @@ export async function waitForDevice(resource: string, wait: number, signal: Abor
       try {
         const foreground = await withResources([resource], "job.resources", async () => {
           blocker = undefined;
-          await guardControl(target, "job", { action: "resources" }, budget);
+          const before = await activeControls(budget);
+          await guardControl(target, "job", { action: "resources" }, budget, before);
           const { listTargets } = await import("./device.js");
           invariant((await listTargets(budget)).includes(target), "DEVICE_UNAVAILABLE",
             "Original connection is unavailable. Do not substitute another device.", { resource, action_sent: false });
           const { appControl } = await import("./device-controls.js");
-          return appControl(target, { operation: "foreground" }, budget);
-        }, budget);
+          const result = await appControl(target, { operation: "foreground" }, budget);
+          // Another transport may have claimed this phone during the foreground read.
+          invariant((await activeControls(budget)).every(row => before.some(prior => prior.token === row.token)),
+            "RESOURCE_BUSY", "Device control changed during the check", { resource, action_sent: false });
+          return result;
+        }, budget, { deviceAccess: "device.read" });
         budget.throwIfAborted();
         return { ...foreground, ...receipt(), available: true, next: { tool: "ui", action: "observe", target },
           hint: "Snapshot only. Confirm the intended foreground and observe again before input. Do not reuse coordinates." };
@@ -106,16 +112,17 @@ export class DeviceClaim {
   async open(signal: AbortSignal) {
     const reservation = await reserveControl(this.target);
     this.reservation = reservation;
-    signal.throwIfAborted();
-    // A disconnected transport may lose the receipt after creating the marker.
-    this.state = "requested";
-    const r = await shell(this.target, [
-      `ln -sT ${this.marker} ${link} && echo CLAIMED`,
-    ], undefined, 6000);
-    invariant(r.stdout.trim() === "CLAIMED" && r.code === 0 && !r.truncated && !r.stderr.trim(), "RESOURCE_BUSY",
-      "Could not establish exclusive device identity. Inspect any earlier session before continuing.");
-    this.state = "claimed";
-    await reservation.ready();
+    try {
+      signal.throwIfAborted();
+      // A disconnected transport may lose the receipt after creating the marker.
+      this.state = "requested";
+      const r = await shell(this.target, [
+        `ln -sT ${this.marker} ${link} && echo CLAIMED`,
+      ], undefined, 6000);
+      invariant(r.stdout.trim() === "CLAIMED" && r.code === 0 && !r.truncated && !r.stderr.trim(), "RESOURCE_BUSY",
+        "Could not establish exclusive device identity. Inspect any earlier session before continuing.", { action_sent: false });
+      this.state = "claimed";
+    } finally { await reservation.settle(this.state === "claimed"); }
     bound.set(this.target, this.id);
     signal.throwIfAborted();
   }
