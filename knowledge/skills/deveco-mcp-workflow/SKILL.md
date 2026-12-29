@@ -40,6 +40,6 @@ description: 在鸿蒙工程中编译签名、安装调试包、热更新后回�
 
 - `queued` 或 `running` 用原 `job_id` 调 `job action=wait wait=45000` 直至终态，不重提任务。`project` 中只有 `test` 接受 `timeout_ms`，长构建也用 `wait`。`wait` 的单位是毫秒，`45000` 最多等 45 秒，提前完成会立即返回。`needs_input` 先查 `job status` 和已发生的操作。检查 `status` 和 `result`，验收还看 `result.verdict`、`result.coverage`。分开报告构建、安装、启动、界面和业务证据。
 - 保留错误详情、`progress`、`after`、断言、`suggest` 和返回的 ID，勿截断后猜测。流程失败时应用可能已启动，取图失败只补观察，输入不明先核实。部署后分别看 `result.flow` 和 `result.assert`。`session_closed=true` 表示该步已释放会话，无需再查。已返回的 `session_id` 沿用到结束，用 `ui session session_op=stop` 关闭投屏。
-- 遇到 `RESOURCE_BUSY` 先看 `job resources`。已知持有者仍在执行时，按返回的 `resource` 和有界 `wait` 等待，不抢占。恢复前复核前台、锚点和已发送步骤。
+- 遇到 `RESOURCE_BUSY` 按回执里的 `next` 等待。给出阻塞任务编号就用 `job wait`。跨进程占用时用 `job resources` 传回原 `resource` 和 `wait=20000`，不抢占。空闲只代表查询时刻。`project:` 重新核对工程版本和迁移预览，`device:` 重新核对前台、锚点和已发送步骤。
 - 需要完整制品用 `job read` 加 `grep` 或游标分页。排查重复调用用 `job metrics`。API 查 `knowledge search/read` 和 SDK 声明。C/C++ 编译数据库用 `project build task=compileNative`。
 - 参数已知直接调用。选型不清用 `discover query=<目标>`，查精确参数用 `discover query="ui.act"`，按需 `skills read name=...`。`skills compare scope=project project=<root> host=codex` 只读核对副本，更新由用户管理。

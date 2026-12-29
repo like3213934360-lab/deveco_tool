@@ -169,7 +169,7 @@ MCP 运行时按文件到期时间清理；退出或电脑休眠期间不能执�
 - 只看动画时用 `ui observe smart=frame frame_mode=latest`。只读帧会撤销旧坐标凭据，不支持 `refs`，需要手势时重新获取稳定帧。
 - 任务仍在运行时用原编号 `job wait wait=45000`，需要中止时用 `job cancel`。检查 `action_sent`、`progress` 和 `observation_error`。已发出或发送结果未知时先补观察，不重发动作。回图限原 MCP 进程中的有效会话。`session_closed:true` 表示已释放本次会话，无需再查状态或停止。
 - `ui action=session session_id=…` 的 `session_op` 可选 `status`、`show`、`pause`、`takeover`、`release`、`resume` 或 `stop`。首次智能操作尚未返回时，同一 MCP 可用 `session_op=status target=原连接` 查询会话编号。`show` 返回仅供本机打开的一次性链接，60 秒内有效，请勿分享。默认只读，`interactive=true` 可从页面接管。手动碰手机前先接管，交还后再核实进度。效果不确定时，`resume` 需要独立的 `assert` 证据。确认后仅按原计划继续，结束用 `stop` 释放占用。不要换用同一手机的另一条连接。
-- 设备正被使用时，先查 `job resources`。用 `resource="device:<原连接>"` 和 `wait=20000` 等待，可取消。空闲回执不预留设备，继续前重新核对前台和页面。投屏键盘等待画面稳定后再发送，确认未发出时恢复未被替换的草稿，状态不明时不重发。
+- 跨进程占用时用 `job resources` 传回原 `resource` 和 `wait=20000` 等待，可取消。空闲回执不预留资源。`device:<原连接>` 恢复前重新核对前台和页面，`project:<绝对路径>` 写入前重新核对工程版本和预览。投屏键盘等待画面稳定后再发送，确认未发出时恢复未被替换的草稿，状态不明时不重发。
 - 宿主异常退出后，用 `job resources` 查占用。先核对手机上的实际结果，确认原进程已退出，再用 `job release_resource` 指定原 `resource` 和 `owner_pid`。释放 `ui-control:` 占用需要原连接，核实设备标记和归属后才清理私有服务和转发。不会重放操作。
 - 智能模式遇到权限弹窗默认暂停。只有用户明确授权时才可以传 `grant`，字段为 `source="user"`、应用 `bundle`、完整 `permission`、`scope`（`once`、`while_using` 或 `always`）和十分钟内的过期时间 `expires_at`（Unix 毫秒）。无法确认申请者、范围扩大或存在额外权限均停止。`manual_setup=true` 和禁用自动处理的设置优先。浏览器操作不自动批准权限。
 
@@ -606,7 +606,7 @@ To inspect the primary screen of an MCP-controlled session, use `ui tree`, `ui f
 
 **Reusable navigation.** Inspect saved routes and the current page before acting. With permission to save, include `learn_flow={project,id,navigation_only:true}` in the first pure `ui act smart=auto` visit. Use unique keys or symbolic IDs for clicks and waits, with a new visible destination. Exclude coordinates, input, personal data, consent and business changes. If a second visit is needed in the same task, add both returned IDs inside `learn_flow`. Two verified visits can save a route. Never repeat to save. Preview old routes offline with `ui_flow migrate`, review the selection and use the same scope with `review_sha256` to apply approved changes.
 
-For a checklist, add `test_id` and a one-based `checklist_item` to a smart batch with a final assertion or to smart replay. Reuse `test_frames[].test_step` as the layout or review step. Inspect original evidence before recording a reason. Use `test_finish preview=true` to check gaps before closing. For a busy device, `job resources` can wait on `device:<exact connection>` with `wait=20000`. Recheck the screen before proceeding.
+For a checklist, add `test_id` and a one-based `checklist_item` to a smart batch with a final assertion or to smart replay. Reuse `test_frames[].test_step` as the layout or review step. Inspect original evidence before recording a reason. Use `test_finish preview=true` to check gaps before closing. For cross-process contention, use `job resources` with the returned `resource` and `wait=20000`. Availability is a snapshot. Recheck the screen for `device:<exact connection>` or the revision and preview for `project:<absolute path>` before proceeding.
 
 For reviewed paths after deployment, use `run build_run` or `run deploy` with `smart=auto`, `then_flow` and required `flow_variables`. Smart deployment checks the saved revision, entry point and foreground app. Offline `ui_flow check` lists possible field migrations and conditions needing review without rewriting flows.
 

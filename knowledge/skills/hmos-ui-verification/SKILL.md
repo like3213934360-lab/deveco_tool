@@ -9,7 +9,7 @@ description: 需要操作鸿蒙真机或模拟器、打开某页、连续导航�
 
 ## 先选入口
 
-- 已有两份本地 PNG 时用 `ui visual`，传 `reference_image` 和 `candidate_image` 的绝对路径。已有 MCP 截图制品用 `job read artifact_ids=[...]`，每批最多 12 张，按 `gallery` 从 1 起的编号核对。相同回复内，相同 `image` 和 `tile` 对应同一份图像数据，不逐张重读。两张同尺寸图按先后传，加 `images=changes`。放大用单个 `artifact_id` 和 `crop={x,y,width,height}`。过期图不能用当前画面替代。
+- 已有两份本地 PNG 时用 `ui visual`，传 `reference_image` 和 `candidate_image` 的绝对路径。单张 MCP 截图用 `job read artifact_id=... images=originals`。多张用 `job read artifact_ids=[...]`，每批最多 12 张，按 `gallery` 从 1 起的编号核对。相同回复内，相同 `image` 和 `tile` 对应同一份图像数据，不逐张重读。两张同尺寸图按先后传，加 `images=changes`。放大用单个 `artifact_id` 和 `crop={x,y,width,height}`。过期图不能用当前画面替代。
 - `tree`、`find`、`assert`、`observe` 都是只读操作，不传 `manual_setup` 或 `grant`。截图加控件树用 `ui observe`，只查控件用 `ui tree` 或 `ui find selectors=[...]`。只等一个条件用 `ui assert`，顶层传 `visible` 或 `hidden`。同一连接上由 MCP 控制的会话可在 `tree`、`find`、`assert` 加原 `session_id` 和 `target`，不传 `smart`、`manual_setup`、`window` 或 `display`，绑定 `tree` 不申请 `refs` 或 `all_windows`。读取不会推进暂停的操作。只读场景不发点击、授权或回放。
 - 用 `limit` 限制 `tree` 的节点数，被截断时按 `next_offset` 传 `offset` 续读。`ui` 中只有 `test_log` 接受 `grep` 和 `max_chars`。按文字正则找控件，用 `ui find` 的 `selector.regex.text`。每次都会重读屏幕，筛选条件不变且页面不动时才接着翻。新引用替换旧引用，页面变了就从头查。
 - 路径已知时一次批量执行。遇到要看图才能选择的分支，只走到分支点再看图。第一次打开陌生页时，先从工程源码核对目标控件标识，再用现场结果验证。需求中的标识符可能是 `.id()`，只在实际显示该文字时使用 `text`。

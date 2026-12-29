@@ -112,7 +112,7 @@ deveco-mcp verify --project /absolute/project --plan verify.json --target SERIAL
 
 ## 占用、恢复与审计
 
-跨进程工程/设备占用在默认 `~/.deveco-mcp/coordination`，独立 state_dir 不绕过它。显式 DEVECO_COORDINATION_DIR 选另一个协调域，所有共享设备的参与进程应一致。旧版本 MCP、外部 hdc/DevEco 不受此锁约束。`ui windows` 与 `ui displays` 遇到活跃设备占用最多等待 3 秒，其他冲突立即返回 RESOURCE_BUSY。`job resources` 查占用；死 owner 先检查副作用，再 `job release_resource resource owner_pid`；仍活着只能取消所属 job。签名补偿仍在锁内执行，嵌套验收沿用同一 owner。
+跨进程工程/设备占用在默认 `~/.deveco-mcp/coordination`，独立 state_dir 不绕过它。显式 DEVECO_COORDINATION_DIR 选另一个协调域，所有共享设备的参与进程应一致。旧版本 MCP、外部 hdc/DevEco 不受此锁约束。`ui windows` 与 `ui displays` 遇到活跃设备占用最多等待 3 秒，其他冲突立即返回 RESOURCE_BUSY。`job resources` 查占用。跨进程的 `project:` 或 `device:` 可按回执原样传 `resource` 和 `wait=20000`，空闲后复核工程版本或设备前台。同进程优先等待阻塞任务。仅在原进程退出并核对副作用后使用 `job release_resource resource owner_pid`。签名补偿仍在锁内执行，嵌套验收沿用同一 owner。
 
 `request_key` 对应任务的实际参数，`wait` 只改变本次响应等待时长。取消尚未入队的请求会阻止创建任务。已有 `job_id` 的任务通过 `job cancel` 取消。
 
