@@ -90,7 +90,9 @@ function migrated(calls) {
   if (writes.length !== 1) return false;
   const apply = writes[0], preview = migrations[migrations.indexOf(apply) - 1];
   if (!preview || preview.completedAt >= apply.startedAt) return false;
-  const { id, project } = preview.arguments, { review_sha256 } = body(preview);
+  const { project, ids } = preview.arguments, { review_sha256 } = body(preview);
+  const id = ids === undefined ? preview.arguments.id :
+    preview.arguments.id === undefined && Array.isArray(ids) && ids.length === 1 && ids[0];
   const matches = (r, status) => r.review_sha256 === review_sha256 && r.ready === 1 && r.blocked === 0 &&
     r.flows?.length === 1 && r.flows[0]?.id === id && r.flows[0].status === status;
   if (!id || preview.arguments.review_sha256 || !review_sha256 ||

@@ -456,6 +456,12 @@ test("an offline migration binds the preview, written flow and subsequent check 
   assert.ok(confirmed(preview, apply, check));
   const unchanged = reply(preview, { ready: 0, flows: [{ id, status: "unchanged" }] });
   assert.ok(confirmed(preview, apply, check, unchanged));
+  const selection = (e, ids) => ({ ...e, arguments: { action: "migrate", project, ids,
+    ...(e.arguments.review_sha256 && { review_sha256 }) } });
+  assert.ok(confirmed(selection(preview, [id]), selection(apply, [id]), check));
+  assert.ok(!confirmed(preview, selection(apply, [id]), check));
+  for (const ids of [[id, "other"], ["other"], []])
+    assert.ok(!confirmed(selection(preview, ids), selection(apply, ids), check));
   assert.ok(confirmed(preview, preview, apply, check));
   assert.ok(!confirmed(preview, apply, unchanged));
   assert.ok(!confirmed(preview, apply, apply, check));
