@@ -55,7 +55,7 @@ description: 需要操作鸿蒙真机或模拟器、打开某页、连续导航�
 
 1. `ui_flow list` 带 `project,query`，无结果就去掉关键词。`show` 只带 `project,id`。核对包名、起点、重启或接续、每步副作用、变量和终点。离线 `check` 不传 `smart/wait/repair`，要核对当前屏幕起点才加 `id,target`。从正确起点执行 `replay smart=auto`，部署后用 `run build_run smart=auto then_flow=<id>`。没有终点断言要另验，不能把回放完成当成到达。
 2. 旧路线有修复授权时先 `ui_flow migrate` 传 `project`，按范围加 `id` 或 `ids`。核对原文件、`fields`、`review` 和 `blocked` 原因。仅提交已核对的范围，重新预览该范围后，原参数加本次 `review_sha256` 写回。复查 `written`、`check`、`show`。遇到未知限制、坐标、输入或业务操作，先确认真实语义和授权，保留原约束，不能删掉字段来通过。离线迁移不证明手机上可用。
-3. 没有等效路径且获准在项目内复用时，查 `discover query=ui.act` 确认支持 `learn_flow`。**首次**按下例执行。只允许单应用内的导航点击或选择器等待。用唯一稳定 `key` 或非数字 `id`，终点 `assert.visible` 在起点必须不存在。个人文本、坐标、输入、授权、开关、提交、付费和业务写入都不学习。
+3. 没有等效路径且获准在项目内复用时，查 `discover query=ui.act` 确认支持 `learn_flow`。**首次**按下例执行。只允许单应用内的导航点击或选择器等待。选择器只用唯一稳定的 `key` 或非数字 `id` 加应用 `bundle`，不带 `text`，终点 `assert.visible` 在起点必须不存在。个人文本、坐标、输入、授权、开关、提交、付费和业务写入都不学习。
 
 ```json
 {"action":"act","target":"<device>","smart":"auto","steps":[{"op":"click","selector":{"key":"settings","bundle":"com.example.app"}}],"assert":{"visible":{"key":"settings-page","bundle":"com.example.app"}},"learn_flow":{"project":"/workspace/Demo","id":"open-settings","navigation_only":true}}
@@ -66,6 +66,6 @@ description: 需要操作鸿蒙真机或模拟器、打开某页、连续导航�
 
 ## 逐项留证
 
-按 `hmos-test-design` 用 `ui test_start` 开清单。批量 `act` 或 `ui_flow replay` 加 `test_id` 和从 1 起的 `checklist_item`。从 `test_frames` 找到动作对应的 `test_step`，在 `ui layout` 或 `ui review` 里用它作 `step`，不要填动作下标。单项只读用 `ui test_step` 顶层 `visible` 或 `hidden`，需要画面加 `capture=true`。
+按 `hmos-test-design` 用 `ui test_start` 开清单。使用 `ui act smart=auto steps=[...] assert=…` 或 `ui_flow replay smart=auto` 加 `test_id` 和从 1 起的 `checklist_item`，省略 `learn_flow` 和 `save_flow`。单击后要审图也用单步数组，加 `checkpoints=[0]` 与 `screenshots=all`。从 `test_frames` 找到动作对应的 `test_step`，在 `ui layout` 或 `ui review` 里用它作 `step`，不要填动作下标。单项只读用 `ui test_step` 顶层 `visible` 或 `hidden`，需要画面加 `capture=true`。
 
 `ui review` 传 `test_id,checklist_item,step,requirement` 取对应原图，省略 `step` 才拍当前画面。看图后只传 `test_id`、实际整数 `review_id`、`outcome=passed|failed|insufficient` 和非空 `reason`。缺图、错图不能判通过，视觉结论不能覆盖失败断言。`ui test_finish preview=true` 查遗漏和待审，补齐可补证据后省略 `preview` 正式结束，按需 `test_log` 或 `test_export`。

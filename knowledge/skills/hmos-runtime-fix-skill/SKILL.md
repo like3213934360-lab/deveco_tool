@@ -47,6 +47,6 @@ description: 排查鸿蒙启动或操作后闪退、白屏、卡死、jscrash、
 
 ## 验证修复
 
-1. 确认改动针对已定位的触发条件。在允许部署的原设备用 `run action=build_run`，保留数据。重复路径先查 `ui_flow list/show`，已核对的路线用 `smart=auto then_flow=<id>`，必需变量传 `flow_variables`。持原 `job_id` 调 `job wait wait=45000`。核对实际 `path`、`selection_reason`、安装版本、启动与回放状态，部分失败勿整批重提。
+1. 确认改动针对已定位的触发条件。复测前取同设备、同包名的 `strict=true` 扫描基线，保留 `scan.artifact_id`，与单条故障的 `report_artifact` 分开。在允许部署的原设备用 `run action=build_run`，保留数据。重复路径先查 `ui_flow list/show`，已核对的路线用 `smart=auto then_flow=<id>`，必需变量传 `flow_variables`。持原 `job_id` 调 `job wait wait=45000`。核对实际 `path`、`selection_reason`、安装版本、启动与回放状态，部分失败勿整批重提。
 2. 只复现尚未执行的触发步骤。已知路径用一次 `ui act smart=auto steps=[...]` 加目标页独有控件的 `assert`。额外等待用 `op=wait` 和 `selector`，沿途审查加 `checkpoints`。白屏先用 `ui observe` 保留画面与控件，核对前台应用。断线或取图失败先看 `progress`、`failed_step` 和设备状态，已发动作只补核验。核对用户要求的结果，并按复测时段排查新增故障，区分历史记录。
-3. 用 `diagnose action=crash` 对照同一应用、修复版本和复测时段，按报告身份和发生时间查新增故障。报告触发次数、结果页证据和故障检查范围。只编译、预览、没有新增报告或未复现原步骤，均不能单独证明修复。
+3. 按 `scan.recheck` 用 `diagnose action=crash`，传原 `target,bundle,strict=true` 和基线 `artifact_id`，省略 `name,since_minutes`。旧宿主先查 `discover query=diagnose.crash`，无基线功能则人工对照同一应用、修复版本、报告身份和设备时间。核对 `scan.matched`、`reported` 和 `reports_complete`，注意延迟生成的报告。报告触发次数、结果页证据和故障检查范围。只编译、预览、没有新增报告或未复现原步骤，均不能单独证明修复。

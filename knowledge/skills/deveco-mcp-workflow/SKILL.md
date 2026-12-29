@@ -18,6 +18,7 @@ description: 在鸿蒙工程中编译签名、安装调试包、热更新后回�
 | 共用组件改动、新工程 | `project verify` 本地诊断并预览注册页。限定范围用 `files` 或 `changed_only=true base=HEAD`。只问影响用 `code impact`，静态候选需要另验 |
 | 逻辑或验收计划 | `project test kind=local`。Instrument 会清数据，需明确授权。已有计划先审查再用 `project verify plan=...`。参见 `hmos-test-design` |
 | 编译、安装或启动 | 编译用 `project build`，保留默认 `preflight=true`。安装启动用 `run build_run`。先看 `preflight.scope` 和 `source_scope`。无改动、命中缓存、热更新未执行检查时如实说明。只在用户要求全量或另有未覆盖文件时补 `code check`。已有安装包用 `run deploy`。崩溃先看 `crash.source`，参见 `hmos-runtime-fix-skill` |
+| 断点、局部变量 | 运行中的调试包用 `code debug op=attach` 传 `project,target`，不传 `wait/skip_build`。后续操作沿用 `session_id`。见 `hmos-arkui-develop-skill` |
 | 真机连续操作 | 已知路径一次 `ui act smart=auto steps=[...]`，用最终 `assert` 验证目标页独有控件。每步自动等目标，沿途验布局才加 `checkpoints`。看图决策用 `ui observe smart=frame`。参见 `hmos-ui-verification` |
 | 只查现状或旧图 | 前台用 `device app operation=foreground`，只传 `target`，核对返回的 `applications[].bundle`。当前控件用 `ui assert` 或 `ui find selectors=[...]`。已有截图用 `job read artifact_ids=[...]`，前后同尺寸图加 `images=changes`，局部用单个 `artifact_id` 和 `crop` |
 | 掉帧、启动、内存、设计还原 | 性能用 `hmos-performance`，HTML 导入与视觉校准用 `hmos-design-to-arkui` |
