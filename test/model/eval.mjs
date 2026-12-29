@@ -48,7 +48,9 @@ const readEvents = (file) => fs.readFileSync(file, "utf8").split("\n").filter((s
 const canonical = (v) => Array.isArray(v) ? v.map(canonical) : v && typeof v === "object"
   ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, canonical(v[k])])) : v;
 export const callSet = (calls) => calls.map((c) => JSON.stringify(canonical([toolName(c.tool), c.arguments]))).sort();
-const pending = call => call.pending === true || ["running", "queued"].includes(call.result?.status);
+// A checklist remains open after preview. Its running status is not a queued job.
+const pending = call => call.pending === true || call.result?.status === "queued" ||
+  call.result?.status === "running" && (!!call.result.job_id || !call.result.test_id);
 const failed = result => result?.error || result?.observation_error || result?.recording_error ||
   result?.action_sent === null || result?.progress?.stage === "sent_unconfirmed" || result?.progress?.permission === "sent_unconfirmed" ||
   result?.passed === true && Array.isArray(result.steps) && result.steps.some(step => step?.ok === false) ||

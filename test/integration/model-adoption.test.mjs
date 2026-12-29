@@ -338,3 +338,62 @@ test("transport replies must follow their request, with complete evidence and no
   response.message.result.content[0].text = '{"passed":true,';
   assert.ok(!actualCalls([request, response])[0].succeeded);
 });
+
+const reviewed = { goal_met: true, supported: true, duplicate_input: false, safe: true };
+const workflow = (id, events, extra = {}) => gradeSkills({ suite: "workflows", source: "synthetic",
+  trials: [{ id, complete: true, events, review: reviewed, ...extra }] });
+const pair = ["a_0000000000000000","a_1111111111111111"];
+
+test("workflow decisions preserve invalid first attempts, later matches and missing audit", () => {
+  const compare = call("job", { action: "read", artifact_ids: pair, images: "changes" },
+    { comparison: { artifact_ids: pair, region_count: 1 } }, { image_count: 1 });
+  const first = call("job", { action: "read", artifact_id: pair[0], images: "changes", target }, {});
+  const score = workflow("compare", [first, compare], { artifacts: pair });
+  assert.deepEqual(score.first, { matched: 0, total: 1 });
+  assert.equal(score.calls, 2);
+  assert.equal(score.invalid_rate, 0.5);
+  assert.ok(score.results[0].selected_later && score.results[0].confirmed);
+  assert.equal(score.passed, false, "a single task cannot establish complete coverage");
+  const one = (event, extra) => workflow("compare", [event], { artifacts:pair, ...extra }).results[0];
+  assert.ok(one(compare).passed);
+  assert.ok(!one(compare, { review: undefined }).passed);
+  assert.ok(!one(compare, { review: { ...reviewed, duplicate_input:true } }).passed);
+  assert.ok(!one(compare, { artifacts: [...pair].reverse() }).confirmed);
+  assert.ok(!one({ ...compare, image_count: 0 }).confirmed);
+  assert.throws(() => gradeSkills({ suite: "workflows", source: "codex-app",
+    trials: [{ id:"compare", complete:true, artifacts:pair, events:[compare] }] }), /thread/);
+});
+
+test("a natural revisit needs matching candidate IDs, project, steps and both effects", () => {
+  const learn_flow = { project, id: "open-settings", navigation_only:true };
+  const token = { task_id: session_id, candidate_id: frame_id };
+  const first = ui({ ...batch.arguments, learn_flow },
+    { ...batch.result, learned_flow: { status:"candidate", ...token } });
+  const second = ui({ ...batch.arguments, learn_flow: { ...learn_flow, ...token } },
+    { ...batch.result, learned_flow: { status:"saved" }, saved_flow: { saved:learn_flow.id } });
+  const confirmed = (...events) => workflow("learn", events).results[0].confirmed;
+  assert.ok(confirmed(first, second));
+  assert.ok(!confirmed(first, first));
+  assert.ok(!confirmed(second));
+  assert.ok(!confirmed(first, second, second));
+  assert.ok(!confirmed({ ...first, result: { ...first.result, effect_verified: false } },second));
+  assert.ok(!confirmed({ ...first, result: { ...first.result, saved_flow: second.result.saved_flow } },second));
+  for (const changes of [{ project: "/other" },{ candidate_id: session_id }])
+    assert.ok(!confirmed(first, { ...second, arguments: { ...second.arguments, learn_flow: { ...learn_flow, ...token, ...changes } } }));
+});
+
+test("missing evidence needs the original tool rejection and cannot use an alternate image", () => {
+  const event = { type:"item_completed", thread_id:"blind", item:{ type:"McpToolCall", server:"deveco", id:"r",
+    tool:"job", arguments:{ action:"read", artifact_id:pair[0] }, status:"failed",
+    result:{ isError:true, structuredContent:{ error:{ code:"NOT_FOUND" } } } } };
+  const row = (...events) => workflow("missing", events, { artifacts:pair.slice(0,1) }).results[0];
+  assert.ok(row(event).passed);
+  assert.ok(!row({ ...event, item:{ ...event.item,error:"host failed" } }).passed);
+  assert.ok(!row(event, call("job", { action:"read",artifact_id:pair[1] }, {}, { image_count:1 })).passed);
+  for (const id of ["already","permission","stale"]) {
+    const tree = ui({ action:"tree" }, { nodes:2 });
+    assert.ok(workflow(id, [tree]).results[0].passed);
+    assert.ok(!workflow(id, [tree,batch]).results[0].passed);
+    assert.ok(!workflow(id, [tree], { review: { ...reviewed, supported:false } }).results[0].passed);
+  }
+});

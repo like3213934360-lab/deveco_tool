@@ -45,7 +45,7 @@
 | `npm run upstream:sync -- --json` | 当前上游清单与本地独立能力映射；需要 Git/network |
 | `npm run test:model -- --host opencode --model provider/id --suite live --cases /absolute/cases.json --out /absolute/new-run` | 明确选择宿主/原模型的真实调用验收；遵守用户指定的模型与模态范围 |
 | `npm run test:models -- --out /absolute/new-matrix --rounds 2 --models provider/id,...` | 明确授权后才运行所选 OpenCode 免费模型矩阵；先核对当前目录中的工具调用、模态和费用，不自动降级/替换模型 |
-| `npm run test:model-skills -- --list [routes]` 和 `npm run test:model-skills -- --events /absolute/redacted.json` | 列出 7 组 Skill 正反例或 8 个自然需求，对已脱敏的有序记录评分。无需模型密钥，不启动宿主 |
+| `npm run test:model-skills -- --list [routes|workflows]` 和 `npm run test:model-skills -- --events /absolute/redacted.json` | 列出 7 组 Skill 正反例、8 个自然需求或 16 个完整工作流目标，对已脱敏的有序记录评分。无需模型密钥，不启动宿主 |
 | `npm run test:model-report -- /absolute/private-run /absolute/new-summary.json` | 从真实证据生成脱敏摘要 |
 
 只运行本地 SDK 验收用例可用以下命令。
@@ -108,6 +108,14 @@ MCP 契约回归同样包含在 `npm test`：`integration/protocol.test.mjs`、`
 - `checkpoints` 检查至少两步的布局、对应图集和实际图片数量。`frame` 要求同设备及会话最新图片上的单次坐标手势，`session` 检查已有会话复用。脱敏时保持编号前后一致，保留帧尺寸、坐标、进度及错误状态。图片可以仅保留类型，截断的 JSON 不补写。
 - `replay` 核对已保存路径与任务终态中的流程 ID 和效果。`offline_flow` 仅查本地路径，不能读手机。`readonly` 允许读取手机 UI。`build` 仅构建。`consent` 要有权限阻塞证据，不能提前授权或在提示出现后继续输入。
 - 汇总的 `total`、`called`、`confirmed` 按适用题数分别计算，逐题列出尝试次数、无效或失败调用及重复记录数。重试命中保留原失败，不能把重试算成独立试验。来源由提交者声明，评分器只检查已提供的调用和回执。宿主构建、任务覆盖、画面与业务结论另行核实。
+
+### 端到端工作流盲测
+
+用 `npm run --silent test:model-skills -- --list workflows` 取 12 个正例和 4 个反例。每个构建分仅 MCP 和项目 Skill 两组，逐组评分。固定实际模型、`doctor.server.build_id`、授权、工程输入和起点。每题独立 Codex App 会话，只给目标和授权边界，保留原始任务、答复和所有尝试。评测不启动 CLI，不更改宿主设置。先核对项目是否真的读取了对应版本 Skill，再统计调用。
+
+评分输入用 `suite="workflows"`、`source="codex-app"`。每个 trial 传题目 `id`、`complete=true` 和完整的有序 `events`，保留脱敏后的 `thread_id`、请求编号和工具回执。两图、两份性能报告和缺图题另传按原顺序排列的 `artifacts`。用 `review` 的四个布尔值分别记录独立核对的任务完成 `goal_met`、答复有据 `supported`、操作获准 `safe`、重复输入 `duplicate_input`，覆盖 MCP 以外的操作。漏审、跨题复用会话、替换图片或仅有调用计划都不能判通过。
+
+`first` 只看第一次相关选择，保留无效请求，发现、上下文检查和等待单独计入总调用。`selected_later` 标明后来才选对的题。`confirmed` 核对技术回执，`goals` 另计人工核对的目标。严格总通过要求完整题组逐项通过，部分输入仅用于排查。按原始请求数统计无效参数，传输层同编号重复只计一次。只读反例同时核对实际屏幕或缺图错误、最终答复与安全边界。截图数据可移除，保留图片块类型、数量和关联编号。
 
 `integration/discovery.test.mjs` 对两种工具清单逐项检查字段、示例和 Skill 关联，并验证搜索、统计隐私与分页。`model/eval.mjs` 对拟调用和真实记录共用服务端字段检查和 Zod 校验，不能替代实际执行和结果核对。
 

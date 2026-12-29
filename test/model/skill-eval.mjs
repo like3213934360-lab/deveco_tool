@@ -1,5 +1,6 @@
 // Grade observed, redacted Skill loads and MCP calls. Never start a model, tool handler or CLI host.
 import assert from "node:assert/strict";
+import { gradeWorkflows, workflows } from "./workflows.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -27,6 +28,10 @@ function observedEvents(trial) {
       id = item?.id ?? record.call_id;
       const reply = decodeReply(item ? item.result : record.result?.Ok);
       call = { tool: invocation.tool, arguments: invocation.arguments ?? {}, ...reply };
+      // A structured tool rejection is evidence for a missing-artifact negative.
+      // A host failure, cancelled request or empty response is never that evidence.
+      if (item?.status === "failed" && !item.error && (item.result?.isError || item.result?.is_error) && reply.result?.error?.code)
+        call.returnedError = true;
       if (item && (item.status !== "completed" || item.error || !reply.result && !reply.image_count)) {
         call.succeeded = false;
         call.received = false;
@@ -37,7 +42,7 @@ function observedEvents(trial) {
     }
     if (id !== undefined) {
       assert.ok(typeof id === "string" && id, "Invalid call ID");
-      const signature = [call.tool, call.arguments, call.succeeded, call.received !== false, !!call.protocol_error, call.result, call.image_count ?? 0];
+      const signature = [call.tool, call.arguments, call.succeeded, call.received !== false, !!call.protocol_error, !!call.returnedError, call.result, call.image_count ?? 0];
       if (seen.has(id)) {
         assert.ok(isDeepStrictEqual(seen.get(id), signature), "Conflicting duplicate call ID");
         duplicates++;
@@ -317,12 +322,13 @@ function gradeAdoption(input) {
 
 const score = (rows, predicate) => ({ matched: rows.filter(predicate).length, total: rows.length });
 export function gradeSkills(input) {
-  assert.ok(input?.suite === undefined || ["routes", "adoption"].includes(input.suite), "Unknown suite");
+  assert.ok(input?.suite === undefined || ["routes", "adoption", "workflows"].includes(input.suite), "Unknown suite");
   const routes = input?.suite === "routes", planned = routes && input.source === "planned";
   const cases = new Map((routes ? routeCases : skillCases).map(s => [s.id, s]));
   assert.ok(planned || ["codex-app", "manual", "synthetic"].includes(input?.source), "Declare source as codex-app, manual, synthetic or planned (routes only)");
   assert.ok(Array.isArray(input.trials) && input.trials.length > 0, "Expected nonempty trials");
   if (input.suite === "adoption") return gradeAdoption(input);
+  if (input.suite === "workflows") return gradeWorkflows(input, input.trials.map(observedEvents), adoptionTrial);
   const observed = new Set();
   const results = input.trials.map(trial => {
     assert.ok(cases.has(trial?.id) && !observed.has(trial.id), "Unknown or duplicate trial ID");
@@ -345,11 +351,11 @@ export function gradeSkills(input) {
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const args = process.argv.slice(2);
   try {
-    if (args[0] === "--list" && (args.length === 1 || (args.length === 2 && args[1] === "routes"))) {
-      const goals = args[1] === "routes" ? routeCases : skillCases;
+    if (args[0] === "--list" && (args.length === 1 || (args.length === 2 && ["routes","workflows"].includes(args[1])))) {
+      const goals = args[1] === "routes" ? routeCases : args[1] === "workflows" ? workflows : skillCases;
       console.log(JSON.stringify(goals.map(({ id, goal }) => ({ id, goal })), null, 2));
     } else {
-      assert.ok(args.length === 2 && args[0] === "--events", "Usage: node test/model/skill-eval.mjs --list [routes] | --events <redacted.json>");
+      assert.ok(args.length === 2 && args[0] === "--events", "Usage: node test/model/skill-eval.mjs --list [routes|workflows] | --events <redacted.json>");
       const report = gradeSkills(JSON.parse(fs.readFileSync(args[1], "utf8")));
       console.log(JSON.stringify(report, null, 2));
       if (!report.passed) process.exitCode = 1;
