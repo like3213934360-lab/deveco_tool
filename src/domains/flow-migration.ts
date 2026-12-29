@@ -104,9 +104,11 @@ export async function migrateFlows(input: Selection, signal: AbortSignal) {
       }
     }
   }
+  const next = written.length
+    ? "Offline write only. Run ui_flow check(project,id) without target, then show(project,id) to compare the original constraints. Review blocked files separately."
+    : ready.length
+      ? "No writes. Review all ready changes. If authorized, pass the same selection and review_sha256. Blocked files remain untouched."
+      : "No writes or device action. Review blocked files manually. Check the start screen before replaying any saved flow.";
   return { mode: input.review_sha256 ? "apply" : "preview", review_sha256, total: plans.length, ready: ready.length,
-    blocked: flows.filter(item => item.status === "blocked").length, written: written.length,
-    next: !input.review_sha256 && ready.length
-      ? "No writes. Review all ready changes and obtain explicit approval before passing the same selection and review_sha256. Blocked files remain untouched."
-      : "No device action. Review blocked files manually. Check the start screen before replaying any saved flow.", flows };
+    blocked: flows.filter(item => item.status === "blocked").length, written: written.length, next, flows };
 }

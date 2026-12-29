@@ -804,6 +804,7 @@ test("offline migration pins selection and source, persists exact constraints an
   const applied = await migrate({ review_sha256: fresh.review_sha256 });
   assert.equal(applied.mode, "apply");
   assert.equal(applied.written, 2);
+  assert.match(applied.next, /ui_flow check\(project,id\) without target.*show\(project,id\)/);
   assert.equal(fs.readFileSync(file(id), "utf8"), original);
   const migrated = flows.readFlow(project, "old");
   assert.deepEqual(migrated.requires, [{ visible: { id: "Go" } }]);
