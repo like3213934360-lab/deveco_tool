@@ -20,7 +20,7 @@ description: 验收鸿蒙工程、仅验证改动涉及的页面、建立逐项�
 {"action":"test_start","target":"<device>","bundle":"com.example.app","plan":"1. 打开主题页后能看到主题选择器\n2. 主题标题和图标对齐"}
 ```
 
-2. 已知路径用一次 `ui act smart=auto` 的 `steps+assert`，已存路线用已核对终点的 `ui_flow replay smart=auto`。附上本次 `test_id` 和从 1 开始的 `checklist_item`，核对 `test_step` 与 `test_frames`。只读断言用 `ui test_step`，需要原图加 `capture=true`。旧宿主缺少绑定能力时，用明确的单步检查，不能声称连续操作已关联。
+2. 操作前先从源码或控件树核对目标标识。ArkUI `.id()` 对应 `key`，屏幕上实际显示的文字才用 `text`。首次断言失败会保留在正式结案结果里。已知路径用一次 `ui act smart=auto` 的 `steps+assert`，已存路线用已核对终点的 `ui_flow replay smart=auto`。附上本次 `test_id` 和从 1 开始的 `checklist_item`，核对 `test_step` 与 `test_frames`。只读断言用 `ui test_step`，需要原图加 `capture=true`。旧宿主缺少绑定能力时，用明确的单步检查，不能声称连续操作已关联。
 3. 逐页布局用动作下标从 0 起的 `checkpoints` 和 `screenshots=all`。复查某张图时，用 `test_frames[].test_step` 作为 `ui layout` 或 `ui review` 的 `step`，同时传 `test_id,checklist_item`。审图另传 `requirement`，见到原图才用返回的整数 `review_id`、`test_id`、`outcome` 和具体 `reason` 记录结论。证据不足用 `insufficient`。业务规则由调用方明确提供。
 4. `ui test_finish test_id=… preview=true` 预览 `projected_status`、`checklist_coverage.missing` 与 `pending_reviews`。补验缺项，不重做已发送的动作。省略 `preview` 正式结案，按最终状态区分技术检查、看图判断和未确认项。不能用视觉通过覆盖断言失败。只要当前页面状态时，无需建清单。
 
