@@ -225,7 +225,7 @@ export const runTool = tool({
       if (input.assert) (await import("../domains/ui-query.js")).validateSelector((input.assert.visible ?? input.assert.hidden)!);
       const revision = input.then_flow && (await import("../domains/flows.js")).prepareReplay(input.project, input.then_flow, input.flow_variables);
       return startAndWait(input.action === "build_run" && input.skip_build ? "deploy" : input.action,
-        input.smart && revision ? { ...input, _flow_hash: revision } : input, input.request_key, input.wait ?? 3000, ctx.signal);
+        revision ? { ...input, _flow_hash: revision } : input, input.request_key, input.wait ?? 3000, ctx.signal);
     }
     const { inspectProject, deviceAbility, runnableDeviceTypes } = await import("../domains/project.js");
     const device = await import("../domains/device.js");

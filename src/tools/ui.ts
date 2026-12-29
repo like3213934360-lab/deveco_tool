@@ -794,7 +794,7 @@ export const uiFlowTool = tool({
         const revision = flows.prepareReplay(input.project, input.id, input.variables, undefined, undefined, test?.bundle);
         return startAndWait("flow_replay", { project: input.project, target: test?.target ?? input.target, id: input.id,
           ...(test && { test_id: input.test_id, checklist_item: test.checklist_item }),
-          ...(input.smart && { _flow_hash: revision }), smart: input.smart, session_id: input.session_id, grant: input.grant,
+          _flow_hash: revision, smart: input.smart, session_id: input.session_id, grant: input.grant,
           variables: input.variables ?? {}, manual_setup: input.manual_setup, repair: input.repair ?? false,
           snapshot: input.snapshot ?? false }, input.request_key, input.wait ?? 5000, ctx.signal);
     }

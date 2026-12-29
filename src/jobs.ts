@@ -242,21 +242,21 @@ interface RunInput extends BuildInput {
 
 async function checkDeploymentGoal(input: RunInput, bundleName: string, launch: { module: string; ability: string }) {
   const selector = input.assert?.visible ?? input.assert?.hidden;
-  if (selector) {
+  if (input.smart && selector) {
     const { matchesBundle } = await import("./domains/ui-query.js");
     invariant(matchesBundle(selector, bundleName), "CONFLICT", "Assertion must target the deployed app");
   }
   if (!input.then_flow) return;
   invariant(input._flow_hash, "CONFLICT", "Missing submitted flow revision");
   (await import("./domains/flows.js")).prepareReplay(input.project, input.then_flow,
-    input.flow_variables, { bundleName, ...launch }, input._flow_hash);
+    input.flow_variables, input.smart ? { bundleName, ...launch } : undefined, input._flow_hash);
 }
 
 // A build or a suspended job can outlive the checkout it selected. Recheck immediately
 // before changing the device, including after package discovery and hashing.
 async function deploymentProject({ input, outputs }: Pick<StepContext<RunInput>, "input" | "outputs">, prepared?: Project) {
   const { project } = await projectOf(input);
-  if (input.smart) {
+  if (input.smart || input.then_flow) {
     const selected = outputs.select;
     invariant(project.bundleName && project.bundleName === selected?.bundleName && (!prepared || prepared.bundleName === project.bundleName),
       "CONFLICT", "Deployment bundle changed since selection");
@@ -341,7 +341,7 @@ const hotStep = {
     const started = Date.now();
     const { applyHotReload } = await import("./domains/hotreload.js");
     const { ability } = ctx.outputs.select.launch;
-    if (ctx.input.smart) await deploymentProject(ctx, project);
+    if (ctx.input.smart || ctx.input.then_flow) await deploymentProject(ctx, project);
     // Invalidate first. A failed or interrupted patch may already have reached the device.
     await hp.writeState(file, { ...state, pending: true });
     const applied = await applyHotReload(project, module.name, ctx.signal, ctx.log, {
@@ -403,10 +403,11 @@ const flowStep = {
     const { target, screen } = ctx.outputs.target;
     try {
       const { project, then_flow: id, flow_variables: variables = {}, smart } = ctx.input;
+      invariant(ctx.input._flow_hash, "CONFLICT", "Missing submitted flow revision");
       const replay = () => replayFlow(project, id!, target, variables,
         { attach: true, screen: { w: screen.width, h: screen.height }, expectedHash: ctx.input._flow_hash }, ctx.signal, ctx.log);
       if (!smart) return await replay();
-      invariant(ctx.input._flow_hash && ctx.outputs.select?.bundleName, "CONFLICT", "Missing selected deployment or flow revision");
+      invariant(ctx.outputs.select?.bundleName, "CONFLICT", "Missing selected deployment");
       const { smartRun } = await import("./domains/ui-session.js");
       const result = await smartRun(target, { project, id, variables, smart, controlsOnly: true }, [], ctx.signal, replay);
       return { flow: result.flow, passed: result.passed, action_sent: result.action_sent, steps: result.steps, effect_verified: result.effect_verified,
@@ -490,7 +491,7 @@ const baseRunSteps = (build: boolean): Step<RunInput>[] => [
       const explicit = names?.length ? names : ctx.input.module ? [ctx.input.module] : undefined;
       const { modules, reason } = selectRunModules(project, { modules: explicit, deviceType: ctx.outputs.target.device_type });
       const launch = mainAbility({ ...project, modules }, ctx.input.module, ctx.input.ability);
-      if (ctx.input.smart) {
+      if (ctx.input.smart || ctx.input.then_flow) {
         invariant(project.bundleName, "PROJECT_INVALID", "bundleName missing");
         await checkDeploymentGoal(ctx.input, project.bundleName, launch);
       }
@@ -509,7 +510,7 @@ const baseRunSteps = (build: boolean): Step<RunInput>[] => [
       const selection_reason = build ? fullBuildReason(ctx.input) : "deploy existing packages without building";
       return { modules: modules.map((m) => m.name), reason, device_type: ctx.outputs.target.device_type ?? null, shared, launch,
         ...(selection_reason && { deployment: { path: build ? "full" : "deploy", selection_reason } }),
-        ...(ctx.input.smart && { bundleName: project.bundleName }) };
+        ...((ctx.input.smart || ctx.input.then_flow) && { bundleName: project.bundleName }) };
     },
   },
   ...(build ? [hotStep as Step<RunInput>, unlessHot(preflightStep), unlessHot(buildStep("build_run")), unlessHot({
@@ -541,7 +542,7 @@ const baseRunSteps = (build: boolean): Step<RunInput>[] => [
     async run(ctx: { input: RunInput; outputs: Record<string, any>; signal: AbortSignal }) {
       const { install, installStamp } = await import("./domains/device.js");
       const { project, paths, package_files, unsigned } = await deploymentInputs(ctx);
-      if (ctx.input.smart) await deploymentProject(ctx, project);
+      if (ctx.input.smart || ctx.input.then_flow) await deploymentProject(ctx, project);
       const installed = await install(ctx.outputs.target.target, paths, ctx.signal, true, { bundle: project.bundleName });
       if (!autoMode(ctx.input)) (await import("./domains/hotpath.js")).clearState(project.root, ctx.outputs.target.target);
       const stamp = project.bundleName ? await installStamp(ctx.outputs.target.target, project.bundleName, ctx.signal) : undefined;
@@ -637,6 +638,7 @@ singleStepJob<Parameters<typeof import("./domains/ark-debug.js").startArkDebug>[
 singleStepJob<import("./domains/ui-task.js").TaskInput & { project: string; target?: string; id: string; variables: Record<string, string>; manual_setup?: boolean; repair: boolean; snapshot?: boolean; _flow_hash?: string; test_id?: string; checklist_item?: number }>("flow_replay", "replay", async (ctx) => {
   const { resolveTarget, deviceInfo } = await import("./domains/device.js");
   const { replayFlow, prepareReplay } = await import("./domains/flows.js");
+  invariant(ctx.input._flow_hash, "CONFLICT", "Missing submitted flow revision");
   const target = await resolveTarget(ctx.input.target, ctx.signal);
   const info = ctx.input.snapshot ? await deviceInfo(target, ctx.signal) : undefined;
   const screen = info && { w: info.screen.width, h: info.screen.height };

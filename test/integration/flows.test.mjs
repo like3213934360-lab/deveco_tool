@@ -35,7 +35,11 @@ const flows = await importFixture(bundle, {
       contents: `
         import { AsyncLocalStorage } from "node:async_hooks";
         export const device = {}, claimedDevice = new AsyncLocalStorage();
-        export function resolveTarget(target) { if (!target) throw Error("Unexpected device lookup"); return target; }
+        export function resolveTarget(target) {
+          if (!target) throw Error("Unexpected device lookup");
+          device.onResolve?.();
+          return target;
+        }
         export function deviceInfo(target) { return { target, device_type: "phone", model: "test", screen: { width: 400, height: 800 } }; }
         export const hdc = () => { throw Error("Unexpected HDC call"); }, launch = hdc, deviceScreen = hdc;
         export const deviceSummary = deviceInfo;
@@ -172,6 +176,28 @@ async function tapFlow(goal) {
   };
   return { project, id, state, write };
 }
+
+test("queued replay and deployment keep the submitted flow revision without smart mode", async () => {
+  for (const tool of ["ui_flow", "run"]) {
+    const { project, id, state, write } = await tapFlow("Done");
+    const flow = flows.readFlow(project, id);
+    // Target resolution is inside the queued job, after the synchronous flow review.
+    flows.device.onResolve = () => {
+      delete flows.device.onResolve;
+      write(".arkpilot/flows/tap.json", { ...flow, steps: [{ id: "changed", action: "tap", selector: { type: "Button" } }] });
+    };
+    try {
+      const input = tool === "ui_flow" ? { action: "replay", id } : { action: "deploy", then_flow: id };
+      const result = await flows.invokeTool(tool, { ...input, project, target: "test", wait: 3000 }, AbortSignal.timeout(5000));
+      assert.equal(result.status, "failed", JSON.stringify(result));
+      assert.equal(result.error.code, "CONFLICT");
+      assert.deepEqual(flows.device.effects, []);
+      assert.equal(state.taps, 0);
+    } finally {
+      delete flows.device.onResolve;
+    }
+  }
+});
 
 test("resumed smart deployment rechecks the saved selection before each effect and keeps assertions on the launched app", async () => {
   const { project, id, state, write } = await tapFlow("Done");
