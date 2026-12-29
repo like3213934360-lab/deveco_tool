@@ -1,3 +1,4 @@
+import { foregroundFields, foregroundGuide } from "./core/action-fields.js";
 import { isArtifactReference } from "./core/artifact-refs.js";
 import { errorResult, ToolError } from "./core/errors.js";
 import { FRAME_WAIT_MS, MAX_WAIT_MS, SYNC_WAIT_MS, toolProfile, version } from "./core/limits.js";
@@ -167,16 +168,18 @@ export function checkArguments(tool: ToolDef, raw: unknown) {
       { unknown, did_you_mean: Object.fromEntries(unknown.map((u) => [u, closest(u, known) ?? null])), accepted: known },
       "Nothing was executed. Use the parameter names listed in accepted and call again");
   const action = typeof args.action === "string" ? args.action : undefined;
-  const allowed = action && tool.params && Object.hasOwn(tool.params, action) && tool.params[action];
+  const foreground = foregroundFields(tool.name, action, args.operation);
+  const allowed = foreground ?? (action && tool.params && Object.hasOwn(tool.params, action) && tool.params[action]);
   if (allowed) {
     const misplaced = Object.keys(args).filter((k) => k !== "action" && args[k] !== undefined && !allowed.includes(k));
     if (misplaced.length) {
       let hint = "Remove these parameters (they belong to other actions) and call again";
+      if (foreground) hint = foregroundGuide + " Compare applications[].bundle in the result.";
       if (tool.name === "ui" && action === "act" && misplaced.includes("bundle"))
         hint = "Put bundle inside selector, steps[].selector, to and the assertion selector. For coordinates or ref, verify the foreground app and current observation first. Smart act omits wait, request_key, diff and verify_change. Choose one assert.visible or assert.hidden.";
       if (tool.name === "ui" && action === "tree" && misplaced.some(k => k === "grep" || k === "max_chars"))
         hint = "Omit grep and max_chars. Page the tree with limit and offset. To match text use ui find with selector.regex.text.";
-      throw new ToolError("INVALID_INPUT", `${tool.name} action=${action} does not use: ${misplaced.join(", ")}`,
+      throw new ToolError("INVALID_INPUT", `${tool.name} action=${action}${foreground ? " operation=foreground" : ""} does not use: ${misplaced.join(", ")}`,
         { not_used: misplaced, accepted_for_action: allowed },
         "Nothing was executed. " + hint);
     }
@@ -352,7 +355,8 @@ export async function serve(generation?: URL) {
       const err = errorResult(error);
       const read = artifactHint(name, err, (params.arguments as Record<string, unknown> | undefined)?.action);
       const help = err.code === "INVALID_INPUT" && name !== "discover"
-        ? { discover: { query: typeof raw.action === "string" && Object.hasOwn(tool.params ?? {}, raw.action) ? name + "." + raw.action : name } }
+        ? { discover: { query: foregroundFields(name, raw.action, raw.operation) ? "device.app operation=foreground"
+          : typeof raw.action === "string" && Object.hasOwn(tool.params ?? {}, raw.action) ? name + "." + raw.action : name } }
         : {};
       const observation = err.code === "UI_FRAME_STALE" && name === "ui" &&
         error instanceof (await import("./domains/ui-session.js")).RejectedFrame ? error.observation : undefined;

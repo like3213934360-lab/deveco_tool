@@ -1,4 +1,4 @@
-import { operations, debugContract, debugOps, lspOperations, liveLayoutExclusions, maxLayoutIssues, supportsLiveLayoutDetails } from "../core/action-fields.js";
+import { operations, debugContract, debugOps, foregroundFields, lspOperations, liveLayoutExclusions, maxLayoutIssues, supportsLiveLayoutDetails } from "../core/action-fields.js";
 import { toolProfile } from "../core/limits.js";
 import { z } from "zod";
 import { invariant } from "../core/errors.js";
@@ -80,7 +80,8 @@ export function requestView(name: string, input: Schema) {
 
 export function actionSchema(tool: ToolDef, action: string, required: string[], detail: boolean, op?: string) {
   const schema = schemaOf(tool);
-  const allowed = tool.params && Object.hasOwn(tool.params,action) ? tool.params[action] : undefined;
+  const foreground = foregroundFields(tool.name, action, op);
+  const allowed = foreground ?? (tool.params && Object.hasOwn(tool.params,action) ? tool.params[action] : undefined);
   invariant(allowed || !action, "INVALID_INPUT", "Unknown action");
   const props = schema.properties as Schema;
   const properties: Schema = {};
@@ -93,7 +94,8 @@ export function actionSchema(tool: ToolDef, action: string, required: string[], 
   if (tool.name === "code" && (action === "lsp" || action === "debug")) {
     properties.op = { type: "string", enum: action === "lsp" ? [...lspOperations, "status"] : ["start", ...debugOps] };
   }
-  if (tool.name === "device" && properties.operation) {
+  if (foreground) properties.operation = { type: "string", const: op };
+  else if (tool.name === "device" && properties.operation) {
     const choices = operations[action] ? Object.keys(operations[action]) : {
       scenario: ["background","clear_data","grant","revoke"], fixture: ["prepare","inspect","cleanup"], profiler: ["info","status","clear_cache"],
     }[action];

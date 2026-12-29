@@ -1,5 +1,5 @@
 import { previewFields, validatePreview } from "../domains/preview-input.js";
-import { lspOperations, debugContract, debugParameters, debugOps } from "../core/action-fields.js";
+import { lspOperations, debugContract, debugParameters, debugOps, foregroundGuide } from "../core/action-fields.js";
 import { z } from "zod";
 import { assertSchema } from "../domains/ui-input.js";
 import { errorResult, invariant } from "../core/errors.js";
@@ -410,9 +410,9 @@ export const codeTool = tool({
 
 export const deviceTool = tool({
   name: "device",
-  focused: "app foreground: no bundle. log=HiLog. shell read-only. sqlite: write for edits. profile start/heap. compare_perf before,after IDs. memory offline.",
+  focused: foregroundGuide + " log=HiLog. shell read-only. sqlite: write for edits. profile start/heap. compare_perf before,after IDs. memory offline.",
   title: "Devices/logs/files",
-  description: "list/info: devices. capabilities: live probes. action=log: HiLog; shell: one read-only command, no pipes/redirects. file: exists/delete only. action=sqlite: write=true to mutate; databases: RDBs; fixture: owned table. scenario: testing; trace: hitrace; profile: cold-start or capture=snapshot|allocation on a running bundle; compare_perf: profile/ui perf artifact IDs; profiler: info/status/clear_cache; memory: offline CLT (trace=htrace, tshandle=ZIP, jsleak=heap snapshot). app/font/clipboard/screen/system: operation. send/recv: files. location: coordinates/GPX. network_sim: start/stop, presets briefly enables and restores. playback: session_id/bundle; seek s.",
+  description: foregroundGuide + " Compare applications[].bundle in the result. list/info: devices. capabilities: live probes. action=log: HiLog; shell: one read-only command, no pipes/redirects. file: exists/delete only. action=sqlite: write=true to mutate; databases: RDBs; fixture: owned table. scenario: testing; trace: hitrace; profile: cold-start or capture=snapshot|allocation on a running bundle; compare_perf: profile/ui perf artifact IDs; profiler: info/status/clear_cache; memory: offline CLT (trace=htrace, tshandle=ZIP, jsleak=heap snapshot). app/font/clipboard/screen/system: operation. send/recv: files. location: coordinates/GPX. network_sim: start/stop, presets briefly enables and restores. playback: session_id/bundle; seek s.",
   schema: z.object({
     action: z.enum(["list", "info", "capabilities", "log", "shell", "sqlite", "send", "recv", "databases", "scenario", "fixture", "trace", "profile", "profiler", "compare_perf", "memory", "app", "file", "clipboard", "screen", "system", "font", "location", "network_sim", "playback"]),
     operation: z.enum(["background", "clear_data", "grant", "revoke", "prepare", "inspect", "cleanup", "list", "presets", "info", "foreground", "start", "stop", "uninstall", "install", "clear_cache", "exists", "delete", "read", "write", "clear", "size", "rotation", "rotate", "rotation_lock", "sleeptime", "viewmode", "wake", "sleep", "status", "time", "timezone", "unlock", "control_center", "notification_center", "set", "enable", "disable", "play", "pause", "next", "previous", "forward", "rewind", "seek"]).optional(),

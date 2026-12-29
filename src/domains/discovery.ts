@@ -57,7 +57,7 @@ const guides: Record<string, [string, Args?, string?]> = {
   "device.recv":["接收文件 从设备下载 拉回 导出到电脑 pull",{target,local,remote}], "device.send":["发送文件 传文件 上传到设备 文件推送 push",{target,local,remote}],
   "device.location":["模拟定位 GPS",{target,operation:"set",latitude:1.3,longitude:103.8}], "device.network_sim":["弱网 断网 网速 网络延迟",{target,operation:"status"}], "device.clipboard":["剪贴板",{target,operation:"read"}],
   "device.app":["应用包管理 查看已安装应用",{target,operation:"list"},
-    "Use operation=foreground with target only. Compare applications[].bundle in the result. Use operation=info with bundle for installed package details."],
+    "Use operation=foreground with target only (no bundle/project). Compare applications[].bundle in the result. Use operation=info with bundle for installed package details."],
   "device.screen":["屏幕控制 旋转",{target,operation:"status"}], "device.system":["系统设置",{target,operation:"timezone"}], "device.font":["字体大小",{target,operation:"info",local:"/absolute/test.ttf"}],
   "device.playback":["媒体播放",{target,operation:"list"}], "device.scenario":["后台场景 权限测试场景",{target,operation:"background"},"grant, revoke and clear_data change device state. Inspect UI permission dialogs with ui.observe."], "device.fixture":["数据库测试数据",{target,operation:"prepare",bundle,module:"entry",db:"test.db",rows:[{status:"pending"}]}],
   "ui.tree":["控件树 界面树 UI树 页面元素 组件树 快照短引用 layout tree",{target,refs:true},
@@ -149,7 +149,7 @@ const keywords: Record<string,string> = {
   "ui.act": "操作手机 控制手机 控制真机 批量点击 同时采样 长按 长按控件 双击 双击按钮 拖动 滑到顶部 滑到底部 滚动到底 滚动到顶 long press scroll to top 单击 点按 点一下 手势 拖拽 连续点击 依次打开 点开 点进 再点 再打开 再返回 连续操作 点击后检查页面 检查多个页面布局 检查每一步 分步检查 逐步截图 每页留图 异常时截图 沿途 逐步布局 保存操作路径 保存步骤 自动保存导航 复查两次 学习路线 learn_flow device interactions multi-step phone interaction control phone open settings",
   "ui.observe": "只看手机 只看图 看图操作手机 当前画面 手机画面 手机投屏看图 查看截图和控件树 权限弹框 看图点击 像素点击 读取当前屏幕 动态帧 动态画面 动画画面 实时画面 查看当前页面 只看当前页面 控件和截图 当前屏幕状态 只按屏幕 只看屏幕 旧坐标 画面变化 无障碍描述为空 没有文字的图标 看图判断 根据画面 判断下一步 看界面 同意协议 自动授权 授权弹窗 取图失败 截图失败 没有回图 inspect screen observe screen phone screen unlabeled icon",
   "ui.session": "查看会话状态 会话恢复 恢复手机操作 关闭投屏 停止投屏 断开投屏 退出投屏 投屏",
-  "device.app": "已安装应用 当前前台应用 已安装的应用 已安装包 包名列表 安装了哪些应用 installed apps foreground app",
+  "device.app": "已安装应用 当前前台应用 查看前台 前台包名 是否在前台 已安装的应用 已安装包 包名列表 安装了哪些应用 installed apps foreground app",
   "ui.assert": "检查目标页 等待出现 检查控件 已到目标页 条件等待 wait for control",
   "ui_flow.list": "再次进入同一页面 反复进入 重复访问 反复走 查找路径 导航路径 之前录过 复用流程 下次复用 流程列表 操作流程 已存路线",
   "ui_flow.replay": "重新执行 再跑 再走 重走 重跑 走一遍 跑一遍 已存路线",
@@ -419,14 +419,17 @@ export function discover(query:string, limit:number, detail = false) {
   const matches = ranked.map(({id,tool,action},i)=>{
     const [purpose,sample,note] = guides[id] ?? [tool.title];
     if (i > 0 && !detail) return { id, purpose };
-    const ops = exact && id === "code.debug" ? fields.filter(f => f.startsWith("op=")) : [];
-    const op = ops.length === 1 ? ops[0]!.slice(3) : undefined;
+    const operationKey = id === "code.debug" ? "op=" : "operation=";
+    const ops = exact && (id === "code.debug" || id === "device.app") ? fields.filter(f => f.startsWith(operationKey)) : [];
+    let op = ops.length === 1 ? ops[0]!.slice(operationKey.length) : undefined;
+    if (!exact && id === "device.app" && /前台|\bforeground\b/.test(intent)) op = "foreground";
     const skill = id === "skills.read" && requested?.args?.name ? requested.args.name : skillFor(id,intent);
     const imagePair = id === "job.read" && imagePairExample(intent);
     let args = sample;
     if (requested?.args) args = { ...sample, ...requested.args };
-    if (op && debugContract(op)) args = debugExample(op);
+    if (id === "code.debug" && op && debugContract(op)) args = debugExample(op);
     if (imagePair) args = imagePair;
+    if (id === "device.app" && op === "foreground") args = { target, operation:op };
     if (id === "doctor" && serverOnly) args = { server_only:true };
     const schema = actionSchema(tool,action,mandatory(id),detail,op);
     return { id, tool:tool.name, action:action||undefined, purpose, skill,

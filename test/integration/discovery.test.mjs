@@ -312,12 +312,50 @@ test("intent search distinguishes tasks and narrows nested operation enums", asy
   assert.match(symbolize.matches[0].inputSchema.properties.file.description, /ELF/);
   const [app] = (await call("discover", { query:"device.app" })).matches;
   assert.match(app.note, /foreground with target only.*applications\[\]\.bundle.*info with bundle/);
+  assert.ok(app.inputSchema.properties.bundle && app.inputSchema.properties.operation.enum.includes("info"));
+  for (const query of ["查看已安装应用", "只查已安装应用，不查看前台"])
+    assert.equal((await call("discover", { query })).matches[0].example.operation, "list");
   const { matches } = await call("discover", { query:"device.profiler" });
   assert.deepEqual(matches[0].inputSchema.properties.operation.enum, ["info","status","clear_cache"]);
   const details = (await call("discover", { query:"code", detail:true, limit:2 })).matches;
   assert.equal(details.length, 2);
   assert.ok(details.every(hit => hit.inputSchema));
   assert.deepEqual((await call("discover", { query:"nothingmatchesthis" })).matches, []);
+});
+
+test("foreground discovery and validation exclude project and bundle before any device access", async t => {
+  const { call, client, tools } = await session(t);
+  const expected = { action:"app", operation:"foreground", target:"<device>" };
+  for (const query of ["device.app operation=foreground", "device action=app operation=foreground project bundle",
+    "查看当前前台应用", "检查项目包名是否在前台", "foreground app"]) {
+    const [hit] = (await call("discover", { query, detail:!query.startsWith("device.") })).matches;
+    assert.equal(hit.id, "device.app", query);
+    assert.deepEqual(hit.example, expected, query);
+    assert.match(hit.note, /no bundle\/project.*applications\[\]\.bundle/);
+    const { properties } = hit.inputSchema;
+    assert.equal(properties.operation.const, "foreground");
+    assert.deepEqual(Object.keys(properties).sort(), ["action","operation","target","view"]);
+    assert.deepEqual(hit.inputSchema.required.sort(), ["action","operation"]);
+  }
+  const plan = args => validateCalls([{ tool:"device", arguments:args }], tools).failures;
+  assert.deepEqual(plan(expected), []);
+  for (const extra of [{ project:"/demo" }, { bundle:"com.example" }, { project:"/demo", bundle:"com.example" }]) {
+    const args = { ...expected, ...extra };
+    assert.equal(plan(args).length, 1);
+    const { error, discover } = (await client.call("device", args)).data;
+    assert.equal(error.code, "INVALID_INPUT");
+    assert.deepEqual(error.details.not_used, Object.keys(extra));
+    assert.deepEqual(error.details.accepted_for_action.sort(), ["operation","target"]);
+    assert.match(error.hint, /Nothing was executed.*operation=foreground.*target only.*applications\[\]\.bundle/);
+    assert.equal(discover.query, "device.app operation=foreground");
+  }
+  const info = { ...expected, operation:"info", bundle:"com.example" };
+  assert.deepEqual(plan(info), []);
+  const invalid = (await client.call("device", { ...info, project:"/demo" })).data;
+  assert.equal(invalid.error.code, "INVALID_INPUT");
+  assert.doesNotMatch(invalid.error.hint, /foreground/);
+  assert.equal(invalid.discover.query, "device.app");
+  assert.equal((await call("job", { action:"metrics" })).hdc_calls, 0);
 });
 
 test("named Skills resolve to their own built-in read, without confusing management or exclusions", async t => {

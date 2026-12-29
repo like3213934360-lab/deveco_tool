@@ -56,6 +56,7 @@ test("guidance covers discovery, standalone tools, safe continuation and evidenc
     assert.match(byName.job.description, /resume.*needs_input.*only after inspection/);
     assert.match(byName.job.description, /read:.*artifact.*artifact_id.*line\/limit.*grep/);
     assert.match(byName.device.description, /action=log:.*action=sqlite:/);
+    assert.match(byName.device.description, /action=app operation=foreground: target only, no bundle\/project/);
     assert.match(byName.code.description, /action=lsp requires op:/);
     assert.match(byName.emulator.description, /license accepts; license_view reads/);
     assert.match(byName.ui.description, /review\(test_id\+requirement\) captures an image; inspect it before review\(test_id\+review_id\+outcome\+reason\)/);
@@ -177,7 +178,7 @@ test("focused tools expose navigation and safety decisions without loading full 
   assert.match(byName.ui_flow.description, /show\(project,id\) only.*repair writes on replay only/);
   assert.match(byName.ui_flow.description, /check: no smart\/wait/);
   assert.match(byName.run.description, /smart=auto.*then_flow.*assert/);
-  assert.match(byName.device.description, /app foreground: no bundle/);
+  assert.match(byName.device.description, /action=app operation=foreground: target only, no bundle\/project/);
   assert.match(byName.project.description, /keep preflight on/);
   assert.match(byName.project.inputSchema.properties.timeout_ms.description, /test only/);
   assert.match(byName.job.description, /same job_id wait=45000.*never resubmit.*status AND result/);

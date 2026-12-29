@@ -10,6 +10,12 @@ export const operations: Record<string, Record<string, string[]>> = {
   playback: { list: [], play: ["session_id", "bundle"], pause: ["session_id", "bundle"], next: ["session_id", "bundle"], previous: ["session_id", "bundle"],
     forward: ["session_id", "bundle"], rewind: ["session_id", "bundle"], seek: ["session_id", "bundle", "position_seconds"] },
 };
+export const foregroundGuide = "action=app operation=foreground: target only, no bundle/project.";
+export function foregroundFields(tool: string, action: unknown, operation: unknown) {
+  if (tool === "device" && action === "app" && operation === "foreground")
+    return ["target", "operation", ...operations.app!.foreground!];
+}
+
 export const debugOps = ["attach", "cpu_profile", "status", "stop", "threads", "pause", "resume", "step_into", "step_over", "step_out", "stack", "vars", "eval", "set", "break_add", "break_remove", "break_list", "break_enable", "break_disable", "events"] as const;
 export const lspOperations = ["hover", "definition", "declaration", "implementation", "references", "symbols", "workspace_symbols", "diagnostics", "completion", "signature", "call_hierarchy"] as const;
 
