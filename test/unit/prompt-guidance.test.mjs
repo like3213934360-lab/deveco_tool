@@ -140,6 +140,10 @@ test("focused tools expose navigation and safety decisions without loading full 
   const byName = Object.fromEntries(tools.map(t => [t.name, t]));
   assert.match(instructions.slice(0, 180), /ui act smart=auto steps\+assert.*ui observe smart=frame.*ui_flow list\/show/);
   assert.match(instructions, /wait=45000/);
+  assert.match(instructions, /learn_flow.*ui test_start/);
+  assert.match(byName.ui_flow.description, /migrate.*review_sha256/);
+  assert.match(byName.run.description, /path.*selection_reason/);
+  assert.match(byName.code.description, /attach.*break_add.*stack.*vars.*resume.*stop/);
   const ui = byName.ui, fields = ui.inputSchema.properties;
   assert.match(ui.description, /steps.*assert.*unique to destination/i);
   assert.match(ui.description, /Entry may remain/);
@@ -157,6 +161,8 @@ test("focused tools expose navigation and safety decisions without loading full 
   assert.match(fields.manual_setup.description, /act only.*excludes grant.*Omit on all reads/);
   assert.match(fields.grant.description, /explicit user permission.*10 min/i);
   assert.match(fields.checkpoints.description, /0-based.*screenshots=all/);
+  assert.match(fields.learn_flow.description, /key.*assert.visible.*second natural visit.*both/);
+  assert.match(ui.description, /test_start.*checklist_item.*test_frames.*test_finish preview/);
   assert.match(fields.frame_mode.description, /observe smart=frame.*read-only.*no refs/);
   assert.match(fields.session_op.description, /session_id required except status by exact target/);
   assert.match(byName.ui_flow.description, /list.*show.*check.*replay smart=auto.*save_flow/);

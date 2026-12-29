@@ -174,7 +174,7 @@ export const runTool = tool({
   title: "Deploy and launch",
   description: [
     "build_run: check edited files, build/install/launch/crash; no code check first. Restores signing_config.",
-    "run_mode=auto: repeated full deployments can record a baseline. Check path, selection_reason and baseline.recorded. Later runs may patch or only relaunch. run_mode=full always builds and installs.",
+    "run_mode=auto: first build_run on the same device deploys. A second automatic full deploy within two hours can record a baseline. Check path, selection_reason and baseline.recorded. Later runs may patch or only relaunch. run_mode=full always builds and installs.",
     "then_flow=<id>: replay after launch; assert then verifies the final screen. Check ui_flow show before reuse. Use smart=auto only with then_flow and/or assert. deploy uses latest packages.",
     "launch: project/product/target/module/ability/want only; stop/uninstall: project/product/target. wait/request_key: build_run/deploy only. hot_reload=true saves baseline after successful launch. patch HQF: restart=auto keeps PID only for verified inline onClick literals. reset_patch restores baseline, keeps data, checks patch=0.",
   ].join(" "),
@@ -249,7 +249,7 @@ export const runTool = tool({
 
 export const codeTool = tool({
   name: "code",
-  focused: "Compiler is final judge. lsp/debug need op. cpu_profile samples.",
+  focused: "Compiler is final judge. lsp/debug need op. debug: attach/start, session_id, break_add, stack, vars, resume, stop. cpu_profile samples.",
   title: "Code checks & LSP",
   readOnly: false,
   openWorld: false,
