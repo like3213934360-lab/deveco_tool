@@ -21,12 +21,17 @@ type DebugOp = (typeof debugOps)[number];
 type Json = Record<string, unknown>;
 type LogLevel = "debug" | "info" | "warn" | "error";
 interface Frame { callFrameId: string; functionName?: string; url?: string; location?: Json; scopeChain?: { type: string; object?: { objectId?: string } }[] }
-interface Pause { reason?: string; callFrames: Frame[] }
+interface Pause { event_id: number; reason?: string; callFrames: Frame[]; breakpoint_id?: string }
 interface Packet { id?: number; method?: string; result?: Json; params?: Json; error?: Json }
 interface Breakpoint extends Json {
   breakpointId: string; vmId: string; url: string; lineNumber: number; columnNumber: number; locations: { lineNumber: number }[];
   file: string; requested_line: number; enabled: boolean; hits: number; hit_count?: string; condition?: string;
   log?: string; log_expression?: string; level?: LogLevel;
+}
+function recordLocation(locations: Breakpoint["locations"], value: unknown) {
+  const location = value as { lineNumber: number } | undefined;
+  if (location && Number.isSafeInteger(location.lineNumber) && location.lineNumber >= 0 &&
+    !locations.some(l => l.lineNumber === location.lineNumber)) locations.push(location);
 }
 interface Request {
   op: DebugOp; session_id?: string; file?: string; line?: number; column?: number; query?: string; symbol?: string; text?: string; frame?: number; thread?: number; limit?: number;
@@ -320,7 +325,7 @@ class Debugger {
     switch (message.method) {
       case "Debugger.paused":
         invariant(Array.isArray(params.callFrames), "DEBUG_PROTOCOL_ERROR", "Ark VM returned no pause stack");
-        this.pause = { callFrames: params.callFrames, reason: typeof params.reason === "string" ? params.reason : undefined };
+        this.pause = { event_id: this.lastEvent + 1, callFrames: params.callFrames, reason: typeof params.reason === "string" ? params.reason : undefined };
         detail = { reason: this.pause.reason, frames: this.pause.callFrames.length, hitBreakpoints: params.hitBreakpoints };
         if (this.pause.reason === "Break on start" && this.releaseStartup && (!Array.isArray(params.hitBreakpoints) || !params.hitBreakpoints.length)) {
           const pause = this.pause;
@@ -335,7 +340,11 @@ class Debugger {
         }
         detail = { script_id: params.scriptId, url: params.url };
         break;
-      case "Debugger.breakpointResolved": break;
+      case "Debugger.breakpointResolved": {
+        const entry = [...this.breakpoints.values()].find(bp => bp.enabled && bp.vmId === params.breakpointId);
+        if (entry) recordLocation(entry.locations, params.location);
+        break;
+      }
       default: return;
     }
     this.log(message.method, detail);
@@ -356,6 +365,7 @@ class Debugger {
     }));
     const target = matches[0];
     if (matches.length !== 1 || !target) return;
+    paused.breakpoint_id = target.breakpointId;
     target.hits++;
     const logpoint = target.log !== undefined || target.log_expression !== undefined;
     if (!target.condition && !logpoint && !target.hit_count) return;
@@ -393,8 +403,10 @@ class Debugger {
     return result.type === "undefined" ? undefined : value as Primitive;
   }
 
-  private async properties(objectId: string, signal: AbortSignal): Promise<{ name: string; value?: Json; get?: unknown; set?: unknown; isOwn?: boolean }[]> {
+  private async properties(paused: Pause | undefined, objectId: string, signal: AbortSignal): Promise<{ name: string; value?: Json; get?: unknown; set?: unknown; isOwn?: boolean }[]> {
+    invariant(paused && this.pause === paused, "CONFLICT", "The paused frame changed before reading properties");
     const value = await this.call("Runtime.getProperties", { objectId, ownProperties: true }, signal);
+    invariant(this.pause === paused, "CONFLICT", "The paused frame changed while reading properties", { next: this.command("status") });
     invariant(Array.isArray(value.result), "DEBUG_PROTOCOL_ERROR", "Ark VM returned no inspectable properties");
     return value.result;
   }
@@ -404,7 +416,7 @@ class Debugger {
     let result = await this.evaluate(paused, frame, root!, signal);
     for (const member of members) {
       invariant(typeof result.objectId === "string", "EVIDENCE_MISSING", "Variable property does not belong to an inspectable object", { member });
-      const property = (await this.properties(result.objectId, signal)).find((entry) => entry.name === member && entry.isOwn !== false);
+      const property = (await this.properties(paused, result.objectId, signal)).find((entry) => entry.name === member && entry.isOwn !== false);
       invariant(property?.value && !property.get && !property.set, "EVIDENCE_MISSING", "Variable property must be an own data property", { member });
       result = property.value;
     }
@@ -458,9 +470,22 @@ class Debugger {
     });
   }
 
+  private command(op: DebugOp, args?: Json) {
+    return { tool: "code", action: "debug", op, session_id: this.id, ...(this.instance && op !== "stop" ? { thread: this.instance } : {}), ...args };
+  }
+
+  private pauseInfo() {
+    const paused = this.pause;
+    return paused && { event_id: paused.event_id, frames: paused.callFrames.length, breakpoint_id: paused.breakpoint_id };
+  }
+
   status() {
+    const connected = this.socket?.readyState === WebSocket.OPEN;
     return { session_id: this.id, target: this.target, bundle: this.bundle, pid: this.pid, thread: this.instance,
-      state: this.socket?.readyState !== WebSocket.OPEN ? "disconnected" : this.pause ? "paused" : "running", reason: this.pause?.reason, scripts: this.scripts.size,
+      state: !connected ? "disconnected" : this.pause ? "paused" : "running", reason: this.pause?.reason, scripts: this.scripts.size,
+      breakpoints: this.breakpoints.size, cleanup: this.command("stop"),
+      ...(connected && this.pause ? { pause: this.pauseInfo(), next: this.command("stack") } :
+        connected && !this.breakpoints.size ? { hint: "Set break_add with file and 1-based line. Trigger once, inspect the pause, resume and stop when finished." } : {}),
       ...(this.eventLog && { event_log: this.eventLog.status() }) };
   }
 
@@ -494,30 +519,37 @@ class Debugger {
     const limit = input.limit ?? 20, frame = input.frame ?? 0;
     switch (input.op) {
       case "stack": {
-        invariant(this.pause, "CONFLICT", "Pause the ArkTS debugger before inspecting its stack");
-        return { frames: this.pause.callFrames.slice(frame, frame + limit).map((item, i) => {
-          const url = item.url || this.scripts.get(String(item.location?.scriptId));
-          const line = typeof item.location?.lineNumber === "number" ? item.location.lineNumber + 1 : undefined;
-          const column = typeof item.location?.columnNumber === "number" ? item.location.columnNumber + 1 : undefined;
-          const source = url && line ? locate(`${url}:${line}:${column ?? 1}`, this.project, 1)[0] : undefined;
-          return { frame: frame + i, function: item.functionName, url, line, column, source, location: item.location };
-        }) };
+        invariant(this.pause?.callFrames[frame], "CONFLICT", "Choose an available paused stack frame", { frame, next: this.command("status") });
+        return { pause: this.pauseInfo(), next: this.command("vars", { frame }),
+          hint: "Use vars with the selected frame and optional symbol (local or property path). Resume after inspection.",
+          frames: this.pause.callFrames.slice(frame, frame + limit).map((item, i) => {
+            const url = item.url || this.scripts.get(String(item.location?.scriptId));
+            const line = typeof item.location?.lineNumber === "number" ? item.location.lineNumber + 1 : undefined;
+            const column = typeof item.location?.columnNumber === "number" ? item.location.columnNumber + 1 : undefined;
+            const source = url && line ? locate(`${url}:${line}:${column ?? 1}`, this.project, 1)[0] : undefined;
+            return { frame: frame + i, function: item.functionName, url, line, column, source, location: item.location };
+          }) };
       }
       case "vars": {
+        const paused = this.pause;
+        invariant(paused?.callFrames[frame], "CONFLICT", "Choose an available paused frame before reading variables", { frame, next: this.command("status") });
+        const context = { frame, pause: this.pauseInfo(), next: this.command("resume"),
+          ...(paused.breakpoint_id && this.breakpoints.has(paused.breakpoint_id) &&
+            { remove_breakpoint: this.command("break_remove", { query: paused.breakpoint_id }) }) };
         if (input.symbol !== undefined) {
           invariant(memberPath.test(input.symbol), "INVALID_INPUT", "Variable symbol must be a local name or property path");
-          const value = await this.readVariable(this.pause, frame, input.symbol.split("."), signal);
-          const properties = typeof value.objectId === "string" ? await this.properties(value.objectId, signal) : [];
-          return { frame, variable: input.symbol, value, properties: properties.slice(0, limit), omitted: Math.max(0, properties.length - limit) };
+          const value = await this.readVariable(paused, frame, input.symbol.split("."), signal);
+          const properties = typeof value.objectId === "string" ? await this.properties(paused, value.objectId, signal) : [];
+          return { ...context, variable: input.symbol, value, properties: properties.slice(0, limit), omitted: Math.max(0, properties.length - limit) };
         }
-        const scope = this.pause?.callFrames[frame]?.scopeChain;
+        const scope = paused.callFrames[frame].scopeChain;
         invariant(scope, "CONFLICT", "No scopes for this paused frame", { frame });
         const variables = [];
         for (const { type, object } of scope.filter((s) => s.type !== "global")) if (object?.objectId) {
-          const properties = await this.properties(object.objectId, signal);
+          const properties = await this.properties(paused, object.objectId, signal);
           variables.push({ scope: type, properties: properties.slice(0, limit), omitted: Math.max(0, properties.length - limit) });
         }
-        return { frame, variables };
+        return { ...context, variables };
       }
       case "eval": case "set": {
         const query = input.query;
@@ -537,12 +569,19 @@ class Debugger {
       case "events": {
         const deadline = Date.now() + (input.wait ?? 0), filters = input.query?.split(",").map((item) => item.trim());
         let cursor = input.line ?? 0;
-        const dropped = cursor + 1 < (this.events[0]?.id ?? 0), lifetime = AbortSignal.any([signal, this.lifetime.signal]);
+        const lifetime = AbortSignal.any([signal, this.lifetime.signal]);
         for (;;) {
+          const dropped = cursor + 1 < (this.events[0]?.id ?? 0);
           const latest = this.events.filter(({ id }) => id > cursor);
           const events = (filters ? latest.filter(({ event }) => filters.includes(event)) : latest).slice(0, limit);
           cursor = (events.length === limit ? events : latest).at(-1)?.id ?? cursor;
-          if (events.length || dropped || Date.now() >= deadline) return { events, cursor, dropped };
+          if (events.length || dropped || Date.now() >= deadline) {
+            // Logpoints and rejected conditions may already have resumed. A historical pause does not authorize vars.
+            const current = !this.breakpointWork && this.pause && events.some(e => e.id === this.pause!.event_id);
+            return { events, cursor, dropped, next: this.command(current ? "stack" : "status"),
+              ...(current && { pause: this.pauseInfo() }),
+              ...(!events.length && { hint: "No matching event observed. Check status and break_list before triggering again." }) };
+          }
           await delay(Math.min(75, deadline - Date.now()), undefined, { signal: lifetime });
         }
       }
@@ -573,7 +612,8 @@ class Debugger {
             throw new ToolError(cause.code, cause.message, { ...cause.details, completed: changed, failed: entry.breakpointId });
           }
         }
-        return input.all ? { changed } : changed[0];
+        const result = input.all ? { changed } : changed[0];
+        return input.op === "break_remove" && this.pause ? { ...result, next: this.command("resume") } : result;
       }
       case "break_add": {
         invariant(input.file && input.line, "INVALID_INPUT", "A breakpoint needs file and a 1-based line");
@@ -591,19 +631,30 @@ class Debugger {
             const mapped = mapBreakpoint(url, project, path.resolve(project.root, requested), input.line!, input.column);
             return mapped ? [{ url, ...mapped }] : [];
           }) : [];
-        invariant(candidates.length === 1, "EVIDENCE_MISSING", "The source does not resolve to one loaded Ark script", { matches: candidates });
+        invariant(candidates.length === 1, "EVIDENCE_MISSING", "The source does not resolve to one loaded Ark script",
+          { matches: candidates, next: this.command("events", { query: "Debugger.scriptParsed" }) },
+          "Check the loaded URL or the matching project and source map. Open the target page before binding its breakpoint.");
         const location = candidates[0]!;
         invariant(![...this.breakpoints.values()].some((entry) => entry.url === location.url && entry.lineNumber === location.lineNumber),
           "CONFLICT", "This generated line already has a breakpoint");
+        const cursor = this.lastEvent, before = this.pause;
         const bound = input.disabled ? { vmId: "", locations: [] } : await this.bindBreakpoint(location, signal);
         const result = { ...location, ...bound, breakpointId: bound.vmId || `bp_${crypto.randomUUID()}`, file: this.breakpointFile(requested), requested_line: input.line,
           enabled: !input.disabled, hits: 0, hit_count: input.hit_count, condition: input.query,
           log: input.text, log_expression: input.log_expression, level: logpoint ? input.log_level ?? "info" : undefined };
         this.breakpoints.set(result.breakpointId, result);
-        return result;
+        const binding = !result.enabled ? "disabled" : result.locations.length ? "bound" : "pending";
+        const watch = this.command("events", { ...(cursor && { line: cursor }), wait: 8000,
+          query: logpoint ? "Debugger.logpoint,Debugger.breakpointError" : "Debugger.paused,Debugger.breakpointError" });
+        return { ...result, binding, next: !result.enabled ? this.command("break_enable", { query: result.breakpointId })
+          : this.pause ? this.command(before === this.pause && before.reason === "Break on start" ? "resume" : "stack")
+          : binding === "pending" ? this.command("break_list") : watch,
+          hint: binding === "bound" ? "Binding does not prove a hit. When running, trigger the intended path once and read events. Check the current pause before inspecting values."
+            : "No active location confirmed. Verify binding before triggering." };
       }
       case "pause": case "resume": case "step_into": case "step_over": case "step_out": {
-        if (input.op === "pause" && this.pause || input.op === "resume" && !this.pause) return this.status();
+        if (input.op === "pause" && this.pause || input.op === "resume" && !this.pause)
+          return { ...this.status(), command_sent: false, confirmed: false, hint: "No state transition requested. Check the current debugger state." };
         invariant(input.op === "pause" || this.pause, "CONFLICT", "Pause the debugger before single-stepping");
         const method = { pause: "pause", resume: "resume", step_into: "stepInto", step_over: "stepOver", step_out: "stepOut" }[input.op];
         if (input.op === "resume" && this.pause?.reason === "Break on start") this.releaseStartup = true;
@@ -614,7 +665,12 @@ class Debugger {
         while (!this.events.some((entry) => entry.id > first && entry.event === event) && Date.now() < deadline)
           await delay(50, undefined, { signal });
         const confirmed = this.events.some((entry) => entry.id > first && entry.event === event);
-        return { ...this.status(), confirmed };
+        const status = this.status();
+        if (!confirmed) return { ...status, command_sent: true, confirmed, next: this.command("status"),
+          hint: "No matching VM transition observed. Check state before any further debugger command." };
+        return { ...status, command_sent: true, confirmed,
+          ...(input.op === "resume" && status.state === "running" && { next: this.command("stop"),
+            hint: "Resume confirmed. Verify the app path and stop this session when finished." }) };
       }
       default: return this.status();
     }
@@ -631,9 +687,15 @@ class Debugger {
 
   private async bindBreakpoint(location: { url: string; lineNumber: number; columnNumber: number }, signal: AbortSignal) {
     const { url, lineNumber, columnNumber } = location;
+    const cursor = this.lastEvent;
     const result = await this.call("Debugger.setBreakpointByUrl", { url, lineNumber, columnNumber }, signal);
-    invariant(typeof result.breakpointId === "string" && Array.isArray(result.locations), "DEBUG_PROTOCOL_ERROR", "Ark VM returned no breakpoint identity");
-    return { vmId: result.breakpointId, locations: result.locations as Breakpoint["locations"] };
+    invariant(typeof result.breakpointId === "string" && result.breakpointId && Array.isArray(result.locations) &&
+      result.locations.every(l => Number.isSafeInteger(l?.lineNumber) && l.lineNumber >= 0), "DEBUG_PROTOCOL_ERROR", "Ark VM returned no valid breakpoint identity or locations");
+    const locations = result.locations as Breakpoint["locations"];
+    // Some VMs publish the resolved location before replying to the command.
+    for (const event of this.events) if (event.id > cursor && event.event === "Debugger.breakpointResolved" &&
+      event.detail.breakpointId === result.breakpointId) recordLocation(locations, event.detail.location);
+    return { vmId: result.breakpointId, locations };
   }
 
   async close() {
@@ -793,9 +855,12 @@ export async function arkDebug(input: Request, target: string | undefined, proje
   invariant(id && poolById.has(id) && open.has(id), "NOT_FOUND", "Pass a session ID from this MCP process");
   if (input.op === "stop") {
     const session = open.get(id)!;
+    const before = session.status();
     await poolById.close(id);
     const { event_log } = session.status();
-    return { stopped: true, session_id: id, ...(event_log && { event_log }) };
+    return { stopped: true, session_id: id, state_before_stop: before.state, breakpoints_before_stop: before.breakpoints,
+      ...(before.state === "paused" && { hint: "Detached while paused. Verify app state separately. No explicit resume was confirmed." }),
+      ...(event_log && { event_log }) };
   }
   return poolById.use(id, undefined, (session) => session.inspect(input, signal));
 }
