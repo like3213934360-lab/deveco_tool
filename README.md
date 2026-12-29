@@ -169,6 +169,7 @@ MCP 运行时按文件到期时间清理；退出或电脑休眠期间不能执�
 - 只看动画时用 `ui observe smart=frame frame_mode=latest`。只读帧会撤销旧坐标凭据，不支持 `refs`，需要手势时重新获取稳定帧。
 - 任务仍在运行时用原编号 `job wait wait=45000`，需要中止时用 `job cancel`。检查 `action_sent`、`progress` 和 `observation_error`。已发出或发送结果未知时先补观察，不重发动作。回图限原 MCP 进程中的有效会话。`session_closed:true` 表示已释放本次会话，无需再查状态或停止。
 - `ui action=session session_id=…` 的 `session_op` 可选 `status`、`show`、`pause`、`takeover`、`release`、`resume` 或 `stop`。首次智能操作尚未返回时，同一 MCP 可用 `session_op=status target=原连接` 查询会话编号。`show` 返回仅供本机打开的一次性链接，60 秒内有效，请勿分享。默认只读，`interactive=true` 可从页面接管。手动碰手机前先接管，交还后再核实进度。效果不确定时，`resume` 需要独立的 `assert` 证据。确认后仅按原计划继续，结束用 `stop` 释放占用。不要换用同一手机的另一条连接。
+- 设备正被使用时，先查 `job resources`。用 `resource="device:<原连接>"` 和 `wait=20000` 等待，可取消。空闲回执不预留设备，继续前重新核对前台和页面。投屏键盘等待画面稳定后再发送，确认未发出时恢复未被替换的草稿，状态不明时不重发。
 - 宿主异常退出后，用 `job resources` 查占用。先核对手机上的实际结果，确认原进程已退出，再用 `job release_resource` 指定原 `resource` 和 `owner_pid`。释放 `ui-control:` 占用需要原连接，核实设备标记和归属后才清理私有服务和转发。不会重放操作。
 - 智能模式遇到权限弹窗默认暂停。只有用户明确授权时才可以传 `grant`，字段为 `source="user"`、应用 `bundle`、完整 `permission`、`scope`（`once`、`while_using` 或 `always`）和十分钟内的过期时间 `expires_at`（Unix 毫秒）。无法确认申请者、范围扩大或存在额外权限均停止。`manual_setup=true` 和禁用自动处理的设置优先。浏览器操作不自动批准权限。
 
@@ -180,9 +181,17 @@ MCP 运行时按文件到期时间清理；退出或电脑休眠期间不能执�
 
 构建期间可用 `ui_flow list`、`show` 和 `check` 查看流程。指定 `target` 的检查仍需独占对应设备。
 
+**复用与学习**　先用 `ui_flow list` 和 `show` 核对目标应用、起点、步骤和终点。已在终点就地检查。没有等效路线且允许写入时，从第一次纯导航起，在 `ui act smart=auto` 的顶层加 `"learn_flow":{"project":"/workspace/Demo","id":"open-theme","navigation_only":true}`。仅用唯一稳定的 `key` 或非数字 `id` 点击和等待，终点 `assert.visible` 在起点须不存在。个人文本、坐标、输入、授权和业务写入均不参与。
+
+第一次成功返回 `learned_flow.status=candidate`。同一任务确需再走这条路线时，在原 `learn_flow` 内补上返回的 `task_id` 和 `candidate_id`。MCP 复核应用、设备、起点、步骤和终点，确认第二次成功才保存。中断或写入冲突时只核实状态，不补走。不要跨任务续用编号。后续任务从项目查找已保存路线。
+
+`ui_flow migrate` 仅带 `project` 和可选 `id` 或 `ids` 时离线预览。复核 `flows` 中的变更并获准写入后，用相同选择和 `review_sha256` 执行。核对 `written`，单独处理 `blocked`。格式有效的流程仍需在实际应用验证。
+
 `ui_flow check` 离线检查保存的流程，列出缺失变量和依赖位置的选择器。`check` 和 `list` 都可用 `limit` 和 `offset` 分页。指定 `id` 和 `target` 可核对重启前的当前画面，不会执行步骤。旧版 v2 文本条件 `exact` 在内存中转换。旧版流程和未知选择器字段会列入失效项。查看 `error.details.migration` 中可转换的字段和需要人工核实的条件，检查不会改写文件。流程可用 `requires:[{"visible":{"key":"list"}}]` 声明首步前提，操作步骤可用 `expect:{"hidden":{"key":"loading"}}` 检查结果。失败后先看 `action_completed`、匹配计数及 `possible_prompt`。提示来自当前画面，不能自动确定失败原因。
 
 `ui layout text_checks:true` 检查可见文本中的异常占位符。传 `forms` 验证多种设备时可加 `state_checks`，每条可用 `form` 和 `state` 指定适用范围，且必须选 `visible` 或 `hidden`。多入口工程可指定 `module`。`ui form form_action=platform` 只读系统的卡片提供方和存储记录。`inventory` 扫描桌面，`catalog` 打开卡片中心，`exercise` 和 `matrix` 会添加测试实例并按新增身份移除。桌面覆盖范围见 `coverage`，未报告存储记录并不能证明没有卡片。
+
+**清单与画面**　用 `ui test_start` 建立验收计划。给 `ui act smart=auto` 的 `steps` 和 `assert` 或 `ui_flow replay smart=auto` 加上 `test_id`、从 1 起的 `checklist_item`。单击后审图可用单步数组和 `checkpoints=[0]`、`screenshots=all`。按 `test_frames[].test_step` 指定 `ui layout` 或 `ui review` 的 `step`。看过原图后用 `review_id` 记录结论和理由。先 `test_finish preview=true` 查缺项和待审项，再省略 `preview` 结案。审图不能覆盖失败断言。
 
 一次走完已知流程，在指定步骤后检查布局。下面的 `ui` 请求点击设置，等到主题控件出现，只在发现问题时留图。
 
@@ -235,6 +244,10 @@ MCP 运行时按文件到期时间清理；退出或电脑休眠期间不能执�
 
 宿主可读取 MCP 提示 `analyze`，按用户给出的故障证据调用 `diagnose`，通过 `job read` 读取报告及原始日志制品。
 
+查看 `run build_run` 的 `path`、`selection_reason`，区分 `full`、`hot_reload`、`relaunch`。调试已运行的包用 `code debug op=attach` 并传 `project,target`，不传 `wait` 或 `skip_build`。用 `discover query="code.debug op=break_add"` 查具体操作的参数。确认断点绑定和命中后再读栈和变量，结束时恢复运行并关闭自己的会话。
+
+复测崩溃前用 `diagnose crash` 指定 `target,bundle,strict=true`，保留 `scan.artifact_id`。沿原路径复测并验证目标后按 `scan.recheck` 比对新增报告。核对设备时间、`matched` 和 `reports_complete`，留意报告延迟。没有新增报告不代表业务正确。
+
 热更新基线记录构建标识、源码与资源摘要、HAR 依赖、模块签名方式和补丁版本。基线缺项时，请用 `run build_run hot_reload=true` 重新部署。补丁沿用已安装模块的签名方式，安装前核对包内代码与资源，安装后核对手机上的补丁版本。自动部署在执行前选择路径，完整部署的选择原因见 `selection_reason`。补丁执行失败会立即报错，不自动重装。若自动补丁中断，下次自动部署也会停止。请检查应用，明确执行 `run reset_patch` 或 `run build_run run_mode=full`。`then_flow` 失败时整个任务失败，错误详情保留已启动的状态和回放进度。`run reset_patch` 会停止应用并重装基线包，保留应用数据并验证补丁版本归零。补丁和基线编译默认复用电脑上的 Hvigor 守护进程，普通构建默认独立运行。配置文件中的 `hvigor_daemon` 可以统一开启或关闭复用，`project stop_daemon` 可停止该进程。
 
 `ui act` 可一起传入 `steps`、`assert` 和 `selectors`。最后一帧同时用于断言和按顺序返回 `results`，每个选择器返回数量及首个匹配项。查询无匹配时数量为零，必须满足的条件请写进断言。`timeout_ms` 包含手机采集和传输控件树的时间，请为完整读取留足时间。若剩余时间不够执行下一步，返回的 `stopped_at` 是尚未执行的步骤下标，从 0 开始。
@@ -243,7 +256,7 @@ MCP 运行时按文件到期时间清理；退出或电脑休眠期间不能执�
 
 `ui_flow record` 和 `ui act save_flow` 只记录可回放的步骤。等待请指定选择器，输入和追加文本通过变量回放。录制时遇到无法回放的步骤，会在整批操作开始前报错。`save_flow` 仅在执行和最终断言均通过后保存。回放时仅 `repair=true` 可检查已声明的备用选择器，隐藏断言只检查原选择器。旧草稿无法读取时，用 `ui_flow stop` 指定原项目、设备和 `discard=true` 丢弃。
 
-`ui perf` 只用主屏的逐帧时间戳判断滚动流畅度。采集命令失败时停止操作，返回 `PERF_CAPTURE_FAILED` 和诊断资料标识。采集成功但未确认移动、帧数不足或时间戳不连续时，返回 `inconclusive`。传入 `bundle` 可同时比较操作前后的内存。
+`ui perf` 只用主屏的逐帧时间戳判断滚动流畅度。采集命令失败时停止操作，返回 `PERF_CAPTURE_FAILED` 和诊断资料标识。采集成功但未确认移动、帧数不足或时间戳不连续时，返回 `inconclusive`。传入 `bundle` 可同时比较操作前后的内存。成对采集时加 `bundle` 和起点独有的可见 `selector`，每次恢复到相同位置。`device compare_perf` 核对起点、屏幕、手势与采样条件。旧报告缺少起点证据时只能分别描述。
 
 需要原生手势的批量操作和流程回放会在本次调用内复用 UITest 连接。调用结束时仅清理本次创建的辅助程序、端口转发和临时文件。遇到 `action_completed=true` 或连接中断时，先观察现有界面再决定下一步，避免重复点击或输入。
 
@@ -591,6 +604,10 @@ For slow video startup, compare `video.first_packet_ms`, `first_key_ms` and `fir
 
 To inspect the primary screen of an MCP-controlled session, use `ui tree`, `ui find` or `ui assert` on the original connection with `session_id` and the same `target`. Omit `smart`, `manual_setup`, `window`, `display` and, for `tree`, `refs` and `all_windows`. A busy device rejects these reads immediately. They never resume the task or change a pending assertion.
 
+**Reusable navigation.** Inspect saved routes and the current page before acting. With permission to save, include `learn_flow={project,id,navigation_only:true}` in the first pure `ui act smart=auto` visit. Use unique keys or symbolic IDs for clicks and waits, with a new visible destination. Exclude coordinates, input, personal data, consent and business changes. If a second visit is needed in the same task, add both returned IDs inside `learn_flow`. Two verified visits can save a route. Never repeat to save. Preview old routes offline with `ui_flow migrate`, review the selection and use the same scope with `review_sha256` to apply approved changes.
+
+For a checklist, add `test_id` and a one-based `checklist_item` to a smart batch with a final assertion or to smart replay. Reuse `test_frames[].test_step` as the layout or review step. Inspect original evidence before recording a reason. Use `test_finish preview=true` to check gaps before closing. For a busy device, `job resources` can wait on `device:<exact connection>` with `wait=20000`. Recheck the screen before proceeding.
+
 For reviewed paths after deployment, use `run build_run` or `run deploy` with `smart=auto`, `then_flow` and required `flow_variables`. Smart deployment checks the saved revision, entry point and foreground app. Offline `ui_flow check` lists possible field migrations and conditions needing review without rewriting flows.
 
 Use `ui action=session` with `session_id` and `session_op`. An in-flight first call can be found using `session_op=status` with the exact `target` in the same process. Use `status` to inspect, `show` for a private one-use localhost link (valid for 60 seconds, read-only unless `interactive=true`), `pause` or `takeover` before manual input, `release` and `resume` after checking the result, and `stop` to release the device. Uncertain effects require independent evidence. After a host crash, inspect effects and confirm a dead owner with `job resources`. Use `job release_resource` with the exact `resource` and `owner_pid`. Releasing `ui-control:` needs the original connection to verify ownership and clean up its services and forwards. It never replays actions. A `grant` must describe explicit user authorization for one app, permission and scope with a Unix millisecond expiry within ten minutes. Manual setup and disabled auto-accept take priority. Omit `smart` for legacy behavior.
@@ -603,7 +620,7 @@ For a positive app assertion, pass a bundle, e.g. `{"action":"assert","bundle":"
 
 Use selector waits when recording with `ui_flow record` or `ui act save_flow`. Supply typed and appended text through variables on replay. A step that cannot be recorded stops the batch before its first gesture. `save_flow` writes the flow only after execution and its final assertion pass. Replay checks declared alternatives only with `repair=true`. Hidden assertions always use the original selector. To discard an outdated recording, use `ui_flow stop` with its project, target and `discard=true`.
 
-`ui perf` measures scroll smoothness using per-frame timestamps from the primary display. A failed capture stops the run and returns `PERF_CAPTURE_FAILED` with a diagnostic artifact ID. Unconfirmed motion, too few frames or gaps in coverage yield `inconclusive`. Pass `bundle` to compare memory before and after the gestures.
+`ui perf` measures scroll smoothness using per-frame timestamps from the primary display. A failed capture stops the run and returns `PERF_CAPTURE_FAILED` with a diagnostic artifact ID. Unconfirmed motion, too few frames or gaps in coverage yield `inconclusive`. Pass `bundle` to compare memory before and after the gestures. For paired runs supply a unique visible starting `selector` plus `bundle` and restore the same position. `device compare_perf` checks the starting evidence, display, gestures and sampling. Historical reports without a start anchor remain unpaired.
 
 Batches and flow replays share a UITest connection when native gestures need it. At the end of the call, the server removes only the helper, forward and temporary files it created. If you see `action_completed=true` or the connection drops, inspect the UI before another click or text input.
 
