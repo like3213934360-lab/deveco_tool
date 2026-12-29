@@ -49,6 +49,9 @@ function concise(value: unknown, field: string): unknown {
   if (!isRecord(value)) return value;
   const result: Schema = {};
   for (const [k, v] of Object.entries(value)) {
+    // A string-only enum already enforces the type. Keep its complete choices inline
+    // for hosts that do not dereference schemas, including repeated nested selectors.
+    if (k === "type" && v === "string" && Array.isArray(value.enum) && value.enum.length && value.enum.every(x => typeof x === "string")) continue;
     // Pattern constraints (including map keys) remain in discover and the validator.
     if (k === "pattern" && typeof v === "string" || k === "propertyNames" && isRecord(v) && v.type === "string" && !v.enum) continue;
     if (k === "description" && typeof v === "string" && !explain.has(field)) continue;
