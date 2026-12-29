@@ -425,11 +425,14 @@ export async function requireLaunch(result: Awaited<ReturnType<typeof launchAndC
   if (result.started) return result;
   const crash = result.crashed ? await (await import("./diagnose.js")).crashSummary(target, bundle, result.new_crash_logs, project, signal) : undefined;
   const report = crash && !("diagnosis_error" in crash) ? crash : undefined;
-  const source = report?.source?.[0], dependency = report?.failed_dependency;
+  const location = report?.location, dependency = report?.failed_dependency;
   throw new ToolError("LAUNCH_FAILED", result.crashed ? "App crashed on startup" : "App process is not running after launch",
-    { ...details, ...result, ...(crash ? { crash } : {}) },
+    { ...details, ...result, ...(crash ? { crash } : {}),
+      ...(report?.faultlog && { next: { tool: "diagnose", action: "crash", target, bundle, project, name: report.faultlog } }) },
     dependency ? `Shared HSP ${dependency.stage} failed for ${dependency.bundle}/${dependency.module}. Check provider availability on this target and the application's module dependencies.`
-      : source?.file && source.line ? "Inspect " + source.file + ":" + source.line + " (see crash.source), then build_run again"
+      : location && "file" in location && location.file && location.line && ["mapped", "source"].includes(location.status)
+      ? "Inspect " + location.file + ":" + location.line + " against the deployed build. After repair follow crash.regression."
+      : location ? "The project line is unverified. Match the deployed app, source and source map before editing."
       : result.crashed ? "Run diagnose action=crash to see the crash report" : result.hint);
 }
 
@@ -691,8 +694,9 @@ function parseFaultlogs(target: string, result: RunResult) {
 
 export async function faultlogInventory(target: string, signal?: AbortSignal) {
   const { names, source, result } = await scanFaultlogs(target, signal);
-  const artifact = await saveArtifact(JSON.stringify({ source, result }), "application/json");
-  return { names, source, scan_artifact: artifact.artifact_id };
+  invariant(!/(?:permission denied|access denied|not supported|^\s*\[?fail(?:ed)?\]?[: ]|^\s*error:)/im.test(result.stdout),
+    "EVIDENCE_MISSING", "Crash inventory reported a failure", { target, source });
+  return { names, source };
 }
 
 export async function faultlogNames(target: string, signal?: AbortSignal) {

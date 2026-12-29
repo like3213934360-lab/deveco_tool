@@ -486,6 +486,8 @@ test("faultlog names carry epoch or device-local timestamps", () => {
   assert.equal(local.ms, Date.UTC(2026, 8, 28, 12, 47, 16, 885));
   assert.equal(m.faultTime("appfreeze-x-20260928124716").ms, Date.UTC(2026, 8, 28, 12, 47, 16));
   assert.equal(m.faultTime("sysfreeze-noname"), undefined);
+  assert.equal(m.faultTime("appfreeze-x-20260230124716"), undefined);
+  assert.equal(m.faultTime("jscrash-x-20261228128016000.log"), undefined);
 });
 
 test("key chords and tree signatures", () => {

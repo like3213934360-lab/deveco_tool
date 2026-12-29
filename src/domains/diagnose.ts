@@ -1,10 +1,11 @@
 import fs from "node:fs";
+import { hash } from "node:crypto";
 import path from "node:path";
 import { assetRoot } from "../core/config.js";
 import { errorResult, invariant, ToolError } from "../core/errors.js";
 import { lookupArtifact, saveArtifact } from "../core/artifacts.js";
 import { faultlogNames, readFaultlog } from "./device.js";
-import { locate, sourceProject } from "./sourcemap.js";
+import { locate, sourceProject, type ResolvedRef } from "./sourcemap.js";
 
 /* ------------------------------ crash parsing ------------------------------ */
 
@@ -34,7 +35,7 @@ export function parseCrash(text: string, source?: string): CrashSignature {
         ? "appfreeze"
         : "unknown";
   const field = (name: string) => new RegExp(`^\\s*${name}\\s*:\\s*(.+)$`, "mi").exec(primary)?.[1]?.trim();
-  const bundle = field("Module name") ?? field("Process name") ?? (source ? /-([A-Za-z][\w]*(?:\.[\w]+)+)-/.exec(source)?.[1] : undefined);
+  const bundle = field("Bundle name") ?? field("Module name") ?? field("Process name") ?? (source ? /-([A-Za-z][\w]*(?:\.[\w]+)+)-/.exec(source)?.[1] : undefined);
   let kind = field("Error name");
   let message = field("Error message");
   const code = field("Error code") ?? /code[:\s]+(\d{6,9})/i.exec(message ?? "")?.[1];
@@ -49,12 +50,12 @@ export function parseCrash(text: string, source?: string): CrashSignature {
     const hilog = /\b(TypeError|ReferenceError|RangeError|SyntaxError|URIError|BusinessError|OutOfMemoryError|Error):\s*(.+)/.exec(primary);
     if (hilog) { kind = hilog[1]; message ??= hilog[2]; }
   }
-  const stackStart = primary.search(/^\s*(Stacktrace|Stack|Fault thread info:|Tid:\d+)/m);
+  const stackStart = primary.search(/^\s*(Stacktrace|Stack|Fault thread info:|Tid:\s*\d+)/m);
   // Only the crashing thread: from the stack start up to the next thread header. A stack that starts
   // with its own "Tid:" line (or "Fault thread info:" + "Tid:") must not swallow the next thread.
   const stackText = stackStart >= 0 ? primary.slice(stackStart) : primary;
-  const head = /^\s*(?:Fault thread info:\s*\n\s*)?Tid:\d+[^\n]*\n?/.exec(stackText)?.[0] ?? "";
-  const firstThread = stackText.slice(head.length).split(/\n\s*(?:Tid:\d+|Other thread info:|Thread name:)/)[0]!;
+  const head = /^\s*(?:(?:Stacktrace|Stack):?\s*\n\s*)?(?:Fault thread info:\s*\n\s*)?Tid:\s*\d+[^\n]*\n?/.exec(stackText)?.[0] ?? "";
+  const firstThread = stackText.slice(head.length).split(/\n\s*(?:Tid:\s*\d+|Other thread info:|Thread name:)/)[0]!;
   const frames = firstThread
     .split(/\r?\n/)
     .map((l) => l.trim())
@@ -171,6 +172,13 @@ async function localFaultlogs(directory: string, filters: { name?: string; lates
   return reports;
 }
 
+function sourceLocation(match?: ResolvedRef) {
+  if (!match || !match.snippet.some(s => s.startsWith(">")) || match.mapping_note && !match.mapped_from)
+    return { status: "unresolved" };
+  return { status: match.stale ? "stale" : match.mapped_from ? "mapped" : "source",
+    file: match.file, line: match.line, column: match.column, note: match.stale ?? match.mapping_note };
+}
+
 export async function diagnoseStack({ file, limit = 10, artifact_id: artifactId, project }:
   { file?: string; limit?: number; artifact_id?: string; project?: string }, signal: AbortSignal) {
   const stored = artifactId ? await lookupArtifact(artifactId) : undefined;
@@ -180,11 +188,7 @@ export async function diagnoseStack({ file, limit = 10, artifact_id: artifactId,
   const model = project ? await projectModel(project) : undefined;
   const positions = (raw: string) => {
     if (!model) return {};
-    const [match] = locate(raw, model, 1);
-    if (!match || !match.snippet.some(s => s.startsWith(">")) || match.mapping_note && !match.mapped_from)
-      return { location: { status: "unresolved" } };
-    return { location: { status: match.stale ? "stale" : match.mapped_from ? "mapped" : "source",
-      file: match.file, line: match.line, column: match.column, note: match.stale ?? match.mapping_note } };
+    return { location: sourceLocation(locate(raw, model, 1)[0]) };
   };
   if (text.trimStart().startsWith("{")) {
     const { arkProfile } = await import("./ark-profile.js");
@@ -274,54 +278,142 @@ export async function symbolize(file: string, buildId: string, addresses: string
   return { file, build_id: ids[0], frames };
 }
 
-export async function diagnoseCrash(input: { target?: string; bundle?: string; log?: string; file?: string; directory?: string; hilog?: boolean; report?: boolean; name?: string; latest?: number; since_minutes?: number; project?: string; strict?: boolean }, target: string | undefined, signal: AbortSignal) {
+interface CrashInput {
+  target?: string; bundle?: string; log?: string; file?: string; directory?: string; hilog?: boolean; report?: boolean;
+  name?: string; latest?: number; since_minutes?: number; project?: string; strict?: boolean; artifact_id?: string;
+}
+
+/** Read epoch and local time from one instant. A local faultlog stamp is not UTC. */
+async function faultClock(target: string, signal: AbortSignal) {
+  const { shell } = await import("./device.js");
+  const r = await shell(target, ["date +%s%3N_%Y%m%d%H%M%S%3N"], signal, 5000);
+  const stamp = /^(\d{13})_(\d{17})$/.exec(r.stdout.trim());
+  invariant(r.code === 0 && !r.truncated && !r.stderr.trim() && stamp && validLocal(stamp[2]!),
+    "EVIDENCE_MISSING", "A complete device clock reading is required for faultlog timing");
+  const now = Number(stamp[1]), offset = localMs(stamp[2]!) - now;
+  invariant(Math.abs(offset) <= 14 * 3600000 && offset % 60000 === 0, "EVIDENCE_MISSING", "Inconsistent device clock");
+  return { now, offset };
+}
+
+async function faultTimes(target: string, files: string[], signal: AbortSignal, needClock = false) {
+  const stamps = files.map(file => ({ file, stamp: faultTime(file) }));
+  const mixed = stamps.some(r => r.stamp?.local) && stamps.some(r => r.stamp && !r.stamp.local);
+  const clock = needClock || mixed ? await faultClock(target, signal) : undefined;
+  return { clock, rows: stamps.map(({ file, stamp }) => ({
+    file, at: stamp && stamp.ms - (stamp.local ? clock?.offset ?? 0 : 0),
+  })) };
+}
+
+const maxInventory = 4096;
+interface FaultScan {
+  kind: "faultlog_scan"; target: string; bundle?: string; source: string; now: number; offset: number; ids: string[];
+}
+
+async function readScan(id: string, target: string, bundle: string): Promise<FaultScan> {
+  const row = await lookupArtifact(id);
+  invariant(row.mime === "application/json" && row.bytes <= 512 * 1024 && fs.statSync(row.file).size === row.bytes,
+    "INVALID_INPUT", "Use scan.artifact_id from a strict faultlog scan");
+  let scan: FaultScan;
+  const raw = await fs.promises.readFile(row.file, "utf8");
+  try { scan = JSON.parse(raw); } catch { throw new ToolError("INVALID_INPUT", "Malformed faultlog scan artifact"); }
+  invariant(scan?.kind === "faultlog_scan" && Number.isSafeInteger(scan.now) && scan.now > 0 && Number.isSafeInteger(scan.offset) &&
+    Array.isArray(scan.ids) && scan.ids.length <= maxInventory && scan.ids.every(v => typeof v === "string" && /^[a-f0-9]{64}$/.test(v)),
+    "INVALID_INPUT", "Use scan.artifact_id from a strict faultlog scan");
+  invariant(scan.target === target && scan.bundle === bundle, "CONFLICT", "Faultlog scans must use the same exact connection and bundle");
+  return scan;
+}
+
+async function deviceReports(input: CrashInput, target: string, signal: AbortSignal) {
+  const { bundle, artifact_id, strict, since_minutes, name } = input;
+  invariant(bundle === undefined || /^[\w][\w.]*$/.test(bundle), "INVALID_INPUT", "Invalid bundle name");
+  const previous = artifact_id ? await readScan(artifact_id, target, bundle!) : undefined;
+  const inventory = strict ? await (await import("./device.js")).faultlogInventory(target, signal) : undefined;
+  const all = inventory?.names ?? (name ? [name] : await faultlogNames(target, signal));
+  const candidates = bundle ? all.filter(n => /^(?:jscrash|cppcrash|appfreeze|sysfreeze)-([^-]+)(?:-|$)/.exec(n)?.[1] === bundle) : all;
+  if (name) invariant(candidates.includes(name), "NOT_FOUND", "The exact report is missing from the requested app inventory", { name });
+  invariant(!inventory || candidates.length <= maxInventory, "EVIDENCE_MISSING", "Faultlog inventory exceeds the scan limit", { max: maxInventory });
+  const { clock, rows: timed } = await faultTimes(target, candidates, signal, !!strict || !!since_minutes);
+  if (previous) {
+    invariant(previous.source === inventory?.source && previous.offset === clock?.offset, "CONFLICT",
+      "Faultlog source or device timezone changed. Start a new baseline.");
+    invariant(clock.now > previous.now, "EVIDENCE_MISSING", "The device clock did not advance since the baseline");
+  }
+  const from_ms = previous?.now ?? (since_minutes ? clock!.now - since_minutes * 60000 : undefined);
+  const seen = new Set(previous?.ids);
+  const rows = timed.map(({ file, at }) => {
+    invariant(!inventory || at !== undefined && at <= clock!.now, "EVIDENCE_MISSING",
+      "An inventory timestamp is invalid or later than the device clock", { file });
+    const id = inventory ? hash("sha256", file) : "";
+    const known = seen.delete(id);
+    invariant(!previous || known || at! > previous.now, "EVIDENCE_MISSING",
+      "A newly listed report predates or overlaps the baseline. Inspect the delayed report before retesting.", { file });
+    return { file, at, id, known };
+  });
+  invariant(!seen.size, "EVIDENCE_MISSING", "Older faultlogs disappeared. Retention is incomplete; inspect the device before retesting.", { missing: seen.size });
+  const matches = rows.filter(r => !r.known && (!name || r.file === name) &&
+    (from_ms === undefined || r.at !== undefined && r.at >= from_ms && r.at <= clock!.now))
+    .sort((a, b) => (b.at ?? 0) - (a.at ?? 0) || b.file.localeCompare(a.file));
+  const names = matches.slice(0, Math.min(input.latest ?? 1, 5)).map(r => r.file);
+  if (!inventory || !clock) return { names };
+  // Persist only the bounded membership set, never the raw inventory, log body or another bundle's reports.
+  const snapshot: FaultScan = { kind: "faultlog_scan", target, bundle, source: inventory.source, ...clock, ids: rows.map(r => r.id) };
+  const saved = await saveArtifact(JSON.stringify(snapshot), "application/json");
+  return { names, scan: { target, bundle, source: inventory.source, since_minutes, from_ms, to_ms: clock.now,
+    artifact_id: saved.artifact_id, scan_artifact: saved.artifact_id, baseline_id: artifact_id,
+    inventory_count: rows.length, inventory_complete: true, matched: matches.length, reported: names.length,
+    reports_complete: matches.length === names.length,
+    scope: "Readable crash/freeze filenames on this connection. Delayed reports may appear later. Reproduce the same path and assert its expected result separately.",
+    ...(bundle && { recheck: { tool: "diagnose", action: "crash", target, bundle, strict: true,
+      artifact_id: saved.artifact_id, ...(input.project && { project: input.project }), ...(input.latest && { latest: input.latest }) } }) } };
+}
+
+export async function diagnoseCrash(input: CrashInput, target: string | undefined, signal: AbortSignal) {
   const project = input.project ? await projectModel(input.project) : undefined;
   const reports: { source?: string; text: string }[] = [];
+  let scan: Awaited<ReturnType<typeof deviceReports>>["scan"];
   if (input.directory !== undefined) reports.push(...await localFaultlogs(input.directory, input, signal));
   else if (input.file !== undefined) reports.push(await readLocalFaultlog(input.file, signal));
   else if (input.log) reports.push({ text: input.log });
   else {
     invariant(target, "DEVICE_UNAVAILABLE", "A device is required to read crash logs, or pass log text");
-    const inventory = input.strict ? await (await import("./device.js")).faultlogInventory(target, signal) : undefined;
-    let names = input.name ? [input.name] : inventory?.names ?? await faultlogNames(target, signal);
-    if (input.bundle) names = names.filter((n) => n.includes(input.bundle!));
-    if (input.since_minutes && !input.name) {
-      // Time window on the device clock (names carry epoch ms or local yyyymmddhhmmss).
-      const { shell } = await import("./device.js");
-      const [epoch, local] = (await shell(target, ["date +%s; date +%Y%m%d%H%M%S"], signal, 5000)).stdout.trim().split(/\s+/);
-      invariant(!input.strict || /^\d+$/.test(epoch ?? "") && /^\d{14}$/.test(local ?? ""), "EVIDENCE_MISSING", "Device clock could not define the crash scan window");
-      invariant(!input.strict || names.every((n) => faultTime(n)), "EVIDENCE_MISSING", "Crash inventory contains an unrecognized timestamp");
-      const window = input.since_minutes * 60000;
-      const nowLocal = localMs(local!), nowEpoch = Number(epoch) * 1000;
-      names = names.filter((n) => {
-        const t = faultTime(n);
-        return !!t && (t.local ? nowLocal : nowEpoch) - t.ms <= window;
-      });
-    }
-    names.sort((a, b) => order(b) - order(a));
-    if (!names.length && inventory) return { reports: [], scan: { source: inventory.source, scan_artifact: inventory.scan_artifact, since_minutes: input.since_minutes, bundle: input.bundle } };
+    const listing = await deviceReports(input, target, signal);
+    const { names } = listing;
+    scan = listing.scan;
+    if (!names.length && scan) return { reports: [], scan };
     invariant(names.length, "NOT_FOUND", input.since_minutes ? `No crash/freeze reports in the last ${input.since_minutes} minutes` : "No crash/freeze reports found on the device",
       { bundle: input.bundle }, "Reproduce the crash, then call again; or pass log text from hilog");
-    for (const name of names.slice(0, Math.min(input.latest ?? 1, 5))) reports.push({ source: name, text: await readFaultlog(target, name, signal) });
+    for (const name of names) reports.push({ source: name, text: await readFaultlog(target, name, signal) });
   }
   const results = [];
   for (const report of reports) {
     const signature = parseCrash(report.text, report.source);
+    // Never attach a nearby app's frames or historical HiLog to the selected project's source.
+    const reported = signature.bundle?.split(":")[0];
+    const identified = reported?.includes(".") ? reported : undefined;
+    invariant(!target || !input.bundle || !identified || input.bundle === identified, "EVIDENCE_MISSING",
+      "Faultlog contents identify a different app", { requested: input.bundle, reported: identified, name: report.source });
     const artifact = await saveArtifact(report.text);
     const section = input.hilog ? /^HiLog:[ \t]*\r?$\n([\s\S]*)/m.exec(report.text)?.[1]?.trim() : undefined;
     const hilog = section ? await saveArtifact(section) : undefined;
-    // The project's own frames with the code around them: the first place to look.
-    const source = project ? locate(signature.frames.join("\n") || report.text.split(/^HiLog:\s*$/m)[0]!, project) : [];
+    const bundle = input.bundle ?? identified;
+    const mismatch = project?.bundleName && bundle && project.bundleName !== bundle;
+    const primary = signature.frames.join("\n") || report.text.split(/^\s*(?:HiLog:|Other thread info:|Tid:\s*\d+)/m, 1)[0]!;
+    const source = project && !mismatch ? locate(primary, project) : [];
+    const location = mismatch ? { status: "project_mismatch", expected: project?.bundleName, reported: bundle }
+      : project ? sourceLocation(source[0]) : undefined;
+    const stamp = report.source && faultTime(report.source);
     results.push({
       ...signature, faultlog: report.source,
+      ...(stamp && { fault_time: stamp.local ? { local: report.source?.split("-").at(-1)?.replace(/\.log$/, "") } : { epoch_ms: stamp.ms } }),
+      ...(location && { location }),
       ...(source.length ? { source } : {}),
       candidates: signature.type === "jscrash" || signature.kind ? matchPatterns(signature) : [],
       report_artifact: artifact.artifact_id,
       ...(input.hilog ? { hilog: hilog ? { status: "extracted", hilog_artifact: hilog.artifact_id } : { status: "absent" } } : {}),
-      guidance: guidance(signature),
+      guidance: guidance(signature, location?.status),
     });
   }
-  if (!input.report) return { reports: results };
+  if (!input.report) return { reports: results, scan };
   const asText = (value: unknown) => JSON.stringify(value, null, 2).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
   const sections = results.map(({ candidates, guidance, ...facts }, i) => `<section><h2>Fault log ${i + 1}</h2>
 <h3>Observed and extracted evidence</h3><pre>${asText(facts)}</pre>
@@ -329,24 +421,31 @@ export async function diagnoseCrash(input: { target?: string; bundle?: string; l
 <h3>Suggested checks</h3><pre>${asText(guidance)}</pre></section>`);
   const html = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>HarmonyOS fault analysis</title><h1>HarmonyOS fault analysis</h1>" + sections.join("\n") + "</html>";
   const artifact = await saveArtifact(html, "text/html");
-  return { reports: results, dfx_artifact: artifact.artifact_id };
+  return { reports: results, scan, dfx_artifact: artifact.artifact_id };
 }
 
 /** An explicit project is part of the requested diagnosis. */
 export async function projectModel(root: string) {
   const { inspectProject } = await import("./project.js");
-  return sourceProject(inspectProject(root));
+  const project = inspectProject(root);
+  return { ...sourceProject(project), bundleName: project.bundleName };
 }
 
 /** Compact crash summary for run/launch failures: what crashed, where in the project, likely causes. */
 export async function crashSummary(target: string, bundle: string, names: string[], project: string | undefined, signal: AbortSignal) {
   try {
-    const result = await diagnoseCrash({ bundle, name: names.sort((a, b) => order(b) - order(a))[0], project }, target, signal);
+    invariant(names.length, "EVIDENCE_MISSING", "No newly observed faultlog");
+    const { rows } = await faultTimes(target, names, signal);
+    const latest = rows.sort((a, b) => (b.at ?? 0) - (a.at ?? 0))[0]!;
+    const result = await diagnoseCrash({ bundle, name: latest.file, project }, target, signal);
     const r = result.reports[0];
     if (!r) return undefined;
     const source = Array.isArray(r.source) ? r.source : undefined;
     return {
       type: r.type, kind: r.kind, message: r.message, code: r.code, faultlog: r.faultlog, failed_dependency: r.failed_dependency, app_frames: r.app_frames.slice(0, 5),
+      location: r.location, fault_time: r.fault_time,
+      regression: { baseline: { tool: "diagnose", action: "crash", target, bundle, strict: true, project },
+        hint: "Before the repaired run, capture a baseline. Repeat the same launch and path, assert the expected UI, then use scan.recheck." },
       ...(source ? { source } : {}),
       candidates: r.candidates.slice(0, 3).map((c) => ({ conclusion: c.conclusion, fix: c.fix })),
       report_artifact: r.report_artifact,
@@ -367,8 +466,11 @@ export function faultTime(name: string): { ms: number; local: boolean } | undefi
   if (!m) return undefined;
   const digits = m[1]!;
   if (digits.length === 13) return { ms: Number(digits), local: false };
-  if (digits.length !== 14 && digits.length !== 17) return undefined;
+  if (!validLocal(digits)) return undefined;
   return { ms: localMs(digits), local: true };
+}
+function validLocal(stamp: string) {
+  return (stamp.length === 14 || stamp.length === 17) && new Date(localMs(stamp)).toISOString().replace(/\D/g, "").startsWith(stamp);
 }
 function localMs(stamp: string) {
   const n = (i: number, len: number) => Number(stamp.slice(i, i + len));
@@ -378,9 +480,11 @@ function order(name: string) {
   return faultTime(name)?.ms ?? 0;
 }
 
-function guidance(s: CrashSignature): string[] {
+function guidance(s: CrashSignature, location?: string): string[] {
   const out: string[] = [];
-  if (s.app_frames.length) out.push(`Open the top app frame first: ${s.app_frames[0]}`);
+  if (location === "project_mismatch") out.push("The selected source project belongs to another bundle. Use the matching project before inspecting lines.");
+  else if (location === "stale" || location === "unresolved") out.push("The source line is unverified. Check the deployed build, matching source and map before editing.");
+  else if (s.app_frames.length) out.push(`Open the top app frame first: ${s.app_frames[0]}`);
   if (s.source_map_missing) out.push("SourceMap unavailable: build a debug package to get .ets line numbers");
   if (s.type === "appfreeze") out.push("Main thread was blocked: look for sync I/O, heavy loops or deadlocks in lifecycle/UI callbacks");
   if (s.failed_dependency) out.push(`Shared HSP ${s.failed_dependency.stage} failed for ${s.failed_dependency.bundle}/${s.failed_dependency.module}. Check the provider on this system image and the app's dependency declarations.`);

@@ -10,7 +10,7 @@ process.env.DEVECO_STATE_DIR = path.join(work, "state");
 process.env.DEVECO_COORDINATION_DIR = path.join(work, "coordination");
 const bundle = path.join(work, "device-controls-test.mjs");
 const f = globalThis.__controls = { calls: [], respond: () => ({ code: 0, stdout: "success", stderr: "" }) };
-const m = await importFixture(bundle, { stdin: { contents: `export * from './src/domains/device-controls.ts'; export { playback, locationMock } from './src/domains/device-media-location.ts'; export { networkSimulation } from './src/domains/network-simulation.ts'; export { install, uninstall, parseBundleInfo, installStamp, installedProcess, patchBase, installedBundle, validatePackages, listTargets, resolveTarget, shell, deviceInfo, hilog } from './src/domains/device.ts'; export { ToolError } from './src/core/errors.ts'; export { closeDatabase } from './src/core/db.ts'; export { withOperation } from './src/core/operations.ts'; export { jobTool } from './src/tools/jobs.ts'; export { withResources, closeCoordination } from './src/core/coordination.ts';`, resolveDir: root }, plugins: [{ name: "transport", setup(b) {
+const m = await importFixture(bundle, { stdin: { contents: `export * from './src/domains/device-controls.ts'; export { playback, locationMock } from './src/domains/device-media-location.ts'; export { networkSimulation } from './src/domains/network-simulation.ts'; export { requireLaunch, install, uninstall, parseBundleInfo, installStamp, installedProcess, patchBase, installedBundle, validatePackages, listTargets, resolveTarget, shell, deviceInfo, hilog } from './src/domains/device.ts'; export { ToolError } from './src/core/errors.ts'; export { closeDatabase } from './src/core/db.ts'; export { withOperation } from './src/core/operations.ts'; export { diagnoseTool } from './src/tools/core.ts'; export { lookupArtifact } from './src/core/artifacts.ts'; export { jobTool } from './src/tools/jobs.ts'; export { withResources, closeCoordination } from './src/core/coordination.ts';`, resolveDir: root }, plugins: [{ name: "transport", setup(b) {
     b.onResolve({ filter: /(?:proc|toolchain|ui)\.js$/ }, (a) => /domains\/(?:device|device-controls)\.ts$/.test(a.importer.replaceAll("\\", "/")) ? { path: path.basename(a.path, ".js"), namespace: "transport" } : undefined);
     b.onLoad({ filter: /.*/, namespace: "transport" }, (a) => ({ contents: {
       proc: `export async function run(command,options){options.signal?.throwIfAborted();const f=globalThis.__controls;f.calls.push(command.args);return f.respond(command.args,options)}`,
@@ -294,6 +294,108 @@ test("job resources waits without replay, honors cancellation and rechecks exact
   assert.equal(blocked.reason, "timeout");
   assert.equal(blocked.available, false);
   assert.deepEqual(await resources(), []);
+});
+
+test("strict crash comparison scopes the inventory, normalizes device time and cannot certify incomplete evidence", async () => {
+  const bundle = "com.example.app", target = "fixture", base = Date.UTC(2026, 0, 1);
+  const older = "jscrash-com.example.app-200-20260101075930000.log";
+  const recent = `jscrash-${bundle}-200-${base - 1000}.log`;
+  const other = `jscrash-${bundle}.other-200-${base}.log`;
+  let now = base, names = [older, recent, other], output = "DIRECTORY", truncated = false;
+  const history = [];
+  let report = ["Module name:" + bundle, "Error name:TypeError", "Error message:private text", "Stacktrace:",
+    "Tid: 15", "at fail (entry/src/main/ets/Main.ets:2:3)", "Tid: 16", "at other (entry/src/main/ets/Main.ets:3:2)",
+    "HiLog:", "at previous (entry/src/main/ets/Main.ets:1:1)"].join("\n");
+  const before = f.respond;
+  f.respond = args => {
+    if (args[0] === "list") return reply("fixture\nother");
+    const command = args.at(-1);
+    if (command.startsWith("date ")) {
+      const local = new Date(now + 8 * 3600000).toISOString().replace(/\D/g, "");
+      return reply(`${now}_${local}`);
+    }
+    if (command.includes("echo DIRECTORY")) return { ...reply([output, ...names].join("\n")), truncated };
+    if (command.includes("then cat")) { history.push(command); return reply(report); }
+    assert.fail(command);
+  };
+  const scan = args => m.diagnoseTool.handler({ action: "crash", target, bundle, strict: true, ...args }, { signal });
+  try {
+    const first = await scan({ since_minutes: 1 });
+    assert.equal(first.scan.matched, 2);
+    assert.equal(first.scan.reported, 1);
+    assert.equal(first.scan.inventory_complete, true);
+    assert.equal(first.scan.reports_complete, false);
+    assert.equal(first.reports[0].faultlog, recent);
+    assert.equal(first.reports[0].frames.length, 1);
+    assert.equal(first.scan.from_ms, base - 60_000);
+    const artifact_id = first.scan.artifact_id;
+    const stored = fs.readFileSync((await m.lookupArtifact(artifact_id)).file, "utf8");
+    assert.equal(JSON.parse(stored).ids.length, 2);
+    assert.doesNotMatch(stored, /private text|jscrash|com\.example\.app\.other/);
+    now += 5000;
+    const empty = await scan(first.scan.recheck);
+    assert.equal(empty.scan.baseline_id, artifact_id);
+    assert.equal(empty.scan.from_ms, base);
+    assert.equal(empty.scan.to_ms, now);
+    assert.equal(empty.scan.matched, 0);
+    assert.deepEqual(empty.reports, []);
+    assert.equal(history.length, 1);
+    const fresh = `jscrash-${bundle}-200-${base + 2500}.log`;
+    names.push(fresh);
+    const observed = await scan({ artifact_id });
+    assert.equal(observed.scan.matched, 1);
+    assert.equal(observed.reports[0].faultlog, fresh);
+    for (const args of [{ target: "other" }, { bundle: bundle + ".other" }])
+      await assert.rejects(scan({ artifact_id, ...args }), { code: "CONFLICT" });
+    for (const args of [{ strict: false }, { name: older }, { since_minutes: 1 }, { file: "local.log" }])
+      await assert.rejects(scan({ artifact_id, ...args }), { code: "INVALID_INPUT" });
+    await assert.rejects(scan({ artifact_id: first.reports[0].report_artifact }), { code: "INVALID_INPUT" });
+    output = "Fault log list:";
+    await assert.rejects(scan({ artifact_id }), { code: "CONFLICT" });
+    output = "DIRECTORY";
+    truncated = true;
+    await assert.rejects(scan({ artifact_id }), { code: "EVIDENCE_MISSING" });
+    truncated = false;
+    for (const files of [[recent], [older, recent, `jscrash-${bundle}-${base - 200}`], [older, recent, `jscrash-${bundle}-bad`],
+      [older, recent, `jscrash-${bundle}-${now + 1000}`]]) {
+      names = files;
+      await assert.rejects(scan({ artifact_id }), { code: "EVIDENCE_MISSING" });
+    }
+    names = [older, recent];
+    now = base - 1;
+    await assert.rejects(scan({ artifact_id }), { code: "EVIDENCE_MISSING" });
+    now = base;
+    const project = path.join(work, "crash-app");
+    fs.mkdirSync(path.join(project, "AppScope"), { recursive: true });
+    fs.mkdirSync(path.join(project, "entry/src/main/ets"), { recursive: true });
+    fs.writeFileSync(path.join(project, "build-profile.json5"), "{app:{products:[{name:'default'}]},modules:[{name:'entry',srcPath:'entry'}]}");
+    fs.writeFileSync(path.join(project, "entry/src/main/ets/Main.ets"), "one\ntwo\nthree\n");
+    const appFile = path.join(project, "AppScope/app.json5");
+    fs.writeFileSync(appFile, JSON.stringify({ app: { bundleName: bundle } }));
+    const launch = () => m.requireLaunch({ started: false, crashed: true, new_crash_logs: names }, target, bundle, project, signal);
+    await assert.rejects(launch(), error => {
+      assert.equal(error.details.crash.location.status, "source");
+      assert.equal(error.details.crash.location.line, 2);
+      assert.equal(error.details.crash.source.length, 1);
+      assert.equal(error.details.next.name, recent);
+      assert.equal(error.details.crash.regression.baseline.strict, true);
+      return error.code === "LAUNCH_FAILED";
+    });
+    fs.writeFileSync(appFile, JSON.stringify({ app: { bundleName: bundle + ".other" } }));
+    await assert.rejects(launch(), error => {
+      assert.equal(error.details.crash.location.status, "project_mismatch");
+      assert.equal(error.details.crash.source, undefined);
+      return !error.hint.includes("Main.ets");
+    });
+    fs.writeFileSync(appFile, JSON.stringify({ app: { bundleName: bundle } }));
+    report = report.replace("Main.ets:2:3", "Main.ets:900:3");
+    await assert.rejects(launch(), error => {
+      assert.equal(error.details.crash.location.status, "unresolved");
+      return !error.hint.includes("Main.ets:900");
+    });
+    report = report.replace(bundle, bundle + ".other");
+    await assert.rejects(scan({}), { code: "EVIDENCE_MISSING" });
+  } finally { f.respond = before; }
 });
 
 test("preset discovery never repeats a failed network restore or selects a scenario", async () => {

@@ -611,14 +611,14 @@ export const diagnoseTool = tool({
   readOnly: true,
   openWorld: false,
   focused: "crash: fault logs. stack: samples. symbolize: ELF/build_id/pc. build: diagnostics only.",
-  description: "crash: fault logs; report=true for HTML. stack: sampled text or ArkTS CPU profile JSON. symbolize: ELF, build_id, hex pc. build: fix hints, diagnostics only (no project).",
+  description: "crash: fault logs; report=true for HTML. For regression, strict=true + bundle before the path, then pass scan.artifact_id on the same target and bundle with strict=true. stack: sampled text or ArkTS CPU profile JSON. symbolize: ELF, build_id, hex pc. build: fix hints, diagnostics only (no project).",
   schema: z.object({
     action: z.enum(["crash", "stack", "symbolize", "build"]),
     target: fields.target,
     bundle: z.string().optional().describe("crash: only reports of this app"),
     log: z.string().max(4_000_000).optional().describe("Pasted report"),
     file: z.string().min(1).optional().describe("Absolute path. symbolize: ELF binary. crash/stack: UTF-8 up to 4 MB"),
-    artifact_id: z.string().regex(/^a_[a-f0-9]{16}$/).optional().describe("stack: saved sample report instead of file"),
+    artifact_id: z.string().regex(/^a_[a-f0-9]{16}$/).optional().describe("stack: sample report. crash: prior scan.artifact_id + strict and bundle. Omit name and since_minutes."),
     directory: z.string().min(1).optional().describe("Fault logs; filter by name/latest"),
     hilog: z.boolean().optional().describe("Extract embedded HiLog"),
     report: z.boolean().optional(),
@@ -632,7 +632,7 @@ export const diagnoseTool = tool({
     diagnostics: z.array(z.object({ code: z.string().optional(), message: z.string() })).max(100).optional(),
     project: z.string().trim().min(1).optional().describe("crash/stack: project for source positions"),
   }),
-  params: { crash: ["target", "bundle", "log", "file", "directory", "hilog", "report", "name", "latest", "since_minutes", "project", "strict"], stack: ["file", "artifact_id", "project", "limit"], symbolize: ["file", "build_id", "pc"], build: ["diagnostics"] },
+  params: { crash: ["target", "bundle", "log", "file", "directory", "hilog", "report", "name", "latest", "since_minutes", "project", "strict", "artifact_id"], stack: ["file", "artifact_id", "project", "limit"], symbolize: ["file", "build_id", "pc"], build: ["diagnostics"] },
   async handler(input, ctx) {
     const diagnose = await import("../domains/diagnose.js");
     if (input.action === "build") return { hints: diagnose.buildFailureHints(input.diagnostics ?? []) };
@@ -646,6 +646,8 @@ export const diagnoseTool = tool({
     }
     let target: string | undefined;
     const local = input.directory !== undefined || input.file !== undefined || input.log !== undefined;
+    if (input.artifact_id) invariant(!local && input.strict && input.bundle && input.name === undefined && !input.since_minutes,
+      "INVALID_INPUT", "Crash comparison requires a live strict scan with the original bundle. Omit name and since_minutes.");
     invariant([input.directory, input.file, input.log].filter((v) => v !== undefined).length <= 1, "INVALID_INPUT", "Pass one of log, file, or directory");
     if (local) {
       invariant(![input.target, input.bundle, input.since_minutes, input.strict].some((v) => v !== undefined), "INVALID_INPUT", "Local reports do not take device filters");
