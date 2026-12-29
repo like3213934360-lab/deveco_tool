@@ -29,6 +29,7 @@ const categories: Record<string, ErrorCategory> = {
   UI_FRAME_STALE: "evidence",
   UI_FRAME_UNAVAILABLE: "evidence",
   UI_VIDEO_INVALID: "evidence",
+  UI_VIDEO_START: "environment",
   UI_DEVICE_CHANGED: "environment",
   UI_PERMISSION_BLOCKED: "environment",
   UI_CONTROL_CHANGED: "environment",

@@ -5,6 +5,7 @@ import path from "node:path";
 import { crc32 } from "node:zlib";
 import { recordPart } from "../core/coordination.js";
 import { errorResult, invariant, ToolError } from "../core/errors.js";
+import type { RunResult } from "../core/proc.js";
 import { fileTransferCompleted, isFile } from "../core/files.js";
 import { toolchain } from "../core/toolchain.js";
 import { hdc, shell } from "./device.js";
@@ -66,10 +67,23 @@ export async function mirrorDiagnosis() {
   } catch (e) { return { status: "unavailable", error: errorResult(e) }; }
 }
 
-async function checked(target: string, command: string, expected: string, code: string, signal?: AbortSignal) {
-  const r = await shell(target, [command], signal, 6500);
-  invariant(r.code === 0 && !r.truncated && !r.stderr.trim() && r.stdout.trim() === expected,
-    code, "HOScrcpy device operation not confirmed", { stage: expected, output: (r.stderr || r.stdout).trim().slice(-180) });
+/** Only attribute a loader error to the random extension for this attempt.
+ * The loader log may also contain private paths and errors from other processes. */
+export function verifyVideoStart(r: Pick<RunResult, "code" | "truncated" | "stdout" | "stderr">, remote: string) {
+  const stage = "VIDEO_READY";
+  if (r.code === 0 && !r.truncated && !r.stderr.trim() && r.stdout.trim() === stage) return;
+  const phase = r.stdout.match(/^VIDEO_(SOCKET_NOT_FREE|DAEMON_FAILED|PROBE_FAILED|SOCKET_TIMEOUT|OWNER_UNVERIFIED|CLEANUP_FAILED)\r?$/m)?.[1];
+  if (phase === "SOCKET_TIMEOUT" && !r.truncated) {
+    for (const line of r.stdout.split(/\r?\n/)) {
+      const match = line.match(/MUSL-LDSO:\s+Error loading shared library ([\w.+-]{1,100}\.so):\s+\(needed by ([^)]+)\)\s*$/);
+      if (match?.[2] === remote) throw new ToolError("UI_VIDEO_START",
+        "The device loader could not load " + match[1] + " for HOScrcpy.",
+        { stage, reason: "dependency_unavailable", library: match[1] },
+        "Inspect the action receipt. Do not resend input. Use ui tree or ui screenshot for an independent read. A still cannot authorize a frame gesture.");
+    }
+  }
+  throw new ToolError("UI_VIDEO_START", "HOScrcpy device operation not confirmed",
+    { stage, reason: phase?.toLowerCase() ?? "unconfirmed", exit_code: r.code, truncated: r.truncated });
 }
 
 export class ScreenSource {
@@ -86,11 +100,14 @@ export class ScreenSource {
   async start(consume: (p: VideoPacket) => void, failure: (e: unknown) => void, signal: AbortSignal) {
     const target = this.target;
     const { bytes } = await serverLibrary();
-    await checked(target, [
+    const available = await shell(target, [[
       '[ "$(uname -m)" = aarch64 ] || { echo UNSUPPORTED_ABI; exit 1; }',
       socket + ' >/dev/null; [ "$?" = 1 ] || { echo VIDEO_SOCKET_BUSY; exit 1; }',
       '[ -z "$(pidof xdevice_scrcpy)" ] && echo AVAILABLE',
-    ].join("; "), "AVAILABLE", "CAPABILITY_UNAVAILABLE", signal);
+    ].join("; ")], signal, 6500);
+    invariant(available.code === 0 && !available.truncated && !available.stderr.trim() && available.stdout.trim() === "AVAILABLE",
+      "CAPABILITY_UNAVAILABLE", "HOScrcpy device operation not confirmed",
+      { stage: "AVAILABLE", output: (available.stderr || available.stdout).trim().slice(-180) });
     const folder = fs.mkdtempSync(path.join(os.tmpdir(), "deveco-view-"));
     try {
       const file = path.join(folder, this.name);
@@ -103,13 +120,15 @@ export class ScreenSource {
     signal.throwIfAborted();
     this.started = true;
     // Complete the ownership handshake even on cancellation. Never connect to an existing daemon.
-    await checked(target, [
-      socket + ' >/dev/null; [ "$?" = 1 ] || exit 1',
-      this.startCommand + " || exit 2", "i=0",
-      `until ${socket} >/dev/null; do [ "$?" = 1 ] || exit 3; i=$((i+1)); [ "$i" -lt 45 ] || exit 4; sleep 0.06; done`,
-      `ps -A -o ARGS | grep -Fx '${this.startCommand}' >/dev/null || exit 5`,
-      "rm -f " + this.remote + " && echo VIDEO_READY",
-    ].join("; "), "VIDEO_READY", "UI_VIDEO_START");
+    const timeout = `echo VIDEO_SOCKET_TIMEOUT; hilog -t core -T MUSL-LDSO -z 100 | grep -F '${this.remote})'; exit 4`;
+    const ready = await shell(target, [[
+      socket + ' >/dev/null; [ "$?" = 1 ] || { echo VIDEO_SOCKET_NOT_FREE; exit 1; }',
+      this.startCommand + " || { echo VIDEO_DAEMON_FAILED; exit 2; }", "i=0",
+      `until ${socket} >/dev/null; do [ "$?" = 1 ] || { echo VIDEO_PROBE_FAILED; exit 3; }; i=$((i+1)); [ "$i" -lt 45 ] || { ${timeout}; }; sleep 0.06; done`,
+      `ps -A -o ARGS | grep -Fx '${this.startCommand}' >/dev/null || { echo VIDEO_OWNER_UNVERIFIED; exit 5; }`,
+      "rm -f " + this.remote + " || { echo VIDEO_CLEANUP_FAILED; exit 6; }", "echo VIDEO_READY",
+    ].join("; ")], undefined, 6500);
+    verifyVideoStart(ready, this.remote);
     this.sent = false;
     const local = await localPort();
     await installForward(target, local, endpoint, signal, "UI_VIDEO_START");

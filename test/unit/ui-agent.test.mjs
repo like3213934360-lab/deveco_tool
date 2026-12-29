@@ -10,7 +10,7 @@ import { importFixture } from "../support/bundle.mjs";
 import { temporaryDirectory } from "../support/workspace.mjs";
 
 const work = temporaryDirectory("ui-agent"), bundle = path.join(work, "agent.mjs");
-const { agentRpc, mp4Video, settledRotation, mapPoints, freshFrame, viewerButton, treeSignature, records, videoPacket, MirrorView } = await importFixture(bundle, { stdin: { contents: 'export { agentRpc } from "./src/domains/ui-agent.ts"; export { freshFrame, mapPoints, viewerButton } from "./src/domains/ui-video.ts"; export { videoPacket, records } from "./src/domains/mirror-stream.ts"; export { MirrorView } from "./src/domains/mirror-view.ts"; export { settledRotation, treeSignature } from "./src/domains/ui.ts"; export { mp4Video } from "./src/domains/ui-media.ts";', resolveDir: process.cwd() } });
+const { agentRpc, mp4Video, settledRotation, mapPoints, freshFrame, viewerButton, treeSignature, records, videoPacket, MirrorView, verifyVideoStart } = await importFixture(bundle, { stdin: { contents: 'export { agentRpc } from "./src/domains/ui-agent.ts"; export { freshFrame, mapPoints, viewerButton } from "./src/domains/ui-video.ts"; export { videoPacket, records } from "./src/domains/mirror-stream.ts"; export { MirrorView } from "./src/domains/mirror-view.ts"; export { verifyVideoStart } from "./src/domains/mirror-device.ts"; export { settledRotation, treeSignature } from "./src/domains/ui.ts"; export { mp4Video } from "./src/domains/ui-media.ts";', resolveDir: process.cwd() } });
 after(() => fs.rmSync(work, { recursive: true, force: true }));
 async function connection(t, onRequest) {
   const server = await serveAgent(t, onRequest);
@@ -19,6 +19,25 @@ async function connection(t, onRequest) {
   t.after(() => socket.destroy());
   return socket;
 }
+
+test("HOScrcpy identifies only its own loader error and never exports log lines", () => {
+  const remote = "/data/local/tmp/deveco-view-123.z.so";
+  const ready = { code: 0, truncated: false, stdout: "VIDEO_READY\n", stderr: "" };
+  verifyVideoStart(ready, remote);
+  const failure = { ...ready, code: 4, stdout: "VIDEO_SOCKET_TIMEOUT\r\n" +
+    "123 W C03F07/MUSL-LDSO: Error loading shared library libgrpc.z.so: (needed by " + remote + ")\r\n" };
+  assert.throws(() => verifyVideoStart(failure, remote), error => {
+    assert.equal(error.code, "UI_VIDEO_START");
+    assert.deepEqual(error.details, { stage: "VIDEO_READY", reason: "dependency_unavailable", library: "libgrpc.z.so" });
+    assert.doesNotMatch(JSON.stringify(error), /MUSL|deveco-view/);
+    return true;
+  });
+  for (const other of [{ ...failure, stdout: failure.stdout.replace(remote, remote + ".bak") },
+    { ...failure, truncated: true }, { ...failure, stdout: failure.stdout.replace("SOCKET_TIMEOUT", "PROBE_FAILED") },
+    { ...ready, stderr: "warning" }, { ...ready, code: 1 }, { ...ready, stdout: "" }])
+    assert.throws(() => verifyVideoStart(other, remote), e => e.code === "UI_VIDEO_START" &&
+      !e.details.library && !JSON.stringify(e).includes(remote));
+});
 
 test("viewer text waits for a settled frame, restores only confirmed unsent drafts and never resubmits", () => {
   let socket, now = 0, timer;
