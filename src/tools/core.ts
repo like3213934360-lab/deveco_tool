@@ -249,7 +249,7 @@ export const runTool = tool({
 
 export const codeTool = tool({
   name: "code",
-  focused: "Compiler is final judge. lsp/debug need op. debug: attach(project,target) no wait/skip_build. start may deploy. Then session_id: break_add, stack, vars, resume, stop. cpu_profile samples.",
+  focused: "Compiler is final judge. lsp/debug need op. debug: attach(project,target) no wait/skip_build. start may deploy. status alone lists sessions. Then session_id: break_add, stack, vars, break_remove(query=breakpointId), resume, stop. cpu_profile samples.",
   title: "Code checks & LSP",
   readOnly: false,
   openWorld: false,

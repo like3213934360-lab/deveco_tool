@@ -25,9 +25,9 @@ description: 编写或修改鸿蒙 ArkTS 与 ArkUI 页面、组件和状态，�
 
 ## 真机断点取值
 
-- 需要运行时局部变量时，确认设备、实际调试包、对应源码和可执行行。用 `code action=debug`。已运行用 `op=attach` 带 `project,target`，多进程先核对 `pid`。附加调试不要传 `wait` 或 `skip_build`。不确定时查 `discover query="code.debug op=attach"`。确需重启调试才用 `op=start stop_at_entry=true`，等原任务完成。不要把源码推算当成运行时读数。
+- 需要运行时局部变量时，确认设备、实际调试包、对应源码和可执行行。用 `code action=debug`。列出现有会话只加 `op=status`，不用工程、设备或包名过滤。已运行用 `op=attach` 带 `project,target`，多进程先核对 `pid`。附加调试不要传 `wait` 或 `skip_build`。不确定时查 `discover query="code.debug op=attach"`。确需重启调试才用 `op=start stop_at_entry=true`，等原任务完成。不要把源码推算当成运行时读数。
 - 后续沿用实际 `session_id`。用 `op=break_add` 传 `file` 和从 1 起的 `line`。从 `binding` 核实断点是否已绑定，已暂停才 `op=resume`，触发目标操作一次。用 `op=events` 或 `op=status` 核实暂停原因、断点和位置，再用 `op=stack`、`op=vars frame=0` 读命中的帧和所需变量。没有命中就报告缺口，不重复输入。
-- 只清理自己的断点和会话。结束前恢复暂停的应用，`op=stop` 退出调试，再核对前台与运行状态。仅调用栈采样见 `hmos-performance`。
+- 只清理自己的断点和会话。优先使用回执中的 `remove_breakpoint`。自行调用 `op=break_remove` 时传 `session_id`，把返回的 `breakpointId` 原值放进 `query`。结束前恢复暂停的应用，`op=stop` 退出调试，再核对前台与运行状态。仅调用栈采样见 `hmos-performance`。
 
 
 ## 查 API 和编译约束
