@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
+import vm from "node:vm";
 import { once } from "node:events";
 import { after, test } from "node:test";
 import { serveAgent } from "../support/hypium.mjs";
@@ -18,6 +19,86 @@ async function connection(t, onRequest) {
   t.after(() => socket.destroy());
   return socket;
 }
+
+test("viewer text waits for a settled frame, restores only confirmed unsent drafts and never resubmits", () => {
+  let socket, now = 0, timer;
+  const sent = [], controls = { canvas: { parentElement: { clientWidth: 160, clientHeight: 300 }, style: {},
+    classList: { toggle() {} }, getContext: () => ({ drawImage() {} }) } };
+  const select = name => controls[name] ??= {};
+  const script = fs.readFileSync(new URL("../../resources/mirror/player.js", import.meta.url), "utf8");
+  vm.runInNewContext(script, {
+    document: { querySelector: select }, window: {}, location: { hash: "", host: "localhost" }, history: { replaceState() {} },
+    performance: { now: () => now }, clearTimeout: () => { timer = undefined; }, setTimeout: fn => { timer = fn; },
+    ResizeObserver: class { observe() {} }, WebSocket: class {
+      static OPEN = 1; readyState = 1;
+      constructor() { socket = this; }
+      send(raw) { const message = JSON.parse(raw); if (message.event === "act") sent.push(message); }
+    },
+    EncodedVideoChunk: class { constructor(data) { Object.assign(this, data); } },
+    VideoDecoder: class {
+      constructor({ output }) { this.output = output; }
+      configure() {}
+      decode({ timestamp }) { this.output({ timestamp, displayWidth: 160, displayHeight: 300, close() {} }); }
+    },
+  });
+  const frame = seq => {
+    const data = new ArrayBuffer(16);
+    new DataView(data).setUint32(0, seq);
+    new Uint8Array(data)[8] = 7;
+    socket.onmessage({ data });
+  };
+  const state = data => socket.onmessage({ data: JSON.stringify({ owner: "browser", epoch: 1, interactive: true, busy: false, ...data }) });
+  const submit = () => select("form").onsubmit({ preventDefault() {} });
+  const input = select("input"), button = select("form button"), back = select("#back");
+  state({});
+  frame(1);
+  input.value = "draft";
+  submit();
+  back.onclick();
+  assert.ok(button.disabled && back.disabled);
+  now = 80;
+  frame(2);
+  now = 145;
+  timer();
+  assert.ok(button.disabled && back.disabled);
+  now = 210;
+  timer();
+  assert.ok(!button.disabled && !back.disabled);
+  assert.equal(sent.length, 0);
+  submit();
+  assert.equal(sent[0].seq, 2);
+  assert.equal(sent[0].step.text, "draft");
+  assert.equal(input.value, "");
+  state({ busy: true });
+  state({});
+  state({ receipt: { request: 99, action_sent: false } });
+  assert.ok(button.disabled);
+  assert.equal(input.value, "");
+  state({ receipt: { request: 1, action_sent: false } });
+  assert.equal(input.value, "draft");
+  assert.equal(sent.length, 1);
+  submit();
+  state({ receipt: { request: 2, action_sent: null } });
+  state({ receipt: { request: 2, action_sent: false } });
+  assert.equal(input.value, "");
+  assert.equal(sent.length, 2);
+  state({ min_seq: 2 });
+  back.onclick();
+  assert.equal(sent.length, 2);
+  assert.ok(button.disabled && back.disabled);
+  frame(3);
+  now += 150;
+  timer();
+  input.value = "old";
+  submit();
+  input.value = "new";
+  state({ receipt: { request: 3, action_sent: false } });
+  assert.equal(input.value, "new");
+  submit();
+  state({ epoch: 2, receipt: { request: 4, action_sent: false } });
+  assert.equal(input.value, "");
+  assert.equal(sent.length, 4);
+});
 
 test("100 agent replies with fragmented UTF-8 do not leak listeners or timers", async (t) => {
   let calls = 0;

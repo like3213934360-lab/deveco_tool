@@ -9,8 +9,8 @@ import { importFixture } from "../support/bundle.mjs";
 import { temporaryDirectory } from "../support/workspace.mjs";
 
 const work = temporaryDirectory("deveco-sessions-"), bundle = path.join(work, "sessions.mjs");
-const { MirrorView, VideoStream, SessionPool, PreviewSessions, closeAllSessions, operationResources, projectResource } = await importFixture(bundle, { stdin: {
-  contents: 'export { MirrorView } from "./src/domains/mirror-view.ts"; export { VideoStream } from "./src/domains/mirror-stream.ts"; export * from "./src/core/sessions.ts"; export * from "./src/domains/preview-session.ts"; export { operationResources, projectResource } from "./src/core/operations.ts";',
+const { MirrorView, ToolError, VideoStream, SessionPool, PreviewSessions, closeAllSessions, operationResources, projectResource } = await importFixture(bundle, { stdin: {
+  contents: 'export { ToolError } from "./src/core/errors.ts"; export { MirrorView } from "./src/domains/mirror-view.ts"; export { VideoStream } from "./src/domains/mirror-stream.ts"; export * from "./src/core/sessions.ts"; export * from "./src/domains/preview-session.ts"; export { operationResources, projectResource } from "./src/core/operations.ts";',
   resolveDir: process.cwd(),
 } });
 const { LiveVideo } = await importFixture(path.join(work, "video.mjs"), {
@@ -146,6 +146,25 @@ test("a first viewer tap survives a redraw only for a stable, verified button on
   claim.verify = async () => { view.metadata = () => undefined; return 2100; };
   await assert.rejects(video.verifyInput(signal, 1, undefined, 4), stale,
     "a named button cannot authorize input across decoder loss during the final device check");
+});
+
+test("viewer keyboard may wait for its own decoder frame but cannot bind a replacement or old frame", async () => {
+  let reads = 0;
+  const signal = AbortSignal.timeout(2000);
+  const view = { drawn: 3, latest: 4, dimensions: { width: 180, height: 360 }, metadata: () => ({ pts: 1900, at: Date.now() }) };
+  const claim = { target: { read: () => { reads++; return []; } }, run: fn => fn(), verify: async () => 2000 };
+  const video = Object.assign(Object.create(LiveVideo.prototype), { claim, view });
+  const bind = (step, min = 0) => video.bindViewer(4, 1, signal, 2, min, step);
+  const type = { op: "type", text: "example" };
+  const stale = e => e.code === "UI_FRAME_STALE" && e.details.action_sent === false;
+  setImmediate(() => { view.drawn = 4; });
+  assert.equal((await bind(type)).step, type);
+  await assert.rejects(bind(type, 4), stale);
+  view.drawn = 3;
+  setImmediate(() => { view.latest = view.drawn = 5; });
+  await assert.rejects(bind({ op: "key", key: "back" }), stale);
+  await assert.rejects(bind(type), stale);
+  assert.equal(reads, 1);
 });
 
 test("concurrent callers share creation and a busy pool has a hard resource bound", async () => {
@@ -345,6 +364,54 @@ test("loopback viewer rejects foreign origins, reused and stale tickets, and rea
   await Promise.all([closed, disconnected]);
   assert.equal(commands, 0);
   assert.equal(lost, 1);
+});
+
+test("interactive viewer correlates unsent, busy and uncertain receipts without replay or text leakage", async t => {
+  const gate = Promise.withResolvers();
+  let actions = 0;
+  const view = new MirrorView({ state: () => ({ epoch: 1, owner: "browser", busy: false }), lost() {},
+    handle: async () => {
+      if (++actions === 1) { await gate.promise; throw new ToolError("RESOURCE_BUSY", "busy", { action_sent: false }); }
+      if (actions === 2) throw new Error("lost acknowledgement");
+    } }, async () => 0, assert.fail);
+  await view.listen();
+  t.after(() => view.close());
+  const ticket = new URL(view.ticket("interactive"));
+  const socket = new WebSocket("ws://" + ticket.host + "/video", { origin: ticket.origin });
+  const signal = AbortSignal.timeout(3000);
+  await once(socket, "open", { signal });
+  const messages = on(socket, "message", { signal });
+  t.after(() => messages.return());
+  const send = data => socket.send(JSON.stringify(data));
+  const act = (request, seq = 1) => send({ event: "act", request, epoch: 1, seq, step: { op: "type", text: "private text" } });
+  const receipt = async (request, action_sent) => {
+    const raw = String((await messages.next()).value[0]);
+    assert.ok(!raw.includes("private text"));
+    assert.deepEqual(JSON.parse(raw).receipt, { request, action_sent });
+  };
+  send({ token: ticket.hash.slice(1) });
+  await messages.next();
+  view.push({ type: 7, pts: 1, data: Buffer.alloc(10) });
+  view.push({ type: 5, pts: 2, data: Buffer.alloc(60) });
+  assert.equal((await messages.next()).value[0].readUInt32BE(), 1);
+  send({ event: "draw", seq: 1 });
+  act(1, 0);
+  await receipt(1, false);
+  assert.equal(actions, 0);
+  act(2);
+  act(3);
+  await receipt(3, false);
+  gate.resolve();
+  await receipt(2, false);
+  assert.equal(actions, 1);
+  act(4);
+  await receipt(4, null);
+  act(5);
+  await receipt(5, true);
+  const closed = once(socket, "close", { signal });
+  act(5);
+  await closed;
+  assert.equal(actions, 3);
 });
 
 test("a late viewer catches up on a static 25-frame sequence without overflowing the decoder or asking the phone to redraw", async t => {

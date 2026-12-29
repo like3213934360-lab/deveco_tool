@@ -17,12 +17,15 @@ interface Peer {
   kind: Kind;
   sync: boolean;
   seq: number;
+  request?: number;
+  pending?: boolean;
   decoding: number[];
   queue: Buffer[];
   bytes: number;
 }
 export interface Capture { seq: number; width: number; height: number; image: string }
 export interface ViewControl {
+  readonly viewerFence?: number;
   state(): { epoch: number; owner: string; busy: boolean };
   handle(event: string, seq: number, step: unknown, active: () => boolean): Promise<void>;
   lost(): void;
@@ -182,14 +185,24 @@ export class MirrorView {
       const epoch = this.control.state().epoch;
       if (peer.kind !== "interactive" || m.epoch !== epoch ||
           !["pause", "takeover", "release", "stop", "act"].includes(m.event)) return ws.terminate();
-      if (m.event === "act" && (!Number.isSafeInteger(m.seq) || m.seq !== peer.seq || !peer.sync)) {
-        this.update("画面已过期，未发送操作");
-        return;
-      }
       const active = () => ws.readyState === WebSocket.OPEN && this.peers.get(ws) === peer && this.control.state().epoch === epoch;
-      void this.control.handle(m.event, m.seq, m.step, active).then(() => this.update(),
-        e => this.update(e instanceof ToolError && e.code === "UI_FRAME_STALE" && e.details?.action_sent === false
-          ? "画面已过期，未发送操作。请按当前画面重新选择" : "操作未确认 · " + (e instanceof ToolError ? e.code : "UI_ACTION_FAILED")));
+      const action = m.event === "act";
+      const reply = (action_sent: boolean | null, message?: string) =>
+        this.update(message, action && active() ? { ws, request: m.request, action_sent } : undefined);
+      if (action) {
+        if (!Number.isSafeInteger(m.request) || m.request <= (peer.request ?? 0)) return ws.terminate();
+        peer.request = m.request;
+        if (!peer.seq || m.seq !== peer.seq || !peer.sync || m.seq !== this.latest)
+          return reply(false, "画面已过期，未发送操作。请核对新画面");
+        if (peer.pending || this.control.state().busy) return reply(false, "设备忙，未发送操作。请先核对当前操作");
+        peer.pending = true;
+      }
+      void this.control.handle(m.event, m.seq, m.step, active).then(() => reply(true), e => {
+        const code = e instanceof ToolError ? e.code : "UI_ACTION_FAILED";
+        const sent = e instanceof ToolError ? e.details?.action_sent : undefined;
+        if (sent === false) reply(false, "未发送操作，请核对当前画面 · " + code);
+        else reply(sent === true ? true : null, "操作未确认，请先检查手机，避免重复发送 · " + code);
+      }).finally(() => { if (action) peer.pending = false; });
     });
   }
 
@@ -229,9 +242,14 @@ export class MirrorView {
     }
   }
 
-  update(message?: string) {
-    for (const [ws, peer] of this.peers) if (ws.readyState === WebSocket.OPEN && ws.bufferedAmount < maxQueue)
-      ws.send(JSON.stringify({ ...this.control.state(), interactive: peer.kind === "interactive", message }));
+  update(message?: string, result?: { ws: WebSocket; request: number; action_sent: boolean | null }) {
+    for (const [ws, peer] of this.peers) if (ws.readyState === WebSocket.OPEN) {
+      const receipt = ws === result?.ws ? { request: result.request, action_sent: result.action_sent } : undefined;
+      const interactive = peer.kind === "interactive";
+      if (ws.bufferedAmount < maxQueue) ws.send(JSON.stringify({ ...this.control.state(), interactive,
+        min_seq: interactive ? this.control.viewerFence : undefined, message, receipt }));
+      else if (receipt) ws.terminate(); // Never lose a command acknowledgement while keeping control enabled.
+    }
   }
 
   requestKey() {

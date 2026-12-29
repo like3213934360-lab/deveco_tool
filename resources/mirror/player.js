@@ -1,19 +1,22 @@
 "use strict";
 const select = selector => document.querySelector(selector);
 const canvas = select("canvas"), ctx = canvas.getContext("2d", { alpha: false });
-const state = select("#state"), note = select("#note"), own = select("#own"), form = select("form");
+const state = select("#state"), note = select("#note"), own = select("#own"), form = select("form"), field = select("input");
 const token = location.hash.slice(1);
 history.replaceState(null, "", "/");
 const socket = new WebSocket("ws://" + location.host + "/video");
 socket.binaryType = "arraybuffer";
 let decoder, seq = 0, epoch = -1, control = false, waiting = false, pointer, codec;
-let lastDraw = 0, settling;
+let lastDraw = 0, settling, pending, request = 0, minSeq = 0;
 function inputReady() {
   clearTimeout(settling);
   const hold = 120 - (performance.now() - lastDraw);
-  const enabled = control && !waiting && !!seq;
-  canvas.classList.toggle("control", enabled && hold <= 0);
+  const enabled = control && !waiting && !pending && seq > minSeq;
+  const ready = enabled && hold <= 0;
+  canvas.classList.toggle("control", ready);
+  select("#back").disabled = select("form button").disabled = !ready;
   if (enabled && hold > 0) settling = setTimeout(inputReady, Math.ceil(hold));
+  return ready;
 }
 const send = data => { if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(data)); };
 const end = message => {
@@ -23,7 +26,8 @@ const end = message => {
   form.hidden = own.hidden = select("#stop").hidden = select("#pause").hidden = select("#back").hidden = true;
   control = false;
   clearTimeout(settling);
-  select("input").value = "";
+  pending = undefined;
+  field.value = "";
   pointer = null;
   canvas.hidden = true;
   canvas.width = 0;
@@ -63,7 +67,7 @@ function decode(packet) {
             lastDraw = performance.now();
             // A swipe can finish before inertial scrolling. Keep displaying
             // every frame but offer another pointer only once motion settles.
-            if (control && !waiting && !pointer) inputReady();
+            if (control && !pointer) inputReady();
             send({ event: "draw", seq, width: canvas.width, height: canvas.height });
           } finally { frame.close(); }
         },
@@ -83,20 +87,28 @@ function decode(packet) {
 }
 
 function update(info) {
-  if (epoch !== info.epoch) pointer = null;
+  if (epoch !== info.epoch || info.owner !== "browser" || !info.interactive) {
+    pointer = null;
+    pending = undefined;
+    field.value = "";
+  }
   epoch = info.epoch;
   control = info.owner === "browser" && info.interactive;
   waiting = info.busy;
+  minSeq = info.min_seq ?? 0;
+  // A state broadcast, ownership change or lost acknowledgement cannot authorize a retry.
+  if (pending && info.receipt?.request === pending.request) {
+    if (info.receipt.action_sent === false && pending.text && !field.value) field.value = pending.text;
+    pending = undefined;
+  }
   inputReady();
-  if (!control) select("input").value = "";
   own.hidden = select("#stop").hidden = !info.interactive;
   select("#pause").hidden = !info.interactive || info.owner !== "mcp";
   own.disabled = info.owner === "switching";
   own.textContent = control ? "交还控制" : "接管手机";
   form.hidden = select("#back").hidden = !control;
-  select("#back").disabled = select("form button").disabled = waiting || !control;
   state.textContent = ({ mcp: "MCP 控制中", paused: "已暂停", switching: "正在交接", browser: "浏览器控制中", user: "手机端接管" })[info.owner];
-  note.textContent = info.message || (waiting ? "正在核对操作结果…" : control ? "点击或长按，滑动列表，按住后移动可拖动" :
+  note.textContent = info.message || (waiting || pending ? "正在核对操作结果…" : control ? "点击或长按，滑动列表，按住后移动可拖动" :
     info.interactive ? "接管会拦截下一步自动操作，交还后需确认才能继续" : "只读投屏 · 仅在本机显示");
 }
 socket.onopen = () => send({ token });
@@ -114,12 +126,12 @@ function point(event, r) {
   return { x: Math.floor((event.clientX - r.left) * canvas.width / r.width), y: Math.floor((event.clientY - r.top) * canvas.height / r.height) };
 }
 function act(step, frame = seq) {
-  if (control && !waiting && frame) {
-    waiting = true;
-    select("#back").disabled = select("form button").disabled = true;
-    canvas.classList.remove("control");
+  if (control && !waiting && !pending && frame && socket.readyState === WebSocket.OPEN) {
+    pending = { request: ++request, text: step.text };
+    inputReady();
     note.textContent = "正在核对操作结果…";
-    send({ event: "act", seq: frame, epoch, step });
+    send({ event: "act", request, seq: frame, epoch, step });
+    return true;
   }
 }
 // Send a complete gesture only on release. Cancellation, resize and takeover cannot strand a finger.
@@ -154,10 +166,9 @@ canvas.oncontextmenu = e => e.preventDefault();
 own.onclick = () => send({event:control ? "release" : "takeover", epoch});
 select("#pause").onclick = () => send({event:"pause", epoch});
 select("#stop").onclick = () => send({event:"stop", epoch});
-select("#back").onclick = () => act({op:"key",key:"back"});
+select("#back").onclick = () => !pointer && inputReady() && act({op:"key",key:"back"});
 form.onsubmit = event => {
   event.preventDefault();
-  const field = select("input");
-  if (field.value && control && !waiting && seq) { act({op:"type", text:field.value}); field.value = ""; }
+  if (!pointer && field.value && inputReady() && act({op:"type", text:field.value})) field.value = "";
 };
 window.onpagehide = () => socket.close();

@@ -215,6 +215,14 @@ export class LiveVideo {
   /** A viewer already decoded this picture. Bind it without exporting another JPEG. */
   async bindViewer(seq: number, epoch: number, signal: AbortSignal, after: number, minSeq: number, step: BatchStep, previous?: ViewerPage) {
     this.check();
+    // The viewer can draw before our private decoder. Wait only for this same frame, never a replacement.
+    if (step.op === "type" || step.op === "key") {
+      const until = performance.now() + 250;
+      while (this.view.latest === seq && this.view.drawn < seq && performance.now() < until) {
+        await delay(15, undefined, { signal });
+        this.check();
+      }
+    }
     const size = this.view.dimensions, meta = this.view.metadata(seq);
     invariant(size && meta && this.view.latest === seq && this.view.drawn === seq && freshFrame(seq, meta, minSeq, after),
       "UI_FRAME_STALE", "Viewer picture changed or expired", { action_sent: false });

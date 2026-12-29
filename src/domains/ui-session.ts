@@ -98,6 +98,7 @@ class UiSession implements ViewControl {
 
   constructor(readonly id: string, readonly claim: DeviceClaim) {}
 
+  get viewerFence() { return this.minSeq; }
   state() { return { owner: this.owner, epoch: this.epoch, busy: this.browserBusy }; }
   status(inFlight = !!this.active) {
     const p = this.pending, running = inFlight && this.active?.task;
@@ -505,14 +506,15 @@ class UiSession implements ViewControl {
       }
       if (event === "takeover") return this.transfer("browser");
       invariant(event === "act" && this.owner === "browser" && !this.browserBusy && this.video,
-        "RESOURCE_BUSY", "Browser input unavailable");
+        "RESOURCE_BUSY", "Browser input unavailable", { action_sent: false });
       const parsed = batchStepSchema.safeParse(step);
       invariant(parsed.success && ["click", "long_click", "swipe", "drag", "key", "type"].includes(parsed.data.op)
         && !parsed.data.selector && !parsed.data.to && !parsed.data.keys && (parsed.data.op !== "key" || parsed.data.key === "back")
-        && (parsed.data.duration_ms ?? 0) <= 5000, "INVALID_INPUT", "Invalid browser gesture");
+        && (parsed.data.duration_ms ?? 0) <= 5000, "INVALID_INPUT", "Invalid browser gesture", { action_sent: false });
       const video = this.video, target = this.claim.target, epoch = this.epoch;
       this.browserBusy = true;
       this.video.view.update();
+      let attempted = false;
       try {
         const signal = AbortSignal.timeout(18000);
         await withOperation("browser", { target, session_id: this.id, action: parsed.data.op }, signal, async () => {
@@ -520,11 +522,16 @@ class UiSession implements ViewControl {
           invariant(video.view.latest === seq, "UI_FRAME_STALE", "Viewer picture changed", { action_sent: false });
           const frame = await video.bindViewer(seq, this.epoch, signal, this.after, this.minSeq, parsed.data, this.viewerPage);
           valid(active(), "Page changed during gesture");
+          attempted = true;
           const result = await this.perform({ smart: "auto", frame_id: frame.id,
             manual_setup: true }, [frame.step], signal, steps => runBatch(target, steps, { manualSetup: true }, signal), active, { nodes: frame.nodes, seq });
           if (!result.passed) throw new ToolError(result.error?.code ?? "UI_ACTION_FAILED", "Browser input failed",
-            { action_sent: result.progress.command_started_at !== undefined });
+            { action_sent: result.action_sent });
         });
+      } catch (error) {
+        if (attempted) throw error;
+        const cause = errorResult(error);
+        throw new ToolError(cause.code, cause.message, { ...cause.details, action_sent: false }, cause.hint);
       } finally { if (this.epoch === epoch) this.browserBusy = false; }
     });
   }
