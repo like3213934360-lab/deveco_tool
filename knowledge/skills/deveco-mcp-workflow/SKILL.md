@@ -1,11 +1,13 @@
 ---
 name: deveco-mcp-workflow
-description: 鸿蒙 DevEco 工程的环境检查、编译签名、真机部署、热更新、连续操作手机、回到指定页面或联动多项验证。按目标选择 MCP 调用并核对任务结果。
+description: 在鸿蒙工程中编译签名、安装调试包、热更新后回到指定页面、修复旧操作路线、连续操作真机或联动多项验收时使用。覆盖部署、复用导航、等待任务和处理占用。
 ---
 
 # DevEco MCP 工作流
 
 `project preview` 表示调用 `project`，传顶层 `action="preview"`。工程用绝对路径，沿用用户指定的产品、设备和团队，有歧义才问。只读任务不启动、安装、回放或改配置。
+
+用户说“改完帮我看看那一页”时，先核实本次改了什么、目标是否已在前台。需要部署的，**先找工程里的路线再部署**。只检查当前页面的，就地取证。需要逐项验收的，在第一次操作前建立清单。
 
 ## 按目标选入口
 
@@ -22,20 +24,21 @@ description: 鸿蒙 DevEco 工程的环境检查、编译签名、真机部署�
 
 ## 反复部署与回放
 
-- `run build_run` 核对实际 `path` 和选择原因。要求完整部署用 `run_mode=full`。有热更新基线可用 `run patch` 或 `run reset_patch`。安装失败先查实际状态。遇到 9568322 用 `sign verify` 传实际 `file`、原 `target` 和预期 `bundle` 核对签名资料。不能据此断定设备信任，不自行换机、卸载或云签名。
-- 反复进同一页面或看到 `suggest` 时先用 `ui_flow list project=<root> query=<目标>`。无命中时去掉关键词查看清单。旧版或无效项先 `check` 看迁移预览，不自动改文件。`show` 核对应用、步骤、变量、授权和断言。`restart` 会重启，`attach` 从当前页继续。
+- 代码变更优先用 `run build_run` 默认自动模式并保留数据。核对 `path`、`selection_reason`，区分 `full`、`hot_reload`、`relaunch`。要求完整部署才指定 `run_mode=full`。明确要管理补丁再用 `run patch`、`run reset_patch`。失败要查实际安装状态。遇到 9568322 用 `sign verify` 传实际 `file`、原 `target` 和预期 `bundle`，不传 `project/wait`。设备是否信任另查，勿自行换机、卸载或云签名。
+- `ui_flow list project=<root> query=<目标>` 未命中时去掉关键词查清单。`show` 只传 `project,id`，核对应用、起点、步骤、变量和终点。区分 `restart` 重启和 `attach` 接续。旧路线先离线 `check`。授权修复时用 `migrate` 预览、审核、按原范围提交哈希并复查，按 `hmos-ui-verification` 处理被阻止的条目。
 - 已核对流程才用 `ui_flow replay smart=auto` 和 `variables`。部署后回到目标页则把流程合进同一次 `run build_run`，必需变量用 `flow_variables`。仅有最终断言也可用 `smart=auto`。例中换成实际工程、设备、流程和目标控件。
 
 ```json
 {"action":"build_run","project":"/workspace/Demo","target":"<device>","smart":"auto","then_flow":"open-theme","assert":{"visible":{"key":"theme-picker"}},"wait":45000}
 ```
 
-- 有权保存时，从启动页执行首次 `ui act` 就带 `steps`、`assert` 和 `save_flow={project:"/workspace/Demo",id:"open-theme"}`，核对 `saved_flow`。勿为保存立即重走。`snapshot=true` 首次会写基线。
+- 没有合适路线、项目允许复用且能证明全程纯导航时，首次 `ui act smart=auto` 就加 `learn_flow={project,id,navigation_only:true}`。仅在同一任务确需重走时带回两个候选编号，详见 `hmos-ui-verification`。不要把一次性导航改为立即写盘。明确要求从启动页直接保存才用 `save_flow`。旧宿主先查 `discover query=ui.act`，不支持时不用新字段，不为保存补走。
 - 智能操作遇到协议或权限不明时停止。仅用户明确授权应用、权限和范围才在支持的操作传 `grant`。勿切换到可能自动接受协议的普通操作。
 
 ## 看完整回执
 
 - `queued` 或 `running` 用原 `job_id` 调 `job action=wait wait=45000` 直至终态，不重提任务。`project` 中只有 `test` 接受 `timeout_ms`，长构建也用 `wait`。`wait` 的单位是毫秒，`45000` 最多等 45 秒，提前完成会立即返回。`needs_input` 先查 `job status` 和已发生的操作。检查 `status` 和 `result`，验收还看 `result.verdict`、`result.coverage`。分开报告构建、安装、启动、界面和业务证据。
 - 保留错误详情、`progress`、`after`、断言、`suggest` 和返回的 ID，勿截断后猜测。流程失败时应用可能已启动，取图失败只补观察，输入不明先核实。部署后分别看 `result.flow` 和 `result.assert`。`session_closed=true` 表示该步已释放会话，无需再查。已返回的 `session_id` 沿用到结束，用 `ui session session_op=stop` 关闭投屏。
+- 遇到 `RESOURCE_BUSY` 先看 `job resources`。已知持有者仍在执行时，按返回的 `resource` 和有界 `wait` 等待，不抢占。恢复前复核前台、锚点和已发送步骤。
 - 需要完整制品用 `job read` 加 `grep` 或游标分页。排查重复调用用 `job metrics`。API 查 `knowledge search/read` 和 SDK 声明。C/C++ 编译数据库用 `project build task=compileNative`。
 - 参数已知直接调用。选型不清用 `discover query=<目标>`，查精确参数用 `discover query="ui.act"`，按需 `skills read name=...`。`skills compare scope=project project=<root> host=codex` 只读核对副本，更新由用户管理。

@@ -1,6 +1,6 @@
 ---
 name: hmos-runtime-fix-skill
-description: 排查鸿蒙启动或连续操作后的闪退、白屏、卡死、jscrash、cppcrash，分析 HiLog、faultlog、异常栈及 ELF 符号，按原路径复测。编译错误用 hmos-arkui-develop-skill。
+description: 排查鸿蒙启动或操作后闪退、白屏、卡死、jscrash、cppcrash、appfreeze，分析故障报告、定位源码、修复后沿原路径真机复测时使用。
 ---
 
 # 鸿蒙运行时故障定位
@@ -9,6 +9,7 @@ description: 排查鸿蒙启动或连续操作后的闪退、白屏、卡死、j
 
 ## 根据现有证据选择入口
 
+- 以 `diagnose action=crash` 关联故障与源码。先记下设备、应用版本、触发步骤和时间窗口，保留首次报告。按进程、时间、栈和构建身份排除历史或其他版本的故障，匹配不到时如实说明。
 - 启动检查已返回 `crash.source` 时先查对应文件。白屏不一定有崩溃报告，按发生时段查页面状态、截图与应用日志。
 - 已有崩溃文本或文件，用 `diagnose action=crash` 只传一种本地输入。`log` 是原文，`file` 是 UTF-8 日志绝对路径（上限 4 MB），`directory` 可按 `name` 或 `latest` 选取。可加匹配工程的绝对路径 `project` 查 ArkTS 源码，不传设备筛选字段。
 - 只有真机症状时，先读取指定目标的近期记录，保留复现现场。包名取 `AppScope/app.json5` 的 `app.bundleName`。设备未知才用 `device list`，多个候选未明确时询问。示例为查询最近十分钟故障。
@@ -46,6 +47,6 @@ description: 排查鸿蒙启动或连续操作后的闪退、白屏、卡死、j
 
 ## 验证修复
 
-1. 在允许部署的原设备和版本条件下用 `run action=build_run`。重复路径先用 `ui_flow list/show` 核对起点、变量、授权和断言。已核对的流程在部署时加 `smart=auto` 和 `then_flow`，必需变量传 `flow_variables`。任务仍运行用原 `job_id` 调 `job wait wait=45000`。回放失败先查安装、启动与步骤结果，勿整批重提。
+1. 确认改动针对已定位的触发条件。在允许部署的原设备用 `run action=build_run`，保留数据。重复路径先查 `ui_flow list/show`，已核对的路线用 `smart=auto then_flow=<id>`，必需变量传 `flow_variables`。持原 `job_id` 调 `job wait wait=45000`。核对实际 `path`、`selection_reason`、安装版本、启动与回放状态，部分失败勿整批重提。
 2. 只复现尚未执行的触发步骤。已知路径用一次 `ui act smart=auto steps=[...]` 加目标页独有控件的 `assert`。额外等待用 `op=wait` 和 `selector`，沿途审查加 `checkpoints`。白屏先用 `ui observe` 保留画面与控件，核对前台应用。断线或取图失败先看 `progress`、`failed_step` 和设备状态，已发动作只补核验。核对用户要求的结果，并按复测时段排查新增故障，区分历史记录。
-3. 报告已确认的触发条件、修复与复测范围。只编译、预览、没有新故障记录或未复现原步骤时，不能确认问题已修复。
+3. 用 `diagnose action=crash` 对照同一应用、修复版本和复测时段，按报告身份和发生时间查新增故障。报告触发次数、结果页证据和故障检查范围。只编译、预览、没有新增报告或未复现原步骤，均不能单独证明修复。

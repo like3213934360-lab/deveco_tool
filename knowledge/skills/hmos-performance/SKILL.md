@@ -1,13 +1,13 @@
 ---
 name: hmos-performance
-description: 分析鸿蒙快滑掉帧、冷启动、交互 CPU 热点、内存快照与分配，比较优化前后性能，区分投屏与应用卡顿。仅查 MCP 调用开销用 job metrics。
+description: 对比鸿蒙改动前后帧率、P95、卡顿和样本可信度，测量真机滑动、冷启动、交互 CPU、内存快照、分配或排查投屏和 MCP 耗时时使用。
 ---
 
 # 鸿蒙性能验证
 
 ## 先确认要比较的指标
 
-- 已有两次同条件的滑动诊断 `diagnostic_artifact` 或冷启动报告 `report_artifact`，直接用 `device action=compare_perf`，分别传 `before` 和 `after`。样本不一致时说明差异，不混合指标。已有启动 trace 用 `device profile local=<绝对路径>` 离线分析。
+- 已有前后两份滑动 `diagnostic_artifact` 或两份冷启动 `report_artifact` 时，**先用 `device action=compare_perf`**，按时间顺序传 `before,after`，不传设备或新手势。缺少指标才 `job read` 读原报告。已有启动 trace 用 `device profile local=<绝对路径>` 离线分析。
 - 工具交互慢、重复截图用 `job metrics`。看分操作延迟、HDC 调用、界面树和截图采集、返回图片数。仅统计本进程最近的请求，后台任务另看 `elapsed_ms`。内容字节数不能直接当 Token 或应用性能。
 - 需要看实时动画可用 `ui observe smart=frame frame_mode=latest` 只读取图，勿据此发坐标。投屏会话用 `ui session session_op=status` 携带 `session_id` 查 `video`，分开比较 USB 与 Wi-Fi、首次与复用。首帧、解码、导图和丢弃帧只说明观察链路。测应用自身帧率前用 `session_op=stop` 停掉额外投屏，保持采样条件一致。
 - 需要实测才采集，先确定目标应用、设备、版本和复现动作。SDK 页面预览耗时不代表真机性能。
@@ -15,8 +15,8 @@ description: 分析鸿蒙快滑掉帧、冷启动、交互 CPU 热点、内存�
 ## 滑动与掉帧
 
 1. 用 `ui_flow list/show` 核对后 `replay smart=auto`，或用一次 `ui act smart=auto steps=[...]` 加最终 `assert` 进入列表。列表已在前台则仅用 `ui assert`。`ui displays all=true` 查屏幕尺寸和刷新率，用控件树确认可滚区域。
-2. `ui perf` 传 `target`、`bundle`、`steps`、`repeat`。快滑用连续 swipe 或 fling。前后保持同一设备、内容、起点、方向、速度、距离、次数和采样条件，避开列表底部与系统手势区。
-3. 确认实际滚动和帧覆盖后对比 FPS、P95 帧耗时、卡顿率和样本范围。`unattributed_gaps` 可能来自静止、卡顿或采样缺口。缺帧或滑动无效时不能判断提速，差值也不能证明根因。
+2. 查 `discover query=ui.perf` 确认宿主支持起点检查。传 `target,bundle,selector,steps,repeat`，用起点独有且可见的控件作 `selector`，另核对首行与内容。快滑用 swipe 或 fling。每次采集前恢复同一起点，保持设备、内容、方向、速度、距离、次数、屏幕和采样条件一致，避开列表底部与系统手势区。
+3. 核对实际运动、帧覆盖和前后起点证据，报告 FPS、P95 帧耗时、卡顿数、比例及样本量。`unattributed_gaps` 可来自静止、卡顿或采样缺口。区分整屏合成与应用帧。旧报告缺少起点证据、条件不一致或只有一对样本时，分别说明观测值和局限，不据此断定提速或持续退化。
 
 ## CPU、启动与内存
 

@@ -1,6 +1,6 @@
 ---
 name: hmos-design-to-arkui
-description: 将本地 HTML 设计稿还原为鸿蒙 ArkUI，检查稿件、审查候选页面和导入计划，对照原稿、深浅色、多设备预览与真机截图。
+description: 将本地 HTML 设计稿还原为鸿蒙 ArkUI、审查候选页面和导入计划、对比改版前后截图、检查主题、折叠布局和视觉还原效果时使用。
 ---
 
 # 从设计稿到 ArkUI
@@ -31,7 +31,8 @@ description: 将本地 HTML 设计稿还原为鸿蒙 ArkUI，检查稿件、审�
 
 ## 按验收目标取图
 
-- 检查已导入页面的主题和尺寸时，用 `project preview` 合并 `variants` 并传 `images=overview`。任务未结束持原 `job_id` 调 `job wait wait=45000`，核对每个场景的实际画面。复查已存同尺寸画面用 `job read artifact_ids=[...] images=changes`。
-- 真机上先核对安装版本和前台应用，需部署且获授权才用 `run build_run`。复用已审查的流程，或用一次 `ui act smart=auto steps=[...]` 和目标页独有控件的 `assert` 定位。沿途检查布局用 `checkpoints`，每处留图加 `screenshots=all`。陌生图标用 `ui observe smart=frame`，结束关闭已返回的会话。
+- 有两份同尺寸 MCP 截图时，先把前后编号按顺序交给 `job read artifact_ids=[...] images=changes`。仅看变化区域时按返回的区域和图号定位，用单个 `artifact_id` 加 `crop={x,y,width,height}` 分别核实细节。按要求排除系统栏、时钟等干扰。图缺失、来源或状态不一致时说明缺口，勿补拍替代。
+- 检查已导入页面的尺寸与主题用 `project preview` 合并 `variants`、`images=overview`。只查变化源码及布局用 `project verify files=[...]`。持原 `job_id` 调 `job wait wait=45000` 到终态，核对实际覆盖和每个场景的画面。
+- 真机核对安装版本和前台应用。需部署才用 `run build_run`，已核对的工程路线用 `smart=auto then_flow=<id>`。已到页面就地取证。其余已知操作用一次 `ui act smart=auto steps=[...]` 和目标页独有控件的 `assert`。沿途用 `checkpoints`、`screenshots=all`。要逐项审查时按 `hmos-ui-verification` 把原图绑定清单。陌生图标用 `ui observe smart=frame`，结束关闭自己的会话。
 - 投屏帧有缩放与压缩，像素比对用 `ui screenshot format=png` 取原尺寸画面。按主题、状态、密度和裁切范围对齐后，用 `ui visual` 传原稿与候选的 PNG 绝对路径 `reference_image`、`candidate_image`。默认比较灰度，颜色看原图。首帧评分用指定的 `score_script` 和对应主题 `score_layout`。未经授权勿覆盖基线。
 - 需检查实际折叠形态时用 `ui layout` 传 `project` 和 `forms`，不传 `target/bundle/window/display`。内页用 `then_flow` 选无需必填变量的路径。对照 `viewport_vp`、控件树和截图，检查换行、折痕遮挡和可用宽度。分开报告预览、模拟器和真机结果。

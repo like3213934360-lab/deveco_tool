@@ -1,18 +1,18 @@
 ---
 name: hmos-ui-verification
-description: 在鸿蒙手机、平板或模拟器上连续点击、输入、等待、看图操作、逐页检查布局、验收交互、复用路径、接管投屏或复查截图。只改源码样式时优先本地预览。
+description: 需要操作鸿蒙真机或模拟器、打开某页、连续导航、复用或修复旧路线、看图点击、投屏接管、检查沿途布局、逐项看图验收、比较已存截图时使用。只改源码样式时优先本地预览。
 ---
 
 # 鸿蒙界面验收
 
-先确认目标设备、前台应用和允许的操作。示例中的设备、控件和路径都要换成现场值。每段 JSON 是一次工具的顶层参数。
+先确认工程、目标设备、前台应用和允许的操作。已到目标页就地检查，旧画面的坐标作废。**需要逐项留证就先建清单。反复进入页面先查工程路线。允许复用的新纯导航从第一次开始学习。** 示例中的设备、控件和路径换成现场值。
 
 ## 先选入口
 
 - 已有两份本地 PNG 时用 `ui visual`，传 `reference_image` 和 `candidate_image` 的绝对路径。已有 MCP 截图制品用 `job read artifact_ids=[...]`，每批最多 12 张，按 `gallery` 从 1 起的编号核对。相同回复内，相同 `image` 和 `tile` 对应同一份图像数据，不逐张重读。两张同尺寸图按先后传，加 `images=changes`。放大用单个 `artifact_id` 和 `crop={x,y,width,height}`。过期图不能用当前画面替代。
 - `tree`、`find`、`assert`、`observe` 都是只读操作，不传 `manual_setup` 或 `grant`。截图加控件树用 `ui observe`，只查控件用 `ui tree` 或 `ui find selectors=[...]`。只等一个条件用 `ui assert`，顶层传 `visible` 或 `hidden`。同一连接上由 MCP 控制的会话可在 `tree`、`find`、`assert` 加原 `session_id` 和 `target`，不传 `smart`、`manual_setup`、`window` 或 `display`，绑定 `tree` 不申请 `refs` 或 `all_windows`。读取不会推进暂停的操作。只读场景不发点击、授权或回放。
 - 用 `limit` 限制 `tree` 的节点数，被截断时按 `next_offset` 传 `offset` 续读。`ui` 中只有 `test_log` 接受 `grep` 和 `max_chars`。按文字正则找控件，用 `ui find` 的 `selector.regex.text`。每次都会重读屏幕，筛选条件不变且页面不动时才接着翻。新引用替换旧引用，页面变了就从头查。
-- 重复进入先查下文的已存流程。一次性已知路径直接批量执行。遇到要看图才能选择的分支，先走到分支点再看图，不猜后续操作。
+- 路径已知时一次批量执行。遇到要看图才能选择的分支，只走到分支点再看图。第一次打开陌生页时，可从工程源码核对目标控件标识，再用现场结果验证。
 - 单页布局用 `ui layout`，源码行号加 `source_lines=true`，以 Inspector 提供的信息为准。用 `ui displays all=true` 查 `vpr`，px 除以它得到 vp。多形态模拟器用 `project` 和 `forms`，不传 `target/bundle/window/display`。
 
 ## 已知路径一次执行
@@ -48,11 +48,24 @@ description: 在鸿蒙手机、平板或模拟器上连续点击、输入、等�
 - 遇到协议或授权不明的弹窗先停下。普通操作可能自动处理协议，不用它绕过智能模式的拦截。只有明确授权的应用、权限和范围才可在智能操作传 `grant`，含 `source=user`、`bundle`、完整 `permission`、`scope=once|while_using|always` 和十分钟内的毫秒时间戳 `expires_at`。`manual_setup=true` 与授权互斥。
 - 先核对 `progress`、`stopped_at`、`failed_step`、`action_sent` 和当前状态。`observation_error` 只补观察。输入已发或不确定时不重发。已返回 `session_id` 就沿用，结束用 `ui session session_op=stop` 关闭。`session_closed=true` 或任务结束且未返回编号时无需再查会话或发送停止。
 - 首次智能任务仍在运行而编号未知时，才用 `session_op=status` 和原连接的精确 `target` 查询。其余会话操作带 `session_id`。`show` 返回一次性本机链接，授权交互才加 `interactive=true`。用 `takeover` 接管、`release` 交还。暂停后核对 `pending` 和现场，动作结果不确定且原计划已有断言时，`resume` 仍验证原断言，不能换条件重试。未绑定原断言才补独立断言。恢复后按原计划和会话续行。若要改选择器或步骤，先 `stop` 旧会话，核实当前页后只执行剩余操作。
+- 投屏输入被占用或画面变化时，保留明确未发出的草稿。已发或结果未知的先核对目标输入框和回显，勿再提交。等待资源用 `job resources` 查询原持有者，确认空闲后重读前台。
 - `touch_release=unconfirmed` 时先检查是否仍被按住。宿主异常退出后用 `job resources` 确认原进程已退出，核对效果后才按原 `resource` 和 `owner_pid` 调 `job release_resource`。`ui-control:` 清理需要原连接。归属或进度不明时停止写入。
 
-## 复用与留证
+## 查找、迁移与学习路线
 
-- 用 `ui_flow list` 带 `project` 和 `query`。无匹配可去掉关键词查清单。旧流程用 `check` 加 `project` 和 `id` 看只读迁移预览，不传 `target`。有效流程要核对当前页的起始控件，才给 `check` 加 `target`。`smart`、`wait`、`repair` 只用于 `replay`。`show` 只带 `project` 和 `id`，核对应用、重启或接续、每步副作用、必需变量和断言后才 `replay smart=auto`。修复或写基线需授权。
-- 允许持久化时，从启动页执行已知路径，在同一次 `ui act` 加 `save_flow={project:"/workspace/Demo",id:"open-theme"}` 和最终断言，核对 `saved_flow`。恢复已部分执行的任务时去掉 `save_flow`，不能把剩余步骤保存成完整路径。仅录制选择器等待。探索时用 `ui_flow record → ui act → ui_flow stop`，结束传 `assert` 或 `discard=true`。勿保存敏感输入。
-- 需要逐项报告才用 `ui test_start` 和 `plan`。按 `test_id` 调 `ui test_step`，传顶层 `visible` 或 `hidden`，额外留图用 `capture=true`。多项计划指定从 1 开始的 `checklist_item`。
-- `ui review` 传 `test_id`、`requirement` 和历史截图 `step`（基线为 0），省略 `step` 才拍当前画面。看图后另传 `test_id`、返回的 `review_id`、`outcome=passed|failed|insufficient` 和 `reason`。审查不能推翻失败的控件断言。用 `ui test_finish` 核对遗漏，按需 `test_log` 或 `test_export` 到绝对目录。
+1. `ui_flow list` 带 `project,query`，无结果就去掉关键词。`show` 只带 `project,id`。核对包名、起点、重启或接续、每步副作用、变量和终点。离线 `check` 不传 `smart/wait/repair`，要核对当前屏幕起点才加 `id,target`。从正确起点执行 `replay smart=auto`，部署后用 `run build_run smart=auto then_flow=<id>`。没有终点断言要另验，不能把回放完成当成到达。
+2. 旧路线有修复授权时先 `ui_flow migrate` 传 `project`，按范围加 `id` 或 `ids`。核对原文件、`fields`、`review` 和 `blocked` 原因。仅提交已核对的范围，重新预览该范围后，原参数加本次 `review_sha256` 写回。复查 `written`、`check`、`show`。遇到未知限制、坐标、输入或业务操作，先确认真实语义和授权，保留原约束，不能删掉字段来通过。离线迁移不证明手机上可用。
+3. 没有等效路径且获准在项目内复用时，查 `discover query=ui.act` 确认支持 `learn_flow`。**首次**按下例执行。只允许单应用内的导航点击或选择器等待。用唯一稳定 `key` 或非数字 `id`，终点 `assert.visible` 在起点必须不存在。个人文本、坐标、输入、授权、开关、提交、付费和业务写入都不学习。
+
+```json
+{"action":"act","target":"<device>","smart":"auto","steps":[{"op":"click","selector":{"key":"settings","bundle":"com.example.app"}}],"assert":{"visible":{"key":"settings-page","bundle":"com.example.app"}},"learn_flow":{"project":"/workspace/Demo","id":"open-settings","navigation_only":true}}
+```
+
+- `learned_flow.status=candidate` 尚未写盘。仅同一任务确需从相同起点再走时，原请求的 `learn_flow` 内加返回的 `task_id` 和 `candidate_id`。二次成功才核对 `status=saved`、`saved_flow.saved` 和文件。编号不跨任务、会话或路线。只读、已到终点、未成功或编号过期都不补走。冲突或写盘失败只查文件，不重发动作。
+- 明确要求立即保存才从启动页同批用 `steps+assert+save_flow={project,id}`。不要同时学习、录制或绑定清单。探索录制用 `ui_flow record → ui act → ui_flow stop`，结束传 `assert` 或 `discard=true`。中断续行不保存残段，勿保存敏感输入。
+
+## 逐项留证
+
+按 `hmos-test-design` 用 `ui test_start` 开清单。批量 `act` 或 `ui_flow replay` 加 `test_id` 和从 1 起的 `checklist_item`。从 `test_frames` 找到动作对应的 `test_step`，在 `ui layout` 或 `ui review` 里用它作 `step`，不要填动作下标。单项只读用 `ui test_step` 顶层 `visible` 或 `hidden`，需要画面加 `capture=true`。
+
+`ui review` 传 `test_id,checklist_item,step,requirement` 取对应原图，省略 `step` 才拍当前画面。看图后只传 `test_id`、实际整数 `review_id`、`outcome=passed|failed|insufficient` 和非空 `reason`。缺图、错图不能判通过，视觉结论不能覆盖失败断言。`ui test_finish preview=true` 查遗漏和待审，补齐可补证据后省略 `preview` 正式结束，按需 `test_log` 或 `test_export`。
