@@ -49,11 +49,11 @@ function layoutSelectorError(input: Record<string, unknown>, selector: Selector)
 
 export const uiTool = tool({
   name: "ui",
-  focused: "One act smart=auto steps+assert (visible|hidden) unique to destination. Entry may remain. act: bundle in selectors only, never top-level. Repeated pure navigation: learn_flow. Check ALL keys: tree/code query include_code. ArkUI .id=key. Labels=text. Never guess. Steps auto-wait. op=wait only: selector or idle_ms. Top-level act wait/request_key: standalone timed long press or extended scroll. >30s hold/>38s scroll: non-smart. direction=up for later rows. scroll_offset only scroll_find. swipe uses speed. duration_ms for long_click only. progress/effect_verified. Consent: smart=auto stops. Legacy may accept. Icons: observe smart=frame (no manual_setup), act smart=frame session_id+frame_id one gesture, image px. tree: limit,offset,bundle. Use find for selectors. grep/max_chars only for test_log. tree/find/assert allow session_id. Stop session. Smart omits width/format/diff/verify_change. windows: target,all only. " + testGuidance,
+  focused: "One act smart=auto steps+assert (visible|hidden) unique to destination. Entry may remain. act: bundle in selectors only, never top-level. act limit: final_tree. Pure navigation: learn_flow. Verify keys via tree/code query include_code. .id=key. Labels=text. Steps auto-wait. op=wait only: selector or idle_ms. Top-level act wait/request_key: standalone timed long press or extended scroll. >30s hold/>38s scroll: non-smart. direction=up for later rows. scroll_offset only scroll_find. swipe uses speed. duration_ms for long_click only. progress/effect_verified. Consent: smart=auto stops. Legacy may accept. Icons: observe smart=frame (no manual_setup), act smart=frame session_id+frame_id one gesture, image px. tree: limit,offset,bundle. find: selectors. grep/max_chars only for test_log. tree/find/assert allow session_id. Stop session. Smart: omit width/format/diff/verify_change. windows: target,all only. " + testGuidance,
   title: "Device UI",
   description: [
     "Known path: one act smart=auto steps + assert unique to destination, exactly one of visible or hidden. Unknown icon: observe smart=frame (no manual_setup) then act smart=frame with current session_id and frame_id for one gesture in image pixels. session: status/show/pause/takeover/release/resume/stop. grant only explicit user permissions.",
-    "Batch act steps=[...]: waits for each element, stops at first failure. Put bundle inside selectors only. Omit top-level bundle, wait and request_key for steps. Check progress, stopped_at, effect_verified. after=changes to app's on-screen elements, no extra observe.",
+    "Batch act steps=[...]: waits for each element, stops at first failure. Put bundle inside selectors only. Omit top-level bundle, wait and request_key for steps. Check progress, stopped_at, effect_verified. after=changes to app's on-screen elements, no extra observe. limit adds final_tree from this snapshot.",
     "For checks during clicks use action=act with zero-based checkpoints, screenshots=all for overview or issues for findings. ArkUI .id() → selector.key. Use assert + selectors, not screenshots alone. Only op=wait accepts idle_ms.",
     "layout: current screen. inspector/layout source_lines: debugLine. tree/find: controls. tree/find/assert accept session_id for a primary display read without smart, window, display, all_windows or refs. observe adds screenshot. refs=true: one-use act ref. windows/displays. diagnose: bundle.",
     'selector/visible/hidden: objects, e.g. {"text":"Hi"}. swipe/drag to=end; scroll_find to=selector. Reuse via ui_flow list/show. Repeated pure navigation: learn_flow. Explicit save from launch: steps+assert+save_flow.',
@@ -123,7 +123,7 @@ export const uiTool = tool({
     diff: z.boolean().optional(),
     manual_setup: z.boolean().optional().describe("act only: disable auto setup, excludes grant. Omit on all reads."),
     cpu_session: z.string().min(1).optional().describe("act steps: code.debug foreground main thread sampling"),
-    steps: z.array(batchStepSchema).min(1).max(30).optional().describe("act: path instead of op, each selector auto-waits. For extra conditions add op=wait with selector; perf: swipe/fling/drag/scroll only"),
+    steps: z.array(batchStepSchema).min(1).max(30).optional().describe("act: replaces op, auto-waits. Extra conditions: op=wait + selector; perf: swipe/fling/drag/scroll only"),
     assert: assertSchema.optional().describe("act steps or smart op: one final visible/hidden check. session resume: reconcile. test_step uses top-level visible/hidden, never assert"),
     learn_flow: z.strictObject({ project: fields.project, module: z.string().min(1).optional(), id: z.string().regex(flowId),
       navigation_only: z.literal(true), task_id: z.uuid().optional(), candidate_id: z.uuid().optional() }).optional()
@@ -227,7 +227,7 @@ export const uiTool = tool({
     const act = ["target", "op", "selector", "to", "touch", "scroll_offset", "duration_ms", "window", "display", "keys", "button", "ticks", "verify_change", "x", "y", "x2", "y2", "direction", "text", "append", "key", "speed"];
     return {
       session: ["target", "session_id", "session_op", "interactive", "assert"],
-      act: [...act, "smart", "session_id", "frame_id", "grant", "cpu_session", "manual_setup", "checkpoints", "screenshots", "ref", "diff", "steps", "selectors", "assert", "save_flow", "learn_flow", "timeout_ms", "wait", "request_key", "test_id", "checklist_item"],
+      act: [...act, "limit", "smart", "session_id", "frame_id", "grant", "cpu_session", "manual_setup", "checkpoints", "screenshots", "ref", "diff", "steps", "selectors", "assert", "save_flow", "learn_flow", "timeout_ms", "wait", "request_key", "test_id", "checklist_item"],
       observe: ["target", "smart", "frame_mode", "session_id", "request_key", "wait", "refs", "window", "display", "depth", "interactive", "limit", "bundle", "format", "width"],
       form: ["target", "project", "product", "bundle", "form_action", "form_index", "max_pages", "form_cases", "then_flow", "wait", "request_key"],
       screenshot: ["target", "window", "display", "save_path", "format", "width"],
@@ -269,7 +269,7 @@ export const uiTool = tool({
     if (input.refs) invariant(["tree", "observe"].includes(input.action) && !input.all_windows && input.window === undefined && input.display === undefined,
       "INVALID_INPUT", "refs requires a tree or observe on the default screen. Use selectors for a named window or display.");
     if (input.ref !== undefined) {
-      const allowed = new Set(["action", "op", "target", "ref", "manual_setup", "diff", "verify_change", ...(input.smart ? ["smart", "session_id", "assert"] : []), ...(input.op === "input" ? ["text", "append"] : [])]);
+      const allowed = new Set(["action", "op", "target", "ref", "limit", "manual_setup", "diff", "verify_change", ...(input.smart ? ["smart", "session_id", "assert"] : []), ...(input.op === "input" ? ["text", "append"] : [])]);
       invariant(input.action === "act" && ["click", "double_click", "long_click", "input", "clear_text"].includes(input.op ?? "")
         && Object.entries(input).every(([k, v]) => v === undefined || allowed.has(k)),
         "INVALID_INPUT", "Use ref alone for a single click, double_click, long_click, input or clear_text on the default screen.");
@@ -303,6 +303,8 @@ export const uiTool = tool({
     };
     if (input.action === "act") {
       validateActionScope(input);
+      invariant(!input.limit || input.steps || input.smart || input.diff !== false || input.verify_change,
+        "INVALID_INPUT", "A single act with limit needs a final observation. Omit diff=false.");
       if (input.screenshots || input.checkpoints) invariant(input.steps && input.checkpoints && input.checkpoints.length === new Set(input.checkpoints).size &&
         input.checkpoints.every(i => i < input.steps!.length), "INVALID_INPUT", "Specify distinct zero-based checkpoints within steps");
     }
@@ -620,7 +622,7 @@ export const uiTool = tool({
           const execute = (actions: typeof steps) => batch.runBatch(target, actions, {
             navigation: learning, manualSetup: input.manual_setup, checkpoints: input.checkpoints ?? (binding ? [steps.length - 1] : undefined),
             bundle: binding?.bundle, screenshots: input.screenshots ?? binding?.screenshots,
-            assert: input.assert, selectors: input.selectors, budgetMs: input.smart
+            assert: input.assert, selectors: input.selectors, treeLimit: input.limit, budgetMs: input.smart
               ? Math.max(0, SYNC_WAIT_MS - Math.ceil(performance.now() - actionStarted)) : SYNC_WAIT_MS }, ctx.signal);
           const perform = async (actions: typeof steps) => binding
             ? (await uitest()).testExecution(binding, input.checklist_item, "batch", () => execute(actions))
@@ -701,6 +703,7 @@ export const uiTool = tool({
         const result = await ui.act(target, action, ctx.signal, !!referenced, observed).catch(e => fail(e, true));
         const sent = () => batch.dispatched(result) || consent.accepted.length > 0 || ui.automaticActions(result).length > 0;
         let after: ReturnType<typeof batch.screenDiff> | undefined;
+        let final_tree: ReturnType<typeof batch.finalTree> | undefined;
         let foreground_bundle: string | undefined;
         if (before) {
           try {
@@ -722,7 +725,10 @@ export const uiTool = tool({
               }
               after = batch.screenDiff(before, nodes);
               foreground_bundle = batch.sameApp(before, nodes);
-              if (after.changed || Date.now() >= deadline) break;
+              if (after.changed || Date.now() >= deadline) {
+                if (input.limit) final_tree = batch.finalTree(nodes, input.limit);
+                break;
+              }
               await new Promise((r) => setTimeout(r, 300));
             }
           } catch (error) {
@@ -748,7 +754,7 @@ export const uiTool = tool({
           ...(advice && { hint: advice }),
           ...result, action_sent: sent(), foreground_bundle, effect_verified: "scroll_match" in result && !!result.scroll_match || "text_observation" in result && result.text_observation === "matches",
           ...ui.automaticResult(consent.accepted, result), ...(resolved ? { element: resolved } : {}), ...(recorded ?? {}), ...(repeat ? { suggest: repeat } : {}),
-          ...(after && input.diff !== false ? { after } : {}),
+          ...(after && input.diff !== false ? { after } : {}), ...(final_tree && { final_tree }),
           ...(after && input.verify_change ? { changed: after.changed, ...(!after.changed ? { hint: "Screen did not change: the target may be disabled, covered, or need a different gesture" } : {}) } : {}),
           ...(!after && sent() ? { note: "Action sent; verify with ui assert or observe" } : {}),
         };

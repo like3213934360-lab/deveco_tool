@@ -658,8 +658,12 @@ async function compileProject(
   }
   const tracksHotInputs = task === "assembleHap" || task === "assembleHsp";
   const capture = async () => {
-    const { hotIdentity, scanHotProject } = await import("./hotpath.js");
-    try { return hotIdentity(await scanHotProject(project, signal), restoredProfile); }
+    // Packaging only needs the digest. Keep both potentially large maps and
+    // their sort/serialization off the server event loop.
+    const { scanInputs } = await import("./input-scan.js");
+    try {
+      return await scanInputs({ kind: "hot_identity", project: project.root, externalModules: externalModuleRoots(project), restoredProfile }, signal);
+    }
     catch (error) {
       signal.throwIfAborted();
       if (!(error instanceof ToolError && error.code === "SOURCE_SCAN_FAILED")) throw error;

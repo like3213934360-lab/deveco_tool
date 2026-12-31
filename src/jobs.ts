@@ -147,7 +147,8 @@ singleStepJob<{ project: string; product?: string; language: "arkts" | "cpp" | "
 const preflightStep = {
   id: "preflight",
   when: (ctx: { input: BuildInput }) => ctx.input.preflight !== false,
-  async run(ctx: { input: BuildInput; signal: AbortSignal; log(m: string): void }) {
+  async run(ctx: { input: BuildInput; signal: AbortSignal; log(m: string): void },
+    pending?: ReturnType<typeof import("./domains/preflight.js").comparePreflight>) {
     const { arktsCheck } = await import("./domains/code.js");
     const { changedSources, rememberSources, sourceIdentity } = await import("./domains/preflight.js");
     const { parseModuleSpecs } = await import("./domains/project.js");
@@ -157,7 +158,7 @@ const preflightStep = {
     // (unknown HDS containers, unusual formatting). hvigor is the compiler of record, so findings are
     // reported alongside the build instead of blocking it.
     // Keep dependency identity separate from the roots selected for the SDK check.
-    const scope = await changedSources(ctx.input.project, 200, selection, toolchain(), ctx.signal);
+    const scope = pending ?? await changedSources(ctx.input.project, 200, selection, toolchain(), ctx.signal);
     const source_identity = sourceIdentity(scope.snapshot);
     if (scope.files && !scope.files.length)
       return { errors: 0, warnings: 0, scope: "unchanged", files: 0, source_identity, source_scope: scope.source_scope };
@@ -180,15 +181,17 @@ async function buildWithPreflight<T extends object>(ctx: StepContext<BuildInput>
   if (ctx.input.preflight === false) return compile();
   invariant(ctx.outputs.preflight?.source_identity, "CHECK_FAILED", "Build is missing its ArkTS preflight result");
   const { scanInputs } = await import("./domains/input-scan.js");
+  const { refreshSources } = await import("./domains/preflight.js");
   const { parseModuleSpecs } = await import("./domains/project.js");
   const { toolchain } = await import("./core/toolchain.js");
   const selection = { product: ctx.input.product, modules: ctx.input.modules, targets: parseModuleSpecs(ctx.input.modules).targets };
   const sdk = toolchain();
   const identity = () => scanInputs({ kind: "identity", project: ctx.input.project, selection, sdk }, ctx.signal);
-  let before = await identity();
-  if (ctx.outputs.preflight.source_identity !== before) {
+  let before = ctx.outputs.preflight.source_identity;
+  const refresh = await refreshSources(ctx.input.project, before, selection, sdk, ctx.signal);
+  if (refresh) {
     ctx.log(`preflight source changed; refreshing findings${ctx.outputs.preflight.report_artifact ? ` from ${ctx.outputs.preflight.report_artifact}` : ""}`);
-    ctx.outputs.preflight = await preflightStep.run(ctx);
+    ctx.outputs.preflight = await preflightStep.run(ctx, refresh);
     before = await identity();
   }
   const built = await compile();

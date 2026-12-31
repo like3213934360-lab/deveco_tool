@@ -21,15 +21,23 @@ export interface AnalysisSelection { product?: string; modules?: string[]; targe
 
 /** Hash the actual bytes, including same-size changes with unchanged timestamps. */
 export function snapshotFile(file: string, buffer: Buffer, check?: () => void) {
-  const hash = crypto.createHash("sha256");
   const fd = fs.openSync(file, "r");
   try {
+    // Most source files fit in one buffer. A short read alone is not EOF.
+    let used = 0;
+    while (used < buffer.length) {
+      const n = fs.readSync(fd, buffer, used, buffer.length - used, null);
+      if (!n) return crypto.hash("sha256", buffer.subarray(0, used));
+      used += n;
+      check?.();
+    }
+    const hash = crypto.createHash("sha256").update(buffer);
     for (let n; (n = fs.readSync(fd, buffer)) > 0;) {
       check?.();
       hash.update(buffer.subarray(0, n));
     }
+    return hash.digest("hex");
   } finally { fs.closeSync(fd); }
-  return hash.digest("hex");
 }
 
 /** Content identity, independent of traversal order and build-generated timestamp changes. */
@@ -70,7 +78,7 @@ export function analysisInputs(root: string, selection: AnalysisSelection = {}, 
     const target = selection.targets?.[module.name] ?? (options.find((t) => t.name === "default") ?? options[0])?.name;
     if (reuse && target) generatedFiles.push(path.join(moduleRoot, "build", product, "generated", "profile", target, "BuildProfile.ets"));
   }
-  const stack = [...relevantFiles];
+  const stack: { file: string; entry?: fs.Dirent }[] = [...relevantFiles].map(file => ({ file }));
   // Old baselines could include explicit checks of non-project roots. Re-establish them once.
   const scope = JSON.stringify(["project-roots", product, selection.modules?.slice().sort() ?? null, targets, sdk?.sdk, sdk?.version, sdk?.components.etsLoader]);
   result[""] = sha256(scope);
@@ -98,18 +106,21 @@ export function analysisInputs(root: string, selection: AnalysisSelection = {}, 
           if (typeof spec !== "string" || !/^(?:file:|\.\.?[/\\])/.test(spec)) continue;
           const dependency = path.resolve(path.dirname(file), spec.replace(/^file:/, ""));
           relevantFiles.add(dependency);
-          stack.push(dependency);
+          stack.push({ file: dependency });
         }
       }
     }
   };
   while (stack.length) {
     check?.();
-    const file = stack.pop()!;
+    const { file, entry } = stack.pop()!;
     if (visited.has(file)) continue;
     visited.add(file);
     if (reuse && visited.size > 10000) throw new UncacheableInputs("ArkTS input set exceeds the result-reuse budget");
-    const stat = fs.statSync(file, { throwIfNoEntry: false });
+    // readdir already classified ordinary entries. Resolve links and obtain
+    // file sizes for the bounded result cache. Content is always read afresh.
+    const stat = entry && !entry.isSymbolicLink() && (!reuse || entry.isDirectory())
+      ? entry : fs.statSync(file, { throwIfNoEntry: false });
     if (!stat) continue;
     const rel = relative(file), resource = resourcePath.test(rel);
     if (stat.isDirectory()) {
@@ -123,10 +134,10 @@ export function analysisInputs(root: string, selection: AnalysisSelection = {}, 
       seen.add(physical);
       for (const entry of fs.readdirSync(file, { withFileTypes: true })) {
         if (!resource && (analysisSkip.has(entry.name) || (entry.name.startsWith(".") && entry.name !== ".ohpm"))) continue;
-        if (resource || entry.isDirectory() || entry.isSymbolicLink() || analysisFile.test(entry.name)) stack.push(path.join(file, entry.name));
+        if (resource || entry.isDirectory() || entry.isSymbolicLink() || analysisFile.test(entry.name)) stack.push({ file: path.join(file, entry.name), entry });
       }
     } else if (stat.isFile()) {
-      if (analysisFile.test(file)) record(file, stat.size);
+      if (analysisFile.test(file)) record(file, "size" in stat ? stat.size : 0);
       else if (resource) result[rel] = "file";
     }
   }
@@ -175,6 +186,11 @@ export async function changedSources(root: string, maxFiles = 200, selection?: A
   return scanInputs({ kind: "changed", project: root, previous: await kvGet(key(root)), maxFiles, selection, sdk }, signal);
 }
 
+/** Reuse the verification walk itself if a pending or resumed build needs another check. */
+export async function refreshSources(project: string, expected: string, selection: AnalysisSelection, sdk: Toolchain, signal: AbortSignal) {
+  return scanInputs({ kind: "refresh", project, expected, previous: await kvGet(key(project)), maxFiles: 200, selection, sdk }, signal);
+}
+
 function previousInputs(raw: string) {
   const previous = JSON.parse(raw) as { snapshot: SourceSnapshot; failing: string[] };
   if (!previous?.snapshot || typeof previous.snapshot !== "object" || Array.isArray(previous.snapshot)
@@ -212,16 +228,18 @@ export function comparePreflight(root: string, snapshot: SourceSnapshot, raw: st
   };
   const project = () => ({ files: undefined, snapshot, source_scope, expectedProjectFiles: [...roots] });
   if (!previous) return project();
-  const changed = [...new Set([...changes, ...previous.failing])];
-  // Keep external modules in whole-project checks. The relative-import scan
-  // below does not see a consumer importing a sibling HAR by its package name.
-  if (changed.length > maxFiles || changed.some(file => !Object.hasOwn(snapshot, file) || !trackedSource(file) || !roots.has(file))) return project();
+  // A real dependency edit can affect package consumers outside the relative
+  // import graph. An unchanged diagnostic is only a request to check its root
+  // again. Use the SDK's root set for that, not the hot-patch source filter.
+  if (changes.some(file => !trackedSource(file))) return project();
+  const requested = [...new Set([...changes, ...previous.failing])];
+  if (requested.length > maxFiles || requested.some(file => !Object.hasOwn(snapshot, file) || !roots.has(file))) return project();
   // A changed export can break unchanged importers. Probe one past the shared
   // budget so an oversized set gets a full check instead of a truncated prefix.
-  const remaining = maxFiles - changed.length;
-  const importers = importersOf(root, changed, [...roots], remaining + 1, check);
+  const remaining = maxFiles - requested.length;
+  const importers = importersOf(root, requested, [...roots], remaining + 1, check);
   if (importers.length > remaining) return project();
-  return { files: [...new Set([...changed, ...importers])].sort(), snapshot, source_scope, expectedProjectFiles: undefined,
+  return { files: [...requested, ...importers].sort(), snapshot, source_scope, expectedProjectFiles: undefined,
     ...(importers.length ? { importers: importers.length } : {}) };
 }
 

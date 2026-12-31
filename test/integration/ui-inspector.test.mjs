@@ -279,6 +279,27 @@ async function reference() {
 }
 const click = (ref, extra = {}) => call({ action: "act", ref, op: "click", diff: false, ...extra });
 
+test("act returns bounded controls from its final observation and never caches them across calls", async () => {
+  const reads = () => f.commands.filter(c => c.includes("uitest dumpLayout")).length;
+  const selector = { text: "Send" };
+  const args = { action: "act", steps: [{ op: "wait", selector }], manual_setup: true,
+    assert: { visible: selector }, selectors: [selector], limit: 1 };
+  f.tree.children.push({ attributes: { ...button, id: "second", text: "Other" } });
+  const result = await call(args);
+  assert.equal(result.assert.passed, true);
+  assert.equal(result.action_sent, false);
+  assert.equal(result.results[0].count, 1);
+  assert.equal(result.final_tree.shown_nodes, 1);
+  assert.equal(result.final_tree.truncated, true);
+  assert.match(result.final_tree.tree, /Send/);
+  assert.equal(reads(), 1);
+  f.tree.children[0].attributes.text = "Updated";
+  assert.match((await call({ action: "tree" })).tree, /Updated/);
+  assert.equal(reads(), 2);
+  await assert.rejects(call({ action: "act", op: "click", x: 10, y: 10, limit: 1, diff: false }), { code: "INVALID_INPUT" });
+  assert.deepEqual(f.actions, []);
+});
+
 test("short refs re-read one fresh tree, act once, and never fall back to coordinates after drift", async () => {
   assert.match((await call({ action: "tree" })).tree, /#1 Button \[10,10,90,90\]/);
   const ref = await reference();

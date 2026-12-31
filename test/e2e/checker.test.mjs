@@ -60,6 +60,23 @@ test("checker preflight covers edits, importers, bulk changes and deletions", as
   assert.ok(production.source_scope.examples.includes(other));
   const explicit = await call("code", { action: "check", project, files: [other] });
   assert.ok(explicit.issues.some(i => i.file === path.normalize(other) && i.severity === "error"));
+
+  // An unreferenced SDK source root can have a real error even when packaging succeeds.
+  const dependency = "libs/shared/src/main/ets/Shared.ts", shared = path.join(project, dependency);
+  fs.mkdirSync(path.dirname(shared), { recursive: true });
+  fs.writeFileSync(shared, "export const broken: string = 123;\n");
+  for (const scope of ["project", "changed"]) {
+    const { result } = await job("project", { action: "build", project, wait: 45000 });
+    const p = result.preflight;
+    assert.equal(p.scope, scope);
+    assert.equal(p.source_match, true);
+    assert.equal(p.errors, 1);
+    assert.equal(p.issues[0].file, path.normalize(dependency));
+    if (scope === "changed") assert.equal(p.files, 1);
+  }
+  fs.writeFileSync(shared, "export const fixed: string = 'ok';\n");
+  await check("project");
+  await check("unchanged", 0);
 });
 
 test("checker file scope and complete report", async (t) => {

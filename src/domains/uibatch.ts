@@ -5,7 +5,7 @@ import { scrollBudget, SYNC_HOLD_MS, SYNC_SCROLL_MS, type BatchStep } from "./ui
 import { completedStep, nextStep, task } from "./ui-task.js";
 import { focusedWindow, foregroundLayers, usable } from "./ui-visibility.js";
 import { errorResult, ToolError } from "../core/errors.js";
-import { chordCodes, singleKey, automaticActions, automaticResult, acceptAgreements, act, center, describe, destinationObserved, dumpTree, findOnNodes, invalidate, validateScrollTarget, requireMatch, resolveActionTargets, select, stateful, treeSignature, waitFor, type Action, type ActionObservation, type AutomaticResult, type Selector, type UiNode } from "./ui.js";
+import { chordCodes, singleKey, automaticActions, automaticResult, acceptAgreements, act, center, compactTree, describe, destinationObserved, dumpTree, findOnNodes, invalidate, validateScrollTarget, requireMatch, resolveActionTargets, select, stateful, treeSignature, waitFor, type Action, type ActionObservation, type AutomaticResult, type Selector, type UiNode } from "./ui.js";
 
 /* ------------------------------ screen diff ------------------------------ */
 
@@ -325,7 +325,13 @@ export async function inspectFrame(target: string, step: number, nodes: UiNode[]
   return { step, bundle, screen, layout, ...shot };
 }
 
+/** A bounded view of the exact observation used for the diff or assertion. */
+export function finalTree(nodes: UiNode[], limit: number, bundle?: string) {
+  return { nodes: nodes.length, ...compactTree(nodes, { limit, interactive: true, bundle }) };
+}
+
 interface BatchResult extends AutomaticResult, BatchStatus {
+  final_tree?: ReturnType<typeof finalTree>;
   action_sent: boolean | null;
   foreground_bundle?: string;
   frames?: Awaited<ReturnType<typeof inspectFrame>>[];
@@ -357,7 +363,7 @@ export function failedDispatch(details?: Record<string, unknown>) {
  * appears. Each new tree is evidence of the current UI, not proof of business correctness.
  * Stops at the first failing step or observation.
  */
-export async function runBatch(target: string, steps: BatchStep[], options: { navigation?: NavigationLearning; manualSetup?: boolean; checkpoints?: number[]; screenshots?: Capture; selectors?: Selector[]; assert?: { visible?: Selector; hidden?: Selector; timeout_ms?: number }; bundle?: string; budgetMs?: number }, signal: AbortSignal): Promise<BatchResult> {
+export async function runBatch(target: string, steps: BatchStep[], options: { navigation?: NavigationLearning; manualSetup?: boolean; checkpoints?: number[]; screenshots?: Capture; treeLimit?: number; selectors?: Selector[]; assert?: { visible?: Selector; hidden?: Selector; timeout_ms?: number }; bundle?: string; budgetMs?: number }, signal: AbortSignal): Promise<BatchResult> {
   validateBatchSteps(steps);
   if (steps.some((step) => (step.duration_ms ?? 0) > SYNC_HOLD_MS))
     throw new ToolError("INVALID_INPUT", "Use a single ui act for a long press exceeding 30000 ms");
@@ -389,6 +395,7 @@ export async function runBatch(target: string, steps: BatchStep[], options: { na
       if (!learning.begin(first)) {
         if (current) current.nodes = first;
         return { passed: true, steps: results, executed, ...agreements(), effect_verified: false,
+          ...(options.treeLimit && { final_tree: finalTree(first, options.treeLimit, options.bundle) }),
           assert: { passed: true, already_satisfied: true }, hint: "Already at the destination. No input or learning." };
       }
     }
@@ -551,6 +558,7 @@ export async function runBatch(target: string, steps: BatchStep[], options: { na
         foreground_bundle: sameApp(first, last), ...agreements(), after: screenDiff(first, last, 10, options.bundle),
         ...(assertion && { assert: already ? { ...assertion, already_satisfied: true } : assertion }),
         ...(already && { hint: "The final condition also held before these steps. It does not prove a transition. Check a distinct destination control without repeating input." }),
+        ...(options.treeLimit && { final_tree: finalTree(last, options.treeLimit, options.bundle) }),
         ...(options.selectors ? { results: await findOnNodes(last, options.selectors, signal) } : {}),
       };
     } catch (error) {

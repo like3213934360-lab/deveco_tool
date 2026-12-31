@@ -1,7 +1,7 @@
 import path from "node:path";
 import { parentPort } from "node:worker_threads";
 import { analysisInputs, sourceIdentity, comparePreflight, UncacheableInputs } from "./domains/preflight.js";
-import { buildSnapshot, handlerDigests } from "./domains/hotpath.js";
+import { buildSnapshot, handlerDigests, hotIdentity } from "./domains/hotpath.js";
 import type { InputScan } from "./domains/input-scan.js";
 
 if (!parentPort) throw new Error("Input scan requires a worker thread");
@@ -10,7 +10,10 @@ port.on("message", ({ id, input, cancel }: { id: number; input: InputScan; cance
   const check = () => { if (Atomics.load(cancel, 0)) throw new Error("Source scan cancelled"); };
   const scan = () => {
     check();
-    if (input.kind === "hot") return buildSnapshot(input.project, input.externalModules, check);
+    if (input.kind === "hot" || input.kind === "hot_identity") {
+      const snapshot = buildSnapshot(input.project, input.externalModules, check);
+      return input.kind === "hot" ? snapshot : hotIdentity(snapshot, input.restoredProfile);
+    }
     if (input.kind === "handlers") return handlerDigests(input.files, check);
     if (input.kind === "key") {
       // An incomplete or over-budget snapshot has no reusable result. The real SDK still checks it.
@@ -24,7 +27,9 @@ port.on("message", ({ id, input, cancel }: { id: number; input: InputScan; cance
       }
     }
     const snapshot = analysisInputs(input.project, input.selection, input.sdk, false, check);
-    return input.kind === "changed" ? comparePreflight(input.project, snapshot, input.previous, input.maxFiles, check, input.selection) : sourceIdentity(snapshot);
+    if (input.kind === "identity") return sourceIdentity(snapshot);
+    if (input.kind === "refresh" && input.expected === sourceIdentity(snapshot)) return;
+    return comparePreflight(input.project, snapshot, input.previous, input.maxFiles, check, input.selection);
   };
   try {
     const value = scan();

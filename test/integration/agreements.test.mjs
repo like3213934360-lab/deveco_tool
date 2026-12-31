@@ -1524,13 +1524,15 @@ test("same-action diff reuses the settled tree once and verify_change still poll
     assert.equal(f.dumps.length, 3, "one before, two during setup, no redundant final dump");
     assert.match(f.inputs[0], /uiInput click.*INPUT_DONE.*sleep 0\.25.*dumpLayout/, "settle only after confirmed input");
     assert.equal(Object.hasOwn(diff, "nodes"), false);
+    assert.equal(Object.hasOwn(diff, "final_tree"), false);
     delete f.dumpDelay;
     f.taps = 0;
     reset([app()]);
     f.onTap = () => { f.dumpDelay = 550; };
     f.chosenTree = () => f.dumps.length >= 4 ? app() : f.frames[0];
-    const observed = await m.uiTool.handler({ ...click, verify_change: true }, ctx);
+    const observed = await m.uiTool.handler({ ...click, verify_change: true, limit: 5 }, ctx);
     assert.equal(observed.changed, true);
+    assert.match(observed.final_tree.tree, /taps:1/);
     assert.equal(f.dumps.length, 4, "an unchanged settled frame must be followed by a fresh comparison");
     assert.equal(f.taps, 1);
   } finally { delete f.dumpDelay; delete f.onTap; delete f.chosenTree; }
@@ -1542,8 +1544,10 @@ test("a display-wide setup observation never replaces a requested window's diff"
   f.scopedCommands = [];
   f.chosenTree = command => command.includes("-w 123") ? app() : raw("unrelated screen");
   try {
-    const result = await m.uiTool.handler({ action: "act", target: "test", op: "click", window: 123, x: 60, y: 400 }, ctx);
+    const result = await m.uiTool.handler({ action: "act", target: "test", op: "click", window: 123, x: 60, y: 400, limit: 5 }, ctx);
     assert.equal(result.after.changed, false);
+    assert.match(result.final_tree.tree, /taps:/);
+    assert.doesNotMatch(result.final_tree.tree, /unrelated screen/);
     assert.equal(f.dumps.filter(command => /-w 123 -d 2\b/.test(command)).length, 2);
     assert.match(f.dumps.at(-1), /-w 123 -d 2\b/);
   } finally { delete f.scopedCommands; delete f.chosenTree; }

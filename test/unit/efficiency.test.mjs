@@ -1,6 +1,7 @@
 import { temporaryDirectory } from "../support/workspace.mjs";
 // Efficiency features (batch UI steps, screen diff, incremental preflight, ...): pure logic, no device.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { after, test } from "node:test";
@@ -17,14 +18,15 @@ fs.writeFileSync(entry, [
   `export { progressSignature } from ${src("domains/ui-session.ts")};`,
   `export { treeSignature } from ${src("domains/ui.ts")};`,
   `export { screenDiff, stepAction, validateBatchSteps, visibleLabels, nextControls } from ${src("domains/uibatch.ts")};`,
-  `export { diffSources, importersOf, sourceIdentity, analysisInputs, changedSources, comparePreflight, rememberSources } from ${src("domains/preflight.ts")};`,
+  `export { diffSources, importersOf, sourceIdentity, analysisInputs, changedSources, comparePreflight, rememberSources, refreshSources } from ${src("domains/preflight.ts")};`,
+  `export { scanInputs } from ${src("domains/input-scan.ts")};`,
   `export { closeDatabase } from ${src("core/db.ts")};`,
   `export { closeAllSessions } from ${src("core/sessions.ts")};`,
   `export { saveExecutedFlow, readFlow } from ${src("domains/flows.ts")};`,
   `export { parseSourceRefs, resolveRef, locate, snippet, mapPosition, mapBreakpoint } from ${src("domains/sourcemap.ts")};`,
   `export { BuildOutputParser } from ${src("domains/project.ts")};`,
   `export { batchAdvice, noteLaunch, repeatHint } from ${src("domains/repeat.ts")};`,
-  `export { decideHot, buildSnapshot } from ${src("domains/hotpath.ts")};`,
+  `export { decideHot, buildSnapshot, hotIdentity } from ${src("domains/hotpath.ts")};`,
   `export { encodePng, compareGray, settledFrame, annotate, baselinePath } from ${src("domains/visual.ts")};`,
   `export { pngGray } from ${src("domains/ui-media.ts")};`,
   `export { profileOperation } from ${src("domains/ark-profile.ts")};`,
@@ -900,6 +902,71 @@ test("hot path inputs: resources compared by content", () => {
   assert.deepEqual(m.diffSources(withHar, a).filter(file => file === key), [key], "removed input");
   fs.writeFileSync(externalSource, "new");
   assert.deepEqual(m.diffSources(withHar, m.buildSnapshot(proj, [har]).inputs), [key]);
+});
+
+test("packaging hashes the same bytes and signing profile as the hot-reload baseline", async () => {
+  const project = fs.mkdtempSync(path.join(out, "digest-"));
+  for (const size of [0, 1, 65535, 65536, 65537, 196609]) {
+    const bytes = Buffer.alloc(size, 42), name = size + ".bin";
+    fs.writeFileSync(path.join(project, name), bytes);
+    assert.equal(m.buildSnapshot(project).inputs[name], createHash("sha256").update(bytes).digest("hex"));
+  }
+  fs.writeFileSync(path.join(project, "Page.ets"), "export const value = 1;");
+  fs.writeFileSync(path.join(project, "build-profile.json5"), "{temporary:true}");
+  const hot = { kind: "hot_identity", project, externalModules: [] };
+  const expected = m.hotIdentity(m.buildSnapshot(project), "{}");
+  assert.equal(await m.scanInputs({ ...hot, restoredProfile: "{}" }), expected);
+  assert.notEqual(await m.scanInputs(hot), expected);
+  fs.writeFileSync(path.join(project, "65537.bin"), Buffer.alloc(65537, 43));
+  assert.notEqual(await m.scanInputs({ ...hot, restoredProfile: "{}" }), expected);
+});
+
+test("preflight rechecks unchanged SDK roots with errors but never narrows a dependency change", async () => {
+  const project = fs.mkdtempSync(path.join(out, "dependency-"));
+  const library = "libs/shared/src/main/ets/Helper.ts", main = "Page.ets";
+  fs.mkdirSync(path.dirname(path.join(project, library)), { recursive: true });
+  fs.writeFileSync(path.join(project, library), "export const broken: string = 1;");
+  fs.writeFileSync(path.join(project, main), "export const value = 1;");
+  fs.writeFileSync(path.join(project, "Consumer.ts"), "import { value } from './Page';");
+  fs.writeFileSync(path.join(project, "Reader.ts"), "import { broken } from './libs/shared/src/main/ets/Helper';");
+  const initial = await m.changedSources(project);
+  assert.ok(initial.expectedProjectFiles.includes(library));
+  await m.rememberSources(project, initial.snapshot, [library]);
+  assert.deepEqual((await m.changedSources(project)).files, ["Reader.ts", library]);
+  const identity = m.sourceIdentity(initial.snapshot);
+  const refresh = () => m.refreshSources(project, identity, {}, undefined, new AbortController().signal);
+  assert.equal(await refresh(), undefined);
+  fs.writeFileSync(path.join(project, main), "export const value = 2;");
+  const changed = await refresh();
+  assert.deepEqual(changed.files, ["Consumer.ts", main, "Reader.ts", library]);
+  assert.equal((await m.changedSources(project, 2)).files, undefined);
+  await m.rememberSources(project, changed.snapshot, [library, "missing.ts"]);
+  assert.equal((await m.changedSources(project)).files, undefined);
+  await m.rememberSources(project, changed.snapshot, [library]);
+  fs.writeFileSync(path.join(project, library), "export const broken: string = 'fixed';");
+  assert.equal((await refresh()).files, undefined);
+});
+
+test("preflight sees edits and retargeting through a linked package even with identical timestamps", async () => {
+  const project = fs.mkdtempSync(path.join(out, "linked-package-"));
+  const packages = path.join(project, "oh_modules"), link = path.join(packages, "shared");
+  fs.mkdirSync(packages);
+  const shared = fs.mkdtempSync(path.join(out, "shared-")), file = path.join(shared, "Index.ts");
+  fs.writeFileSync(file, "export const value = 1;");
+  fs.symlinkSync(shared, link, "junction");
+  const initial = await m.changedSources(project);
+  await m.rememberSources(project, initial.snapshot);
+  const time = fs.statSync(file);
+  fs.writeFileSync(file, "export const value = 2;");
+  fs.utimesSync(file, time.atime, time.mtime);
+  const edited = await m.changedSources(project);
+  assert.equal(edited.files, undefined);
+  await m.rememberSources(project, edited.snapshot);
+  const other = fs.mkdtempSync(path.join(out, "other-"));
+  fs.copyFileSync(file, path.join(other, "Index.ts"));
+  fs.unlinkSync(link);
+  fs.symlinkSync(other, link, "junction");
+  assert.equal((await m.changedSources(project)).files, undefined);
 });
 
 test("preflight detects a changed source with identical legacy timestamps and size", async (t) => {

@@ -11,13 +11,17 @@ export type InputScan =
   | (ProjectScan & { kind: "key"; files?: string[] })
   | (ProjectScan & { kind: "identity" })
   | (ProjectScan & { kind: "changed"; previous?: string; maxFiles: number })
+  | (ProjectScan & { kind: "refresh"; previous?: string; maxFiles: number; expected: string })
   | { kind: "handlers"; files: SourceSnapshot }
+  | { kind: "hot_identity"; project: string; externalModules: string[]; restoredProfile?: string }
   | { kind: "hot"; project: string; externalModules: string[] };
 type Result = {
   key: string | undefined;
   identity: string;
   changed: ReturnType<typeof comparePreflight>;
+  refresh: ReturnType<typeof comparePreflight> | undefined;
   hot: { sources: SourceSnapshot; inputs: SourceSnapshot };
+  hot_identity: string;
   handlers: SourceSnapshot;
 };
 
